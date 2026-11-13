@@ -12514,275 +12514,647 @@ fn segmented_null_lead_argument(
     Ok(Some(reaches_body))
 }
 
-/// The Java 11 Test5 lowering has two disjoint protected return paths, an ordinary
-/// do-while in the second path, and a handler row that protects only its binding.
-/// Pinning the instruction geometry keeps this certificate separate from the named-catch
-/// saved-return proof: every instruction and every edge is accounted for before a copy
-/// can be removed by the writer.
+/// One completion's straight run over one protected range: the covered prefix ends at the
+/// saved-value store — the range's own last instruction — and the uncovered run after it is
+/// exactly one cleanup copy, one load of the saved slot back, and the completion itself. The
+/// saved chain is proved here: the load reads the one value the save wrote, and the completion
+/// transfers the one value the load left.
+struct Completion<'a> {
+    /// The covered prefix's own last instruction: the store that saves the completion's value.
+    save: &'a SsaInstruction,
+    /// The slot the save fills and the saved load reads back.
+    slot: u16,
+    /// The value the save writes into the slot.
+    saved: ValueId,
+    /// The value the save stores off the stack, whose own definition the completions pin.
+    stored: ValueId,
+    /// The uncovered run's cleanup copy: the receiver load and the call.
+    cleanup: (&'a SsaInstruction, &'a SsaInstruction),
+    /// The load that reads the saved slot back.
+    saved_load: &'a SsaInstruction,
+    /// The completion itself: the return or the rethrow.
+    exit: &'a SsaInstruction,
+}
+
+fn completion_run<'a>(
+    facts: &mut Facts<'a>,
+    block: &CanonicalBlockId,
+    row_end: u32,
+) -> Result<Option<Completion<'a>>, StopReason> {
+    let instructions = facts.in_block(block);
+    let covered = instructions.partition_point(|instruction| instruction.bci() < row_end);
+    if covered == 0 || covered + 4 != instructions.len() {
+        return Ok(None);
+    }
+    let save = &instructions[covered - 1];
+    let [cleanup_load, cleanup_call, saved_load, exit] = &instructions[covered..] else {
+        return Ok(None);
+    };
+    for instruction in [save, cleanup_load, cleanup_call, saved_load, exit] {
+        facts.charge(instruction.bci())?;
+    }
+    let Some(Operation::Store { slot }) = facts.op(save.bci()) else {
+        return Ok(None);
+    };
+    let slot = *slot;
+    // The saved store is the range's own last instruction, so the uncovered run follows it
+    // without a gap, and it stores exactly one stack value.
+    if facts.span_end(save.bci()) != row_end {
+        return Ok(None);
+    }
+    let Some((_, saved)) = save
+        .writes()
+        .iter()
+        .find(|(written, _)| *written == Slot::Local(slot))
+    else {
+        return Ok(None);
+    };
+    let save_operands = stack_operands(save);
+    let [(_, stored)] = save_operands.as_slice() else {
+        return Ok(None);
+    };
+    if !matches!(facts.op(cleanup_call.bci()), Some(Operation::Invoke(_))) {
+        return Ok(None);
+    }
+    let Some(Operation::Load { slot: back }) = facts.op(saved_load.bci()) else {
+        return Ok(None);
+    };
+    if *back != slot {
+        return Ok(None);
+    }
+    let [(Slot::Local(read_slot), read_value)] = saved_load.reads() else {
+        return Ok(None);
+    };
+    if *read_slot != slot || !facts.same(*read_value, *saved) {
+        return Ok(None);
+    }
+    let mut load_writes = saved_load
+        .writes()
+        .iter()
+        .filter(|(written, _)| matches!(written, Slot::Stack(_)));
+    let Some((_, loaded)) = load_writes.next() else {
+        return Ok(None);
+    };
+    if load_writes.next().is_some() {
+        return Ok(None);
+    }
+    let exit_operands = stack_operands(exit);
+    let [(_, exit_value)] = exit_operands.as_slice() else {
+        return Ok(None);
+    };
+    if !facts.same(*exit_value, *loaded) {
+        return Ok(None);
+    }
+    Ok(Some(Completion {
+        save,
+        slot,
+        saved: *saved,
+        stored: *stored,
+        cleanup: (cleanup_load, cleanup_call),
+        saved_load,
+        exit,
+    }))
+}
+
+/// The multi-return loop finally: two disjoint protected return paths — one early exit and the
+/// do-while's normal completion — whose cleanup copies are the same one call, plus the handler
+/// row that protects only its binding.
+///
+/// The certificate reads structure, not coordinates: the three catch-all rows in table order run
+/// to one handler; the block that leads the first protected range ends in one conditional branch
+/// whose two successors are the early exit and the loop entry; each completion is one saved
+/// return over one identical receiver-only `()V` call; and the second path closes one
+/// single-block do-while the anchor dominates. The resource, both saved values and the rethrown
+/// exception are proved through SSA values — the one lead store of the resource's slot, the
+/// stores inside each protected range, and the handler's own binding — not through equal
+/// instruction text. The edges are censused over the whole method, so no copy is removed the
+/// table does not account for.
 fn prove_multi_return_loop_finally(
     facts: &mut Facts<'_>,
     current: &CanonicalBlockId,
 ) -> Result<Option<Plan>, StopReason> {
+    // P0 — the table: exactly the three catch-all rows, in table order.
     let [early, loop_body, binding] = facts.handlers else {
         return Ok(None);
     };
-    const BCIS: [u32; 45] = [
-        0, 1, 2, 5, 6, 7, 10, 11, 12, 13, 14, 19, 21, 23, 28, 31, 32, 34, 36, 41, 43, 44, 47, 48,
-        51, 53, 55, 56, 58, 63, 68, 69, 71, 76, 79, 81, 83, 85, 90, 92, 93, 95, 97, 102, 104,
-    ];
-    if current.bci() != 12
-        || facts.order != BCIS
-        || facts
-            .canonical
-            .blocks()
-            .iter()
-            .map(|b| b.id().bci())
-            .collect::<BTreeSet<_>>()
-            != BTreeSet::from([0, 10, 12, 31, 44, 53, 79, 93])
-        || (early.start_bci, early.end_bci, early.handler_bci) != (21, 34, 93)
-        || (
-            loop_body.start_bci,
-            loop_body.end_bci,
-            loop_body.handler_bci,
-        ) != (44, 83, 93)
-        || (binding.start_bci, binding.end_bci, binding.handler_bci) != (93, 95, 93)
-        || early.ordinal + 1 != loop_body.ordinal
+    if early.ordinal + 1 != loop_body.ordinal
         || loop_body.ordinal + 1 != binding.ordinal
         || [early, loop_body, binding]
             .iter()
             .any(|row| row.catch_type_index.is_some())
-        || !handler_binding(facts, 93)
-        || facts.span_end(93) != 95
     {
         return Ok(None);
     }
-    // Exact opcode starts exclude any unproved operation inside the body, including
-    // another exit from the loop. The semantic checks below still compare targets and
-    // SSA values, which an opcode-only check cannot establish.
-    const OPCODES: [u8; 45] = [
-        0x2a, 0x2b, 0xb6, 0x4e, 0x2d, 0xc7, 0x01, 0xb0, 0x2c, 0x2d, 0xb9, 0x3a, 0x19, 0xb9, 0x9a,
-        0x01, 0x3a, 0x19, 0xb9, 0x19, 0xb0, 0xbb, 0x59, 0xb7, 0x3a, 0x19, 0x2c, 0x19, 0xb9, 0xb9,
-        0x57, 0x19, 0xb9, 0x9a, 0x19, 0x3a, 0x19, 0xb9, 0x19, 0xb0, 0x3a, 0x19, 0xb9, 0x19, 0xbf,
-    ];
-    for (bci, opcode) in BCIS.into_iter().zip(OPCODES) {
-        facts.charge(bci)?;
-        if facts
-            .step(bci)
-            .is_none_or(|step| step.instruction.opcode() != opcode)
-        {
-            return Ok(None);
-        }
-        let expected: &[u32] = if (21..34).contains(&bci) {
-            &[early.ordinal]
-        } else if (44..83).contains(&bci) {
-            &[loop_body.ordinal]
-        } else if bci == 93 {
-            &[binding.ordinal]
-        } else {
-            &[]
-        };
-        if facts
-            .covering(bci)
-            .iter()
-            .map(|row| row.ordinal)
-            .collect::<Vec<_>>()
-            != expected
-        {
-            return Ok(None);
-        }
-    }
-    let Some(Operation::Invoke(close)) = facts.op(36) else {
+    // P1 — all three rows run to one handler H.
+    let Some(handler) = facts.row_handler(early) else {
         return Ok(None);
     };
-    if close.kind() != InvokeKind::Interface
-        || close.name() != "close"
-        || close.descriptor() != "()V"
-        || facts.op(85) != facts.op(36)
-        || facts.op(97) != facts.op(36)
+    if facts.row_handler(loop_body).as_ref() != Some(&handler)
+        || facts.row_handler(binding).as_ref() != Some(&handler)
     {
         return Ok(None);
     }
-    // A local read must reach precisely the receiver of each close, and all
-    // three reads must reach the one resource stored before the first row.
-    let Some(resource) = facts.step(19) else {
+    // P3 — the anchor: this block leads the first protected range and ends in one conditional
+    // branch whose two normal successors are the early exit and the loop entry.
+    let Some(anchor_branch) = facts.in_block(current).last() else {
         return Ok(None);
     };
-    let Some((_, resource_value)) = resource
-        .instruction
-        .writes()
+    facts.charge(anchor_branch.bci())?;
+    if current.bci() >= early.start_bci
+        || early.start_bci > anchor_branch.bci()
+        || !matches!(facts.op(anchor_branch.bci()), Some(Operation::Comparison { .. }))
+    {
+        return Ok(None);
+    }
+    let successors = facts.view.successor_ids(current);
+    if successors.len() != 2 {
+        return Ok(None);
+    }
+    let Some(entry) = successors
         .iter()
-        .find(|(slot, _)| *slot == Slot::Local(4))
+        .find(|block| block.bci() == loop_body.start_bci)
+        .cloned()
     else {
         return Ok(None);
     };
-    for (load_bci, call_bci) in [(34, 36), (83, 85), (95, 97)] {
-        let (Some(load), Some(call)) = (facts.step(load_bci), facts.step(call_bci)) else {
-            return Ok(None);
-        };
-        if facts.op(load_bci) != Some(&Operation::Load { slot: 4 })
-            || load.instruction.reads().len() != 1
-            || !facts.same(load.instruction.reads()[0].1, *resource_value)
-            || stack_operands(call.instruction).len() != 1
-            || !load.instruction.writes().iter().any(|(slot, value)| {
-                matches!(slot, Slot::Stack(_))
-                    && facts.same(*value, stack_operands(call.instruction)[0].1)
-            })
-        {
-            return Ok(None);
-        }
-    }
-    let saved = [(32, 41, 43, 5), (81, 90, 92, 6), (93, 102, 104, 7)];
-    for (store_bci, load_bci, exit_bci, slot) in saved {
-        let (Some(store), Some(load), Some(exit)) = (
-            facts.step(store_bci),
-            facts.step(load_bci),
-            facts.step(exit_bci),
-        ) else {
-            return Ok(None);
-        };
-        if facts.op(store_bci) != Some(&Operation::Store { slot })
-            || facts.op(load_bci) != Some(&Operation::Load { slot })
-            || (if exit_bci == 104 {
-                facts.op(exit_bci) != Some(&Operation::Throw)
-            } else {
-                facts.op(exit_bci) != Some(&Operation::Return)
-            })
-            || !store.instruction.writes().iter().any(|(access, value)| {
-                *access == Slot::Local(slot)
-                    && load
-                        .instruction
-                        .reads()
-                        .iter()
-                        .any(|(_, read)| facts.same(*value, *read))
-            })
-            || stack_operands(exit.instruction).len() != 1
-            || !load.instruction.writes().iter().any(|(access, value)| {
-                matches!(access, Slot::Stack(_))
-                    && facts.same(*value, stack_operands(exit.instruction)[0].1)
-            })
-        {
-            return Ok(None);
-        }
-    }
-    if facts.op(31) != Some(&Operation::Push(crate::facts::ConstantValue::Null))
-        || !facts.step(31).is_some_and(|push| {
-            facts.step(32).is_some_and(|store| {
-                push.instruction.writes().iter().any(|(slot, value)| {
-                    matches!(slot, Slot::Stack(_))
-                        && stack_operands(store.instruction)
-                            .iter()
-                            .any(|(_, read)| facts.same(*value, *read))
-                })
-            })
-        })
-        || ![(51, 53), (51, 79)].into_iter().all(|(store, load)| {
-            facts.step(store).is_some_and(|store| {
-                facts.step(load).is_some_and(|load| {
-                    store.instruction.writes().iter().any(|(slot, value)| {
-                        *slot == Slot::Local(5)
-                            && load
-                                .instruction
-                                .reads()
-                                .iter()
-                                .any(|(_, read)| facts.same(*value, *read))
-                    })
-                })
-            })
-        })
-        || !facts.step(79).is_some_and(|load| {
-            facts.step(81).is_some_and(|store| {
-                load.instruction.writes().iter().any(|(slot, value)| {
-                    matches!(slot, Slot::Stack(_))
-                        && stack_operands(store.instruction)
-                            .iter()
-                            .any(|(_, read)| facts.same(*value, *read))
-                })
-            })
-        })
-    {
-        return Ok(None);
-    }
-    let Some(handler) = facts.block_at(93) else {
-        return Ok(None);
-    };
-    let Some(loop_header) = facts.block_at(53) else {
-        return Ok(None);
-    };
-    let Some(pre_loop) = facts.block_at(44) else {
-        return Ok(None);
-    };
-    if [early, loop_body, binding]
+    let Some(early_exit) = successors
         .iter()
-        .any(|row| facts.row_handler(row) != Some(handler.clone()))
-        || facts.view.successor_ids(&loop_header).len() != 2
-        || !facts.view.successor_ids(&pre_loop).contains(&loop_header)
-        || facts
-            .view
-            .predecessors(facts.view.index_of(&loop_header).unwrap())
-            .len()
-            != 2
-        || !facts
-            .view
-            .successor_ids(&loop_header)
-            .contains(&loop_header)
-        || !facts
-            .view
-            .successor_ids(&loop_header)
-            .contains(&facts.block_at(79).unwrap())
+        .find(|block| block.bci() != loop_body.start_bci)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    // The first range ends before the second begins, and the early exit opens inside it — the
+    // branch's own successor, not the loop's construction, is what the first row covers last.
+    if early.end_bci > loop_body.start_bci
+        || early_exit.bci() <= early.start_bci
+        || early_exit.bci() >= early.end_bci
     {
         return Ok(None);
     }
-    // The branch at 76 is physically in the loop header's block; it must point
-    // back to that block, with the fall-through at 79. Check raw targets below
-    // through the canonical normal edges, including all entry and exit edges.
-    let owned = facts.blocks_in((12, 105));
-    let mut actual_edges = BTreeSet::new();
+    // P2 — the binding row protects exactly the handler's own binding store.
+    let Some(binding_store) = facts.in_block(&handler).first() else {
+        return Ok(None);
+    };
+    facts.charge(binding_store.bci())?;
+    if !matches!(facts.op(binding_store.bci()), Some(Operation::Store { .. }))
+        || !handler_binding(facts, binding_store.bci())
+        || binding.start_bci != handler.bci()
+        || binding.end_bci != facts.span_end(binding_store.bci())
+    {
+        return Ok(None);
+    }
+    // P8 — the second path closes one single-block do-while: the protected loop range holds
+    // exactly one natural loop header, entered only at itself, with the entry block and itself
+    // as its only normal predecessors and itself and the success block as its only normal
+    // successors. The anchor dominates every block the statement claims, and the handler is no
+    // part of the loop and transfers nowhere normally.
+    let loop_blocks = facts.blocks_in((loop_body.start_bci, loop_body.end_bci));
+    let mut headers = loop_blocks.iter().filter(|block| {
+        facts
+            .view
+            .index_of(block)
+            .is_some_and(|node| facts.view.is_loop_header(node))
+    });
+    let Some(header) = headers.next().cloned() else {
+        return Ok(None);
+    };
+    if headers.next().is_some() {
+        return Ok(None);
+    }
+    for block in &loop_blocks {
+        facts.charge(block.bci())?;
+    }
+    let Some(current_node) = facts.view.index_of(current) else {
+        return Ok(None);
+    };
+    let Some(entry_node) = facts.view.index_of(&entry) else {
+        return Ok(None);
+    };
+    let Some(header_node) = facts.view.index_of(&header) else {
+        return Ok(None);
+    };
+    let Some(early_exit_node) = facts.view.index_of(&early_exit) else {
+        return Ok(None);
+    };
+    let Some(handler_node) = facts.view.index_of(&handler) else {
+        return Ok(None);
+    };
+    let Some(loop_entered) = facts.view.loop_entered_at(header_node) else {
+        return Ok(None);
+    };
+    if loop_entered.blocks().len() != 1 || !loop_entered.blocks().contains(&header_node) {
+        return Ok(None);
+    }
+    let header_predecessors = facts.view.predecessors(header_node);
+    if header_predecessors.len() != 2
+        || !header_predecessors.contains(&entry_node)
+        || !header_predecessors.contains(&header_node)
+    {
+        return Ok(None);
+    }
+    let header_successors = facts.view.successor_ids(&header);
+    if header_successors.len() != 2 {
+        return Ok(None);
+    }
+    let Some(success) = header_successors
+        .iter()
+        .find(|block| **block != header)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    if !header_successors.contains(&header) || !header_successors.contains(&success) {
+        return Ok(None);
+    }
+    let Some(success_node) = facts.view.index_of(&success) else {
+        return Ok(None);
+    };
+    for node in [entry_node, header_node, early_exit_node, success_node] {
+        if !facts.view.dominates(current_node, node) {
+            return Ok(None);
+        }
+    }
+    if loop_entered.blocks().contains(&handler_node)
+        || facts.view.successor_ids(&handler).contains(&header)
+    {
+        return Ok(None);
+    }
+    // P6/P7 — the three completions: one covered prefix ending at the saved store, then exactly
+    // one cleanup copy, one load of the saved slot back, and the completion.
+    let Some(early_completion) = completion_run(facts, &early_exit, early.end_bci)? else {
+        return Ok(None);
+    };
+    if facts.op(early_completion.exit.bci()) != Some(&Operation::Return) {
+        return Ok(None);
+    }
+    let Some(success_completion) = completion_run(facts, &success, loop_body.end_bci)? else {
+        return Ok(None);
+    };
+    if facts.op(success_completion.exit.bci()) != Some(&Operation::Return) {
+        return Ok(None);
+    }
+    let Some(handler_completion) = completion_run(facts, &handler, binding.end_bci)? else {
+        return Ok(None);
+    };
+    if facts.op(handler_completion.exit.bci()) != Some(&Operation::Throw) {
+        return Ok(None);
+    }
+    // The early exit saves a value defined inside the first protected range.
+    let Definition::Instruction {
+        bci: early_producer,
+        ..
+    } = facts
+        .ssa
+        .value(facts.resolve(early_completion.stored))
+        .def()
+    else {
+        return Ok(None);
+    };
+    let early_producer = *early_producer;
+    facts.charge(early_producer)?;
+    if !(early.start_bci <= early_producer && early_producer < early.end_bci) {
+        return Ok(None);
+    }
+    // The success path saves one value a loop-range store of one local wrote: the saved operand
+    // is that local's load, and the loop header reads the same local back at least once.
+    let Definition::Instruction {
+        bci: success_load_bci,
+        ..
+    } = facts
+        .ssa
+        .value(facts.resolve(success_completion.stored))
+        .def()
+    else {
+        return Ok(None);
+    };
+    let success_load_bci = *success_load_bci;
+    facts.charge(success_load_bci)?;
+    let Some(Operation::Load { slot: loop_local }) = facts.op(success_load_bci) else {
+        return Ok(None);
+    };
+    let Some(success_load) = facts.step(success_load_bci) else {
+        return Ok(None);
+    };
+    let [(Slot::Local(_), loop_value)] = success_load.instruction.reads() else {
+        return Ok(None);
+    };
+    let Definition::Instruction {
+        bci: loop_store_bci,
+        ..
+    } = facts.ssa.value(facts.resolve(*loop_value)).def()
+    else {
+        return Ok(None);
+    };
+    let loop_store_bci = *loop_store_bci;
+    facts.charge(loop_store_bci)?;
+    if !(loop_body.start_bci <= loop_store_bci && loop_store_bci < loop_body.end_bci) {
+        return Ok(None);
+    }
+    let Some(Operation::Store { slot: loop_store_slot }) = facts.op(loop_store_bci) else {
+        return Ok(None);
+    };
+    if *loop_store_slot != *loop_local {
+        return Ok(None);
+    }
+    let Some(loop_store) = facts.step(loop_store_bci) else {
+        return Ok(None);
+    };
+    let Some((_, loop_written)) = loop_store
+        .instruction
+        .writes()
+        .iter()
+        .find(|(written, _)| *written == Slot::Local(*loop_local))
+    else {
+        return Ok(None);
+    };
+    let mut header_reads_loop = false;
+    for instruction in facts.in_block(&header) {
+        facts.charge(instruction.bci())?;
+        if let Some(Operation::Load { slot }) = facts.op(instruction.bci())
+            && *slot == *loop_local
+            && instruction.reads().iter().any(|(read, value)| {
+                *read == Slot::Local(*loop_local) && facts.same(*value, *loop_written)
+            })
+        {
+            header_reads_loop = true;
+            break;
+        }
+    }
+    if !header_reads_loop {
+        return Ok(None);
+    }
+    // P4 — the resource: the three copies' receiver loads read one SSA value whose only
+    // definition in the whole method is the one lead store of the same slot.
+    let (cleanup_load, _) = early_completion.cleanup;
+    let Some(Operation::Load { slot: resource_slot }) = facts.op(cleanup_load.bci()) else {
+        return Ok(None);
+    };
+    let resource_slot = *resource_slot;
+    let [(Slot::Local(_), resource_value)] = cleanup_load.reads() else {
+        return Ok(None);
+    };
+    for completion in [&success_completion, &handler_completion] {
+        let (load, _) = completion.cleanup;
+        let Some(Operation::Load { slot }) = facts.op(load.bci()) else {
+            return Ok(None);
+        };
+        let [(Slot::Local(_), value)] = load.reads() else {
+            return Ok(None);
+        };
+        if *slot != resource_slot || !facts.same(*value, *resource_value) {
+            return Ok(None);
+        }
+    }
+    let lead = (current.bci(), early.start_bci);
+    let Definition::Instruction {
+        bci: resource_store_bci,
+        ..
+    } = facts
+        .ssa
+        .value(facts.resolve(*resource_value))
+        .def()
+    else {
+        return Ok(None);
+    };
+    let resource_store_bci = *resource_store_bci;
+    facts.charge(resource_store_bci)?;
+    if !(lead.0 <= resource_store_bci && resource_store_bci < lead.1)
+        || facts.op(resource_store_bci) != Some(&Operation::Store { slot: resource_slot })
+    {
+        return Ok(None);
+    }
+    // The anchor's own branch condition calls on the resource too: every value the condition
+    // reads is produced by one call whose receiver is the resource load — the clause that keeps
+    // a cleanup copy running on a different receiver out.
+    for (_, operand) in stack_operands(anchor_branch) {
+        let Definition::Instruction {
+            bci: condition_call_bci,
+            ..
+        } = facts.ssa.value(facts.resolve(operand)).def()
+        else {
+            return Ok(None);
+        };
+        let condition_call_bci = *condition_call_bci;
+        facts.charge(condition_call_bci)?;
+        let Some(condition_call) = facts.step(condition_call_bci) else {
+            return Ok(None);
+        };
+        if !matches!(
+            facts.op(condition_call_bci),
+            Some(Operation::Invoke(_))
+        ) {
+            return Ok(None);
+        }
+        let condition_operands = stack_operands(condition_call.instruction);
+        let Some((_, receiver)) = condition_operands.first() else {
+            return Ok(None);
+        };
+        let Definition::Instruction {
+            bci: receiver_load_bci,
+            ..
+        } = facts.ssa.value(facts.resolve(*receiver)).def()
+        else {
+            return Ok(None);
+        };
+        let receiver_load_bci = *receiver_load_bci;
+        facts.charge(receiver_load_bci)?;
+        let Some(receiver_load) = facts.step(receiver_load_bci) else {
+            return Ok(None);
+        };
+        if facts.op(receiver_load_bci) != Some(&Operation::Load { slot: resource_slot }) {
+            return Ok(None);
+        }
+        if !receiver_load
+            .instruction
+            .reads()
+            .iter()
+            .any(|(read, value)| *read == Slot::Local(resource_slot) && facts.same(*value, *resource_value))
+        {
+            return Ok(None);
+        }
+    }
+    // P5 — the three copies are the same call: identical targets, a receiver-only `()V`
+    // descriptor, each outside every row.
+    let Some(Operation::Invoke(target)) = facts.op(early_completion.cleanup.1.bci()) else {
+        return Ok(None);
+    };
+    if target.descriptor() != "()V" {
+        return Ok(None);
+    }
+    for completion in [&early_completion, &success_completion, &handler_completion] {
+        let (load, call) = completion.cleanup;
+        if !matches!(facts.op(call.bci()), Some(Operation::Invoke(other)) if *other == *target)
+        {
+            return Ok(None);
+        }
+        let call_operands = stack_operands(call);
+        let [(_, receiver)] = call_operands.as_slice() else {
+            return Ok(None);
+        };
+        let mut load_writes = load
+            .writes()
+            .iter()
+            .filter(|(written, _)| matches!(written, Slot::Stack(_)));
+        let Some((_, loaded)) = load_writes.next() else {
+            return Ok(None);
+        };
+        if load_writes.next().is_some() || !facts.same(*receiver, *loaded) {
+            return Ok(None);
+        }
+        if !facts.covering(call.bci()).is_empty() {
+            return Ok(None);
+        }
+    }
+    // The success save's slot differs from the resource's, and the two saved values are
+    // distinct SSA values.
+    if success_completion.slot == resource_slot
+        || facts.same(early_completion.saved, success_completion.saved)
+    {
+        return Ok(None);
+    }
+    // P9 — the whole-method census: every instruction is covered by exactly the one row whose
+    // range holds it — the positions the rows protect are pinned by the shape checks above, so
+    // no two rows may cover one instruction — the resource's slot has the one definition the
+    // lead stores, and every edge is one this shape states. The prefix's own normal edges stay
+    // out: only the edges the owned blocks state are the shape's.
+    let owned = {
+        let mut owned = vec![
+            current.clone(),
+            early_exit.clone(),
+            entry.clone(),
+            header.clone(),
+            success.clone(),
+            handler.clone(),
+        ];
+        owned.sort_by_key(CanonicalBlockId::bci);
+        owned
+    };
+    let owned_set: BTreeSet<&CanonicalBlockId> = owned.iter().collect();
+    let mut resource_stores = 0u32;
+    let mut required_exceptions: BTreeMap<&CanonicalBlockId, BTreeSet<u32>> = BTreeMap::new();
+    for index in 0..facts.order.len() {
+        let bci = facts.order[index];
+        facts.charge(bci)?;
+        if facts.covering(bci).len() > 1 {
+            return Ok(None);
+        }
+        if matches!(facts.op(bci), Some(Operation::Store { slot }) if *slot == resource_slot) {
+            resource_stores += 1;
+        }
+        if matches!(facts.op(bci), Some(Operation::Invoke(_)))
+            && let Some(step) = facts.step(bci)
+            && owned_set.contains(step.block)
+        {
+            for row in [early, loop_body, binding] {
+                if row.start_bci <= bci && bci < row.end_bci {
+                    required_exceptions
+                        .entry(step.block)
+                        .or_default()
+                        .insert(row.ordinal);
+                }
+            }
+        }
+    }
+    if resource_stores != 1 {
+        return Ok(None);
+    }
+    let mut stated_edges = BTreeSet::new();
+    let mut stated_normals = BTreeSet::new();
+    let mut stated_exceptions: BTreeMap<&CanonicalBlockId, BTreeSet<u32>> = BTreeMap::new();
     for edge in facts.canonical.edges() {
         facts.charge(edge.from().bci())?;
-        let kind = match edge.kind() {
-            CanonicalEdgeKind::Normal => 0,
+        let ordinal = match edge.kind() {
+            CanonicalEdgeKind::Normal => None,
             CanonicalEdgeKind::Exception { handler_ordinal } if edge.to() == &handler => {
-                1 + handler_ordinal
+                Some(handler_ordinal)
             }
             CanonicalEdgeKind::Exception { .. }
             | CanonicalEdgeKind::Call { .. }
             | CanonicalEdgeKind::Return { .. } => return Ok(None),
         };
-        if !actual_edges.insert((edge.from().bci(), edge.to().bci(), kind)) {
+        // The handler's own binding row is entered from the handler alone.
+        if ordinal == Some(binding.ordinal) && edge.from() != &handler {
             return Ok(None);
         }
+        if !stated_edges.insert((edge.from().bci(), edge.to().bci(), ordinal)) {
+            return Ok(None);
+        }
+        if owned_set.contains(edge.from()) || owned_set.contains(edge.to()) {
+            match ordinal {
+                // The prefix enters the anchor: a normal edge into the statement's own block
+                // from outside it is the prefix's own business, and stays out of the set the
+                // statement's shape states.
+                None if edge.to() == current && !owned_set.contains(edge.from()) => {}
+                None => {
+                    stated_normals.insert((edge.from().bci(), edge.to().bci()));
+                }
+                Some(ordinal) => {
+                    stated_exceptions
+                        .entry(edge.from())
+                        .or_default()
+                        .insert(ordinal);
+                }
+            }
+        }
     }
-    let expected_edges = BTreeSet::from([
-        (0, 10, 0),
-        (0, 12, 0),
-        (12, 31, 0),
-        (12, 44, 0),
-        (12, 93, 1 + early.ordinal),
-        (44, 53, 0),
-        (44, 93, 1 + loop_body.ordinal),
-        (53, 53, 0),
-        (53, 79, 0),
-        (53, 93, 1 + loop_body.ordinal),
-        (93, 93, 1 + binding.ordinal),
+    let expected_normals = BTreeSet::from([
+        (current.bci(), early_exit.bci()),
+        (current.bci(), entry.bci()),
+        (entry.bci(), header.bci()),
+        (header.bci(), header.bci()),
+        (header.bci(), success.bci()),
     ]);
-    if actual_edges != expected_edges {
+    if stated_normals != expected_normals {
         return Ok(None);
+    }
+    // Every in-range invocation an owned block holds must be answered by its own row's edge;
+    // the completion blocks, whose copies lie outside every row, state none.
+    for (block, ordinals) in &required_exceptions {
+        let stated = stated_exceptions.get(*block);
+        if !ordinals
+            .iter()
+            .all(|ordinal| stated.is_some_and(|stated| stated.contains(ordinal)))
+        {
+            return Ok(None);
+        }
     }
     Ok(Some(Plan {
         shape: Shape::MultiReturnLoopFinally {
             rows: [early.ordinal, loop_body.ordinal, binding.ordinal],
-            segments: [(21, 34), (44, 83)],
-            cleanup: [(34, 41), (83, 90), (95, 102)],
-            returns: [(32, 43), (81, 92)],
+            segments: [
+                (early.start_bci, early.end_bci),
+                (loop_body.start_bci, loop_body.end_bci),
+            ],
+            cleanup: [
+                (early_completion.cleanup.0.bci(), early_completion.saved_load.bci()),
+                (
+                    success_completion.cleanup.0.bci(),
+                    success_completion.saved_load.bci(),
+                ),
+                (
+                    handler_completion.cleanup.0.bci(),
+                    handler_completion.saved_load.bci(),
+                ),
+            ],
+            returns: [
+                (early_completion.save.bci(), early_completion.exit.bci()),
+                (success_completion.save.bci(), success_completion.exit.bci()),
+            ],
         },
-        lead: (12, 21),
-        body: (21, 83),
+        lead,
+        body: (early.start_bci, loop_body.end_bci),
         owned,
         join: None,
         enclosing: None,
         finally_fallthrough: None,
         nested_finally: None,
-        facts: BCIS.iter().copied().filter(|bci| *bci >= 21).collect(),
+        facts: facts
+            .order
+            .iter()
+            .filter(|bci| **bci >= early.start_bci)
+            .copied()
+            .collect(),
     }))
 }
 

@@ -138,10 +138,10 @@ fn recovered_body(class_name: &str, bytes: &[u8], method_name: &str) -> String {
 
 /// The fixed shape with every member name changed: the class, its four nested
 /// interfaces, the method, the private cast helper and the loop-surface
-/// methods. The cleanup call's name (`close`) is the one name the recovery
-/// certificate states, so it stays; every other name is free. The instruction
-/// geometry — 45 instruction starts, opcode sequence, slot allocation and the
-/// three exception rows — is unchanged by construction, and the method is
+/// methods. The cleanup call's name (`close`) is kept here so this variant
+/// isolates the member-rename axis — the certificate reads the call's
+/// identity, so the name itself is free and
+/// `multi_return_loop_finally_structure.rs` renames it too. The method is
 /// public so javac keeps the receiver call `invokevirtual` like the fixed
 /// class's Java 11 build.
 const RENAMED_SOURCE: &str = r#"
@@ -379,26 +379,31 @@ fn declared_type_follows_the_proven_value_not_a_list_whitelist() {
     assert!(!body.contains("java.util.List local"), "{body}");
 }
 
-/// Both geometry-changing mutations are handled without fabrication: the
-/// certificate layer refuses the finally shape, the fallback publishes the
-/// complete bytecode presentation, and no declaration is invented for the
-/// reused slot. Recovering these shapes structurally needs the certificate's
-/// instruction/slot pins removed — a separate slice; until then the honest
-/// answer is a clean refusal.
+/// Both geometry-changing mutations recover the full statement once the certificate reads
+/// structure instead of instruction coordinates: the finally is presented, the cleanup runs
+/// once, and the reused slot's declaration follows the shifted slot the writes prove — the
+/// declaration question this file exists for, answered on shapes the certificate now admits.
+/// The certificate's own structural admission is exercised end to end, with a controlled
+/// recompile-and-execute comparison, in `multi_return_loop_finally_structure.rs`.
 #[test]
-fn geometry_shifted_variants_refuse_without_fabrication() {
-    for (name, source, method) in [
-        ("slot-shift", SLOT_SHIFTED_SOURCE, "probe"),
-        ("bci-shift", BCI_SHIFTED_SOURCE, "probe"),
+fn geometry_shifted_variants_recover_the_proven_declaration() {
+    for (name, source, list_slot) in [
+        ("slot-shift", SLOT_SHIFTED_SOURCE, "local7"),
+        ("bci-shift", BCI_SHIFTED_SOURCE, "local5"),
     ] {
         let scratch = ScratchDirectory::new(name);
         let compiled = compile_sources(&[("RecoveryProbe", source)], &scratch.0);
         let bytes = compiled_class(&compiled, "RecoveryProbe");
-        let body = recovered_body("RecoveryProbe", bytes, method);
-        assert!(body.contains("@bytecode"), "{name}: {body}");
-        assert!(!body.contains("finally {"), "{name}: {body}");
+        let body = recovered_body("RecoveryProbe", bytes, "probe");
+        assert!(!body.contains("@bytecode"), "{name}: {body}");
+        assert_eq!(body.matches("finally {").count(), 1, "{name}: {body}");
+        assert_eq!(body.matches(".close();").count(), 1, "{name}: {body}");
         assert!(
-            !body.contains("java.util.ArrayList local"),
+            body.contains(&format!("java.util.ArrayList {list_slot};")),
+            "{name}: {body}"
+        );
+        assert!(
+            body.contains(&format!("{list_slot} = new java.util.ArrayList();")),
             "{name}: {body}"
         );
         assert!(!body.contains("java.util.Vector local"), "{name}: {body}");

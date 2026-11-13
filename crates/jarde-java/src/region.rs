@@ -9642,14 +9642,26 @@ impl Walker<'_> {
     /// two are one block — so the statement's own range begins inside the block that holds the
     /// instructions before it. The range's start is what the statement is about, and the block's
     /// instructions before it become the statement's [`Region::Try::lead`].
+    ///
+    /// The multi-return loop finally's own table is three catch-all rows reaching one handler: the
+    /// gate reads the earliest **body** row — the rows that protect the statement's two return
+    /// paths, not the handler's own binding row, which starts at its handler's own entry — and
+    /// asks that its start fall strictly inside the probe block, the same lead fact the two
+    /// cheaper branches state.
     fn starts_catch(&self, block: &CanonicalBlockId) -> bool {
+        let body_rows = || {
+            self.handlers
+                .iter()
+                .filter(|row| row.catch_type_index.is_none() && row.start_bci != row.handler_bci)
+        };
         self.handlers.iter().any(|row| {
             (row.catch_type_index.is_some()
                 || (self.handlers.len() == 1 && row.catch_type_index.is_none())
                 || (self.handlers.len() == 3
                     && row.catch_type_index.is_none()
-                    && row.start_bci == 21
-                    && row.end_bci == 34))
+                    && row.start_bci != row.handler_bci
+                    && body_rows().all(|body| body.start_bci >= row.start_bci)
+                    && row.start_bci > block.bci()))
                 && row.start_bci >= block.bci()
                 && self
                     .terminal_bci(block)

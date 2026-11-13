@@ -1105,14 +1105,52 @@ fn declarations(
                 }
                 _ => false,
             };
-        let multi_return_lead = paths.multi_return_guards.contains(&owner)
-            && variable.slot() == 4
-            && first.bci == 19
-            && variable_uses
-                .iter()
-                .map(|use_| use_.bci)
-                .collect::<BTreeSet<_>>()
-                == BTreeSet::from([19, 21, 34, 56, 69, 83, 95]);
+        // The multi-return finally's resource is the same shape once more: the canonical graph
+        // fuses the lead's one store with the protected body, and the certificate proves the
+        // anchor's condition and all three cleanup copies read that one store's value — so the
+        // declaration hoists to the statement's lexical parent exactly as the nullable one does.
+        // The slot is the normal cleanup copy's own first load's slot, the lead holds the slot's
+        // one definition, and every read the slot has reaches it — the reads the SSA table ties
+        // to the one value, never the instruction coordinates of one fixture.
+        let multi_return_lead = owner.len() == 1
+            && paths.multi_return_guards.contains(&owner)
+            && regions.get(owner[0] as usize).is_some_and(|region| {
+                let Region::Guard { plan, .. } = region else {
+                    return false;
+                };
+                let guard::Shape::MultiReturnLoopFinally { cleanup, .. } = plan.shape() else {
+                    return false;
+                };
+                let (lead_in, lead_past) = plan.lead();
+                if !(lead_in <= first.bci && first.bci < lead_past) {
+                    return false;
+                }
+                if variable_uses
+                    .iter()
+                    .filter(|use_| use_.written.is_some())
+                    .count()
+                    != 1
+                {
+                    return false;
+                }
+                let Some(Operation::Load { slot }) = operations.get(cleanup[0].0) else {
+                    return false;
+                };
+                if *slot != variable.slot() {
+                    return false;
+                }
+                let Some(written) = first.written else {
+                    return false;
+                };
+                variable_uses
+                    .iter()
+                    .filter(|use_| use_.read.is_some())
+                    .all(|use_| {
+                        use_
+                            .read
+                            .is_some_and(|read| resolved_value(read, ssa) == resolved_value(written, ssa))
+                    })
+            });
         let nullable_resource_lead = variable.slot() == 1
             && owner.len() == 1
             && regions.get(owner[0] as usize).is_some_and(|region| {
@@ -5276,6 +5314,19 @@ fn crosses_exception_region(uses: &[SlotUse], paths: &RegionPaths) -> bool {
         }
         clauses.len() > 1
     })
+}
+
+/// The value one SSA name stands for once every trivial phi between it and its definition is
+/// followed. The walk is bounded by the chain's own length; the frames refuse a cycle, so no
+/// longer walk can answer anything.
+fn resolved_value(mut value: ValueId, ssa: &SsaTable) -> ValueId {
+    for _ in 0..64 {
+        match ssa.value(value).replaced_by() {
+            Some(next) => value = next,
+            None => break,
+        }
+    }
+    value
 }
 
 /// A catch header owns its entry store. Reusing its slot in another clause is harmless only when
@@ -11859,8 +11910,10 @@ struct Builder<'a> {
     nested_pair: Option<NestedPairBraces>,
     /// The unique save instruction and physical return of that bounded body.
     finally_return: Option<(u32, u32)>,
-    /// Two proved saves in separate arms of the one bounded Test5 body.
-    multi_return_finally: Option<[(u32, u32); 2]>,
+    /// Two proved saves in separate arms of the one bounded Test5 body, with the gap the early
+    /// return occupies between the two protected segments, derived from the certificate's own
+    /// segments.
+    multi_return_finally: Option<MultiReturnFinallyBody>,
     /// The segmented null-lead's own completion: the gap's unguarded copy, the early return's
     /// physical `areturn`, and its two saved returns — the early one the statement's own
     /// `return null;`, the normal one the body producer's slot read back.
@@ -11882,6 +11935,15 @@ struct SegmentedNullLeadCompletion {
     early_return: u32,
     /// The early saved literal and the normal saved producer, each with its own `areturn`.
     returns: [(u32, u32); 2],
+}
+
+/// The two proved saves of the one bounded multi-return finally body, with the slice the
+/// statement's early return occupies between its two protected segments — the gap the walk
+/// leaves statementless, derived from the certificate's own segments.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MultiReturnFinallyBody {
+    returns: [(u32, u32); 2],
+    gap: (u32, u32),
 }
 
 #[derive(Clone)]
@@ -11973,7 +12035,7 @@ struct BuildCheckpoint {
     field_chain_refused: BTreeSet<u32>,
     body_span: Option<(u32, u32)>,
     finally_return: Option<(u32, u32)>,
-    multi_return_finally: Option<[(u32, u32); 2]>,
+    multi_return_finally: Option<MultiReturnFinallyBody>,
     segmented_null_lead: Option<SegmentedNullLeadCompletion>,
     finally_catch_pop: Option<u32>,
     shared_finally: Option<SharedFinallyBuild>,
@@ -24094,7 +24156,10 @@ impl<'a> Builder<'a> {
                 pushed
             }
             guard::Shape::MultiReturnLoopFinally {
-                cleanup, returns, ..
+                cleanup,
+                returns,
+                segments,
+                ..
             } => {
                 let Some(inner) = structured_body.as_deref() else {
                     let bcis = self.region_quote(region, plan.body().0);
@@ -24111,7 +24176,12 @@ impl<'a> Builder<'a> {
                 };
                 let outer = std::mem::take(&mut self.stmts);
                 self.body_span = Some(plan.body());
-                self.multi_return_finally = Some(*returns);
+                self.multi_return_finally = Some(MultiReturnFinallyBody {
+                    returns: *returns,
+                    // The early return's own slice is the gap between the two protected
+                    // segments, in the certificate's own coordinates.
+                    gap: (segments[0].1, segments[1].0),
+                });
                 let walked = self.region(inner, &child(path, 0));
                 self.body_span = None;
                 self.multi_return_finally = None;
@@ -27174,8 +27244,8 @@ impl<'a> Builder<'a> {
                 && self
                     .finally_return
                     .is_some_and(|(save, _)| save == instruction.bci()))
-                || self.multi_return_finally.is_some_and(|returns| {
-                    returns.iter().any(|(save, _)| *save == instruction.bci())
+                || self.multi_return_finally.is_some_and(|body| {
+                    body.returns.iter().any(|(save, _)| *save == instruction.bci())
                 })
                 || self
                     .segmented_null_lead
@@ -27187,8 +27257,8 @@ impl<'a> Builder<'a> {
         }
         let return_pair = self
             .multi_return_finally
-            .and_then(|returns| {
-                returns.into_iter().find(|(save, _)| {
+            .and_then(|body| {
+                body.returns.into_iter().find(|(save, _)| {
                     instructions
                         .iter()
                         .any(|instruction| instruction.bci() == *save)
@@ -28540,7 +28610,12 @@ impl<'a> Builder<'a> {
                 return Ok(());
             }
         }
-        if self.multi_return_finally.is_some() && (34..44).contains(&at) {
+        // The statement's early return owns the gap between its two protected segments: the
+        // instructions the certificate's own segments leave between them produce no statement of
+        // their own, exactly the way the header's instructions do not.
+        if let Some(body) = self.multi_return_finally
+            && (body.gap.0..body.gap.1).contains(&at)
+        {
             return Ok(());
         }
         if let Some(rejection) = self.binding_rejections.get(&at).cloned() {
