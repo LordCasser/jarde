@@ -1,3 +1,19 @@
+# 2026-11-14 全量回归归类与 List 类名准入移除（切片①+清尾）
+
+本轮接续 11-10/11-11 管线（全量回归重归类 → 剩余机制），完成两件事：全量红灯归类收口，以及按 S2b 缺口审计移除生产路径上按 `java/util/List` 类名放行的泛型投影准入。本地提交 `bc30106b`（切片①）与 `e753fcb9`（清尾），未推送。远程监控在线（origin/main `3aee0545`）。
+
+**全量回归归类（r1，默认并行，all-features，基线 `3aee0545`）**：3 个 target 失败、11 个用例，全部归类为已知项、非回归——(a) 根库 unittests 8 失败＝E7.1 红验收簇（owner_census/capture_stop/enum_switch/instance_capture，对应 `owner_census_migrated: false`，既有文档在案）；(b) `s1_shared_prepared_callee_decode` 2 项＋`task_operations` 1 项＝进程级全局 observation 计数 pin（`body_decode_attempts`/`class_materializations`）被并行测试互染，单线程复跑全绿（4/4、33/33）。计数 pin 的单线程协议依赖记为债务；另录 `same_class_generic_call_consumers.rs` 临时目录 nonce 竞态（并行下偶发 `File exists`，隔离多次全绿）。
+
+**S2b 3.4/3.5 缺口审计（grok-4.7，只读）结论**：3.4/3.5 均不可勾——机制与证据双缺口。机制缺口：`generic_source_proof.rs` 六处按 `java/util/List` 类名放行的旧准入仍在生产路径（泛型参数声明、类型化 foreach、精确 `List<String>` 空返回、静态 `List<?>` 空体参数、包装移除），绕过 generic_types 声明 arena；`build.rs:4859` `multi_return_list_type` 为 BCI 指纹 `{32,41,51,53,79}`；facade 把 Missing/Ambiguous/Unknown 收成 `None`（拒绝原因不可分）；`source_proof::declared_generic_supertype` 与 arena `declared_supertype` 重复判据且 `s2b_signature_paths_r1.rs` 测的是非恢复路径。证据缺口：自定义容器局部/参数消费、capture 拒绝格、恢复调用点 javac 对照（完整族运行测试为 `#[ignore]` 且薄包装不覆盖调用点）。
+
+**切片①（`bc30106b`，glm-5.3-flash coder，worktree）**：六处类名准入全部移除，相关形状降级为「擦除＋既有 `ordinary_generic_source_unproved` 拒绝 marker」——约 6 类形状失去泛型文本层，body 恢复（Quality::Structured、BCI 映射、物理 cast、wrapper）全部不变；`id(List<String>)` 直通、泛型字段 Signature、arena `declared_method_declaration` 路线不受影响。5 个原子性测试从 typed-overlay 提交谓词改钉到既有 `apply_test_fault` 钩子（HEAD 已存在的注入约定，非新造生产面）。7 文件 +694/−3408。失败形状清单（arena 覆盖不了、待 3.4 验收切片补）：方法 Signature 声明的 `List<Concrete>` 参数声明投影、其上的类型化 foreach 头、已证明体的 add/remove 参数类型、空返回投影、静态 wildcard 空体参数、Indexed-get 原语返回匹配。
+
+**清尾（`e753fcb9`）**：恒 false stub 及 class_source.rs 死分支、`allow_null_return`/`proved_list_parameters` 参数链、`generic_list_member_contract`、report.rs 六个孤儿 helper、运行时不可达的 foreach-edits 臂（全部生产调用方恒传 `&[]`）及 4 个专属类型、9 个死测试一并闭合；`class_source_instruction_opcode` 经普查有活调用方（stage_declared_class_types）正确保留。report.rs 的万行 diff 为移动伪影，函数/类型集合差核实与声称范围完全一致。发现且未动的预存死代码：`project_class_source_invoke_argument_casts`/`_edits`（bc30106b~1 起即无生产调用方）——独立事项。
+
+**验证（主工作区，合并后实测）**：`cargo check --workspace --all-targets --all-features` 0 error；jarde-java lib 629→620（9 死测试随路径删除）、jarde lib 295/295；聚焦套件 structured_list 19、generic_method_projection 22、ordinary_generic_projection 14、s2b_engine 6、p3_patterns 92、s1_generic_source_consumers 3、p3_nested_loop_side_exits 7、p3_iterable_foreach 5 全绿；fmt 通过。单线程全量回归（r2，`e753fcb9`＋handoff 文档，all-features，442 target）：**4317 passed / 0 failed**——r1 的 8 个 E7.1 命名失败在本机 all-features 并行口径下同属并行互染（单线程全绿），E7.1 机制验收记录（`owner_census_migrated: false`）作为独立轨道不变。
+
+**下一步顺序**：切片⑤（3.4 验收步：自定义容器 Engine 夹具覆盖局部声明+set(T) 调用点+wildcard/缺Header 负例）→ 切片③（facade 拒绝原因可分：保留 Missing/Ambiguous/Unknown 区分）→ 切片②（build.rs multi_return_list_type BCI 指纹去指纹化）→ 切片④（declared_generic_supertype 重复判据收拢，s2b_signature_paths_r1.rs 证据迁移到 arena 路径）→ 切片⑥（3.5 恢复调用点受控重编译对照）。E7.1 簇与 S0 资源收据边界不变。
+
 # 2026-11-11 workspace CI 构建产物有界回收
 
 CI run 42953382914 的 stable runner 在第一轮 workspace test 因磁盘耗尽退出，不能把残留的 in_progress step 或缺失日志当测试通过。Cargo 原命令会先链接所有432目标再开始执行；现以 metadata 分428组，保持每组 workspace/all-features/locked，五库同组，其余按 kind/name 分组，每组执行原两固定 seed 后只回收 Cargo 实际报告的测试可执行文件及同 inode 硬链接。依赖缓存保留，不按文件名前缀猜测删除；测试失败仍使 CI 失败，缺摘要、abort、编译或资源错误立即失败。finally 清理独立 target，默认栈不变。
