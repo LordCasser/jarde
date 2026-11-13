@@ -7713,23 +7713,6 @@ pub fn unique_source_default(
         && code_count == 1)
 }
 
-/// Closed source-level contract slice for the standard `List<E>` receiver methods used by this
-/// proof. The exact erasures and generic declarations were confirmed from JDK 8 and JDK 23
-/// `javap -s -v`: inherited `Collection<E>.iterator():Iterator<E>` and `add(E):boolean`, plus
-/// non-generic `remove(Object):boolean`, `size():int`, and `clear():void`. `remove(int):E` is
-/// deliberately absent; the physical descriptor makes the overload distinction explicit.
-pub fn generic_list_member_contract(name: &[u8], descriptor: &[u8]) -> Option<u8> {
-    match (name, descriptor) {
-        (b"iterator", b"()Ljava/util/Iterator;") => Some(0),
-        (b"add", b"(Ljava/lang/Object;)Z") => Some(1),
-        (b"remove", b"(Ljava/lang/Object;)Z") => Some(2),
-        (b"size", b"()I") => Some(3),
-        (b"clear", b"()V") => Some(4),
-        (b"get", b"(I)Ljava/lang/Object;") => Some(5),
-        _ => None,
-    }
-}
-
 pub fn generic_call_reference_type_from_descriptor(descriptor: &[u8]) -> Option<crate::ast::Type> {
     let facts = descriptor_facts(descriptor, DescriptorKind::Field).ok()?;
     match crate::type_of_component(facts.single()?)? {

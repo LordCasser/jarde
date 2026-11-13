@@ -3192,7 +3192,6 @@ pub(crate) fn project_method_signature(
         resolved_inner_classes,
         same_class,
         unproved_this_delegate_bci,
-        &[],
         budget,
     );
     if result.is_err() {
@@ -3224,7 +3223,6 @@ pub(crate) fn project_method_signature_with_state(
     resolved_inner_classes: &[ResolvedInnerClass],
     same_class: SameClassBinding,
     unproved_this_delegate_bci: Option<u32>,
-    proved_list_parameters: &[(u16, Vec<String>)],
     budget: &mut Budget,
 ) -> Result<SignatureProjection> {
     let shells = attribute_shells(member, b"Signature");
@@ -3290,22 +3288,6 @@ pub(crate) fn project_method_signature_with_state(
                 budget,
             )?;
         }
-        let body_ordinary_parameterized_null_return =
-            jarde_java::generic_source_proof::ordinary_parameterized_null_return_is_proved(
-                matches!(record.outcome, ClassSourceOutcome::Recovered { .. }),
-                shells.len() == 1,
-                !attributes.throws_raw.is_empty(),
-                &member.descriptor.raw().0,
-                member.access_flags,
-                &parsed,
-                candidate,
-                class_internal,
-                class_flags,
-                class_superclass,
-                class_interfaces,
-                class_scope,
-                class_signature_present,
-            );
         budget.charge(
             CountedBudgetDimension::AnalysisSteps,
             u64::try_from(pool.len()).unwrap_or(u64::MAX),
@@ -3437,22 +3419,6 @@ pub(crate) fn project_method_signature_with_state(
                 declaration?,
                 "same-run complete AST/Code/SSA parameter-use and Signature erasure proof",
             )
-        } else if body_ordinary_parameterized_null_return {
-            ordinary_parameterized_declaration(
-                record,
-                Some(projection),
-                attributes,
-                &parsed,
-                candidate,
-                class_flags,
-                class_internal,
-                class_superclass,
-                class_interfaces,
-                class_scope,
-                true,
-                proved_list_parameters,
-                budget,
-            )?
         } else if let Some(declaration) =
             matches!(record.outcome, ClassSourceOutcome::Recovered { .. })
                 .then(|| {
@@ -3489,8 +3455,6 @@ pub(crate) fn project_method_signature_with_state(
                 class_superclass,
                 class_interfaces,
                 class_scope,
-                false,
-                proved_list_parameters,
                 budget,
             )?
         } else if let Some(body_proof) = projection.same_class_generic_body_proof.as_ref() {
@@ -4132,8 +4096,6 @@ fn ordinary_parameterized_declaration(
     class_superclass: Option<&[u8]>,
     class_interfaces: &[Vec<u8>],
     class_scope: &[TypeParameterErasure],
-    allow_null_return: bool,
-    proved_list_parameters: &[(u16, Vec<String>)],
     budget: &mut Budget,
 ) -> Result<(String, &'static str)> {
     let proof = projection
@@ -4173,8 +4135,6 @@ fn ordinary_parameterized_declaration(
         class_superclass,
         class_interfaces,
         class_scope,
-        allow_null_return,
-        proved_list_parameters,
         budget,
     )
 }
@@ -8987,8 +8947,6 @@ mod tests {
                 Some(b"java/lang/Object"),
                 &[],
                 &[],
-                false,
-                &[],
                 &mut budget,
             );
             if accepted {
@@ -9016,8 +8974,6 @@ mod tests {
             b"Main",
             Some(b"java/lang/Object"),
             &[],
-            &[],
-            false,
             &[],
             &mut budget,
         );

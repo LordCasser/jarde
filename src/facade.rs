@@ -13333,7 +13333,6 @@ fn project_generic_call_components(
                             resolved_inner_classes,
                             binding,
                             this_delegate_bci,
-                            &[],
                             budget,
                         )?;
 
@@ -13363,7 +13362,6 @@ fn project_generic_call_components(
                                     original_ast,
                                     &presentation_removals,
                                     &call_casts,
-                                    &[],
                                     budget,
                                 )
                                 .map_err(|stop| {

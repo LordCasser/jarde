@@ -7262,28 +7262,6 @@ pub fn generic_method_body_declaration(
     ))
 }
 
-/// The former exact `List<String>` null-return admission route. Its only admission was keyed on
-/// the literal `java/util/List` projection path; that parallel path was removed in favor of the
-/// declared-type arena, so the route no longer proves any member. The caller keeps the route's
-/// decision shape until its own slice removes the dead branch.
-pub fn ordinary_parameterized_null_return_is_proved(
-    _recovered: bool,
-    _single_signature: bool,
-    _has_physical_throws: bool,
-    _descriptor: &[u8],
-    _access_flags: u16,
-    _parsed: &jarde_reader::signature::MethodSignature,
-    _candidate: Option<&GenericReturnCandidate>,
-    _class_internal: &[u8],
-    _class_flags: u16,
-    _class_superclass: Option<&[u8]>,
-    _class_interfaces: &[Vec<u8>],
-    _class_scope: &[TypeParameterErasure],
-    _class_signature_present: bool,
-) -> bool {
-    false
-}
-
 /// Spell ordinary parameterized declarations from reader-validated erasure and same-run facts.
 /// Physical proof identity is compared by the caller; its fact is consumed at the original guard.
 pub fn ordinary_parameterized_declaration(
@@ -7312,8 +7290,6 @@ pub fn ordinary_parameterized_declaration(
     class_superclass: Option<&[u8]>,
     class_interfaces: &[Vec<u8>],
     class_scope: &[TypeParameterErasure],
-    allow_null_return: bool,
-    _proved_list_parameters: &[(u16, Vec<String>)],
     budget: &mut Budget,
 ) -> Result<(String, &'static str)> {
     let refused = |why| Error::unsupported("ordinary_generic_source_unproved", why);
@@ -7581,7 +7557,6 @@ pub fn ordinary_parameterized_declaration(
                     Some(Vec::new())
                 }
                 GenericReturnValue::CompleteBody { .. } => None,
-                GenericReturnValue::NullLiteral if allow_null_return => Some(Vec::new()),
                 GenericReturnValue::NullLiteral => None,
                 GenericReturnValue::Parameter(slot) => signature
                     .parameters
@@ -7782,8 +7757,6 @@ pub fn ordinary_parameterized_declaration(
     );
     let proof = if no_body {
         "physical NoBody/Signature erasure proof"
-    } else if allow_null_return {
-        "same-run AST/Code/SSA exact null-return and parameterized method Signature erasure proof"
     } else if recovered
         && parsed.type_parameters.is_empty()
         && parsed
@@ -8424,8 +8397,6 @@ pub fn member_family_generic_declaration(
             class_superclass,
             class_interfaces,
             class_scope,
-            false,
-            &[],
             budget,
         )?
         .0
