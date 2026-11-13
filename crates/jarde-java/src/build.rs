@@ -3408,15 +3408,7 @@ fn decide_types(
             // name, and the instruction's own element type is what types the local it filled.
             let specialized_type = match nullable_type {
                 Some(ty) => Some(ty),
-                None => multi_return_list_type(
-                    variable,
-                    uses.get(variable).map(Vec::as_slice).unwrap_or(&[]),
-                    regions,
-                    operations,
-                    return_type,
-                    budget,
-                )?
-                .or(constructor_predicate_local_type(
+                None => constructor_predicate_local_type(
                     variable,
                     uses.get(variable).map(Vec::as_slice).unwrap_or(&[]),
                     regions,
@@ -3424,7 +3416,7 @@ fn decide_types(
                     operations,
                     return_type,
                     budget,
-                )?),
+                )?,
             };
             let inferred_type = match specialized_type {
                 Some(ty) => Some(ty),
@@ -4850,58 +4842,6 @@ fn accumulates_boolean(
         return Ok(false);
     }
     literal_boolean_local_inputs_closed(candidate, accesses, ssa, reuse, parameters, budget)
-}
-
-/// The first write of Test5's reused slot is a pending `null` return. Its
-/// second write constructs the list that the ordinary loop mutates and returns.
-/// The Guard certificate proved those values separately; the lexical list name
-/// must use the method's declared List type, not the null write's Object frame.
-fn multi_return_list_type(
-    variable: &LocalVariable,
-    uses: &[SlotUse],
-    regions: &[Region],
-    operations: &Operations,
-    return_type: Option<&Type>,
-    budget: &mut Budget,
-) -> Result<Option<Type>, StopReason> {
-    let list = Type::Reference("java.util.List".to_owned());
-    if variable.slot() != 5 || return_type != Some(&list) {
-        return Ok(None);
-    }
-    for use_ in uses {
-        poll(budget, Some(use_.bci))?;
-        charge(
-            budget,
-            CountedBudgetDimension::AnalysisSteps,
-            1,
-            Some(use_.bci),
-        )?;
-    }
-    if uses.iter().map(|use_| use_.bci).collect::<BTreeSet<_>>()
-        != BTreeSet::from([32, 41, 51, 53, 79])
-        || !matches!(
-            operations.get(31),
-            Some(Operation::Push(ConstantValue::Null))
-        )
-        || !matches!(operations.get(63), Some(Operation::Invoke(call))
-            if call.kind() == crate::facts::InvokeKind::Interface
-                && call.owner() == "java/util/List"
-                && call.name() == "add"
-                && call.descriptor() == "(Ljava/lang/Object;)Z")
-    {
-        return Ok(None);
-    }
-    let paths = region_paths(regions);
-    if !paths.multi_return_guards.iter().any(|guard| {
-        uses.iter().all(|use_| {
-            use_.path
-                .as_ref()
-                .is_some_and(|path| path.starts_with(guard))
-        })
-    }) {
-        return Ok(None);
-    }
-    Ok(Some(list))
 }
 
 /// The constructor/predicate two-exit loop has two null writes before its first typed write.
@@ -39333,6 +39273,7 @@ mod tests {
     mod field_test_copy_tests;
     mod loop3_constructor_store_tests;
     mod loop5_catch_binding_tests;
+    mod multi_return_local_type_tests;
     mod nested_parameter_snapshot_tests;
     mod reference_constraints_tests;
     mod source_local_snapshot_tests;
