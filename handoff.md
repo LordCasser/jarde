@@ -12,7 +12,7 @@
 
 **验证（主工作区，合并后实测）**：`cargo check --workspace --all-targets --all-features` 0 error；jarde-java lib 629→620（9 死测试随路径删除）、jarde lib 295/295；聚焦套件 structured_list 19、generic_method_projection 22、ordinary_generic_projection 14、s2b_engine 6、p3_patterns 92、s1_generic_source_consumers 3、p3_nested_loop_side_exits 7、p3_iterable_foreach 5 全绿；fmt 通过。单线程全量回归（r2，`e753fcb9`＋handoff 文档，all-features，442 target）：**4317 passed / 0 failed**——r1 的 8 个 E7.1 命名失败在本机 all-features 并行口径下同属并行互染（单线程全绿），E7.1 机制验收记录（`owner_census_migrated: false`）作为独立轨道不变。
 
-**下一步顺序**：切片⑤（3.4 验收步：自定义容器 Engine 夹具覆盖局部声明+set(T) 调用点+wildcard/缺Header 负例）→ 切片③（facade 拒绝原因可分：保留 Missing/Ambiguous/Unknown 区分）→ 切片②（build.rs multi_return_list_type BCI 指纹去指纹化）→ 切片④（declared_generic_supertype 重复判据收拢，s2b_signature_paths_r1.rs 证据迁移到 arena 路径）→ 切片⑥（3.5 恢复调用点受控重编译对照）。E7.1 簇与 S0 资源收据边界不变。
+**下一步顺序**：切片⑤（3.4 验收步）已交付：`tests/s34_custom_container_acceptance.rs`（提交 `05ab2c82`）——自定义容器运行时 javac 夹具经公共 Engine 端到端：正例（Holder<T>/StringHolder extends Holder<String>）局部/调用形参/返回消费替换后声明，接收者转换有物理 checkcast BCI 收据，恢复文本重编译执行与原件一致；wildcard/缺父/方法类型变量三负例擦除+精确拒绝；类级冲突形状 javac 不可构造（JLS 8.1.5）如实记录。**零源码改动**——arena 与消费端现状即生效。剩余顺序：切片③（facade 拒绝原因可分：保留 Missing/Ambiguous/Unknown 区分）→ 切片②（build.rs multi_return_list_type BCI 指纹去指纹化）→ 切片④（declared_generic_supertype 重复判据收拢，s2b_signature_paths_r1.rs 证据迁移到 arena 路径）→ 切片⑥（3.5 恢复调用点受控重编译对照）。3.4 勾选待 results/ 收据重建与 8.x 验收门，不以测试存在即宣告勾选。E7.1 簇与 S0 资源收据边界不变。
 
 # 2026-11-11 workspace CI 构建产物有界回收
 
