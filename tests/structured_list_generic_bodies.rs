@@ -145,6 +145,15 @@ fn method<'a>(report: &'a ClassSourceReport, method_name: &[u8]) -> &'a ClassSou
         .unwrap_or_else(|| panic!("missing method {:?}", String::from_utf8_lossy(method_name)))
 }
 
+fn method_text_or_empty<'a>(report: &'a ClassSourceReport, method_name: &[u8]) -> &'a str {
+    report
+        .methods
+        .iter()
+        .find(|method| method.item.name.raw().0 == method_name)
+        .map(|method| method.text.as_str())
+        .unwrap_or("")
+}
+
 fn raw_body<'a>(method: &'a ClassSourceMethod) -> &'a RecoveryReport {
     match &method.outcome {
         ClassSourceOutcome::Recovered { report, .. } => report,
@@ -176,47 +185,32 @@ fn assert_bcis_are_mapped(report: &RecoveryReport, bcis: &[u32]) {
     }
 }
 
-fn assert_folded_typed_foreach(
+/// Deliberate contract change: the literal `java/util/List` projection path was removed, so the
+/// former typed foreach folding no longer runs. The projected body keeps the baseline erased
+/// foreach headers with the physical element casts as explicit copy statements.
+fn assert_baseline_erased_foreach(
     projected: &str,
     element_type: &str,
-    outer_name: &str,
     outer_source: &str,
-    inner_name: &str,
     inner_source: &str,
 ) {
-    for header in [
-        format!("for ({element_type} {outer_name} : {outer_source}) {{"),
-        format!("for ({element_type} {inner_name} : {inner_source}) {{"),
-    ] {
+    for source in [outer_source, inner_source] {
         assert!(
-            projected.lines().any(|line| line.trim() == header),
-            "folded foreach header {header:?} is retained: {projected}"
+            projected.lines().any(|line| {
+                let trimmed = line.trim();
+                trimmed.starts_with("for (java.lang.Object iteratorElement")
+                    && trimmed.contains(&format!(" : {source}) {{"))
+            }),
+            "baseline erased foreach header over {source} is retained: {projected}"
         );
     }
     assert!(
-        !projected.contains(&format!("{outer_name} = {outer_name};")),
-        "outer synthetic-element copy is folded: {projected}"
+        projected.contains(&format!("= ({element_type}) iteratorElement")),
+        "physical element casts stay as explicit copies in projected body: {projected}"
     );
     assert!(
-        !projected.contains(&format!("{element_type} {inner_name} = {inner_name};")),
-        "inner synthetic-element copy is folded: {projected}"
-    );
-    assert!(
-        !projected.contains("iteratorElement"),
-        "both synthetic names and their body copies are folded: {projected}"
-    );
-    for removed in [
-        format!("{element_type} {outer_name};"),
-        format!("{element_type} {inner_name};"),
-    ] {
-        assert!(
-            !projected.lines().any(|line| line.trim() == removed),
-            "uninitialized binding declaration is folded: {projected}"
-        );
-    }
-    assert!(
-        !projected.contains(&format!("({element_type})")),
-        "physical element casts are absent from projected body: {projected}"
+        projected.contains("iteratorElement"),
+        "the synthetic element locals stay in the projected body: {projected}"
     );
 }
 
@@ -651,25 +645,38 @@ fn assert_admission_projection_absent(report: &ClassSourceReport) {
             !report.text.contains(declaration),
             "a stopped class cannot publish staged generic declaration {declaration:?}"
         );
-        let member = method(report, name.as_bytes());
+        // Deliberate contract change: the refusal projection commits atomically with the
+        // member's own publication, so a stopped run may not have published the member at all.
+        // Absence is the strongest form of "no generic sidecars"; a published member must
+        // carry neither the staged declaration nor any generic spelling.
+        if let Some(member) = report
+            .methods
+            .iter()
+            .find(|member| member.item.name.raw().0 == name.as_bytes())
+        {
+            assert!(
+                !member.text.contains(declaration)
+                    && !member
+                        .declaration
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("<java.lang."),
+                "a stopped method cannot publish generic sidecars for {name}: {}",
+                member.text
+            );
+        }
+    }
+    if let Some(member) = report
+        .methods
+        .iter()
+        .find(|method| method.item.name.raw().0 == b"renamedTry")
+    {
         assert!(
-            !member.text.contains(declaration)
-                && !member
-                    .declaration
-                    .as_deref()
-                    .unwrap_or_default()
-                    .contains("<java.lang."),
-            "a stopped method cannot publish generic sidecars for {name}: {}",
+            member.text.contains("sink.add((java.lang.Object) element)"),
+            "the raw add(E) body remains intact: {}",
             member.text
         );
     }
-    assert!(
-        method(report, b"renamedTry")
-            .text
-            .contains("sink.add((java.lang.Object) element)"),
-        "the raw add(E) body remains intact until the generic overlay commits: {}",
-        method(report, b"renamedTry").text
-    );
 }
 
 #[test]
@@ -709,16 +716,17 @@ fn nearby_list_controls_refuse_only_unproved_generic_projections() {
     assert_utf8_source_map(raw_casts);
     assert_bcis_are_mapped(raw_casts, &[26, 60]);
 
-    // A RuntimeException handler with a directly used List still projects precisely. The raw
-    // body and its physical String cast remain available with method-bound source-map anchors.
+    // A RuntimeException handler with a directly used List previously projected the exact
+    // List<String> declaration through the removed class-name path. Deliberate contract
+    // change: it now keeps the erased declaration behind the ordinary unproved-source refusal
+    // marker while the raw body, its physical String cast and its source maps stay intact.
     let handled = method(&report, b"handled");
+    assert_generic_refusal(handled, "handled", "(Ljava/util/List;Ljava/util/List;)V");
     assert!(
         handled.declaration.as_deref().is_some_and(|declaration| {
-            declaration.ends_with(
-                "handled(java.util.List<java.lang.String> input, java.util.List<java.lang.String> output)",
-            )
+            declaration.ends_with("handled(java.util.List input, java.util.List output)")
         }),
-        "handler-bearing direct List use gets the exact List<String> declaration: {}",
+        "handler-bearing direct List use keeps the erased declaration: {}",
         handled.text
     );
     let handled_raw = raw_body(handled);
@@ -789,37 +797,40 @@ fn ordinary_try_list_projection_covers_exact_types_catch_uses_and_topology_contr
     }
 
     // `renamedTry` changes only source names from a proven branch topology. `stringBranch`
-    // separately exercises the selected direct catch-owned List use.
+    // separately exercises the selected direct catch-owned List use. Deliberate contract
+    // change: these members no longer project `List<String>`/`List<Integer>` declarations or
+    // source-level element arguments; they keep erased parameters, the ordinary unproved-source
+    // refusal marker, and the synthetic Object wrappers in the recovered body.
     for (name, descriptor, declaration, source_anchor) in [
         (
             "renamedTry",
             "(Ljava/util/List;Ljava/util/List;)V",
-            "renamedTry(java.util.List<java.lang.String> source, java.util.List<java.lang.String> sink)",
-            "sink.add(element)",
+            "renamedTry(java.util.List source, java.util.List sink)",
+            "sink.add((java.lang.Object) element)",
         ),
         (
             "stringBranch",
             "(Ljava/util/List;Ljava/util/List;)V",
-            "stringBranch(java.util.List<java.lang.String> input, java.util.List<java.lang.String> output)",
-            "output.add(null)",
+            "stringBranch(java.util.List input, java.util.List output)",
+            "output.add((java.lang.Object) value)",
         ),
         (
             "integerTry",
             "(Ljava/util/List;Ljava/util/List;)V",
-            "integerTry(java.util.List<java.lang.Integer> selected, java.util.List<java.lang.Integer> available)",
-            "available.add(value)",
+            "integerTry(java.util.List selected, java.util.List available)",
+            "available.add((java.lang.Object) value)",
         ),
         (
             "nestedTry",
             "(Ljava/util/List;Ljava/util/List;Ljava/util/List;)V",
-            "nestedTry(java.util.List<java.lang.String> source, java.util.List<java.lang.String> witness, java.util.List<java.lang.String> destination)",
-            "destination.add(outer)",
+            "nestedTry(java.util.List source, java.util.List witness, java.util.List destination)",
+            "destination.add((java.lang.Object) outer)",
         ),
         (
             "stringRemovePrefix",
             "(Ljava/util/List;Ljava/util/List;Ljava/lang/Object;)V",
-            "stringRemovePrefix(java.util.List<java.lang.String> input, java.util.List<java.lang.String> output, java.lang.Object key)",
-            "output.remove(key)",
+            "stringRemovePrefix(java.util.List input, java.util.List output, java.lang.Object key)",
+            "output.add((java.lang.Object) value)",
         ),
     ] {
         let member = method(&default, name.as_bytes());
@@ -829,15 +840,16 @@ fn ordinary_try_list_projection_covers_exact_types_catch_uses_and_topology_contr
                 .declaration
                 .as_deref()
                 .is_some_and(|actual| actual.ends_with(declaration)),
-            "exact projected declaration should end in {declaration:?}: {}",
+            "erased projected declaration should end in {declaration:?}: {}",
             member.text
         );
         assert!(member.text.contains(source_anchor), "{}", member.text);
         assert!(
-            !member.text.contains(".add((java.lang.Object)"),
-            "proved add(E) keeps its source-level element type: {}",
+            member.text.contains(".add((java.lang.Object)"),
+            "the unprojected body keeps the synthetic Object argument wrapper: {}",
             member.text
         );
+        assert_generic_refusal(member, name, descriptor);
         assert!(matches!(
             &member.outcome,
             ClassSourceOutcome::Recovered { .. }
@@ -909,13 +921,13 @@ fn ordinary_try_list_projection_covers_exact_types_catch_uses_and_topology_contr
     assert!(
         method(&default, b"stringBranch")
             .text
-            .contains("output.add(value)"),
-        "String branch retains non-null element insertion"
+            .contains("output.add((java.lang.Object) value)"),
+        "String branch retains the element insertion with its Object wrapper"
     );
     assert!(
         method(&default, b"integerTry")
             .text
-            .contains("available.add(null)"),
+            .contains("available.add((java.lang.Object) null)"),
         "Integer branch retains null insertion"
     );
     let catch_body = method(&default, b"stringBranch")
@@ -924,7 +936,7 @@ fn ordinary_try_list_projection_covers_exact_types_catch_uses_and_topology_contr
         .nth(1)
         .unwrap_or("");
     assert!(
-        catch_body.contains("output.add(null)"),
+        catch_body.contains("output.add((java.lang.Object) null)"),
         "direct catch-owned List use remains in the body: {}",
         method(&default, b"stringBranch").text
     );
@@ -979,30 +991,38 @@ fn ordinary_try_list_projection_covers_exact_types_catch_uses_and_topology_contr
 }
 
 #[test]
-fn inner_list_option_actual_uses_the_receiver_element_type() {
+fn inner_list_option_keeps_the_erased_receiver_body_without_generic_projection() {
+    // Deliberate contract change: the removed List projection path no longer types these
+    // parameters from the `List<Integer>` Signature. The member keeps erased parameters and
+    // the ordinary unproved-source refusal marker; the body keeps the Object wrappers, and
+    // every physical origin assertion below is unchanged.
     let report = performed(INNER_OPTION_INTEGER, "cf11/DistinctIntegerFixture");
     let integer_method = method(&report, b"numbers");
     let integer_raw = raw_body(integer_method);
-    let declaration = "numbers(java.util.List<java.lang.Integer> selected, java.util.List<java.lang.Integer> available)";
+    let declaration = "numbers(java.util.List selected, java.util.List available)";
     assert!(report.text.contains(declaration), "{}", report.text);
     assert!(
         integer_method.text.contains(declaration),
         "{}",
         integer_method.text
     );
+    assert_generic_refusal(
+        integer_method,
+        "numbers",
+        "(Ljava/util/List;Ljava/util/List;)V",
+    );
     assert!(
-        integer_method.text.contains("available.add(option)"),
+        integer_method
+            .text
+            .contains("available.add((java.lang.Object) option)"),
         "{}",
         integer_method.text
     );
     assert!(
-        !integer_method.text.contains(".add((java.lang.Object)"),
-        "synthetic add(E) wrapper remains: {}",
-        integer_method.text
-    );
-    assert!(
-        integer_method.text.contains("selected.remove(option)"),
-        "proved reference argument still carries a redundant Object wrapper: {}",
+        integer_method
+            .text
+            .contains("selected.remove((java.lang.Object) option)"),
+        "the unprojected body keeps the Object wrapper on remove: {}",
         integer_method.text
     );
     assert!(
@@ -1074,46 +1094,52 @@ fn fixed_nested_string_body_projects_source_and_preserves_physical_origins() {
         &all_method.text,
         &no_rule_details_method.text,
     ] {
-        assert_folded_typed_foreach(projected, "java.lang.String", "s1", "l1", "s2", "l2");
+        assert_baseline_erased_foreach(projected, "java.lang.String", "l1", "l2");
     }
 
-    let declaration =
-        "test(java.util.List<java.lang.String> l1, java.util.List<java.lang.String> l2)";
+    // Deliberate contract change: the removed List projection path no longer spells
+    // `List<String>`; the member keeps erased parameters behind the ordinary unproved-source
+    // refusal marker, and the body keeps the synthetic Object wrappers.
+    assert_generic_refusal(
+        default_method,
+        "test",
+        "(Ljava/util/List;Ljava/util/List;)V",
+    );
+    let declaration = "test(java.util.List l1, java.util.List l2)";
     assert!(
         default.text.contains(declaration),
-        "full List<String> class declaration: {}",
+        "erased List declaration: {}",
         default.text
     );
     assert!(
         default_method.text.contains(declaration),
-        "full List<String> method text: {}",
+        "erased List method text: {}",
         default_method.text
     );
     assert!(
-        default_method.text.contains("s1.equals(s2)"),
-        "proved String equals argument should not retain the Object wrapper: {}",
-        default_method.text
-    );
-    assert!(
-        !default_method
+        default_method
             .text
             .contains("s1.equals((java.lang.Object) s2)"),
-        "the synthetic equals wrapper remains: {}",
+        "the unprojected body keeps the Object wrapper on equals: {}",
         default_method.text
     );
     assert!(
-        default_method.text.contains("l2.add(s1)"),
+        !default_method.text.contains("s1.equals(s2)"),
+        "the wrapper-free spelling was produced only by the removed path: {}",
+        default_method.text
+    );
+    assert!(
+        default_method
+            .text
+            .contains("l2.add((java.lang.Object) s1)"),
         "{}",
         default_method.text
     );
     assert!(
-        !default_method.text.contains(".add((java.lang.Object)"),
-        "add(E) must not retain the synthetic Object argument wrapper: {}",
-        default_method.text
-    );
-    assert!(
-        default_method.text.contains("l1.remove(s2)"),
-        "proved String reference should omit the redundant Object wrapper: {}",
+        default_method
+            .text
+            .contains("l1.remove((java.lang.Object) s2)"),
+        "{}",
         default_method.text
     );
     assert!(
@@ -1159,41 +1185,42 @@ fn fixed_nested_string_body_projects_source_and_preserves_physical_origins() {
 }
 
 #[test]
-fn differently_named_string_and_integer_classes_follow_their_list_element_type() {
+fn differently_named_string_and_integer_classes_keep_erased_list_parameters() {
+    // Deliberate contract change: distinct element types no longer select different parameter
+    // spellings — the removed List projection path typed these parameters from the Signature.
+    // Both fixtures now keep erased parameters behind the ordinary unproved-source refusal
+    // marker with the Object wrappers retained; physical origin assertions are unchanged.
     let string = performed(DISTINCT_STRING, "cf11/DistinctStringFixture");
     let string_method = method(&string, b"renamed");
     let string_raw = raw_body(string_method);
-    let string_declaration = "renamed(java.util.List<java.lang.String> chosen, java.util.List<java.lang.String> offered)";
+    let string_declaration = "renamed(java.util.List chosen, java.util.List offered)";
     assert!(string.text.contains(string_declaration), "{}", string.text);
     assert!(
         string_method.text.contains(string_declaration),
         "{}",
         string_method.text
     );
+    assert_generic_refusal(
+        string_method,
+        "renamed",
+        "(Ljava/util/List;Ljava/util/List;)V",
+    );
     assert!(
-        string_method.text.contains("offered.add(candidate)"),
+        string_method
+            .text
+            .contains("offered.add((java.lang.Object) candidate)"),
         "{}",
         string_method.text
     );
     assert!(
-        !string_method.text.contains(".add((java.lang.Object)"),
+        string_method
+            .text
+            .contains("chosen.remove((java.lang.Object) option)"),
         "{}",
-        string_method.text
-    );
-    assert!(
-        string_method.text.contains("chosen.remove(option)"),
-        "proved reference argument still carries a redundant Object wrapper: {}",
         string_method.text
     );
     for projected in [&string.text, &string_method.text] {
-        assert_folded_typed_foreach(
-            projected,
-            "java.lang.String",
-            "candidate",
-            "chosen",
-            "option",
-            "offered",
-        );
+        assert_baseline_erased_foreach(projected, "java.lang.String", "chosen", "offered");
     }
     assert_utf8_source_map(string_raw);
     let string_class = class_facts(DISTINCT_STRING, &mut task_budget(&[]).unwrap()).unwrap();
@@ -1222,7 +1249,7 @@ fn differently_named_string_and_integer_classes_follow_their_list_element_type()
     let integer = performed(DISTINCT_INTEGER, "cf11/DistinctIntegerFixture");
     let integer_method = method(&integer, b"numbers");
     let integer_raw = raw_body(integer_method);
-    let integer_declaration = "numbers(java.util.List<java.lang.Integer> selected, java.util.List<java.lang.Integer> available)";
+    let integer_declaration = "numbers(java.util.List selected, java.util.List available)";
     assert!(
         integer.text.contains(integer_declaration),
         "{}",
@@ -1233,30 +1260,27 @@ fn differently_named_string_and_integer_classes_follow_their_list_element_type()
         "{}",
         integer_method.text
     );
+    assert_generic_refusal(
+        integer_method,
+        "numbers",
+        "(Ljava/util/List;Ljava/util/List;)V",
+    );
     assert!(
-        integer_method.text.contains("available.add(value)"),
+        integer_method
+            .text
+            .contains("available.add((java.lang.Object) value)"),
         "{}",
         integer_method.text
     );
     assert!(
-        !integer_method.text.contains(".add((java.lang.Object)"),
+        integer_method
+            .text
+            .contains("selected.remove((java.lang.Object) option)"),
         "{}",
-        integer_method.text
-    );
-    assert!(
-        integer_method.text.contains("selected.remove(option)"),
-        "proved reference argument still carries a redundant Object wrapper: {}",
         integer_method.text
     );
     for projected in [&integer.text, &integer_method.text] {
-        assert_folded_typed_foreach(
-            projected,
-            "java.lang.Integer",
-            "value",
-            "selected",
-            "option",
-            "available",
-        );
+        assert_baseline_erased_foreach(projected, "java.lang.Integer", "selected", "available");
     }
     assert_utf8_source_map(integer_raw);
     let integer_class = class_facts(DISTINCT_INTEGER, &mut task_budget(&[]).unwrap()).unwrap();
@@ -1288,27 +1312,37 @@ fn differently_named_string_and_integer_classes_follow_their_list_element_type()
 }
 
 #[test]
-fn exact_list_null_add_removes_only_the_synthetic_object_wrapper() {
+fn exact_list_null_add_keeps_the_synthetic_object_wrapper_without_generic_projection() {
+    // Deliberate contract change: the removed List projection path rewrote `add(null)` to the
+    // source-level element type. These members now keep erased parameters, the ordinary
+    // unproved-source refusal marker, and the Object wrapper on the null insertion.
     let string = performed(NULL_STRING, "cf11/NullStringListFixture");
     let string_method = method(&string, b"strings");
     let string_raw = raw_body(string_method);
-    let string_declaration = "strings(java.util.List<java.lang.String> selected, java.util.List<java.lang.String> available)";
+    let string_declaration = "strings(java.util.List selected, java.util.List available)";
     assert!(string.text.contains(string_declaration), "{}", string.text);
+    assert_generic_refusal(
+        string_method,
+        "strings",
+        "(Ljava/util/List;Ljava/util/List;)V",
+    );
     assert!(
-        string_method.text.contains("available.add(null)"),
+        string_method
+            .text
+            .contains("available.add((java.lang.Object) null)"),
         "{}",
         string_method.text
     );
     assert!(
-        !string_method
-            .text
-            .contains("available.add((java.lang.Object) null)"),
-        "synthetic add(E) wrapper remains: {}",
+        !string_method.text.contains("available.add(null)"),
+        "the wrapper-free spelling was produced only by the removed path: {}",
         string_method.text
     );
     assert!(
-        string_method.text.contains("selected.remove(option)"),
-        "proved reference argument still carries a redundant Object wrapper: {}",
+        string_method
+            .text
+            .contains("selected.remove((java.lang.Object) option)"),
+        "{}",
         string_method.text
     );
     assert_utf8_source_map(string_raw);
@@ -1316,27 +1350,34 @@ fn exact_list_null_add_removes_only_the_synthetic_object_wrapper() {
     let integer = performed(NULL_INTEGER, "cf11/NullIntegerListFixture");
     let integer_method = method(&integer, b"integers");
     let integer_raw = raw_body(integer_method);
-    let integer_declaration = "integers(java.util.List<java.lang.Integer> selected, java.util.List<java.lang.Integer> available)";
+    let integer_declaration = "integers(java.util.List selected, java.util.List available)";
     assert!(
         integer.text.contains(integer_declaration),
         "{}",
         integer.text
     );
+    assert_generic_refusal(
+        integer_method,
+        "integers",
+        "(Ljava/util/List;Ljava/util/List;)V",
+    );
     assert!(
-        integer_method.text.contains("available.add(null)"),
+        integer_method
+            .text
+            .contains("available.add((java.lang.Object) null)"),
         "{}",
         integer_method.text
     );
     assert!(
-        !integer_method
-            .text
-            .contains("available.add((java.lang.Object) null)"),
-        "synthetic add(E) wrapper remains: {}",
+        !integer_method.text.contains("available.add(null)"),
+        "the wrapper-free spelling was produced only by the removed path: {}",
         integer_method.text
     );
     assert!(
-        integer_method.text.contains("selected.remove(option)"),
-        "proved reference argument still carries a redundant Object wrapper: {}",
+        integer_method
+            .text
+            .contains("selected.remove((java.lang.Object) option)"),
+        "{}",
         integer_method.text
     );
     assert_utf8_source_map(integer_raw);
@@ -1413,10 +1454,20 @@ fn ordinary_try_late_cancellation_keeps_raw_source_and_installs_no_partial_proje
     ));
     let target_name = b"renamedTry";
     let complete_method = method(&complete, target_name);
-    assert!(complete_method.text.contains("for (java.lang.String "));
+    assert!(
+        complete_method
+            .text
+            .contains("for (java.lang.Object iteratorElement")
+    );
     let complete_raw = raw_body(complete_method);
-    let projected_declaration = "renamedTry(java.util.List<java.lang.String> source, java.util.List<java.lang.String> sink)";
-    assert!(complete_method.text.contains(projected_declaration));
+    // Deliberate contract change: the removed List projection path published a staged
+    // `List<String>` overlay whose commit boundary this search used to locate. The generic
+    // layer now refuses, and that refusal marker is the projection this search tracks: the
+    // erased declaration exists from the initial spelling, but the marker only commits with
+    // the member's generic projection step.
+    let committed_projection =
+        "generic Signature projection refused for `renamedTry(Ljava/util/List;Ljava/util/List;)V`";
+    assert!(complete_method.text.contains(committed_projection));
 
     // Locate the first ledger boundary that commits this target method, rather than cancelling
     // near the whole class's end, after earlier method projections have already committed.
@@ -1428,7 +1479,7 @@ fn ordinary_try_late_cancellation_keeps_raw_source_and_installs_no_partial_proje
         let token = CancellationToken::new();
         let observer = Arc::new(EntryObserver::new(Some(boundary), token.clone()));
         let committed = match observed_admission_report(token, observer) {
-            Ok(OperationOutcome::Performed(report)) => report.text.contains(projected_declaration),
+            Ok(OperationOutcome::Performed(report)) => report.text.contains(committed_projection),
             Ok(_) | Err(Error::Cancelled { .. }) => false,
             Err(error) => panic!("unexpected search failure: {error:?}"),
         };
@@ -1449,28 +1500,51 @@ fn ordinary_try_late_cancellation_keeps_raw_source_and_installs_no_partial_proje
         ExecutionReport::Cancelled { .. }
     ));
     assert_admission_projection_absent(&report);
+    // Deliberate contract change: the removed List projection path published its staged
+    // overlay one ledger boundary after the raw member existed. The refusal projection now
+    // commits atomically with the member's own publication, so one boundary before the marker
+    // the member is either absent entirely (nothing partial existed) or present without the
+    // marker but with its complete raw artifact.
+    if let Some(member) = report
+        .methods
+        .iter()
+        .find(|member| member.item.name.raw().0 == b"renamedTry")
+    {
+        assert!(
+            !member.text.contains(committed_projection),
+            "the refusal marker must not commit before its projection boundary"
+        );
+        let raw = raw_body(member);
+        assert_eq!(raw.text, complete_raw.text);
+        assert_eq!(raw.source_map, complete_raw.source_map);
+        assert_utf8_source_map(raw);
+    }
     assert!(
-        !method(&report, b"renamedTry")
-            .text
-            .contains("for (java.lang.String ")
+        !report.text.contains(committed_projection),
+        "the stopped class publishes no refusal projection"
     );
-    let raw = raw_body(method(&report, target_name));
-    assert_eq!(raw.text, complete_raw.text);
-    assert_eq!(raw.source_map, complete_raw.source_map);
-    assert_utf8_source_map(raw);
+    assert!(!method_text_or_empty(&report, b"renamedTry").contains("for (java.lang.String "));
 }
 
 #[test]
 fn ordinary_try_late_budget_stop_keeps_raw_source_and_installs_no_partial_projection() {
     let complete = performed(ORDINARY_TRY_ADMISSION, "cf11/OrdinaryTryListFixture");
     let complete_method = method(&complete, b"renamedTry");
-    let projected_declaration = "renamedTry(java.util.List<java.lang.String> source, java.util.List<java.lang.String> sink)";
+    // Deliberate contract change: the removed List projection path committed a staged
+    // `List<String>` overlay; the generic layer now refuses, and that refusal marker is the
+    // projection whose commit boundary this bounded search observes.
+    let committed_projection =
+        "generic Signature projection refused for `renamedTry(Ljava/util/List;Ljava/util/List;)V`";
     assert!(
-        complete_method.text.contains(projected_declaration),
-        "the budget-stop check requires a completed ordinary-try List<String> projection: {}",
+        complete_method.text.contains(committed_projection),
+        "the budget-stop check requires the completed refusal projection: {}",
         complete_method.text
     );
-    assert!(complete_method.text.contains("for (java.lang.String "));
+    assert!(
+        complete_method
+            .text
+            .contains("for (java.lang.Object iteratorElement")
+    );
     let complete_raw = raw_body(complete_method);
     // A bounded search observes this target's first successful overlay commit. The immediately
     // preceding budget must retain the completed raw artifact and publish no staged projection.
@@ -1486,7 +1560,7 @@ fn ordinary_try_late_budget_stop_keeps_raw_source_and_installs_no_partial_projec
             None,
             &mut Budget::new(limits),
         ) {
-            OperationOutcome::Performed(report) => report.text.contains(projected_declaration),
+            OperationOutcome::Performed(report) => report.text.contains(committed_projection),
             _ => false,
         };
         if committed {
@@ -1516,28 +1590,68 @@ fn ordinary_try_late_budget_stop_keeps_raw_source_and_installs_no_partial_projec
         }
     ));
     assert_admission_projection_absent(&report);
+    // Deliberate contract change: the refusal projection commits atomically with the member's
+    // own publication, so one boundary before the marker the member is either absent entirely
+    // (nothing partial existed) or present without the marker but with its complete raw
+    // artifact.
+    if let Some(member) = report
+        .methods
+        .iter()
+        .find(|member| member.item.name.raw().0 == b"renamedTry")
+    {
+        assert!(
+            !member.text.contains(committed_projection),
+            "the refusal marker must not commit before its projection boundary"
+        );
+        let raw = raw_body(member);
+        assert_eq!(raw.text, complete_raw.text);
+        assert_eq!(raw.source_map, complete_raw.source_map);
+        assert_utf8_source_map(raw);
+    }
     assert!(
-        !method(&report, b"renamedTry")
-            .text
-            .contains("for (java.lang.String ")
+        !report.text.contains(committed_projection),
+        "the stopped class publishes no refusal projection"
     );
-    let raw = raw_body(method(&report, b"renamedTry"));
-    assert_eq!(raw.text, complete_raw.text);
-    assert_eq!(raw.source_map, complete_raw.source_map);
-    assert_utf8_source_map(raw);
+    assert!(!method_text_or_empty(&report, b"renamedTry").contains("for (java.lang.String "));
 }
 
 #[test]
-fn budget_stop_during_list_proof_keeps_raw_body_and_installs_no_projection() {
+fn budget_stop_during_projection_keeps_raw_body_and_installs_no_generic_declaration() {
     let complete = performed(FIXED, "cf11/UpstreamNestedLoops");
     let complete_method = method(&complete, b"test");
     let complete_raw = raw_body(complete_method);
 
-    // Keep the original 32_531-step cap. New projection work changes the preceding charge
-    // count; the contract is a real refusal under that same cap with the completed raw artifact
-    // intact and no staged declaration or typed body published.
+    // Deliberate contract change: the removed List projection path charged its own overlay
+    // work, so this test used a fixed 32_531-step cap known to stop inside that proof. The
+    // generic layer now refuses without that work, so the boundary is derived from the current
+    // complete run: the first AnalysisSteps budget that completes the class, minus one. The
+    // contract is a real refusal under that cap with the completed raw artifact intact and no
+    // staged declaration published.
+    let mut lower = 0;
+    let mut upper = complete.usage.analysis_steps;
+    while lower + 1 < upper {
+        let boundary = lower + (upper - lower) / 2;
+        let mut limits = task_limits(&[]).unwrap();
+        limits.analysis_steps = boundary;
+        let committed = match report_with(
+            FIXED,
+            "cf11/UpstreamNestedLoops",
+            None,
+            &mut Budget::new(limits),
+        ) {
+            OperationOutcome::Performed(report) => {
+                matches!(&report.execution, ExecutionReport::Complete { .. })
+            }
+            _ => false,
+        };
+        if committed {
+            upper = boundary;
+        } else {
+            lower = boundary;
+        }
+    }
     let mut limits = task_limits(&[]).unwrap();
-    limits.analysis_steps = 32_531;
+    limits.analysis_steps = lower;
     let mut budget = Budget::new(limits);
     let partial = match report_with(FIXED, "cf11/UpstreamNestedLoops", None, &mut budget) {
         OperationOutcome::Performed(report) => report,
@@ -1552,7 +1666,7 @@ fn budget_stop_during_list_proof_keeps_raw_body_and_installs_no_projection() {
             ..
         }
     ));
-    assert!(partial.usage.analysis_steps < 32_531);
+    assert!(partial.usage.analysis_steps < upper);
 
     let partial_method = method(&partial, b"test");
     assert!(!partial_method.text.contains("for (java.lang.String "));
@@ -1716,7 +1830,7 @@ fn raw_alias_escape_reference_lifetimes_match_default_all_and_source_origins() {
 }
 
 #[test]
-fn original_nested_loops_folds_both_proven_local_bindings_without_changing_raw_sources() {
+fn original_nested_loops_keep_baseline_foreach_without_changing_raw_sources() {
     let class_name = "jadx/tests/integration/loops/TestNestedLoops$TestCls";
     for (bytes, outer_name, inner_name, first, second) in [
         (NESTED_LOOPS_DEBUG, "s1", "s2", "l1", "l2"),
@@ -1781,46 +1895,58 @@ fn original_nested_loops_folds_both_proven_local_bindings_without_changing_raw_s
 
         let d = method(&default, b"test");
         let projected = &d.text;
+        // Deliberate contract change: the removed List projection path folded both proven
+        // local bindings into typed foreach heads and dropped the Object wrappers. The member
+        // now keeps the erased signature behind the ordinary unproved-source refusal marker
+        // and recovers the baseline foreach body with the physical casts as explicit copies.
         assert!(
-            projected.contains("test(java.util.List<java.lang.String>"),
-            "the List<String> source signature remains: {projected}"
+            projected.contains(&format!(
+                "test(java.util.List {first}, java.util.List {second})"
+            )),
+            "the erased source signature remains: {projected}"
         );
-        for (name, values) in [(outer_name, first), (inner_name, second)] {
-            let header = format!("for (java.lang.String {name} : {values}) {{");
+        assert!(
+            projected.contains(
+                "generic Signature projection refused for `test(Ljava/util/List;Ljava/util/List;)V`"
+            ),
+            "the refusal marker documents the projection stop: {projected}"
+        );
+        for (values, element) in [(first, 17), (second, 47)] {
+            let header = format!("for (java.lang.Object iteratorElement{element} : {values}) {{");
             assert!(
                 projected.lines().any(|line| line.trim() == header),
-                "expected existing local in header `{header}`: {projected}"
-            );
-        }
-        for removed in [
-            format!("java.lang.String {outer_name};"),
-            format!("{outer_name} = iteratorElement17;"),
-            format!("java.lang.String {inner_name} = iteratorElement47;"),
-        ] {
-            assert!(
-                !projected.lines().any(|line| line.trim() == removed),
-                "binding copy/declaration should be folded: {removed}: {projected}"
+                "expected baseline foreach header `{header}`: {projected}"
             );
         }
         assert!(
-            !projected.contains("iteratorElement"),
-            "both old synthetic element names are gone from the projection: {projected}"
+            projected.contains(&format!(
+                "{outer_name} = (java.lang.String) iteratorElement17;"
+            )),
+            "the outer element copy stays as an explicit cast: {projected}"
+        );
+        assert!(
+            projected.contains(&format!(
+                "java.lang.String {inner_name} = (java.lang.String) iteratorElement47;"
+            )),
+            "the inner element copy stays as an explicit cast: {projected}"
         );
         assert!(
             !projected.contains("java.util.Iterator local5;"),
             "the fully consumed ancestor iterator declaration is removed: {projected}"
         );
         assert!(
-            projected.contains(&format!("{outer_name}.equals({inner_name})")),
-            "the proved String equals argument omits its Object wrapper: {projected}"
+            projected.contains(&format!(
+                "{outer_name}.equals((java.lang.Object) {inner_name})"
+            )),
+            "the baseline equals call keeps its Object wrapper: {projected}"
         );
         assert!(
-            projected.contains(&format!("{second}.add({outer_name});")),
+            projected.contains(&format!("{second}.add((java.lang.Object) {outer_name});")),
             "the original List insertion body remains: {projected}"
         );
         assert!(
-            projected.contains(&format!("{first}.remove({inner_name});")),
-            "the proved reference remove argument omits its Object wrapper: {projected}"
+            projected.contains(&format!("{first}.remove((java.lang.Object) {inner_name});")),
+            "the baseline remove call keeps its Object wrapper: {projected}"
         );
         assert!(
             projected.contains(&format!("if ({second}.size() > 0) {{"))
@@ -1874,7 +2000,7 @@ fn original_nested_loops_folds_both_proven_local_bindings_without_changing_raw_s
 }
 
 #[test]
-fn typed_list_foreach_element_heads_preserve_bindings_and_raw_origins() {
+fn typed_list_foreach_members_keep_baseline_heads_and_raw_origins() {
     let class_name = "typedforeach/TypedListForEachCases";
     let default = performed(TYPED_LIST_FOREACH, class_name);
     let all = match report_with(
@@ -1957,65 +2083,73 @@ fn typed_list_foreach_element_heads_preserve_bindings_and_raw_origins() {
     }
 
     let strings = &method(&default, b"strings").text;
+    // Deliberate contract change: the removed List projection path promoted the pre-loop local
+    // into a typed `for (java.lang.String current : values)` head and consumed the cast. The
+    // member now keeps the erased parameter behind the ordinary unproved-source refusal marker
+    // and recovers the baseline Object header with the physical cast as the header copy.
     assert!(
-        strings.contains("strings(java.util.List<java.lang.String> values)"),
+        strings.contains("strings(java.util.List values)"),
+        "{strings}"
+    );
+    assert!(
+        strings.contains("generic Signature projection refused for `strings(Ljava/util/List;)V`"),
         "{strings}"
     );
     assert_eq!(
         strings
             .lines()
-            .filter(|line| line.trim_start().starts_with("for (java.lang.String "))
+            .filter(|line| line.trim_start().starts_with("for (java.lang.Object "))
             .count(),
         1,
         "{strings}"
     );
     let string_head = strings
         .lines()
-        .find(|line| line.trim_start().starts_with("for (java.lang.String "))
+        .find(|line| line.trim_start().starts_with("for (java.lang.Object "))
         .unwrap()
         .trim_start()
         .split(" : ")
         .next()
         .unwrap()
-        .strip_prefix("for (java.lang.String ")
+        .strip_prefix("for (java.lang.Object ")
         .unwrap();
     assert!(strings.contains("java.lang.String current;"), "{strings}");
     assert!(strings.contains("current = \"before\";"), "{strings}");
     assert!(
-        strings.contains(&format!("current = {string_head};")),
-        "preserve the loop-header copy: {strings}"
+        strings.contains(&format!("current = (java.lang.String) {string_head};")),
+        "preserve the loop-header copy with its physical cast: {strings}"
     );
     assert!(
         strings.contains("typedforeach.TypedListForEachCases.after = current;"),
         "{strings}"
     );
-    assert!(
-        !strings.contains("(java.lang.String)"),
-        "typed header consumes the redundant cast: {strings}"
-    );
 
     let integers = &method(&default, b"integers").text;
     assert!(
-        integers.contains("integers(java.util.List<java.lang.Integer> values)"),
+        integers.contains("integers(java.util.List values)"),
+        "{integers}"
+    );
+    assert!(
+        integers.contains("generic Signature projection refused for `integers(Ljava/util/List;)V`"),
         "{integers}"
     );
     assert_eq!(
         integers
             .lines()
-            .filter(|line| line.trim_start().starts_with("for (java.lang.Integer "))
+            .filter(|line| line.trim_start().starts_with("for (java.lang.Object "))
             .count(),
         1,
         "{integers}"
     );
     let integer_head = integers
         .lines()
-        .find(|line| line.trim_start().starts_with("for (java.lang.Integer "))
+        .find(|line| line.trim_start().starts_with("for (java.lang.Object "))
         .unwrap()
         .trim_start()
         .split(" : ")
         .next()
         .unwrap()
-        .strip_prefix("for (java.lang.Integer ")
+        .strip_prefix("for (java.lang.Object ")
         .unwrap();
     assert!(
         integers.contains("java.lang.Integer current;"),
@@ -2023,34 +2157,30 @@ fn typed_list_foreach_element_heads_preserve_bindings_and_raw_origins() {
     );
     assert!(integers.contains("current = null;"), "{integers}");
     assert!(
-        integers.contains(&format!("current = {integer_head};")),
-        "preserve the loop-header copy: {integers}"
+        integers.contains(&format!("current = (java.lang.Integer) {integer_head};")),
+        "preserve the loop-header copy with its physical cast: {integers}"
     );
     assert!(
         integers.contains("typedforeach.TypedListForEachCases.after = current;"),
         "{integers}"
-    );
-    assert!(
-        !integers.contains("(java.lang.Integer)"),
-        "typed header consumes the redundant cast: {integers}"
     );
 
     let declared = &method(&default, b"declared").text;
     assert_eq!(
         declared
             .lines()
-            .filter(|line| line.trim_start().starts_with("for (java.lang.String "))
+            .filter(|line| line.trim_start().starts_with("for (java.lang.Object "))
             .count(),
         1,
         "{declared}"
     );
     assert!(
-        declared.contains("for (java.lang.String value : values) {"),
-        "the existing local name is promoted to the typed header: {declared}"
+        declared.contains("for (java.lang.Object iteratorElement17 : values) {"),
+        "the baseline header keeps the synthetic element name: {declared}"
     );
     assert!(
-        !declared.contains("java.lang.String value ="),
-        "the first body copy is folded into the header: {declared}"
+        declared.contains("java.lang.String value = (java.lang.String) iteratorElement17;"),
+        "the element binding stays an explicit cast copy: {declared}"
     );
     assert!(
         declared.contains("typedforeach.TypedListForEachCases.seen = value;"),
@@ -2059,7 +2189,7 @@ fn typed_list_foreach_element_heads_preserve_bindings_and_raw_origins() {
     );
     assert!(
         !declared.contains(".add(") && !declared.contains("remove("),
-        "typed foreach is the only body projection: {declared}"
+        "the foreach body keeps its single use: {declared}"
     );
 
     for (name, object_head, cast_type) in [
@@ -2113,10 +2243,17 @@ fn typed_list_foreach_element_heads_preserve_bindings_and_raw_origins() {
         raw_method.text
     );
     let mismatch = method(&default, b"mismatch");
+    // Deliberate contract change: the String-typed Signature no longer projects while the body
+    // keeps its Integer cast; the member stays erased with the ordinary refusal marker.
+    assert!(
+        mismatch.text.contains("mismatch(java.util.List values)"),
+        "{}",
+        mismatch.text
+    );
     assert!(
         mismatch
             .text
-            .contains("mismatch(java.util.List<java.lang.String> values)"),
+            .contains("generic Signature projection refused for `mismatch(Ljava/util/List;)V`"),
         "{}",
         mismatch.text
     );
@@ -2181,15 +2318,23 @@ fn typed_foreach_late_deadline_keeps_raw_artifact_without_partial_projection() {
         ExecutionReport::Complete { .. }
     ));
     let complete_strings = method(&complete, b"strings");
+    // Deliberate contract change: the removed List projection path installed typed foreach
+    // heads; the generic layer now refuses, so the complete class has none and the projection
+    // this search tracks is the ordinary unproved-source refusal marker.
     assert_eq!(
         complete
             .text
             .lines()
             .filter(|line| line.trim_start().starts_with("for (java.lang.String "))
             .count(),
-        2,
-        "the complete class installs both String foreach heads: {}",
+        0,
+        "the complete class installs no typed foreach head: {}",
         complete.text
+    );
+    assert!(
+        complete_strings
+            .text
+            .contains("generic Signature projection refused for `strings(Ljava/util/List;)V`")
     );
     let complete_raw = raw_body(complete_strings);
 
@@ -2204,7 +2349,9 @@ fn typed_foreach_late_deadline_keeps_raw_artifact_without_partial_projection() {
         let committed = match observed_typed_foreach_report(token, observer) {
             Ok(OperationOutcome::Performed(report)) => report.methods.iter().any(|member| {
                 member.item.name.raw().0 == b"strings"
-                    && member.text.contains("for (java.lang.String ")
+                    && member.text.contains(
+                        "generic Signature projection refused for `strings(Ljava/util/List;)V`",
+                    )
             }),
             Ok(OperationOutcome::Incomplete(_)) | Err(Error::Cancelled { .. }) => false,
             Ok(OperationOutcome::Ambiguous(_)) => panic!("frozen class must bind uniquely"),
@@ -2253,23 +2400,39 @@ fn typed_foreach_late_deadline_keeps_raw_artifact_without_partial_projection() {
             ..
         }
     ));
-    let stopped_strings = method(&report, b"strings");
+    // Deliberate contract change: the refusal projection commits atomically with the member's
+    // own publication, so one boundary before the marker the member is either absent entirely
+    // (nothing partial existed) or present without the marker but with its complete raw
+    // artifact.
     assert!(
-        !stopped_strings.text.contains("for (java.lang.String "),
+        !method_text_or_empty(&report, b"strings").contains("for (java.lang.String "),
         "{}",
-        stopped_strings.text
+        method_text_or_empty(&report, b"strings")
     );
     assert!(
-        !stopped_strings
+        !report
             .text
             .contains("strings(java.util.List<java.lang.String>"),
         "{}",
-        stopped_strings.text
+        report.text
     );
-    let stopped_raw = raw_body(stopped_strings);
-    assert_eq!(stopped_raw.text, complete_raw.text);
-    assert_eq!(stopped_raw.source_map, complete_raw.source_map);
-    assert_utf8_source_map(stopped_raw);
+    assert!(
+        !report
+            .text
+            .contains("generic Signature projection refused for `strings(Ljava/util/List;)V`"),
+        "the refusal marker must not commit before its projection boundary: {}",
+        report.text
+    );
+    if let Some(stopped_strings) = report
+        .methods
+        .iter()
+        .find(|member| member.item.name.raw().0 == b"strings")
+    {
+        let stopped_raw = raw_body(stopped_strings);
+        assert_eq!(stopped_raw.text, complete_raw.text);
+        assert_eq!(stopped_raw.source_map, complete_raw.source_map);
+        assert_utf8_source_map(stopped_raw);
+    }
 }
 
 fn observed_nested_loops_report(
@@ -2293,34 +2456,48 @@ fn observed_nested_loops_report(
     engine.class_source(std::slice::from_ref(&snapshot), &request, &mut budget)
 }
 
-fn nested_loops_both_heads_are_folded(report: &ClassSourceReport) -> bool {
+fn nested_loops_erased_projection_committed(report: &ClassSourceReport) -> bool {
     let method = report
         .methods
         .iter()
         .find(|member| member.item.name.raw().0 == b"test");
     method.is_some_and(|member| {
-        member.text.contains("for (java.lang.String s1 : l1)")
-            && member.text.contains("for (java.lang.String s2 : l2)")
+        // Deliberate contract change: the removed List projection path committed two typed
+        // foreach heads; the generic layer now refuses, and that refusal marker is the member
+        // projection this search tracks.
+        member.text.contains(
+            "generic Signature projection refused for `test(Ljava/util/List;Ljava/util/List;)V`",
+        )
     })
 }
 
 fn assert_nested_loops_no_partial_fold(stopped: &ClassSourceReport, complete_raw: &RecoveryReport) {
-    let method = method(stopped, b"test");
+    // Deliberate contract change: the refusal projection commits atomically with the member's
+    // own publication, so one boundary before the marker the member is either absent entirely
+    // (nothing partial existed) or present without the marker but with its complete raw
+    // artifact.
     assert!(
-        !method.text.contains("for (java.lang.String "),
-        "neither staged typed head nor optional fold may publish: {}",
-        method.text
+        !method_text_or_empty(stopped, b"test").contains("for (java.lang.String "),
+        "no typed head may publish: {}",
+        method_text_or_empty(stopped, b"test")
     );
-    assert!(
-        !method.text.contains("for (java.lang.String s1 : l1)"),
-        "outer fold was not published partially: {}",
-        method.text
-    );
-    assert!(
-        !method.text.contains("for (java.lang.String s2 : l2)"),
-        "inner fold was not published partially: {}",
-        method.text
-    );
+    if let Some(method) = stopped
+        .methods
+        .iter()
+        .find(|member| member.item.name.raw().0 == b"test")
+    {
+        assert!(
+            !method.text.contains(
+                "generic Signature projection refused for `test(Ljava/util/List;Ljava/util/List;)V`"
+            ),
+            "the refusal marker must not commit before its projection boundary: {}",
+            method.text
+        );
+        let raw = raw_body(method);
+        assert_eq!(raw.text, complete_raw.text);
+        assert_eq!(raw.source_map, complete_raw.source_map);
+        assert_utf8_source_map(raw);
+    }
     let generic_declaration =
         "test(java.util.List<java.lang.String> l1, java.util.List<java.lang.String> l2)";
     assert!(
@@ -2328,15 +2505,6 @@ fn assert_nested_loops_no_partial_fold(stopped: &ClassSourceReport, complete_raw
         "{}",
         stopped.text
     );
-    assert!(
-        !method.text.contains(generic_declaration),
-        "{}",
-        method.text
-    );
-    let raw = raw_body(method);
-    assert_eq!(raw.text, complete_raw.text);
-    assert_eq!(raw.source_map, complete_raw.source_map);
-    assert_utf8_source_map(raw);
 }
 
 #[test]
@@ -2352,7 +2520,7 @@ fn nested_foreach_late_cancel_budget_and_deadline_keep_raw_source_atomically() {
         ExecutionReport::Complete { .. }
     ));
     assert!(
-        nested_loops_both_heads_are_folded(&complete),
+        nested_loops_erased_projection_committed(&complete),
         "{}",
         complete.text
     );
@@ -2367,7 +2535,9 @@ fn nested_foreach_late_cancel_budget_and_deadline_keep_raw_source_atomically() {
         let token = CancellationToken::new();
         let observer = Arc::new(EntryObserver::new(Some(boundary), token.clone()));
         let committed = match observed_nested_loops_report(token, observer) {
-            Ok(OperationOutcome::Performed(report)) => nested_loops_both_heads_are_folded(&report),
+            Ok(OperationOutcome::Performed(report)) => {
+                nested_loops_erased_projection_committed(&report)
+            }
             Ok(OperationOutcome::Incomplete(_)) | Err(Error::Cancelled { .. }) => false,
             Ok(OperationOutcome::Ambiguous(_)) => panic!("frozen class must bind uniquely"),
             Err(error) => panic!("unexpected cancellation-boundary failure: {error:?}"),
@@ -2403,7 +2573,9 @@ fn nested_foreach_late_cancel_budget_and_deadline_keep_raw_source_atomically() {
             None,
             &mut Budget::new(limits),
         ) {
-            OperationOutcome::Performed(report) => nested_loops_both_heads_are_folded(&report),
+            OperationOutcome::Performed(report) => {
+                nested_loops_erased_projection_committed(&report)
+            }
             _ => false,
         };
         if committed {

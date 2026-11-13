@@ -154,6 +154,11 @@ fn supplementary_same_class_raw_receivers_keep_the_generic_callee_across_evidenc
 
 #[test]
 fn supplementary_list_signature_elements_keep_typed_foreach_across_evidence_modes() {
+    // Deliberate contract change: the literal `java/util/List` projection path was removed, so
+    // the `List<Item>` Signature no longer types the parameter or folds the enhanced-for
+    // binding. The member keeps its erased parameter behind the ordinary unproved-source
+    // refusal marker and recovers the same body in the baseline Object-header form with the
+    // explicit element cast; the evidence-independence expectations are unchanged.
     for (class, bytes, element) in [
         ("Subject", LIST_ASCII, "Item"),
         ("Subject", LIST_SUPPLEMENTARY, "𐐀Item"),
@@ -169,18 +174,31 @@ fn supplementary_list_signature_elements_keep_typed_foreach_across_evidence_mode
                 report.text
             );
             assert!(
-                consume.declaration.as_deref().is_some_and(|declaration| {
-                    declaration.contains(&format!("java.util.List<{element}>"))
-                }),
-                "the List Signature retains {element}:\n{}",
+                consume
+                    .declaration
+                    .as_deref()
+                    .is_some_and(|declaration| { declaration.contains("java.util.List arg1") }),
+                "the List Signature projection falls back to erasure:\n{}",
                 report.text
             );
+            assert!(
+                consume.text.contains(
+                    "generic Signature projection refused for `consume(Ljava/util/List;)V`"
+                ),
+                "the generic Signature refusal marker documents the projection stop:\n{}",
+                consume.text
+            );
             let ClassSourceOutcome::Recovered { .. } = &consume.outcome else {
-                panic!("typed foreach body is recovered:\n{}", consume.text);
+                panic!("erased foreach body is recovered:\n{}", consume.text);
             };
             assert!(
-                consume.text.contains(&format!("for ({element} ")),
-                "the projected method text uses the proved List element type {element}:\n{}",
+                consume.text.contains("for (java.lang.Object "),
+                "the projected method text keeps the baseline foreach header:\n{}",
+                consume.text
+            );
+            assert!(
+                consume.text.contains(&format!("= ({element}) ")),
+                "the physical element cast survives at the binding:\n{}",
                 consume.text
             );
 

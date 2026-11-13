@@ -148,7 +148,12 @@ fn exact_generic_instance_null_return_projects_and_preserves_physical_method() {
 }
 
 #[test]
-fn exact_parameterized_list_null_return_projects_with_raw_controls_unchanged() {
+fn exact_parameterized_list_null_return_refuses_and_keeps_raw_controls_unchanged() {
+    // Deliberate contract change: the exact `()Ljava/util/List;` + `List<String>` null-return
+    // route was keyed on the literal `java/util/List` projection path and was removed. The
+    // null-return member keeps its erased declaration behind the ordinary unproved-source
+    // refusal marker; the parameter-return member, the generic field and the raw controls are
+    // untouched and keep their projections.
     let original = r#"
         import java.util.Arrays;
         import java.util.List;
@@ -167,21 +172,35 @@ fn exact_parameterized_list_null_return_projects_with_raw_controls_unchanged() {
         .find(|method| method.item.name.raw().0 == b"empty")
         .expect("the physical empty method remains in the report");
     assert_eq!(empty.item.descriptor.raw().0, b"()Ljava/util/List;");
-    assert!(empty.declaration.as_deref().is_some_and(|declaration| {
+    assert!(!empty.declaration.as_deref().is_some_and(|declaration| {
         declaration.contains("java.util.List<java.lang.String> empty()")
     }));
-    assert!(empty.text.contains("return null;"));
     assert!(
         empty
             .text
-            .contains("same-run AST/Code/SSA exact null-return")
+            .contains("generic Signature projection refused for `empty()Ljava/util/List;`")
     );
+    assert!(empty.text.contains("return null;"));
     assert!(
         report
             .text
             .contains("java.util.List<java.lang.String> names;")
     );
     assert!(report.text.contains("java.util.List raw;"));
+    let id = report
+        .methods
+        .iter()
+        .find(|method| method.item.name.raw().0 == b"id")
+        .expect("the physical id method remains in the report");
+    assert!(
+        id.declaration.as_deref().is_some_and(|declaration| {
+            declaration.contains(
+                "public java.util.List<java.lang.String> id(java.util.List<java.lang.String>",
+            )
+        }),
+        "the parameter-return projection is not keyed on a class name and still spells its Signature: {}",
+        id.text
+    );
 
     let runner = r#"
         import java.lang.reflect.*;
@@ -219,9 +238,21 @@ fn exact_parameterized_list_null_return_projects_with_raw_controls_unchanged() {
             "ok:true\n",
         )
     );
+    // Deliberate contract change: the recovered `empty` erasure is the only generic-identity
+    // difference from the original; its runtime behavior is unchanged under erasure.
+    let recovered_output = java_output("ParameterizedNullReturnProbe", &report.text, runner);
     assert_eq!(
-        output,
-        java_output("ParameterizedNullReturnProbe", &report.text, runner)
+        recovered_output,
+        concat!(
+            "java.util.List<java.lang.String>\n",
+            "java.util.List<java.lang.String>\n",
+            "java.util.List<java.lang.String>\n",
+            "interface java.util.List\n",
+            "interface java.util.List\n",
+            "interface java.util.List\n",
+            "interface java.util.List\n",
+            "ok:true\n",
+        )
     );
 }
 
@@ -263,7 +294,11 @@ fn parameterized_null_return_rejects_other_signatures_effects_and_self_calls() {
 }
 
 #[test]
-fn parameterized_null_return_same_class_caller_projects_after_use_proof() {
+fn parameterized_null_return_same_class_caller_keeps_erased_after_use_proof() {
+    // Deliberate contract change: the exact `List<String>` null-return route was keyed on the
+    // literal `java/util/List` projection path and was removed, so the same-class use proof no
+    // longer admits it. The member keeps its erased declaration behind the ordinary
+    // unproved-source refusal marker; `caller`'s own projection is independent.
     let report = compiled_source(
         "ParameterizedNullBindingProbe",
         r#"
@@ -280,13 +315,37 @@ fn parameterized_null_return_same_class_caller_projects_after_use_proof() {
         .find(|method| method.item.name.raw().0 == b"empty")
         .expect("the physical empty method remains in the report");
     assert_eq!(method.item.descriptor.raw().0, b"()Ljava/util/List;");
-    // `caller`'s direct `empty()` site is the one same-class use: it names this member's exact
-    // descriptor and no sibling of that name is declared, so the null-return projection admits
-    // with the same-class binding proved.
-    assert!(method.declaration.as_deref().is_some_and(|declaration| {
+    assert!(!method.declaration.as_deref().is_some_and(|declaration| {
         declaration.contains("java.util.List<java.lang.String> empty()")
     }));
-    assert!(method.text.contains("same-class call binding proved"));
+    assert!(
+        method
+            .text
+            .contains("generic Signature projection refused for `empty()Ljava/util/List;`"),
+        "{}",
+        method.text
+    );
+    assert!(method.text.contains("return null;"));
+    let caller = report
+        .methods
+        .iter()
+        .find(|method| method.item.name.raw().0 == b"caller")
+        .expect("the physical caller method remains in the report");
+    // Deliberate contract change: the same-class direct-return projection no longer admits a
+    // parameterized return without the removed List path, so `caller` also stays erased and
+    // keeps its baseline `this.` receiver spelling.
+    assert!(
+        caller
+            .text
+            .contains("generic Signature projection refused for `caller()Ljava/util/List;`"),
+        "{}",
+        caller.text
+    );
+    assert!(
+        caller.text.contains("return this.empty();"),
+        "{}",
+        caller.text
+    );
 }
 
 #[test]

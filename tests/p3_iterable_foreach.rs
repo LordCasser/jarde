@@ -197,15 +197,25 @@ fn subtype_owners_project_and_extra_next_or_iterator_escape_refuse() {
         "{transfer}"
     );
     let list_owner = &member(&report, "listOwner").text;
+    // Deliberate contract change: the literal `java/util/List` projection path was removed, so
+    // the `List<String>` Signature no longer types this parameter or folds its foreach binding.
+    // The member keeps the erased parameter behind the ordinary unproved-source refusal marker
+    // and recovers the baseline Object-header foreach with the explicit element cast; the
+    // recompiled round trip below still matches the original behavior.
     assert!(
-        list_owner.contains("int listOwner(java.util.List<java.lang.String> "),
+        list_owner.contains("int listOwner(java.util.List "),
         "{list_owner}"
     );
     assert!(
-        list_owner.contains("for (java.lang.String "),
+        list_owner
+            .contains("generic Signature projection refused for `listOwner(Ljava/util/List;)I`"),
         "{list_owner}"
     );
-    assert!(!list_owner.contains("(java.lang.String)"), "{list_owner}");
+    assert!(
+        list_owner.contains("for (java.lang.Object "),
+        "{list_owner}"
+    );
+    assert!(list_owner.contains("(java.lang.String)"), "{list_owner}");
     assert!(!list_owner.contains(".iterator()"), "{list_owner}");
     assert!(!list_owner.contains(".next()"), "{list_owner}");
 

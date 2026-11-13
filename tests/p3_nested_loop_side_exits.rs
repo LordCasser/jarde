@@ -478,9 +478,19 @@ fn upstream_nested_loops2_keeps_outer_for_around_inner_while() {
         all_method.text
     );
     assert!(all_method.text.contains("for ("), "{}", all_method.text);
+    // Deliberate contract change: the literal `java/util/List` projection path was removed, so
+    // this primitive-result method keeps its erased parameter and refuses the generic Signature
+    // projection through the ordinary unproved-source marker instead of spelling `List<String>`.
     assert!(
-        all_method.text.contains("java.util.List<java.lang.String>"),
-        "the exact Signature element type is restored for the primitive-result method: {}",
+        all_method.text.contains("java.util.List list"),
+        "the parameter stays erased now that the class-name projection path is gone: {}",
+        all_method.text
+    );
+    assert!(
+        all_method
+            .text
+            .contains("generic Signature projection refused for `test(Ljava/util/List;)Z`"),
+        "the generic Signature refusal marker is the documented fallback: {}",
         all_method.text
     );
     assert!(
@@ -565,6 +575,11 @@ fn a_for_condition_public_late_stop_reports_dimension_usage_and_location() {
 #[test]
 fn indexed_list_parameter_signatures_require_exact_direct_get_cast_evidence() {
     const CLASS: &str = "jadx/tests/integration/loops/NestedLoops2GenericControls";
+    // Deliberate contract change: the literal `java/util/List` projection path was removed, so
+    // no member of this fixture restores `List<String>` any more. The rows that the removed
+    // path used to spell now stay erased behind the ordinary unproved-source refusal marker;
+    // the rows that always refused keep refusing. Body recovery and its physical casts are
+    // unchanged — the assertions below pin that recovery quality did not regress.
     const METHODS: [(&str, &str, bool); 9] = [
         ("voidGetCastString", "(Ljava/util/List;)V", true),
         ("fixedBoundBoolean", "(Ljava/util/List;)Z", true),
@@ -609,16 +624,28 @@ fn indexed_list_parameter_signatures_require_exact_direct_get_cast_evidence() {
         assert_structured(no_debug_method);
         if should_restore {
             assert!(
-                all_method.text.contains("java.util.List<java.lang.String>"),
-                "the exact primitive/void Signature is restored for {name}: {}",
+                !all_method.text.contains("java.util.List<java.lang.String>"),
+                "the removed List projection path no longer spells List<String> for {name}: {}",
                 all_method.text
             );
             assert!(
-                no_debug_method
+                !no_debug_method
                     .text
                     .contains("java.util.List<java.lang.String>"),
-                "the same exact Signature is restored without debug locals for {name}: {}",
+                "the removed List projection path stays gone without debug locals for {name}: {}",
                 no_debug_method.text
+            );
+            assert!(
+                all_method.text.contains("java.util.List "),
+                "the parameter spelling falls back to erasure for {name}: {}",
+                all_method.text
+            );
+            assert!(
+                all_method
+                    .text
+                    .contains(&format!("generic Signature projection refused for `{name}")),
+                "the generic Signature refusal marker documents the projection stop for {name}: {}",
+                all_method.text
             );
         } else {
             assert!(
@@ -652,6 +679,12 @@ fn indexed_list_parameter_signatures_require_exact_direct_get_cast_evidence() {
 #[test]
 fn indexed_list_parameter_primitive_result_must_match_signature_exactly() {
     const CLASS: &str = "jadx/tests/integration/loops/NestedLoops2GenericControls";
+    // Deliberate contract change: no member of this fixture restores `List<String>` any more
+    // after the class-name projection path was removed, so "one malformed Signature does not
+    // withdraw an independent method" is pinned as byte-identical erased projections for the
+    // untouched method instead of a restored generic spelling.
+    let control = class_source_default(INDEXED_LIST_CONTROLS_DEBUG, CLASS);
+    let control_void = method(&control, "voidGetCastString", "(Ljava/util/List;)V");
     for (method_name, signature_result, wrong_result, descriptor) in [
         ("fixedBoundBoolean", b'Z', b'I', "(Ljava/util/List;)Z"),
         ("primitiveInt", b'I', b'J', "(Ljava/util/List;)I"),
@@ -678,10 +711,9 @@ fn indexed_list_parameter_primitive_result_must_match_signature_exactly() {
             target.text
         );
         assert!(
-            method(&report, "voidGetCastString", "(Ljava/util/List;)V")
-                .text
-                .contains("java.util.List<java.lang.String>"),
-            "one malformed Signature does not withdraw an independent method"
+            method(&report, "voidGetCastString", "(Ljava/util/List;)V").text == control_void.text,
+            "one malformed Signature does not withdraw an independent method: {}",
+            method(&report, "voidGetCastString", "(Ljava/util/List;)V").text
         );
     }
 
