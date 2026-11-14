@@ -13393,12 +13393,49 @@ impl Walker<'_> {
                     .iter()
                     .any(|instruction| span.0 <= instruction.bci() && instruction.bci() < span.1)
                     .then_some(names)
-                    .filter(|names| names.instructions().iter().all(|instruction| {
-                        (span.0 <= instruction.bci() && instruction.bci() < span.1)
-                            || (block == start && plan.lead().0 <= instruction.bci() && instruction.bci() < plan.lead().1)
-                            || (block == start && matches!(plan.shape(), crate::guard::Shape::NullableResourceFinally { saved_return, .. }
-                                if instruction.bci() == saved_return.0))
-                    }))
+                    .filter(|names| {
+                        // The walk owns every instruction its span covers. A canonical block the
+                        // certificate fused across region boundaries — the lead ahead of the body,
+                        // or the cleanup head behind it — is still one physical block, so its
+                        // remaining instructions are legal exactly when they sit in another
+                        // segment the same plan proved: the lead, a cleanup copy, or the nullable
+                        // saved return, read as closed spans. Only the walk's own start block may
+                        // carry such instructions; every later block is span-only. An instruction
+                        // in none of them keeps the block out of `expected`.
+                        let lead = plan.lead();
+                        let proven_segment = |bci: u32| {
+                            (span.0 <= bci && bci < span.1)
+                                || (block == start && lead.0 <= bci && bci <= lead.1)
+                                || (block == start
+                                    && matches!(
+                                        plan.shape(),
+                                        crate::guard::Shape::ConditionalFinally {
+                                            normal_cleanup,
+                                            handler_cleanup,
+                                            ..
+                                        }
+                                        | crate::guard::Shape::NullableResourceFinally {
+                                            normal_cleanup,
+                                            handler_cleanup,
+                                            ..
+                                        } if (normal_cleanup.0 <= bci && bci <= normal_cleanup.1)
+                                            || (handler_cleanup.0 <= bci
+                                                && bci <= handler_cleanup.1)
+                                    ))
+                                || (block == start
+                                    && matches!(
+                                        plan.shape(),
+                                        crate::guard::Shape::NullableResourceFinally {
+                                            saved_return,
+                                            ..
+                                        } if saved_return.0 <= bci && bci <= saved_return.1
+                                    ))
+                        };
+                        names
+                            .instructions()
+                            .iter()
+                            .all(|instruction| proven_segment(instruction.bci()))
+                    })
                     .is_some()
                     .then(|| self.view.index_of(block))
                     .flatten()

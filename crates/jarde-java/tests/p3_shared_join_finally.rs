@@ -1438,6 +1438,66 @@ fn nullable_resource_test9_morph_survives_slot_widening() {
     );
 }
 
+/// The fused saved-return layout is compiled at test time so its source stays auditable: javac
+/// lands the body's ternary join on the saved-return store, so one canonical block holds the
+/// saved store and the cleanup head together, while the statement's entry block holds the lead
+/// ahead of the protected body. Both are fusions the expected filter must carry through the
+/// plan's own proved segments, not blocks it may drop.
+const NULLABLE_RESOURCE_TEST9_MORPH_FUSED_SAVED_RETURN_SOURCE: &str = r#"
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.Scanner;
+
+public class TestTryCatchFinally9FusedSavedReturn {
+
+    public String test() throws IOException {
+        InputStream in = null;
+        try {
+            in = getClass().getResourceAsStream("config");
+            Scanner scan = new Scanner(in).useDelimiter("\\R");
+            scan.toString();
+            return scan.hasNext() ? scan.next() : "empty";
+        } finally {
+            if (in != null) {
+                in.close();
+            }
+        }
+    }
+}
+"#;
+
+/// The fused body-tail layout: the body's own `if` joins ahead of the saved-return store, so one
+/// canonical block holds the joined value, the saved store and the cleanup head together, and no
+/// canonical block starts at the saved store anymore. The certificate reads the shape and issues
+/// its plan regardless — the fallback message below is only reachable with a claimed plan — while
+/// the body walk's exit still resolves at a block start the layout no longer has. The expected
+/// filter's segment membership is what this slice owns; the exit resolution is a separate gap,
+/// recorded on its own.
+const NULLABLE_RESOURCE_TEST9_MORPH_FUSED_BODY_TAIL_SOURCE: &str = r#"
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.Scanner;
+
+public class TestTryCatchFinally9FusedBodyTail {
+
+    public String test() throws IOException {
+        InputStream in = null;
+        try {
+            in = getClass().getResourceAsStream("config");
+            Scanner scan = new Scanner(in).useDelimiter("\\R");
+            if (scan.hasNext()) {
+                scan.next();
+            }
+            return "done";
+        } finally {
+            if (in != null) {
+                in.close();
+            }
+        }
+    }
+}
+"#;
+
 #[test]
 fn nullable_resource_test9_morph_survives_renamed_resource_calls() {
     // `open` acquires the resource and `release` closes it: the two copies are matched against
@@ -1476,6 +1536,106 @@ fn nullable_resource_test9_morph_survives_renamed_resource_calls() {
         "the resource's declaration must hoist before the try: {}",
         report.text
     );
+}
+
+#[test]
+fn nullable_resource_morph_fused_saved_return_cleanup_head_recovers() {
+    // The ternary join fuses the saved-return store with the cleanup head into one canonical
+    // block (47 holds 47, 48 and 49 — 48 starts no block), and the entry block holds the lead
+    // ahead of the body. Both bounded walks must carry their shared blocks through the plan's own
+    // proved segments — the walk's span, the lead, the saved return — and the statement still
+    // recovers as the one finally with the hoisted declaration and every physical origin.
+    let report = recover_method_with_parameters(
+        &compile_morph(
+            NULLABLE_RESOURCE_TEST9_MORPH_FUSED_SAVED_RETURN_SOURCE,
+            "TestTryCatchFinally9FusedSavedReturn",
+        ),
+        "test",
+        "()Ljava/lang/String;",
+        "TestTryCatchFinally9FusedSavedReturn",
+        0x0001,
+        1,
+        None,
+    );
+    assert!(report.produced(), "{:?}\n{}", report.outcome, report.text);
+    assert!(!report.text.contains("@bytecode"), "{}", report.text);
+    assert_eq!(
+        report.text.matches("finally {").count(),
+        1,
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        report.text.matches(".close();").count(),
+        1,
+        "{}",
+        report.text
+    );
+    let declaration = report.text.find("java.io.InputStream local1;");
+    let opening_try = report.text.find("try {");
+    assert!(
+        declaration.is_some() && opening_try.is_some() && declaration < opening_try,
+        "the resource's declaration must hoist before the try: {}",
+        report.text
+    );
+    let blocks: BTreeSet<_> = report
+        .regions
+        .iter()
+        .flat_map(|region| &region.blocks)
+        .copied()
+        .collect();
+    // The fused cleanup block is the saved-return store's own block; the cleanup head does not
+    // start one of its own.
+    assert!(
+        blocks.contains(&47) && !blocks.contains(&48),
+        "{blocks:?}: {}",
+        report.text
+    );
+    assert_eq!(report.regions.len(), 1);
+    for bci in [
+        0, 1, 2, 8, 11, 12, 17, 20, 22, 25, 27, 30, 31, 32, 35, 38, 39, 42, 45, 47, 48, 49, 52, 53,
+        56, 57, 58, 60, 61, 64, 65, 68, 70,
+    ] {
+        assert!(
+            !report.source_map.of_bci(bci).is_empty(),
+            "BCI {bci}: {}",
+            report.text
+        );
+    }
+}
+
+#[test]
+fn nullable_resource_morph_fused_body_tail_cleanup_head_keeps_certificate_and_refuses_region() {
+    // The region-level near negative, stated at its own level: the fused block is neither walk's
+    // start block, so it may lean on no proved segment beyond the span, and its saved store and
+    // cleanup head lie outside the body walk's span — the block stays out of `expected` and the
+    // statement keeps the whole-method quote. The certificate itself still admits the fused
+    // layout — the shared fallback message is only reachable with a claimed plan — so the refusal
+    // is the walk's, not the guard's; the body walk's exit resolution at the vanished block start
+    // is the separate, recorded gap.
+    let report = recover_method_with_parameters(
+        &compile_morph(
+            NULLABLE_RESOURCE_TEST9_MORPH_FUSED_BODY_TAIL_SOURCE,
+            "TestTryCatchFinally9FusedBodyTail",
+        ),
+        "test",
+        "()Ljava/lang/String;",
+        "TestTryCatchFinally9FusedBodyTail",
+        0x0001,
+        1,
+        None,
+    );
+    assert!(report.produced(), "{:?}\n{}", report.outcome, report.text);
+    assert!(
+        report
+            .text
+            .contains("the shared catch-all finally has no complete bounded try and catch bodies"),
+        "{}",
+        report.text
+    );
+    assert!(!report.text.contains("finally {"), "{}", report.text);
+    assert!(report.text.contains("@bytecode"), "{}", report.text);
+    assert_eq!(report.quality, Quality::Fallback, "{}", report.text);
 }
 
 #[test]
