@@ -188,8 +188,16 @@ fn holdout_tail8(universe: &[(&'static str, &'static str)]) -> BTreeSet<&'static
 /// The pinned exact logical-cost totals, per partition (deterministic billing data, measured by
 /// the probe's own runs; the double-run convention in the module header is what keeps them
 /// honest). The elapsed side has no pin — only the guard below.
-const DEVELOPMENT_TOTAL_ANALYSIS_STEPS: u64 = 4_970_744;
-const DEVELOPMENT_TOTAL_IR_ITEMS: u64 = 4_965_500;
+///
+/// The development totals were refreshed when the Selector-shape projection (`516ad360`)
+/// recovered three more class headers on this denominator: a controlled pre/post measurement at
+/// `516ad360~1` shows the whole drift is that flip's own cells — `PKIXCertStoreSelector` +11
+/// AnalysisSteps, `PKIXCRLStoreSelector` +11, `CollectionStore` +1305 steps and +39 IrItems,
+/// every other class's billing byte-identical, holdout untouched. The same measurement is the
+/// gate's evidence that the new projection path bills into the same dimensions as the work it
+/// performs.
+const DEVELOPMENT_TOTAL_ANALYSIS_STEPS: u64 = 4_972_071;
+const DEVELOPMENT_TOTAL_IR_ITEMS: u64 = 4_965_539;
 const HOLDOUT_TOTAL_ANALYSIS_STEPS: u64 = 387_690;
 const HOLDOUT_TOTAL_IR_ITEMS: u64 = 68_942;
 

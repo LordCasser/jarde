@@ -1,4 +1,4 @@
-//! S3a-4.8 acceptance gate, third step: the two-family structural-diversity matrix and the
+//! S3a-4.8 acceptance gate, third step: the structural-diversity matrix and the
 //! independent holdout, both carried through the public [`Engine::class_source`] entry and the
 //! installed JDK (`design.md` D9 "验收分成三层" item 2 and D12 "恢复主线分成可交付的两个早期
 //! 里程碑"). The s38 probe (`tests/s38_bcprov_family_probe.rs`) froze the quality distribution
@@ -19,7 +19,7 @@
 //!
 //! # The matrix and the holdout
 //!
-//! Two structural-diversity families from the s38 denominator are compiled two ways each —
+//! Three structural-diversity families from the s38 denominator are compiled two ways each —
 //! **per-class** (one javac transaction per class) and **family-set** (all family sources in one
 //! javac transaction):
 //!
@@ -28,7 +28,16 @@
 //!   signature-projected headers and no-body abstract members, the cells expected to compile;
 //! * family B — the numeric/array implementation family (`math/ec/LongArray`, `util/Pack`,
 //!   `util/Arrays`; bcprov 1.52 has no `math/ec/IntArray`, which the jar-entry check pins):
-//!   method-dense bodies where the honest degradation cells are expected.
+//!   method-dense bodies where the honest degradation cells are expected;
+//! * family C — the reference-merge family (`asn1/ASN1Boolean`, `asn1/ASN1Integer`,
+//!   `math/ec/ECPoint`), the S2/A2.3 reference-merge axis (`design.md` 引用合流): the classes
+//!   whose structured members carry reference-type ternary merges (`? TRUE : FALSE`,
+//!   `? Arrays.clone(arg1) : arg1`, `? this : …createRawPoint`). The merges themselves are
+//!   structured Java and pinned below; each class also carries members no rule proved, so every
+//!   whole-class compile cell is an honest degradation, never counted as a pass — the
+//!   compile-and-behave positive for this family is the S2a fixture suite
+//!   (`tests/s2a_reference_constraints.rs`, the null-phi / differing-references merge
+//!   declarations) under the accepted A2.5 scope.
 //!
 //! The **independent holdout** is chosen from the whole 59-class s38 denominator — the set this
 //! probe's development families were picked from and that no tuning of this probe used — by the
@@ -191,6 +200,16 @@ const FAMILY_B: &[&str] = &[
     "org/bouncycastle/util/Arrays",
 ];
 
+/// Family C — the reference-merge family: the classes whose structured members carry
+/// reference-type ternary merges, the S2/A2.3 引用合流 axis (see the module header). The merge
+/// presentations are pinned exactly below; the whole-class compile cells stay honest degradations
+/// because each class also carries members no rule proved.
+const FAMILY_C: &[&str] = &[
+    "org/bouncycastle/asn1/ASN1Boolean",
+    "org/bouncycastle/asn1/ASN1Integer",
+    "org/bouncycastle/math/ec/ECPoint",
+];
+
 /// The platform headers the probe provides, exactly the frozen Java 8 headers the engine suites
 /// pin (`tests/s38_bcprov_family_probe.rs` uses the same table).
 const PLATFORM_CLASSES: &[(&[u8], &[u8])] = &[
@@ -319,7 +338,7 @@ struct FamilyMatrix {
 #[derive(Debug, serde::Serialize)]
 struct BehaviorRow {
     class: &'static str,
-    /// `development` (the two matrix families) or `holdout` — the partitions are never merged.
+    /// `development` (the three matrix families) or `holdout` — the partitions are never merged.
     partition: &'static str,
     /// The driver that exercised the class, as its binary name; `None` for a blocked row.
     driver: Option<&'static str>,
@@ -831,7 +850,7 @@ fn jar_of(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
 
 #[test]
 #[ignore = "needs the external read-only bcprov jar and a JDK (see the module header): `cargo test -p jarde --test s39_bcprov_matrix_holdout -- --ignored`; the jar location can be overridden with JARDE_S39_BCPROV_JAR"]
-fn bcprov_matrix_compiles_and_compares_the_two_families_with_an_independent_holdout() {
+fn bcprov_matrix_compiles_and_compares_the_development_families_with_an_independent_holdout() {
     let jar_path = std::env::var("JARDE_S39_BCPROV_JAR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(BCPROV_JAR));
@@ -866,7 +885,7 @@ fn bcprov_matrix_compiles_and_compares_the_two_families_with_an_independent_hold
         !jar_class_entries.contains("org/bouncycastle/math/ec/IntArray.class"),
         "bcprov 1.52 has no math/ec/IntArray; family B records that fact, it must not drift"
     );
-    for family in [FAMILY_A, FAMILY_B] {
+    for family in [FAMILY_A, FAMILY_B, FAMILY_C] {
         for name in family {
             assert!(
                 universe.contains(name),
@@ -893,12 +912,13 @@ fn bcprov_matrix_compiles_and_compares_the_two_families_with_an_independent_hold
         "the holdout tail-8 of the sorted 59-class denominator is deterministic"
     );
 
-    // The matrix classes: the two development families plus the holdout (StringList appears in
+    // The matrix classes: the three development families plus the holdout (StringList appears in
     // both partitions and is recovered once; every partition reports its own rows).
     let mut matrix_classes: std::collections::BTreeSet<&'static str> = FAMILY_A
         .iter()
         .copied()
         .chain(FAMILY_B.iter().copied())
+        .chain(FAMILY_C.iter().copied())
         .collect();
     for name in &holdout {
         matrix_classes.insert(name);
@@ -1032,6 +1052,13 @@ fn bcprov_matrix_compiles_and_compares_the_two_families_with_an_independent_hold
         &recovered_text,
         &jar,
     );
+    let family_c = family_cells(
+        &scratch,
+        "C-reference-merge",
+        FAMILY_C,
+        &recovered_text,
+        &jar,
+    );
     let holdout_cells: Vec<CompileCell> = holdout
         .iter()
         .map(|name| solo_cell(&scratch, name, &recovered_text[name], &jar))
@@ -1091,6 +1118,77 @@ fn bcprov_matrix_compiles_and_compares_the_two_families_with_an_independent_hold
             .is_some_and(|code| code.contains("jarde_refused_body")),
         "LongArray's first diagnostic quotes the engine's own refused-body statement: {long_array_cell:?}"
     );
+
+    // Family C pins: the reference-merge axis. The merges present as structured Java — two
+    // distinct same-typed references merging into one value, the engine's own presentation
+    // pinned where it appears; the whole-class cells — solo and as the family transaction —
+    // keep the honest degradation of their not-recovered members, and no behavior comparison
+    // runs for a text that does not compile.
+    let boolean_text = &recovered_text["org/bouncycastle/asn1/ASN1Boolean"];
+    for merge in [
+        "return arg0 ? org.bouncycastle.asn1.ASN1Boolean.TRUE : org.bouncycastle.asn1.ASN1Boolean.FALSE;",
+        "this.value = arg1 ? org.bouncycastle.asn1.ASN1Boolean.TRUE_VALUE : org.bouncycastle.asn1.ASN1Boolean.FALSE_VALUE;",
+        "return this.value[0] != 0 ? \"TRUE\" : \"FALSE\";",
+    ] {
+        assert!(
+            boolean_text.contains(merge),
+            "ASN1Boolean: the reference-merge ternary presents as structured Java: {merge:?}"
+        );
+    }
+    let integer_text = &recovered_text["org/bouncycastle/asn1/ASN1Integer"];
+    assert!(
+        integer_text
+            .contains("this.bytes = arg2 ? org.bouncycastle.util.Arrays.clone(arg1) : arg1;"),
+        "ASN1Integer: the copy-or-alias reference merge presents as structured Java: {integer_text}"
+    );
+    let point_text = &recovered_text["org/bouncycastle/math/ec/ECPoint"];
+    let identity_merges = point_text
+        .matches("return this.isInfinity() ? this : this.getCurve().createRawPoint(")
+        .count();
+    assert_eq!(
+        identity_merges, 2,
+        "ECPoint: the identity-or-new reference merges present as structured Java: {point_text}"
+    );
+    for cell in &family_c.solo {
+        assert_eq!(
+            cell.status, "compile-failed-honest-degraded",
+            "{}: the class carries members no rule proved, recorded honestly: {cell:?}",
+            cell.cell
+        );
+    }
+    assert_eq!(
+        family_c.family_set.status, "compile-failed-honest-degraded",
+        "family C's transaction carries the honest degradation of its members: {:?}",
+        family_c.family_set
+    );
+    let boolean_cell = family_c
+        .solo
+        .iter()
+        .find(|cell| cell.cell == "org/bouncycastle/asn1/ASN1Boolean")
+        .expect("the ASN1Boolean cell is present");
+    assert!(
+        boolean_cell
+            .first_error_code_line
+            .as_deref()
+            .is_some_and(|code| code.contains("jarde_refused_body")),
+        "ASN1Boolean's first diagnostic quotes the engine's own refused-body statement: {boolean_cell:?}"
+    );
+    for name in [
+        "org/bouncycastle/asn1/ASN1Integer",
+        "org/bouncycastle/math/ec/ECPoint",
+    ] {
+        let cell = family_c
+            .solo
+            .iter()
+            .find(|cell| cell.cell == name)
+            .unwrap_or_else(|| panic!("the {name} cell is present"));
+        assert!(
+            cell.first_error
+                .as_deref()
+                .is_some_and(|error| error.contains("missing return statement")),
+            "{name}: the quoted blocks remove returns, the first diagnostic says so: {cell:?}"
+        );
+    }
 
     // The holdout partition pins: six texts compile, the `Strings` outer (a refused body plus
     // the hidden companion classes javac will not link from the classpath beside their source
@@ -1167,6 +1265,21 @@ fn bcprov_matrix_compiles_and_compares_the_two_families_with_an_independent_hold
     ));
     behavior.push(blocked_row(
         "org/bouncycastle/util/Arrays",
+        "development",
+        "blocked:compile-failed",
+    ));
+    behavior.push(blocked_row(
+        "org/bouncycastle/asn1/ASN1Boolean",
+        "development",
+        "blocked:compile-failed",
+    ));
+    behavior.push(blocked_row(
+        "org/bouncycastle/asn1/ASN1Integer",
+        "development",
+        "blocked:compile-failed",
+    ));
+    behavior.push(blocked_row(
+        "org/bouncycastle/math/ec/ECPoint",
         "development",
         "blocked:compile-failed",
     ));
@@ -1255,7 +1368,7 @@ fn bcprov_matrix_compiles_and_compares_the_two_families_with_an_independent_hold
             holdout: holdout.clone(),
         },
         recovery,
-        families: vec![family_a, family_b],
+        families: vec![family_a, family_b, family_c],
         holdout_solo: holdout_cells,
         behavior,
     };
