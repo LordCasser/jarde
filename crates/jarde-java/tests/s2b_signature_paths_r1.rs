@@ -1,10 +1,15 @@
-//! Real classfile Signature facts and generic-supertype paths. This tests the evidence helper only;
-//! it does not evaluate the target bytecode or claim Engine/Builder admission.
+//! Real classfile Signature facts over the recovery main path's declared arena
+//! (`generic_types`). Propagation, member instantiation and every fail-closed control run
+//! through `bind_declared_type`/`declared_supertype`/`declared_member_types` over the same
+//! real custom and platform classfiles; no target bytecode is evaluated and no Engine/Builder
+//! admission is claimed.
 
-use jarde_java::source_proof::{
-    DependencyResult, RecoveryHeaders, ReferenceClassHeader, declared_generic_field_type,
-    declared_generic_method_signature, declared_generic_supertype,
+use jarde_java::generic_types::{
+    bind_declared_type, declared_member_types, declared_supertype, prove_declared_relations,
+    spell_declared_type,
 };
+use jarde_java::report::{DeclaredGenericMemberTypes, DeclaredGenericType, DeclaredGenericTypes};
+use jarde_java::source_proof::{DependencyResult, RecoveryHeaders, ReferenceClassHeader};
 use jarde_jvm::resolver::ResolvedMemberRef;
 use jarde_reader::artifact::{ArtifactInput, ArtifactSnapshot};
 use jarde_reader::budget::{Budget, CancellationToken, Limits};
@@ -23,6 +28,8 @@ use std::collections::BTreeMap;
 const CHILD: &[u8] = include_bytes!("fixtures/s2b-signature-paths-r1/custom/CustomChild.class");
 const MID: &[u8] = include_bytes!("fixtures/s2b-signature-paths-r1/custom/Mid.class");
 const PARENT: &[u8] = include_bytes!("fixtures/s2b-signature-paths-r1/custom/Parent.class");
+const STRING: &[u8] =
+    include_bytes!("fixtures/s2b-bound-type-identities-r1/platform/java/lang/String.class");
 const ARRAY_LIST: &[u8] =
     include_bytes!("fixtures/s2b-signature-paths-r1/platform/java/util/ArrayList.class");
 const ABSTRACT_LIST: &[u8] =
@@ -102,6 +109,12 @@ impl Headers {
             .insert((request_loader.to_owned(), raw_name.to_vec()), header);
     }
 
+    fn get(&self, loader: &str, name: &[u8]) -> &ReferenceClassHeader {
+        self.selected
+            .get(&(loader.to_owned(), name.to_vec()))
+            .expect("fixture selected header exists")
+    }
+
     fn custom() -> Self {
         let mut headers = Self::default();
         for (name, bytes) in [
@@ -111,12 +124,26 @@ impl Headers {
         ] {
             headers.insert_as(APP, name, header(bytes, APP));
         }
+        // The declared arena binds every named type to a selected definition, so the custom
+        // Signatures' platform references (Mid<String>, Parent<List<String>>, the erased
+        // Object descriptors) are selected under the same app loader as their declarers.
+        headers.insert_as(APP, b"java/lang/Object", header(OBJECT, APP));
+        headers.insert_as(APP, b"java/util/List", header(LIST, APP));
+        headers.insert_as(APP, b"java/lang/String", header(STRING, APP));
         headers
     }
 
     fn platform() -> Self {
         let mut headers = Self::default();
-        headers.insert_as(APP, b"java/util/ArrayList", header(ARRAY_LIST, BOOT));
+        // The original use selects ArrayList from the app loader; the hierarchy walk then
+        // continues from each selected header's own bootstrap loader, the same app->boot
+        // delegation the suite always modeled.
+        let array_list = header(ARRAY_LIST, BOOT);
+        headers.insert_as(APP, b"java/util/ArrayList", array_list.clone());
+        headers.insert_as(BOOT, b"java/util/ArrayList", array_list);
+        let string = header(STRING, BOOT);
+        headers.insert_as(APP, b"java/lang/String", string.clone());
+        headers.insert_as(BOOT, b"java/lang/String", string);
         for (name, bytes) in [
             (b"java/util/AbstractList".as_slice(), ABSTRACT_LIST),
             (b"java/util/AbstractCollection", ABSTRACT_COLLECTION),
@@ -225,6 +252,18 @@ fn resolved_member(
     }
 }
 
+/// The declared arena resolves a supertype target by the original resolver's physical class
+/// declaration, not by a binary name.
+fn class_target(header: &ReferenceClassHeader, owner: &[u8]) -> ResolvedMemberRef {
+    ResolvedMemberRef {
+        loader: header.loader.clone(),
+        definition: header.definition.clone(),
+        member: SymbolRef::Class {
+            owner: JvmBytes(owner.to_vec()),
+        },
+    }
+}
+
 fn class_type_argument(class: ClassType) -> TypeArgument {
     TypeArgument::Exact(SignatureType::Class(class))
 }
@@ -249,26 +288,86 @@ fn method_signature<'a>(
         .expect("member has its own generic Signature")
 }
 
+fn bound_class(
+    types: &mut DeclaredGenericTypes,
+    signature: &[u8],
+    loader: &str,
+    headers: &mut Headers,
+    budget: &mut Budget,
+) -> usize {
+    bind_declared_type(
+        types,
+        &SignatureType::Class(class_type(signature)),
+        &LoaderId(loader.to_owned()),
+        &[],
+        headers,
+        budget,
+    )
+    .expect("the selected headers resolve the declared source type")
+    .found()
+    .expect("the declared source type binds over the selected headers")
+}
+
+/// Assert the bound application is the expected class identity carrying the expected argument
+/// nodes, mirroring the suite's previous application-syntax equality on physical identities.
+fn assert_reference(
+    types: &DeclaredGenericTypes,
+    node: usize,
+    header: &ReferenceClassHeader,
+) -> Vec<usize> {
+    let DeclaredGenericType::Reference {
+        declaration,
+        arguments,
+    } = &types.types[node]
+    else {
+        panic!("the bound node is a reference to the selected definition")
+    };
+    assert_eq!(declaration.loader, header.loader);
+    assert_eq!(declaration.definition, header.definition);
+    arguments.clone()
+}
+
 #[test]
 fn real_custom_and_platform_signatures_propagate_over_selected_physical_headers() {
-    let source = class_type(b"LCustomChild;");
-    let expected = class_type(b"LParent<Ljava/util/List<Ljava/lang/String;>;>;");
+    // Custom: CustomChild -> Mid<String> -> Parent<List<String>> over the same real custom
+    // classfiles, reached through the recovery arena's hierarchy walk.
     let parent_header = header(PARENT, APP);
-    let parent_definition = parent_header.definition.clone();
     let mut custom = Headers::custom();
-    let actual = declared_generic_supertype(
-        &source,
-        &LoaderId(APP.to_owned()),
-        b"Parent",
+    let mut budget = Budget::new(limits());
+    let mut types = DeclaredGenericTypes::default();
+    let source = bound_class(&mut types, b"LCustomChild;", APP, &mut custom, &mut budget);
+    let supertype = declared_supertype(
+        &mut types,
+        source,
+        &class_target(&parent_header, b"Parent"),
         &mut custom,
-        &mut Budget::new(limits()),
+        &mut budget,
     )
-    .expect("complete custom path");
-    let DependencyResult::Found((found_header, found_type)) = actual else {
+    .expect("complete custom hierarchy walk");
+    let DependencyResult::Found(parent_node) = supertype else {
         panic!("Child -> Mid -> Parent<List<String>> is established from real Signatures");
     };
-    assert_eq!(found_header.definition, parent_definition);
-    assert_eq!(found_type, expected);
+    let arguments = assert_reference(&types, parent_node, &parent_header);
+    let [list_node] = arguments.as_slice() else {
+        panic!("Parent's single type argument is the substituted List<String>")
+    };
+    let list_arguments = assert_reference(&types, *list_node, custom.get(APP, b"java/util/List"));
+    let [string_node] = list_arguments.as_slice() else {
+        panic!("List's single type argument is the substituted String")
+    };
+    assert_reference(&types, *string_node, custom.get(APP, b"java/lang/String"));
+
+    // The bound application still spells the same source form the previous syntax assertion
+    // compared against LParent<Ljava/util/List<Ljava/lang/String;>;>;
+    types.declaration = Some(class_target(
+        custom.get(APP, b"CustomChild"),
+        b"CustomChild",
+    ));
+    prove_declared_relations(&mut types, &mut custom, &mut budget).expect("relations complete");
+    assert_eq!(
+        spell_declared_type(&types, parent_node, &mut budget).unwrap(),
+        Some("Parent<java.util.List<java.lang.String>>".to_owned()),
+    );
 
     // Parent<T>'s field and get/set methods retain T from their own physical Signature attributes.
     let parent = header(PARENT, APP);
@@ -294,22 +393,49 @@ fn real_custom_and_platform_signatures_propagate_over_selected_physical_headers(
     assert_eq!(set.result, None);
 
     // ArrayList<String> reaches List<String> through the pinned, real JDK 8 classfile closure.
-    let source = class_type(b"Ljava/util/ArrayList<Ljava/lang/String;>;");
-    let expected = class_type(b"Ljava/util/List<Ljava/lang/String;>;");
     let mut platform = Headers::platform();
-    let actual = declared_generic_supertype(
-        &source,
-        &LoaderId(APP.to_owned()),
-        b"java/util/List",
+    let mut platform_budget = Budget::new(limits());
+    let mut types = DeclaredGenericTypes::default();
+    let source = bound_class(
+        &mut types,
+        b"Ljava/util/ArrayList<Ljava/lang/String;>;",
+        APP,
         &mut platform,
-        &mut Budget::new(limits()),
+        &mut platform_budget,
+    );
+    let list_header = platform.get(BOOT, b"java/util/List").clone();
+    let supertype = declared_supertype(
+        &mut types,
+        source,
+        &class_target(&list_header, b"java/util/List"),
+        &mut platform,
+        &mut platform_budget,
     )
-    .expect("complete platform path");
-    let DependencyResult::Found((list_header, found_type)) = actual else {
+    .expect("complete platform hierarchy walk");
+    let DependencyResult::Found(list_node) = supertype else {
         panic!("ArrayList<String> -> List<String> is established from the selected JDK headers");
     };
-    assert_eq!(list_header.loader, LoaderId(BOOT.to_owned()));
-    assert_eq!(found_type, expected);
+    let arguments = assert_reference(&types, list_node, &list_header);
+    let [string_node] = arguments.as_slice() else {
+        panic!("List's single type argument is the substituted String")
+    };
+    assert_reference(
+        &types,
+        *string_node,
+        platform.get(BOOT, b"java/lang/String"),
+    );
+
+    types.declaration = Some(class_target(
+        platform.get(APP, b"java/util/ArrayList"),
+        b"java/util/ArrayList",
+    ));
+    prove_declared_relations(&mut types, &mut platform, &mut platform_budget)
+        .expect("relations complete");
+    assert_eq!(
+        spell_declared_type(&types, list_node, &mut platform_budget).unwrap(),
+        Some("java.util.List<java.lang.String>".to_owned()),
+    );
+
     let list = header(LIST, BOOT);
     let get = method_signature(&list, b"get", b"(I)Ljava/lang/Object;");
     assert_eq!(get.parameters, vec![SignatureType::Base(b'I')]);
@@ -332,10 +458,12 @@ fn arity_wildcard_missing_budget_and_cancellation_never_produce_found() {
         class_type(b"LParent<Ljava/lang/String;Ljava/lang/Integer;>;"),
         class_type(b"LParent<*>;"),
     ] {
-        let result = declared_generic_supertype(
-            &malformed,
+        let mut types = DeclaredGenericTypes::default();
+        let result = bind_declared_type(
+            &mut types,
+            &SignatureType::Class(malformed),
             &LoaderId(APP.to_owned()),
-            b"Parent",
+            &[],
             &mut custom,
             &mut Budget::new(limits()),
         )
@@ -343,14 +471,19 @@ fn arity_wildcard_missing_budget_and_cancellation_never_produce_found() {
         assert!(matches!(result, DependencyResult::Unknown));
     }
 
-    let source = class_type(b"LCustomChild;");
+    let mut types = DeclaredGenericTypes::default();
+    let mut budget = Budget::new(limits());
+    let source = bound_class(&mut types, b"LCustomChild;", APP, &mut custom, &mut budget);
+    let parent = header(PARENT, APP);
+    let target = class_target(&parent, b"Parent");
+
     let mut missing = Headers::custom();
     missing.selected.remove(&(APP.to_owned(), b"Mid".to_vec()));
     assert!(matches!(
-        declared_generic_supertype(
-            &source,
-            &LoaderId(APP.to_owned()),
-            b"Parent",
+        declared_supertype(
+            &mut types,
+            source,
+            &target,
             &mut missing,
             &mut Budget::new(limits())
         )
@@ -361,10 +494,10 @@ fn arity_wildcard_missing_budget_and_cancellation_never_produce_found() {
     let mut no_steps = limits();
     no_steps.analysis_steps = 0;
     assert!(
-        declared_generic_supertype(
-            &source,
-            &LoaderId(APP.to_owned()),
-            b"Parent",
+        declared_supertype(
+            &mut types,
+            source,
+            &target,
             &mut Headers::custom(),
             &mut Budget::new(no_steps),
         )
@@ -375,10 +508,10 @@ fn arity_wildcard_missing_budget_and_cancellation_never_produce_found() {
     token.cancel();
     let mut cancelled = Budget::with_cancellation_token(limits(), token);
     assert!(
-        declared_generic_supertype(
-            &source,
-            &LoaderId(APP.to_owned()),
-            b"Parent",
+        declared_supertype(
+            &mut types,
+            source,
+            &target,
             &mut Headers::custom(),
             &mut cancelled,
         )
@@ -388,61 +521,101 @@ fn arity_wildcard_missing_budget_and_cancellation_never_produce_found() {
 
 #[test]
 fn resolved_custom_and_platform_members_instantiate_class_binders_only() {
-    let list_of_string = SignatureType::Class(class_type(b"Ljava/util/List<Ljava/lang/String;>;"));
-    let child = class_type(b"LCustomChild;");
+    let mut custom = Headers::custom();
+    let mut budget = Budget::new(limits());
+    let mut types = DeclaredGenericTypes::default();
+    let source = bound_class(&mut types, b"LCustomChild;", APP, &mut custom, &mut budget);
     let parent = header(PARENT, APP);
     let parent_field = resolved_member(&parent, b"Parent", b"field", b"Ljava/lang/Object;", false);
-    let mut custom = Headers::custom();
-    let field_ty = declared_generic_field_type(
-        &child,
-        &LoaderId(APP.to_owned()),
+    let field_ty = declared_member_types(
+        &mut types,
+        source,
         &parent_field,
+        17,
         &mut custom,
-        &mut Budget::new(limits()),
+        &mut budget,
     )
     .expect("resolved physical field is instantiated");
-    assert!(matches!(field_ty, DependencyResult::Found(ty) if ty == list_of_string));
+    let DependencyResult::Found(DeclaredGenericMemberTypes::Field {
+        bci,
+        declaration,
+        application,
+        ty,
+        erased_ty,
+        ..
+    }) = field_ty
+    else {
+        panic!("Parent.field instantiates under the Child-selected application");
+    };
+    assert_eq!(bci, 17);
+    assert_eq!(declaration, parent_field);
+    let DeclaredGenericType::Reference {
+        declaration: applied_parent,
+        arguments: applied_arguments,
+    } = &types.types[application]
+    else {
+        panic!("the field application is the resolved Parent class type")
+    };
+    assert_eq!(applied_parent.definition, parent.definition);
+    assert_eq!(applied_arguments.as_slice(), &[ty]);
+    let list_arguments = assert_reference(&types, ty, custom.get(APP, b"java/util/List"));
+    let [string_node] = list_arguments.as_slice() else {
+        panic!("T instantiates to the Child-selected List<String>")
+    };
+    assert_reference(&types, *string_node, custom.get(APP, b"java/lang/String"));
+    assert_reference(&types, erased_ty, custom.get(APP, b"java/lang/Object"));
     assert!(
         matches!(&parent_field.member, SymbolRef::Field { descriptor, .. } if descriptor.0 == b"Ljava/lang/Object;")
     );
 
     let parent_get = resolved_member(&parent, b"Parent", b"get", b"()Ljava/lang/Object;", true);
-    let get = declared_generic_method_signature(
-        &child,
-        &LoaderId(APP.to_owned()),
+    let get = declared_member_types(
+        &mut types,
+        source,
         &parent_get,
+        29,
         &mut custom,
-        &mut Budget::new(limits()),
+        &mut budget,
     )
     .expect("resolved physical getter is instantiated");
-    let DependencyResult::Found(get) = get else {
+    let DependencyResult::Found(DeclaredGenericMemberTypes::Method {
+        declaration,
+        parameters,
+        result,
+        ..
+    }) = get
+    else {
         panic!("Parent.get returns List<String>")
     };
-    assert_eq!(get.parameters, Vec::<SignatureType>::new());
-    assert_eq!(get.result, Some(list_of_string.clone()));
+    assert_eq!(declaration, parent_get);
+    assert!(parameters.is_empty());
+    assert_eq!(result, Some(ty), "T is the same bound List<String> node");
     assert!(
         matches!(&parent_get.member, SymbolRef::Method { descriptor, .. } if descriptor.0 == b"()Ljava/lang/Object;")
     );
 
     let parent_set = resolved_member(&parent, b"Parent", b"set", b"(Ljava/lang/Object;)V", true);
-    let set = declared_generic_method_signature(
-        &child,
-        &LoaderId(APP.to_owned()),
+    let set = declared_member_types(
+        &mut types,
+        source,
         &parent_set,
+        41,
         &mut custom,
-        &mut Budget::new(limits()),
+        &mut budget,
     )
     .expect("resolved physical setter is instantiated");
-    let DependencyResult::Found(set) = set else {
+    let DependencyResult::Found(DeclaredGenericMemberTypes::Method {
+        parameters, result, ..
+    }) = set
+    else {
         panic!("Parent.set consumes List<String>")
     };
-    assert_eq!(set.parameters, vec![list_of_string.clone()]);
-    assert_eq!(set.result, None);
+    assert_eq!(parameters, vec![ty]);
+    assert_eq!(result, None);
     assert!(
         matches!(&parent_set.member, SymbolRef::Method { descriptor, .. } if descriptor.0 == b"(Ljava/lang/Object;)V")
     );
 
-    let array_list = class_type(b"Ljava/util/ArrayList<Ljava/lang/String;>;");
     let list_header = header(LIST, BOOT);
     let list_get = resolved_member(
         &list_header,
@@ -452,21 +625,52 @@ fn resolved_custom_and_platform_members_instantiate_class_binders_only() {
         true,
     );
     let mut platform = Headers::platform();
-    let get = declared_generic_method_signature(
-        &array_list,
-        &LoaderId(APP.to_owned()),
-        &list_get,
+    let mut platform_budget = Budget::new(limits());
+    let mut types = DeclaredGenericTypes::default();
+    let array_list = bound_class(
+        &mut types,
+        b"Ljava/util/ArrayList<Ljava/lang/String;>;",
+        APP,
         &mut platform,
-        &mut Budget::new(limits()),
+        &mut platform_budget,
+    );
+    let get = declared_member_types(
+        &mut types,
+        array_list,
+        &list_get,
+        29,
+        &mut platform,
+        &mut platform_budget,
     )
     .expect("resolved List.get is instantiated");
-    let DependencyResult::Found(get) = get else {
+    let DependencyResult::Found(DeclaredGenericMemberTypes::Method {
+        declaration,
+        application,
+        parameters,
+        result: Some(result),
+        erased_result: Some(erased_result),
+        ..
+    }) = get
+    else {
         panic!("List.get returns String in ArrayList<String> context")
     };
-    assert_eq!(get.parameters, vec![SignatureType::Base(b'I')]);
+    assert_eq!(declaration, list_get);
+    let application_arguments =
+        assert_reference(&types, application, platform.get(BOOT, b"java/util/List"));
     assert_eq!(
-        get.result,
-        Some(SignatureType::Class(class_type(b"Ljava/lang/String;")))
+        application_arguments,
+        vec![result],
+        "the declaring application's E is the source's String node"
+    );
+    assert!(matches!(
+        &types.types[parameters[0]],
+        DeclaredGenericType::Base(b'I')
+    ));
+    assert_reference(&types, result, platform.get(BOOT, b"java/lang/String"));
+    assert_reference(
+        &types,
+        erased_result,
+        platform.get(BOOT, b"java/lang/Object"),
     );
     assert!(
         matches!(&list_get.member, SymbolRef::Method { descriptor, .. } if descriptor.0 == b"(I)Ljava/lang/Object;")
@@ -479,28 +683,29 @@ fn resolved_custom_and_platform_members_instantiate_class_binders_only() {
         b"(ILjava/lang/Object;)Ljava/lang/Object;",
         true,
     );
-    let set = declared_generic_method_signature(
-        &array_list,
-        &LoaderId(APP.to_owned()),
+    let set = declared_member_types(
+        &mut types,
+        array_list,
         &list_set,
+        41,
         &mut platform,
-        &mut Budget::new(limits()),
+        &mut platform_budget,
     )
     .expect("resolved List.set is instantiated");
-    let DependencyResult::Found(set) = set else {
+    let DependencyResult::Found(DeclaredGenericMemberTypes::Method {
+        parameters,
+        result: Some(result),
+        ..
+    }) = set
+    else {
         panic!("List.set consumes and returns String in this context")
     };
-    assert_eq!(
-        set.parameters,
-        vec![
-            SignatureType::Base(b'I'),
-            SignatureType::Class(class_type(b"Ljava/lang/String;"))
-        ]
-    );
-    assert_eq!(
-        set.result,
-        Some(SignatureType::Class(class_type(b"Ljava/lang/String;")))
-    );
+    assert!(matches!(
+        &types.types[parameters[0]],
+        DeclaredGenericType::Base(b'I')
+    ));
+    assert_eq!(parameters[1], result, "both E slots share the String node");
+    assert_reference(&types, result, platform.get(BOOT, b"java/lang/String"));
     assert!(
         matches!(&list_set.member, SymbolRef::Method { descriptor, .. } if descriptor.0 == b"(ILjava/lang/Object;)Ljava/lang/Object;")
     );
@@ -508,32 +713,44 @@ fn resolved_custom_and_platform_members_instantiate_class_binders_only() {
 
 #[test]
 fn member_identity_loader_method_binder_and_injected_cycle_fail_closed() {
-    let source = class_type(b"LCustomChild;");
+    let mut custom = Headers::custom();
+    let mut budget = Budget::new(limits());
+    let mut types = DeclaredGenericTypes::default();
+    let source = bound_class(&mut types, b"LCustomChild;", APP, &mut custom, &mut budget);
     let parent = header(PARENT, APP);
     let field = resolved_member(&parent, b"Parent", b"field", b"Ljava/lang/Object;", false);
+
     let mut wrong_definition = field.clone();
     wrong_definition.definition = header(CHILD, APP).definition;
-    let result = declared_generic_field_type(
-        &source,
-        &LoaderId(APP.to_owned()),
+    let result = declared_member_types(
+        &mut types,
+        source,
         &wrong_definition,
-        &mut Headers::custom(),
+        17,
+        &mut custom,
         &mut Budget::new(limits()),
     )
     .unwrap();
-    assert!(matches!(result, DependencyResult::Unknown));
+    assert!(
+        matches!(result, DependencyResult::Unknown),
+        "a member identity that does not declare the symbol never instantiates"
+    );
 
     let mut wrong_loader = field;
     wrong_loader.loader = LoaderId("other-loader".to_owned());
-    let result = declared_generic_field_type(
-        &source,
-        &LoaderId(APP.to_owned()),
+    let result = declared_member_types(
+        &mut types,
+        source,
         &wrong_loader,
-        &mut Headers::custom(),
+        17,
+        &mut custom,
         &mut Budget::new(limits()),
     )
     .unwrap();
-    assert!(matches!(result, DependencyResult::Unknown));
+    assert!(
+        matches!(result, DependencyResult::Missing),
+        "no selected application can reach a member identity outside the hierarchy"
+    );
 
     let list = header(LIST, BOOT);
     let method_generic = resolved_member(
@@ -543,12 +760,23 @@ fn member_identity_loader_method_binder_and_injected_cycle_fail_closed() {
         b"([Ljava/lang/Object;)[Ljava/lang/Object;",
         true,
     );
-    let result = declared_generic_method_signature(
-        &class_type(b"Ljava/util/ArrayList<Ljava/lang/String;>;"),
-        &LoaderId(APP.to_owned()),
+    let mut platform = Headers::platform();
+    let mut platform_budget = Budget::new(limits());
+    let mut types = DeclaredGenericTypes::default();
+    let array_list = bound_class(
+        &mut types,
+        b"Ljava/util/ArrayList<Ljava/lang/String;>;",
+        APP,
+        &mut platform,
+        &mut platform_budget,
+    );
+    let result = declared_member_types(
+        &mut types,
+        array_list,
         &method_generic,
-        &mut Headers::platform(),
-        &mut Budget::new(limits()),
+        41,
+        &mut platform,
+        &mut platform_budget,
     )
     .unwrap();
     assert!(
@@ -569,12 +797,12 @@ fn member_identity_loader_method_binder_and_injected_cycle_fail_closed() {
             arguments: vec![class_type_argument(class_type(b"Ljava/lang/String;"))],
         }],
     };
-    let result = declared_generic_supertype(
-        &source,
-        &LoaderId(APP.to_owned()),
-        b"Parent",
+    let result = declared_supertype(
+        &mut types,
+        source,
+        &class_target(&parent, b"Parent"),
         &mut cyclic,
-        &mut Budget::new(limits()),
+        &mut budget,
     )
     .unwrap();
     assert!(
