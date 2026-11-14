@@ -443,6 +443,235 @@ fn constructor_predicate_stops_atomically() {
     assert!(cancelled.stop().is_some_and(StopReason::is_cancelled));
 }
 
+/// The same loop shape over a custom type: `Temp(String)` constructs, `path()` consumes,
+/// `discard()` cleans up — none of the sample's own names appear in the class. The statement
+/// nesting (cached length, inverted arm order) is the one javac lowers to the sample's own block
+/// layout, so the morph isolates the member identities, not the statement structure.
+const CONSTRUCTOR_PREDICATE_MORPH_SOURCE: &str = r#"
+public class NotIndexedLoopMorph {
+
+    public Temp pick(Temp[] items) {
+        Temp found;
+        if (items != null) {
+            int len = items.length;
+            if (len == 0) {
+                found = null;
+            } else {
+                int i = 0;
+                while (true) {
+                    if (i >= len) {
+                        found = new Temp("m");
+                        break;
+                    }
+                    found = items[i];
+                    if (found.path().equals("g")) {
+                        break;
+                    }
+                    i++;
+                }
+            }
+        } else {
+            found = null;
+        }
+        if (found != null) {
+            found.discard();
+        }
+        return found;
+    }
+}
+
+class Temp {
+    String path;
+
+    Temp(String path) {
+        this.path = path;
+    }
+
+    String path() {
+        return path;
+    }
+
+    void discard() {
+    }
+}
+"#;
+
+fn compile_constructor_predicate_morph(source: &str, class: &str) -> Vec<u8> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the Unix epoch")
+        .as_nanos();
+    let directory =
+        std::env::temp_dir().join(format!("jarde-cf08-morph-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("the morph build directory is created");
+    let source_path = directory.join(format!("{class}.java"));
+    std::fs::write(&source_path, source).expect("the morph source is written");
+    let compiled = std::process::Command::new("javac")
+        .args(["--release", "8", "-g:none", "-Xlint:-options"])
+        .arg(&source_path)
+        .current_dir(&directory)
+        .output()
+        .expect("javac runs");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let bytes = std::fs::read(directory.join(format!("{class}.class"))).expect("the morph is read");
+    std::fs::remove_dir_all(&directory).expect("the morph build directory is removed");
+    bytes
+}
+
+#[test]
+fn constructor_predicate_morph_survives_renamed_type_and_members() {
+    // The certificate reads the loop, not the sample: the constructed type is whatever the `new`
+    // declares, the consumer and cleanup calls are the pool's own members on that type, and the
+    // declaration side names the local from the constructor's own write frame. So the same shape
+    // over `Temp`/`path`/`discard` recovers end to end where the pre-certificate family refused,
+    // and the recovered body runs to the original's own observable over matched, missing, empty
+    // and null inputs.
+    let class = compile_constructor_predicate_morph(
+        CONSTRUCTOR_PREDICATE_MORPH_SOURCE,
+        "NotIndexedLoopMorph",
+    );
+    let report = recover_class_method_with_budget(
+        &class,
+        "NotIndexedLoopMorph",
+        "pick",
+        "([LTemp;)LTemp;",
+        RecoveryEvidenceRequest::all(),
+        None,
+    );
+    assert!(report.produced(), "{:?}\n{}", report.outcome, report.text);
+    assert!(!report.text.contains("@bytecode"), "{}", report.text);
+    assert_eq!(
+        report.text.matches("while (true)").count(),
+        1,
+        "{}",
+        report.text
+    );
+    assert_eq!(report.text.matches("break;").count(), 2, "{}", report.text);
+    assert_eq!(report.text.matches(".path()").count(), 1, "{}", report.text);
+    assert_eq!(
+        report.text.matches(".equals(").count(),
+        1,
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        report.text.matches(".discard()").count(),
+        1,
+        "{}",
+        report.text
+    );
+    assert!(report.regions.iter().all(|region| region.structured));
+    // Controlled rebuild: the recovered body compiles inside a wrapper of its own and runs to
+    // the original's own output over the same four inputs.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the Unix epoch")
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "jarde-cf08-morph-rerun-{}-{nonce}",
+        std::process::id()
+    ));
+    let original = directory.join("original");
+    let rebuilt = directory.join("rebuilt");
+    std::fs::create_dir_all(&original).expect("the original run directory is created");
+    std::fs::create_dir_all(&rebuilt).expect("the rebuilt run directory is created");
+    std::fs::write(
+        original.join("NotIndexedLoopMorph.java"),
+        CONSTRUCTOR_PREDICATE_MORPH_SOURCE,
+    )
+    .expect("the original source is written");
+    std::fs::write(
+        rebuilt.join("NotIndexedLoopMorph.java"),
+        CONSTRUCTOR_PREDICATE_MORPH_SOURCE,
+    )
+    .expect("the companion type is written");
+    std::fs::write(
+        rebuilt.join("Rerun.java"),
+        format!(
+            "public class Rerun {{\n    public Temp pick(Temp[] local1) {{\n{}\n    }}\n}}\n",
+            report.text
+        ),
+    )
+    .expect("the recovered body is wrapped");
+    let runner = |receiver: &str| {
+        format!(
+            "public class MorphRunner {{\n    public static void main(String[] args) {{\n        Temp[] match = {{ new Temp(\"x\"), new Temp(\"g\"), new Temp(\"z\") }};\n        Temp[] miss = {{ new Temp(\"x\"), new Temp(\"z\") }};\n        Temp[] empty = {{}};\n        {receiver} target = new {receiver}();\n        show(target.pick(match));\n        show(target.pick(miss));\n        show(target.pick(empty));\n        show(target.pick(null));\n    }}\n\n    static void show(Temp picked) {{\n        System.out.println(picked == null ? \"none\" : picked.path());\n    }}\n}}\n"
+        )
+    };
+    std::fs::write(
+        original.join("MorphRunner.java"),
+        runner("NotIndexedLoopMorph"),
+    )
+    .expect("the original runner is written");
+    std::fs::write(rebuilt.join("MorphRunner.java"), runner("Rerun"))
+        .expect("the rebuilt runner is written");
+    let compiled = std::process::Command::new("javac")
+        .args(["--release", "8", "-g:none", "-Xlint:-options"])
+        .arg(original.join("NotIndexedLoopMorph.java"))
+        .current_dir(&original)
+        .output()
+        .expect("javac runs");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let compiled = std::process::Command::new("javac")
+        .args(["--release", "8", "-g:none", "-Xlint:-options"])
+        .arg(rebuilt.join("Rerun.java"))
+        .arg(rebuilt.join("NotIndexedLoopMorph.java"))
+        .current_dir(&rebuilt)
+        .output()
+        .expect("javac runs");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    for directory in [&original, &rebuilt] {
+        let compiled = std::process::Command::new("javac")
+            .args(["--release", "8", "-g:none", "-Xlint:-options", "-cp"])
+            .arg(directory)
+            .arg(directory.join("MorphRunner.java"))
+            .current_dir(directory)
+            .output()
+            .expect("javac runs");
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+    }
+    let run = |directory: &std::path::Path| {
+        let output = std::process::Command::new("java")
+            .env_remove("JAVA_TOOL_OPTIONS")
+            .env_remove("_JAVA_OPTIONS")
+            .env_remove("JDK_JAVA_OPTIONS")
+            .env_remove("CLASSPATH")
+            .arg("-cp")
+            .arg(directory)
+            .arg("MorphRunner")
+            .output()
+            .expect("java runs the rebuilt body");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("runner stdout is utf-8")
+    };
+    let original_run = run(&original);
+    let rebuilt_run = run(&rebuilt);
+    assert_eq!(original_run, "g\nm\nnone\nnone\n");
+    assert_eq!(rebuilt_run, original_run);
+    std::fs::remove_dir_all(&directory).expect("the rerun directory is removed");
+}
+
 #[test]
 fn effectful_exits_own_each_block_and_source_once() {
     let report = recover_method("pick", "([I)I", RecoveryEvidenceRequest::all());

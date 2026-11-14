@@ -1468,11 +1468,10 @@ public class TestTryCatchFinally9FusedSavedReturn {
 
 /// The fused body-tail layout: the body's own `if` joins ahead of the saved-return store, so one
 /// canonical block holds the joined value, the saved store and the cleanup head together, and no
-/// canonical block starts at the saved store anymore. The certificate reads the shape and issues
-/// its plan regardless — the fallback message below is only reachable with a claimed plan — while
-/// the body walk's exit still resolves at a block start the layout no longer has. The expected
-/// filter's segment membership is what this slice owns; the exit resolution is a separate gap,
-/// recorded on its own.
+/// canonical block starts at the saved store anymore. The body walk resolves its exit at the
+/// block that *contains* the saved store, and the cleanup walk carries its own start block's
+/// body-tail instructions through the plan's body segment — both readings are the plan's own
+/// proved spans, so the statement recovers as the one finally.
 const NULLABLE_RESOURCE_TEST9_MORPH_FUSED_BODY_TAIL_SOURCE: &str = r#"
 import java.io.IOException;
 import java.io.InputStream;
@@ -1605,14 +1604,13 @@ fn nullable_resource_morph_fused_saved_return_cleanup_head_recovers() {
 }
 
 #[test]
-fn nullable_resource_morph_fused_body_tail_cleanup_head_keeps_certificate_and_refuses_region() {
-    // The region-level near negative, stated at its own level: the fused block is neither walk's
-    // start block, so it may lean on no proved segment beyond the span, and its saved store and
-    // cleanup head lie outside the body walk's span — the block stays out of `expected` and the
-    // statement keeps the whole-method quote. The certificate itself still admits the fused
-    // layout — the shared fallback message is only reachable with a claimed plan — so the refusal
-    // is the walk's, not the guard's; the body walk's exit resolution at the vanished block start
-    // is the separate, recorded gap.
+fn nullable_resource_morph_fused_body_tail_cleanup_head_recovers_and_matches_original_run() {
+    // The recorded exit-resolution gap, flipped to recovery: the fused block is neither walk's
+    // start block, so each walk leans only on the plan's own proved segments — the body walk's
+    // span plus the saved return, and the cleanup walk's start block additionally through the
+    // plan's body segment — while the body walk's exit resolves at the block containing the
+    // saved store, not at the vanished block start. The statement recovers as the one finally,
+    // and the recovered body is rebuilt and executed against the original's own run.
     let report = recover_method_with_parameters(
         &compile_morph(
             NULLABLE_RESOURCE_TEST9_MORPH_FUSED_BODY_TAIL_SOURCE,
@@ -1626,16 +1624,133 @@ fn nullable_resource_morph_fused_body_tail_cleanup_head_keeps_certificate_and_re
         None,
     );
     assert!(report.produced(), "{:?}\n{}", report.outcome, report.text);
-    assert!(
-        report
-            .text
-            .contains("the shared catch-all finally has no complete bounded try and catch bodies"),
+    assert!(!report.text.contains("@bytecode"), "{}", report.text);
+    assert_eq!(
+        report.text.matches("finally {").count(),
+        1,
         "{}",
         report.text
     );
-    assert!(!report.text.contains("finally {"), "{}", report.text);
-    assert!(report.text.contains("@bytecode"), "{}", report.text);
-    assert_eq!(report.quality, Quality::Fallback, "{}", report.text);
+    assert_eq!(
+        report.text.matches(".close();").count(),
+        1,
+        "{}",
+        report.text
+    );
+    let declaration = report.text.find("java.io.InputStream local1;");
+    let opening_try = report.text.find("try {");
+    assert!(
+        declaration.is_some() && opening_try.is_some() && declaration < opening_try,
+        "the resource's declaration must hoist before the try: {}",
+        report.text
+    );
+    assert_eq!(report.regions.len(), 1);
+    assert!(
+        report.regions.iter().all(|region| region.structured),
+        "{}",
+        report.text
+    );
+    // Controlled rebuild: the recovered body compiles inside a wrapper of its own and runs to
+    // the same observable the original class does over the same resource.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the Unix epoch")
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "jarde-fused-body-tail-rerun-{}-{nonce}",
+        std::process::id()
+    ));
+    let original = directory.join("original");
+    let rebuilt = directory.join("rebuilt");
+    std::fs::create_dir_all(&original).expect("the original run directory is created");
+    std::fs::create_dir_all(&rebuilt).expect("the rebuilt run directory is created");
+    std::fs::write(
+        original.join("TestTryCatchFinally9FusedBodyTail.java"),
+        NULLABLE_RESOURCE_TEST9_MORPH_FUSED_BODY_TAIL_SOURCE,
+    )
+    .expect("the original source is written");
+    std::fs::write(
+        rebuilt.join("Rerun.java"),
+        format!(
+            "import java.io.IOException;\nimport java.io.InputStream;\nimport java.util.Scanner;\n\npublic class Rerun {{\n    public String test() throws IOException {{\n{}\n    }}\n}}\n",
+            report.text
+        ),
+    )
+    .expect("the recovered body is wrapped");
+    for directory in [&original, &rebuilt] {
+        std::fs::write(directory.join("config"), "first\nsecond\n")
+            .expect("the classpath resource is written");
+        std::fs::write(
+            directory.join("MorphRunner.java"),
+            "public class MorphRunner {\n    public static void main(String[] args) throws Exception {\n        System.out.println(new Rerun().test());\n    }\n}\n",
+        )
+        .expect("the runner is written");
+    }
+    std::fs::write(
+        original.join("MorphRunner.java"),
+        "public class MorphRunner {\n    public static void main(String[] args) throws Exception {\n        System.out.println(new TestTryCatchFinally9FusedBodyTail().test());\n    }\n}\n",
+    )
+    .expect("the original runner is written");
+    let compiled = std::process::Command::new("javac")
+        .args(["--release", "8", "-g:none", "-Xlint:-options"])
+        .arg(original.join("TestTryCatchFinally9FusedBodyTail.java"))
+        .current_dir(&original)
+        .output()
+        .expect("javac runs");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let compiled = std::process::Command::new("javac")
+        .args(["--release", "8", "-g:none", "-Xlint:-options"])
+        .arg(rebuilt.join("Rerun.java"))
+        .current_dir(&rebuilt)
+        .output()
+        .expect("javac runs");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    for directory in [&original, &rebuilt] {
+        let compiled = std::process::Command::new("javac")
+            .args(["--release", "8", "-g:none", "-Xlint:-options", "-cp"])
+            .arg(directory)
+            .arg(directory.join("MorphRunner.java"))
+            .current_dir(directory)
+            .output()
+            .expect("javac runs");
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+    }
+    let run = |directory: &std::path::Path| {
+        let output = std::process::Command::new("java")
+            .env_remove("JAVA_TOOL_OPTIONS")
+            .env_remove("_JAVA_OPTIONS")
+            .env_remove("JDK_JAVA_OPTIONS")
+            .env_remove("CLASSPATH")
+            .arg("-cp")
+            .arg(directory)
+            .arg("MorphRunner")
+            .output()
+            .expect("java runs the rebuilt body");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("runner stdout is utf-8")
+    };
+    let original_run = run(&original);
+    let rebuilt_run = run(&rebuilt);
+    assert_eq!(original_run, "done\n");
+    assert_eq!(rebuilt_run, original_run);
+    std::fs::remove_dir_all(&directory).expect("the rerun directory is removed");
 }
 
 #[test]

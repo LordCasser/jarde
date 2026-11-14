@@ -13399,9 +13399,12 @@ impl Walker<'_> {
                         // or the cleanup head behind it — is still one physical block, so its
                         // remaining instructions are legal exactly when they sit in another
                         // segment the same plan proved: the lead, a cleanup copy, or the nullable
-                        // saved return, read as closed spans. Only the walk's own start block may
-                        // carry such instructions; every later block is span-only. An instruction
-                        // in none of them keeps the block out of `expected`.
+                        // saved return, read as closed spans. The nullable cleanup walk's own
+                        // start block may also carry the body tail the layout fused ahead of the
+                        // saved return, so its plan's body segment is legal there too. Only the
+                        // walk's own start block may carry such instructions; every later block
+                        // is span-only. An instruction in none of them keeps the block out of
+                        // `expected`.
                         let lead = plan.lead();
                         let proven_segment = |bci: u32| {
                             (span.0 <= bci && bci < span.1)
@@ -13430,6 +13433,12 @@ impl Walker<'_> {
                                             ..
                                         } if saved_return.0 <= bci && bci <= saved_return.1
                                     ))
+                                || (block == start
+                                    && matches!(
+                                        plan.shape(),
+                                        crate::guard::Shape::NullableResourceFinally { .. }
+                                            if plan.body().0 <= bci && bci <= plan.body().1
+                                    ))
                         };
                         names
                             .instructions()
@@ -13441,12 +13450,16 @@ impl Walker<'_> {
                     .flatten()
             })
             .collect();
+        // The exit is an instruction BCI, not a block start: the fused layouts hand the saved
+        // return (or the cleanup copy's tail) a block that begins earlier, so the exit lives
+        // inside a block whose id names none of it. Read the owning block off the view's own
+        // spans — a query, with no claim taken.
         let (Some(start_node), Some(exit_block)) = (
             self.view.index_of(start),
             self.canonical
                 .blocks()
                 .iter()
-                .find(|block| block.id().bci() == exit)
+                .find(|block| block.id().bci() <= exit && exit < block.end_bci())
                 .map(|block| block.id().clone()),
         ) else {
             return Ok(None);
@@ -19365,7 +19378,10 @@ impl Walker<'_> {
                 use_.block() == block && use_.bci() == Some(bci)
             };
         let effect_instructions = effect_names.instructions();
-        let (store, transfer, constructor_exit) = match effect_instructions {
+        // The exit arm's effect value is either one call's result or one constructed instance;
+        // the constructor arm carries the allocated type, the only identity the loop's readers
+        // prove against.
+        let (store, transfer, constructor) = match effect_instructions {
             [push, call, store, transfer]
                 if matches!(self.operations.get(push.bci()), Some(Operation::Push(_)))
                     && matches!(self.operations.get(call.bci()), Some(Operation::Invoke(_)))
@@ -19375,7 +19391,7 @@ impl Walker<'_> {
                     && push.writes().len() == 1
                     && call.reads().contains(&push.writes()[0]) =>
             {
-                (store, transfer, false)
+                (store, transfer, None)
             }
             [allocate, duplicate, argument, call, store, transfer] => {
                 let (
@@ -19405,11 +19421,15 @@ impl Walker<'_> {
                 let [(Slot::Stack(0), initialized)] = call.writes() else {
                     return Ok(None);
                 };
-                if ty.0 != b"java/io/File"
-                    || target.kind() != crate::facts::InvokeKind::Special
+                // The constructed type is whatever the `new` declares, in the pool's own bytes;
+                // no sample's class name gates the loop. The constructor is the special invoke
+                // initializing that very type's duplicated instance from the one string push —
+                // its arity and operands are the exact reads below, so the descriptor states
+                // nothing the operand flow does not, and `<init>` stays because the class file
+                // format mandates the name.
+                if target.kind() != crate::facts::InvokeKind::Special
                     || target.raw_owner() != ty
                     || target.name() != "<init>"
-                    || target.descriptor() != "(Ljava/lang/String;)V"
                     || allocate.opcode() != 0xbb
                     || duplicate.opcode() != 0x59
                     || !matches!(argument.opcode(), 0x12 | 0x13)
@@ -19433,7 +19453,7 @@ impl Walker<'_> {
                 {
                     return Ok(None);
                 }
-                (store, transfer, true)
+                (store, transfer, Some(ty))
             }
             _ => return Ok(None),
         };
@@ -19524,7 +19544,7 @@ impl Walker<'_> {
                     self.operations.get(instruction.bci()),
                     Some(Operation::Invoke(_) | Operation::InvokeDynamic(_))
                 )
-            }) && !constructor_exit)
+            }) && constructor.is_none())
             || store.writes() != [(Slot::Local(slot), effect_value)]
             || body_store.writes() != [(Slot::Local(slot), body_value)]
             || self.ssa.value(effect_value).uses().len() != 1
@@ -19533,7 +19553,7 @@ impl Walker<'_> {
         {
             return Ok(None);
         }
-        if constructor_exit {
+        if let Some(ty) = constructor {
             let [
                 array,
                 index,
@@ -19568,9 +19588,16 @@ impl Walker<'_> {
             else {
                 return Ok(None);
             };
+            // The scanned array is whatever load feeds the element read — the sample's own
+            // argument slot is not part of the shape, and neither is the saved value's reload
+            // slot, which the reads below already bind to the loop's own local. The consumer is
+            // any zero-operand virtual call declared on the constructed type itself, and the
+            // comparison is a virtual call whose receiver is that result and whose only operand
+            // is the string constant: the member identities are the pool's own and render as
+            // they state.
             if !matches!(
                 self.operations.get(array.bci()),
-                Some(Operation::Load { slot: 1 })
+                Some(Operation::Load { .. })
             ) || !matches!(
                 self.operations.get(index.bci()),
                 Some(Operation::Load { .. })
@@ -19581,21 +19608,16 @@ impl Walker<'_> {
                 || !matches!(self.operations.get(reload.bci()), Some(Operation::Load { slot: read }) if *read == slot)
                 || !matches!(self.operations.get(name.bci()), Some(Operation::Invoke(target))
                     if target.kind() == crate::facts::InvokeKind::Virtual
-                        && target.owner() == "java/io/File" && target.name() == "getName"
-                        && target.descriptor() == "()Ljava/lang/String;")
+                        && target.raw_owner() == ty)
                 || !matches!(
                     self.operations.get(literal.bci()),
                     Some(Operation::Push(ConstantValue::String(_)))
                 )
                 || !matches!(self.operations.get(equals.bci()), Some(Operation::Invoke(target))
-                    if target.kind() == crate::facts::InvokeKind::Virtual
-                        && target.owner() == "java/lang/String" && target.name() == "equals"
-                        && target.descriptor() == "(Ljava/lang/Object;)Z")
+                    if target.kind() == crate::facts::InvokeKind::Virtual)
                 || test.bci() != body_test
-                || array.opcode() != 0x2b
                 || index.opcode() != 0x15
                 || element.opcode() != 0x32
-                || reload.opcode() != 0x2c
                 || name.opcode() != 0xb6
                 || !matches!(literal.opcode(), 0x12 | 0x13)
                 || equals.opcode() != 0xb6
@@ -19673,7 +19695,11 @@ impl Walker<'_> {
         let [use_] = self.ssa.value(phi.value()).uses() else {
             return Ok(None);
         };
-        let join_value_closed = if constructor_exit {
+        // The constructed value's one reader outside the loop: the enclosing statement reads the
+        // slot back, null-checks it, makes the cleanup call the constructed type itself declares,
+        // and returns it. The cleanup call's member is the pool's own — the loop proves the
+        // receiver and the empty operand list, and void-ness is the call writing nothing.
+        let join_value_closed = if let Some(ty) = constructor {
             let Some((_, _, _, Some(outer))) = nested_arm else {
                 return Ok(None);
             };
@@ -19800,8 +19826,7 @@ impl Walker<'_> {
                 && call_load.reads() == [(Slot::Local(slot), outer_value)]
                 && matches!(self.operations.get(delete.bci()), Some(Operation::Invoke(target))
                     if target.kind() == crate::facts::InvokeKind::Virtual
-                        && target.owner() == "java/io/File" && target.name() == "deleteOnExit"
-                        && target.descriptor() == "()V")
+                        && target.raw_owner() == ty)
                 && delete.reads() == call_load.writes()
                 && delete.writes().is_empty()
                 && matches!(self.operations.get(return_load.bci()), Some(Operation::Load { slot: read }) if *read == slot)
