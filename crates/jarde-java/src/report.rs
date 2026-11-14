@@ -170,6 +170,32 @@ pub struct TypeAnnotationUse {
     pub refusal: Option<String>,
 }
 
+/// Why the facade's arena convergence did not hand this run any declared source type. The
+/// arena answers `Missing`, `Ambiguous` or `Unknown` as three distinct non-`Found` facts; the
+/// facade folds all three into a `None` request field, and this cause is the only place the
+/// distinction survives into the presentation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeclaredTypesCause {
+    /// A class the declared facts name is cleanly absent from the environment.
+    Missing,
+    /// The same declared fact resolved to more than one definition.
+    Ambiguous,
+    /// The declared fact's shape is outside what this finite domain can bind.
+    Unknown,
+}
+
+impl DeclaredTypesCause {
+    /// The marker spelling the artifact's own comment line carries, so a reader tells the three
+    /// refusals apart without any structured report field.
+    pub(crate) fn marker_text(self) -> &'static str {
+        match self {
+            Self::Missing => "Missing",
+            Self::Ambiguous => "Ambiguous",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
 /// Caller-supplied inputs for one method presentation.
 ///
 /// This public structure does not authenticate facts, subject labels or source-edit claims.
@@ -208,6 +234,10 @@ pub struct RecoveryRequest<'a> {
     pub reference_relations: &'a [ReferenceRelationInput],
     /// Source-type assertions bound to this SSA; the final declaration plan still checks all uses.
     pub declared_types: Option<&'a DeclaredGenericTypes>,
+    /// Why [`Self::declared_types`] is `None`: the facade-level arena convergence answered one
+    /// of the three non-`Found` facts and this states which. `None` together with a `None`
+    /// [`Self::declared_types`] means this run made no declared-type demand at all.
+    pub(crate) declared_types_cause: Option<DeclaredTypesCause>,
     /// Claimed superclass field declarations at exact write sites.
     pub superclass_field_writes: &'a [SuperclassFieldWriteInput],
     /// Claimed family capture reads at exact child sites.
@@ -4364,6 +4394,7 @@ pub fn emit_class_source_method_artifact(
         Some(&source.member),
         SegmentPublication::Whole,
         &emitted,
+        None,
         &mut phase,
         budget,
     )?;
@@ -8723,6 +8754,7 @@ pub fn emit_class_source_lambda_member(
         Some(&caller.member),
         SegmentPublication::Whole,
         &edited_emitted,
+        None,
         &mut EvidencePhase::new(),
         budget,
     )
@@ -9420,6 +9452,7 @@ impl<'a> RecoveryRequest<'a> {
             reference_overload_calls: &[],
             reference_relations: &[],
             declared_types: None,
+            declared_types_cause: None,
             superclass_field_writes: &[],
             captured_outer_reads: &[],
             outer_super_calls: &[],
@@ -9494,6 +9527,15 @@ impl<'a> RecoveryRequest<'a> {
     #[doc(hidden)]
     pub fn with_declared_types(mut self, types: &'a DeclaredGenericTypes) -> Self {
         self.declared_types = Some(types);
+        self
+    }
+
+    /// The same request, stating which non-`Found` arena fact stands behind the absent declared
+    /// source types. The presentation may spell this cause in the artifact's own comment lines;
+    /// it authenticates no fact and grants no read provenance.
+    #[doc(hidden)]
+    pub fn with_declared_types_cause(mut self, cause: DeclaredTypesCause) -> Self {
+        self.declared_types_cause = Some(cause);
         self
     }
 
@@ -13968,6 +14010,7 @@ fn recover_inner(
         declaration.declaration(),
         member,
         &projection_needles,
+        request.declared_types_cause,
         budget,
     ) {
         Ok(emitted) => emitted,
@@ -14534,6 +14577,7 @@ fn recover_inner(
             member,
             SegmentPublication::of(&selection),
             &emitted,
+            request.declared_types_cause,
             &mut phase,
             budget,
         ) {

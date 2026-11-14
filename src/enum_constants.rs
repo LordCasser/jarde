@@ -3604,8 +3604,42 @@ public final class PackageArgsRunner {
             else {
                 panic!("the class-source member keeps its original recovered outcome");
             };
-            assert_eq!(method_only.recovery().text, value_report.text);
-            assert_eq!(method_only.recovery().source_map, value_report.source_map);
+            // The class-source member run demanded declared value types and its envelope states
+            // the arena's own non-`Found` refusal; the method-only entry makes no such demand,
+            // so it states no cause. The alignment contract covers the presented body and the
+            // anchored envelope facts, so the two texts are compared without that one line.
+            let without_cause_line = |text: &str| -> String {
+                text.lines()
+                    .filter(|line| !line.contains("jarde: declared types "))
+                    .fold(String::new(), |mut joined, line| {
+                        joined.push_str(line);
+                        joined.push('\n');
+                        joined
+                    })
+            };
+            assert!(
+                value_report.text.contains("jarde: declared types "),
+                "the class-source member states the refusal its own demand made: {}",
+                value_report.text
+            );
+            assert_eq!(
+                without_cause_line(&method_only.recovery().text),
+                without_cause_line(&value_report.text)
+            );
+            // The same alignment over the source maps, offset-independent: the cause line
+            // lengthens one artifact's envelope, so every byte span after it moves by that
+            // length. What the alignment contract holds is the anchored origins — the same
+            // nodes, in the same order, under the same member identity.
+            fn origins(map: &crate::SourceMap) -> Vec<&jarde_java::OriginSet> {
+                map.segments()
+                    .iter()
+                    .map(|segment| segment.origin())
+                    .collect()
+            }
+            assert_eq!(
+                origins(&method_only.recovery().source_map),
+                origins(&value_report.source_map)
+            );
         }
     }
 

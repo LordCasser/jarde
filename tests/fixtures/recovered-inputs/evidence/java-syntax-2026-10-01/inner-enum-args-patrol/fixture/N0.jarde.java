@@ -15,6 +15,7 @@ public enum N0 {
     public java.lang.String get() {
         // @method get()Ljava/lang/String;
         // @declaration an instance method of `N0`, member flags 0x0001
+        // jarde: declared types Unknown
         // recovered from bytecode; presentation is not claimed to compile
         return this.s;
     }

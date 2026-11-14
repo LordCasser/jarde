@@ -32099,13 +32099,20 @@ fn recovery_from_with_class_candidates(
                 &mut headers,
                 budget,
             )? {
-                DependencyResult::Found(types) => Some(types),
-                DependencyResult::Missing
-                | DependencyResult::Ambiguous
-                | DependencyResult::Unknown => None,
+                DependencyResult::Found(types) => (Some(types), None),
+                DependencyResult::Missing => {
+                    (None, Some(jarde_java::report::DeclaredTypesCause::Missing))
+                }
+                DependencyResult::Ambiguous => (
+                    None,
+                    Some(jarde_java::report::DeclaredTypesCause::Ambiguous),
+                ),
+                DependencyResult::Unknown => {
+                    (None, Some(jarde_java::report::DeclaredTypesCause::Unknown))
+                }
             }
         } else {
-            None
+            (None, None)
         };
         Ok::<_, DependencyProofFailure>((
             interface_super_calls,
@@ -32224,10 +32231,10 @@ fn recovery_from_with_class_candidates(
                 [jarde_reader::view::LoadRoot::StandaloneClass { .. }]
             ),
     );
-    let request = if let Some(types) = &declared_types {
-        request.with_declared_types(types)
-    } else {
-        request
+    let request = match &declared_types {
+        (Some(types), _) => request.with_declared_types(types),
+        (None, Some(cause)) => request.with_declared_types_cause(*cause),
+        (None, None) => request,
     };
     let request = request.with_superclass_field_writes(&superclass_field_writes);
     let request = if let Some(target) = static_member_target {

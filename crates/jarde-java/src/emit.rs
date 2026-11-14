@@ -125,22 +125,29 @@ pub(crate) fn emit(
     member: Option<&PhysicalMethodId>,
     budget: &mut Budget,
 ) -> Result<Emitted, StopReason> {
-    emit_for_projection(stmts, facts, declaration, member, &[], budget)
+    emit_for_projection(stmts, facts, declaration, member, &[], None, budget)
 }
 
 /// Commit the same text, retaining necessary origins when a class projection consumes them.
+///
+/// `declared_types_cause` is the absent declared source types' own non-`Found` fact, when this
+/// run demanded them and the facade's arena convergence refused it; the envelope writes it as
+/// the artifact's own comment line, and the source-map replay must be handed the same value so
+/// the two passes of one formatter cannot drift.
 pub(crate) fn emit_for_projection(
     stmts: &[Stmt],
     facts: &RecoveryFacts,
     declaration: Option<&Declaration>,
     member: Option<&PhysicalMethodId>,
     projection_needles: &[String],
+    declared_types_cause: Option<crate::report::DeclaredTypesCause>,
     budget: &mut Budget,
 ) -> Result<Emitted, StopReason> {
     let source_names = declaration
         .map(Declaration::source_names)
         .unwrap_or_default();
     let mut emitter = Emitter::commit(budget, member, source_names);
+    emitter.declared_types_cause = declared_types_cause;
     emitter.projection_needles = projection_needles;
     let void_member = refuses_void_body(facts);
     match emitter
@@ -331,6 +338,7 @@ pub(crate) fn emit_source_map(
     member: Option<&PhysicalMethodId>,
     publication: SegmentPublication,
     artifact: &Emitted,
+    declared_types_cause: Option<crate::report::DeclaredTypesCause>,
     phase: &mut EvidencePhase,
     budget: &mut Budget,
 ) -> Result<(SourceMap, Materialized), StopReason> {
@@ -345,6 +353,7 @@ pub(crate) fn emit_source_map(
         publication,
         phase,
     );
+    emitter.declared_types_cause = declared_types_cause;
     let halt = emitter
         .envelope(facts, declaration)
         .and_then(|()| emitter.body(stmts, declaration, refuses_void_body(facts)))
@@ -457,6 +466,10 @@ struct Emitter<'a> {
     anonymous_override: Option<AnonymousOverride<'a>>,
     anonymous_override_matched: bool,
     anonymous_override_range: Option<(usize, usize)>,
+    /// Why this body's declared source types are absent, when the run made the demand and the
+    /// arena convergence refused it. The envelope states it as the artifact's own comment line;
+    /// commit and replay write the same line from the same value.
+    declared_types_cause: Option<crate::report::DeclaredTypesCause>,
 }
 
 #[derive(Clone, Copy)]
@@ -506,6 +519,7 @@ impl<'a> Emitter<'a> {
             anonymous_override: None,
             anonymous_override_matched: false,
             anonymous_override_range: None,
+            declared_types_cause: None,
         }
     }
 
@@ -540,6 +554,7 @@ impl<'a> Emitter<'a> {
             anonymous_override: None,
             anonymous_override_matched: false,
             anonymous_override_range: None,
+            declared_types_cause: None,
         }
     }
 
@@ -579,6 +594,17 @@ impl<'a> Emitter<'a> {
                 ),
             };
             self.put(&line, None)?;
+        }
+        // Why this body's declared source types are absent, when the run demanded them and the
+        // arena convergence refused: the one marker that tells the three non-`Found` refusals
+        // apart in the artifact itself. A comment line states a fact of *this* run; it claims
+        // no signature and no statement, and it is written before the fixed presentation
+        // disclaimer so the envelope keeps its one order in both passes.
+        if let Some(cause) = self.declared_types_cause {
+            self.put(
+                &format!("// jarde: declared types {}\n", cause.marker_text()),
+                None,
+            )?;
         }
         self.put(
             "// recovered from bytecode; presentation is not claimed to compile\n",
@@ -2109,6 +2135,7 @@ mod tests {
             None,
             None,
             &["Box".to_owned()],
+            None,
             &mut generous,
         )
         .unwrap();
@@ -2119,6 +2146,7 @@ mod tests {
             None,
             None,
             &["Other".to_owned()],
+            None,
             &mut Budget::new(limits.clone()),
         )
         .unwrap();
@@ -2132,6 +2160,7 @@ mod tests {
                 None,
                 None,
                 &["Box".to_owned()],
+                None,
                 &mut Budget::new(limits.clone())
             ),
             Err(StopReason::Budget { .. })
@@ -2145,6 +2174,7 @@ mod tests {
                 None,
                 None,
                 &["Box".to_owned()],
+                None,
                 &mut Budget::with_cancellation_token(limits, token)
             ),
             Err(StopReason::Cancelled { .. })
@@ -2375,6 +2405,7 @@ mod tests {
                     None,
                     SegmentPublication::Whole,
                     &emitted,
+                    None,
                     &mut EvidencePhase::new(),
                     &mut budget_with(1 << 20)
                 ),
@@ -3150,6 +3181,7 @@ mod tests {
             None,
             SegmentPublication::Whole,
             &emitted,
+            None,
             &mut phase,
             &mut budget,
         )
@@ -3443,6 +3475,7 @@ mod tests {
             member,
             publication,
             &emitted,
+            None,
             &mut phase,
             budget,
         )
