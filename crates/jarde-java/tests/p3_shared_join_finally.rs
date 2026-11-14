@@ -191,6 +191,79 @@ const CATCH_VALUE_TEST7_NEIGHBORS: [(&str, &[u8]); 7] = [
 const NULLABLE_RESOURCE_TEST9: &[u8] = include_bytes!(
     "../../../tests/fixtures/recovered-inputs/evidence/java-syntax-2026-09-28/cf16-test9-catch-finally/TestTryCatchFinally9$TestCls.class"
 );
+
+/// The two admission deformations are compiled at test time so the morphs' sources stay
+/// auditable; the fixed fixture and its neighbors remain the frozen historical inputs.
+const NULLABLE_RESOURCE_TEST9_MORPH_OFFSET_DRIFT_SOURCE: &str = r#"
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.Scanner;
+
+public class TestTryCatchFinally9Morph {
+
+    public String test() throws IOException {
+        InputStream in = null;
+        try {
+            in = getClass().getResourceAsStream("resource");
+            Scanner s = new Scanner(in).useDelimiter("\\A");
+            s.toString();
+            return s.hasNext() ? s.next() : "";
+        } finally {
+            if (in != null) {
+                in.close();
+            }
+        }
+    }
+}
+"#;
+
+const NULLABLE_RESOURCE_TEST9_MORPH_BRANCH_NULL_SOURCE: &str = r#"
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.Scanner;
+
+public class TestTryCatchFinally9NullBranch {
+
+    public CharSequence test() throws IOException {
+        InputStream in = null;
+        try {
+            in = getClass().getResourceAsStream("resource");
+            Scanner s = new Scanner(in).useDelimiter("\\A");
+            return s.hasNext() ? null : null;
+        } finally {
+            if (in != null) {
+                in.close();
+            }
+        }
+    }
+}
+"#;
+
+fn compile_morph(source: &str, class: &str) -> Vec<u8> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after the Unix epoch")
+        .as_nanos();
+    let directory =
+        std::env::temp_dir().join(format!("jarde-test9-morph-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("the morph build directory is created");
+    let source_path = directory.join(format!("{class}.java"));
+    std::fs::write(&source_path, source).expect("the morph source is written");
+    let compiled = std::process::Command::new("javac")
+        .args(["--release", "8", "-g:none", "-Xlint:-options"])
+        .arg(&source_path)
+        .current_dir(&directory)
+        .output()
+        .expect("javac runs");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let bytes = std::fs::read(directory.join(format!("{class}.class"))).expect("the morph is read");
+    std::fs::remove_dir_all(&directory).expect("the morph build directory is removed");
+    bytes
+}
 const NULLABLE_RESOURCE_TEST9_NEIGHBORS: [(&str, &[u8]); 7] = [
     (
         "different-null-test",
@@ -730,6 +803,94 @@ fn nullable_resource_test9_neighbors_refuse_and_stops_are_atomic() {
     );
     assert!(cancelled.text.is_empty() && cancelled.source_map.is_empty());
     assert!(cancelled.stop().is_some_and(StopReason::is_cancelled));
+}
+
+#[test]
+fn nullable_resource_test9_morph_survives_body_offset_drift() {
+    // The same source shape with one extra body statement: the certificate reads the lowering's
+    // structure, not instruction coordinates, so the drifted saved-return store (BCI 47), the
+    // cleanup head (48) and the handler still recover as the one finally with the hoisted
+    // resource declaration.
+    let report = recover_method_with_parameters(
+        &compile_morph(
+            NULLABLE_RESOURCE_TEST9_MORPH_OFFSET_DRIFT_SOURCE,
+            "TestTryCatchFinally9Morph",
+        ),
+        "test",
+        "()Ljava/lang/String;",
+        "jadx/tests/integration/trycatch/TestTryCatchFinally9Morph",
+        0x0001,
+        1,
+        None,
+    );
+    assert!(report.produced(), "{:?}\n{}", report.outcome, report.text);
+    assert!(!report.text.contains("@bytecode"), "{}", report.text);
+    assert_eq!(
+        report.text.matches("finally {").count(),
+        1,
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        report.text.matches(".close();").count(),
+        1,
+        "{}",
+        report.text
+    );
+    let declaration = report.text.find("java.io.InputStream local1;");
+    let opening_try = report.text.find("try {");
+    assert!(
+        declaration.is_some() && opening_try.is_some() && declaration < opening_try,
+        "the resource's declaration must hoist before the try: {}",
+        report.text
+    );
+    for bci in [0, 1, 2, 11, 25, 30, 32, 35, 42, 47, 48, 52, 56, 58, 64, 70] {
+        assert!(
+            !report.source_map.of_bci(bci).is_empty(),
+            "BCI {bci}: {}",
+            report.text
+        );
+    }
+}
+
+#[test]
+fn nullable_resource_test9_morph_types_saved_return_from_frames() {
+    // A branched `null` return: the saved-return store saves a merged `null` value, and the
+    // frames name the merge's own type — no certificate slot or return-type name of its own is
+    // consulted, so a non-String reference return declares from the frames like any other local.
+    let report = recover_method_with_parameters(
+        &compile_morph(
+            NULLABLE_RESOURCE_TEST9_MORPH_BRANCH_NULL_SOURCE,
+            "TestTryCatchFinally9NullBranch",
+        ),
+        "test",
+        "()Ljava/lang/CharSequence;",
+        "jadx/tests/integration/trycatch/TestTryCatchFinally9NullBranch",
+        0x0001,
+        1,
+        None,
+    );
+    assert!(report.produced(), "{:?}\n{}", report.outcome, report.text);
+    assert!(!report.text.contains("@bytecode"), "{}", report.text);
+    assert_eq!(
+        report.text.matches("finally {").count(),
+        1,
+        "{}",
+        report.text
+    );
+    assert!(
+        report
+            .text
+            .contains("java.lang.CharSequence local3 = local2.hasNext() ? null : null;"),
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        report.text.matches(".close();").count(),
+        1,
+        "{}",
+        report.text
+    );
 }
 
 #[test]

@@ -1146,17 +1146,29 @@ fn declarations(
                     .iter()
                     .filter(|use_| use_.read.is_some())
                     .all(|use_| {
-                        use_
-                            .read
-                            .is_some_and(|read| resolved_value(read, ssa) == resolved_value(written, ssa))
+                        use_.read.is_some_and(|read| {
+                            resolved_value(read, ssa) == resolved_value(written, ssa)
+                        })
                     })
             });
-        let nullable_resource_lead = variable.slot() == 1
-            && owner.len() == 1
+        // The nullable resource's lead is the same shape once more: the canonical graph fuses the
+        // two-instruction `null` initialisation with the protected body, and the certificate proves
+        // both cleanup copies read the resource through their own first load. The slot that load
+        // reads is the resource's — read from the instruction, never a fixture's numbering — so the
+        // declaration hoists to the statement's lexical parent exactly as the multi-return one does.
+        let nullable_resource_lead = owner.len() == 1
             && regions.get(owner[0] as usize).is_some_and(|region| {
-                matches!(region, Region::Guard { plan, .. }
-                    if matches!(plan.shape(), guard::Shape::NullableResourceFinally { .. })
-                        && plan.lead().0 <= first.bci && first.bci < plan.lead().1)
+                let Region::Guard { plan, .. } = region else {
+                    return false;
+                };
+                let guard::Shape::NullableResourceFinally { normal_cleanup, .. } = plan.shape()
+                else {
+                    return false;
+                };
+                let Some(Operation::Load { slot }) = operations.get(normal_cleanup.0) else {
+                    return false;
+                };
+                *slot == variable.slot() && plan.lead().0 <= first.bci && first.bci < plan.lead().1
             });
         // The fixed void finally's resource is the same shape: one store in the Guard's lead, read
         // by the protected body and by both cleanup copies. Which reads reach that store — and
@@ -1285,37 +1297,39 @@ fn declarations(
         });
         let store_type_is_proven =
             cross_exception_store_type_is_proven(plan.decided.get(variable), has_increment);
-        let joined_value_certified = variable.slot() == 2
-            && matches!(
-                plan.decided.get(variable),
-                Some(Decided::Type(Type::Boolean))
-            )
-            && regions.iter().any(|region| {
-                let Region::Guard { plan, .. } = region else {
-                    return false;
-                };
-                let guard::Shape::SharedFinally {
-                    completion: guard::SharedFinallyCompletion::JoinedValue { saves, .. },
-                    ..
-                } = plan.shape()
-                else {
-                    return false;
-                };
-                plan.join().is_some_and(|join| {
-                    variable_uses
+        // The shared finally's joined value is certified by its own completion: the certificate's
+        // two saves are this variable's only writes and the join's one read is its only read, so
+        // the variable is the slot those saves store — the joined value's slot — by the SSA table's
+        // own attribution, and no slot number of its own is consulted.
+        let joined_value_certified = matches!(
+            plan.decided.get(variable),
+            Some(Decided::Type(Type::Boolean))
+        ) && regions.iter().any(|region| {
+            let Region::Guard { plan, .. } = region else {
+                return false;
+            };
+            let guard::Shape::SharedFinally {
+                completion: guard::SharedFinallyCompletion::JoinedValue { saves, .. },
+                ..
+            } = plan.shape()
+            else {
+                return false;
+            };
+            plan.join().is_some_and(|join| {
+                variable_uses
+                    .iter()
+                    .filter(|use_| use_.written.is_some())
+                    .map(|use_| use_.bci)
+                    .collect::<BTreeSet<_>>()
+                    == saves.iter().copied().collect()
+                    && variable_uses
                         .iter()
-                        .filter(|use_| use_.written.is_some())
+                        .filter(|use_| use_.read.is_some())
                         .map(|use_| use_.bci)
                         .collect::<BTreeSet<_>>()
-                        == saves.iter().copied().collect()
-                        && variable_uses
-                            .iter()
-                            .filter(|use_| use_.read.is_some())
-                            .map(|use_| use_.bci)
-                            .collect::<BTreeSet<_>>()
-                            == [join.bci()].into_iter().collect()
-                })
-            });
+                        == [join.bci()].into_iter().collect()
+            })
+        });
         if crosses_exception
             && !nested_cleanup_lead
             && !multi_return_lead
@@ -3406,37 +3420,6 @@ fn decide_types(
                                 .and_then(|value| {
                                     written_type(ssa, operations, value).ok().flatten()
                                 });
-                        }
-                    });
-                }
-            }
-            if nullable_type.is_none() && matches!(variable.slot(), 1 | 3) {
-                for region in regions {
-                    collect_guards(region, &mut |region| {
-                        if let Region::Guard { plan, .. } = region
-                            && let guard::Shape::NullableResourceFinally { saved_return, .. } =
-                                plan.shape()
-                        {
-                            if variable.slot() == 1 && write.at < plan.body().0 {
-                                nullable_type = uses
-                                    .get(variable)
-                                    .into_iter()
-                                    .flatten()
-                                    .find(|use_| {
-                                        use_.written.is_some()
-                                            && plan.body().0 <= use_.bci
-                                            && use_.bci < plan.body().1
-                                    })
-                                    .and_then(|use_| use_.written)
-                                    .and_then(|value| {
-                                        written_type(ssa, operations, value).ok().flatten()
-                                    });
-                            } else if variable.slot() == 3
-                                && write.at == saved_return.0
-                                && matches!(return_type, Some(Type::Reference(name)) if name == "java.lang.String")
-                            {
-                                nullable_type = return_type.cloned();
-                            }
                         }
                     });
                 }
@@ -27245,7 +27228,9 @@ impl<'a> Builder<'a> {
                     .finally_return
                     .is_some_and(|(save, _)| save == instruction.bci()))
                 || self.multi_return_finally.is_some_and(|body| {
-                    body.returns.iter().any(|(save, _)| *save == instruction.bci())
+                    body.returns
+                        .iter()
+                        .any(|(save, _)| *save == instruction.bci())
                 })
                 || self
                     .segmented_null_lead

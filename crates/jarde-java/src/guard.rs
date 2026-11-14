@@ -12662,7 +12662,10 @@ fn prove_multi_return_loop_finally(
     facts.charge(anchor_branch.bci())?;
     if current.bci() >= early.start_bci
         || early.start_bci > anchor_branch.bci()
-        || !matches!(facts.op(anchor_branch.bci()), Some(Operation::Comparison { .. }))
+        || !matches!(
+            facts.op(anchor_branch.bci()),
+            Some(Operation::Comparison { .. })
+        )
     {
         return Ok(None);
     }
@@ -12851,7 +12854,10 @@ fn prove_multi_return_loop_finally(
     if !(loop_body.start_bci <= loop_store_bci && loop_store_bci < loop_body.end_bci) {
         return Ok(None);
     }
-    let Some(Operation::Store { slot: loop_store_slot }) = facts.op(loop_store_bci) else {
+    let Some(Operation::Store {
+        slot: loop_store_slot,
+    }) = facts.op(loop_store_bci)
+    else {
         return Ok(None);
     };
     if *loop_store_slot != *loop_local {
@@ -12887,7 +12893,10 @@ fn prove_multi_return_loop_finally(
     // P4 — the resource: the three copies' receiver loads read one SSA value whose only
     // definition in the whole method is the one lead store of the same slot.
     let (cleanup_load, _) = early_completion.cleanup;
-    let Some(Operation::Load { slot: resource_slot }) = facts.op(cleanup_load.bci()) else {
+    let Some(Operation::Load {
+        slot: resource_slot,
+    }) = facts.op(cleanup_load.bci())
+    else {
         return Ok(None);
     };
     let resource_slot = *resource_slot;
@@ -12910,17 +12919,17 @@ fn prove_multi_return_loop_finally(
     let Definition::Instruction {
         bci: resource_store_bci,
         ..
-    } = facts
-        .ssa
-        .value(facts.resolve(*resource_value))
-        .def()
+    } = facts.ssa.value(facts.resolve(*resource_value)).def()
     else {
         return Ok(None);
     };
     let resource_store_bci = *resource_store_bci;
     facts.charge(resource_store_bci)?;
     if !(lead.0 <= resource_store_bci && resource_store_bci < lead.1)
-        || facts.op(resource_store_bci) != Some(&Operation::Store { slot: resource_slot })
+        || facts.op(resource_store_bci)
+            != Some(&Operation::Store {
+                slot: resource_slot,
+            })
     {
         return Ok(None);
     }
@@ -12940,10 +12949,7 @@ fn prove_multi_return_loop_finally(
         let Some(condition_call) = facts.step(condition_call_bci) else {
             return Ok(None);
         };
-        if !matches!(
-            facts.op(condition_call_bci),
-            Some(Operation::Invoke(_))
-        ) {
+        if !matches!(facts.op(condition_call_bci), Some(Operation::Invoke(_))) {
             return Ok(None);
         }
         let condition_operands = stack_operands(condition_call.instruction);
@@ -12962,14 +12968,20 @@ fn prove_multi_return_loop_finally(
         let Some(receiver_load) = facts.step(receiver_load_bci) else {
             return Ok(None);
         };
-        if facts.op(receiver_load_bci) != Some(&Operation::Load { slot: resource_slot }) {
+        if facts.op(receiver_load_bci)
+            != Some(&Operation::Load {
+                slot: resource_slot,
+            })
+        {
             return Ok(None);
         }
         if !receiver_load
             .instruction
             .reads()
             .iter()
-            .any(|(read, value)| *read == Slot::Local(resource_slot) && facts.same(*value, *resource_value))
+            .any(|(read, value)| {
+                *read == Slot::Local(resource_slot) && facts.same(*value, *resource_value)
+            })
         {
             return Ok(None);
         }
@@ -12984,8 +12996,7 @@ fn prove_multi_return_loop_finally(
     }
     for completion in [&early_completion, &success_completion, &handler_completion] {
         let (load, call) = completion.cleanup;
-        if !matches!(facts.op(call.bci()), Some(Operation::Invoke(other)) if *other == *target)
-        {
+        if !matches!(facts.op(call.bci()), Some(Operation::Invoke(other)) if *other == *target) {
             return Ok(None);
         }
         let call_operands = stack_operands(call);
@@ -13127,7 +13138,10 @@ fn prove_multi_return_loop_finally(
                 (loop_body.start_bci, loop_body.end_bci),
             ],
             cleanup: [
-                (early_completion.cleanup.0.bci(), early_completion.saved_load.bci()),
+                (
+                    early_completion.cleanup.0.bci(),
+                    early_completion.saved_load.bci(),
+                ),
                 (
                     success_completion.cleanup.0.bci(),
                     success_completion.saved_load.bci(),
