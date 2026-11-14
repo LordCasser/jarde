@@ -17,6 +17,7 @@ use jarde_reader::signature::{
     ClassSignature, ClassSignatureErasureProof, SignatureType, TypeArgument, TypeParameter,
     TypeParameterErasure, parse_method_signature,
 };
+use jarde_reader::signature::{ClassType, ClassTypeSegment};
 use jarde_reader::{
     classfile::{InstructionFact, MemberHeader},
     error::{Error, Result},
@@ -3507,6 +3508,100 @@ fn overload_target_is_unique_most_specific(
     Ok(Some(true))
 }
 
+/// The erasure formals of one raw same-name candidate: the descriptor's own parameter types.
+/// A raw receiver resolves overloads against exactly these types, so this is the candidate set
+/// javac's phase 1 saw; the same bytes are the call's argument evidence.
+fn raw_erasure_formals(
+    descriptor: &[u8],
+    budget: &mut Budget,
+) -> Result<Option<Vec<SignatureType>>> {
+    fn erasure_component(component: &[u8], budget: &mut Budget) -> Result<Option<SignatureType>> {
+        budget.poll()?;
+        budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+        Ok(match component.first() {
+            Some(b'[') => erasure_component(&component[1..], budget)?
+                .map(|element| SignatureType::Array(Box::new(element))),
+            Some(b'L') => descriptor_reference_name(component).map(|name| {
+                SignatureType::Class(ClassType {
+                    segments: vec![ClassTypeSegment {
+                        binary_name: name,
+                        arguments: Vec::new(),
+                    }],
+                })
+            }),
+            Some(base) => Some(SignatureType::Base(*base)),
+            None => None,
+        })
+    }
+    let Some(parameters) = overload_parameter_descriptors(descriptor) else {
+        return Ok(None);
+    };
+    let mut formals = Vec::new();
+    for parameter in parameters {
+        budget.charge(CountedBudgetDimension::IrItems, 1)?;
+        let Some(formal) = erasure_component(&parameter, budget)? else {
+            return Ok(None);
+        };
+        formals.push(formal);
+    }
+    Ok(Some(formals))
+}
+
+/// Phase 1 (JLS 15.12.2.2) plus the strict most-specific check (JLS 15.12.2.5) over the raw
+/// same-class candidates: every call argument's erasure type strictly converts to the target's
+/// erasure formal, the target is applicable, and it is strictly more specific than every other
+/// applicable candidate. An unprovable widening relation keeps the whole proof unavailable — it
+/// never manufactures applicability or specificity.
+fn raw_same_class_target_is_unique_most_specific(
+    target_index: usize,
+    applicable: &[(usize, Vec<SignatureType>)],
+    budget: &mut Budget,
+) -> Result<bool> {
+    let Some((_, target_formals)) = applicable.iter().find(|(index, _)| *index == target_index)
+    else {
+        return Ok(false);
+    };
+    for (index, formals) in applicable {
+        if *index == target_index {
+            continue;
+        }
+        budget.poll()?;
+        budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+        let mut strict = false;
+        for (target_formal, other_formal) in target_formals.iter().zip(formals) {
+            let forward = overload_source_type_assignable(
+                target_formal,
+                other_formal,
+                &[],
+                &[],
+                &[],
+                budget,
+                0,
+            )?;
+            let backward = overload_source_type_assignable(
+                other_formal,
+                target_formal,
+                &[],
+                &[],
+                &[],
+                budget,
+                0,
+            )?;
+            match (forward, backward) {
+                (Some(true), Some(false)) => strict = true,
+                (Some(true), Some(true)) => {}
+                // The target is not more specific at this position, or the relation is not
+                // provable in the closed raw domain: neither manufactures an admission.
+                _ => return Ok(false),
+            }
+        }
+        if !strict {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn overload_candidate_applicability(
     candidate: &SameClassOverloadCandidate,
     actuals: &[Option<SignatureType>],
@@ -4667,8 +4762,17 @@ pub fn prove_raw_same_class_void_incoming(
         reject_raw_call!();
     };
     let target_arity = target_descriptor.parameters().len();
-    let mut same_arity = 0usize;
-    for header in method_headers {
+    // The closed same-name census stays: bridge, synthetic and varargs declarations keep the
+    // whole proof unavailable, and the physical target must be one member of this class. The
+    // old same-arity shortcut becomes the strict phase-1 winner proof: each same-arity
+    // candidate is applicable only when every call argument's erasure type converts to its
+    // erasure formal, and the target must be the unique strictly more specific winner.
+    let mut target_index = None;
+    let Some(arguments) = raw_erasure_formals(&invoke.descriptor, budget)? else {
+        reject_raw_call!();
+    };
+    let mut applicable = Vec::new();
+    for (index, header) in method_headers.iter().enumerate() {
         budget.poll()?;
         if header.name.raw().0 != invoke.name {
             continue;
@@ -4680,11 +4784,43 @@ pub fn prove_raw_same_class_void_incoming(
         else {
             reject_raw_call!();
         };
-        if descriptor.parameters().len() == target_arity {
-            same_arity = same_arity.saturating_add(1);
+        if descriptor.parameters().len() != target_arity {
+            continue;
+        }
+        if header.descriptor.raw().0 == invoke.descriptor
+            && header.access_flags & 0x0008 == 0
+            && target_index.replace(index).is_some()
+        {
+            reject_raw_call!();
+        }
+        let Some(formals) = raw_erasure_formals(&header.descriptor.raw().0, budget)? else {
+            reject_raw_call!();
+        };
+        budget.charge(
+            CountedBudgetDimension::AnalysisSteps,
+            u64::try_from(formals.len()).unwrap_or(u64::MAX),
+        )?;
+        let mut applicable_candidate = true;
+        for (argument, formal) in arguments.iter().zip(&formals) {
+            match overload_source_type_assignable(argument, formal, &[], &[], &[], budget, 0)? {
+                Some(true) => {}
+                // Inapplicable here is a sound negative for this candidate; an unprovable
+                // conversion never manufactures an admission for the target either.
+                Some(false) => {
+                    applicable_candidate = false;
+                    break;
+                }
+                None => reject_raw_call!(),
+            }
+        }
+        if applicable_candidate {
+            applicable.push((index, formals));
         }
     }
-    if same_arity != 1 {
+    let Some(target_index) = target_index else {
+        reject_raw_call!();
+    };
+    if !raw_same_class_target_is_unique_most_specific(target_index, &applicable, budget)? {
         reject_raw_call!();
     }
     let Some(key) = generic_call_ast_key(invoke) else {
@@ -5208,12 +5344,15 @@ pub fn prove_raw_same_class_direct_return_incoming(
         reject_raw_result_call!();
     }
 
-    // The callee census is a closed same-name/arity inventory. This makes the exact raw call a
-    // binding proof only when no same-arity sibling can consume it and no synthetic member can
-    // obscure the physical target.
-    let mut target_headers = 0usize;
-    let mut same_arity = 0usize;
-    for header in method_headers {
+    // The closed same-name census keeps bridge, synthetic and varargs declarations out, and the
+    // physical target must be one member of this class. The old same-arity shortcut becomes the
+    // strict phase-1 winner proof over the erasure formals the raw receiver resolves against.
+    let mut target_index = None;
+    let Some(arguments) = raw_erasure_formals(&invoke.descriptor, budget)? else {
+        reject_raw_result_call!();
+    };
+    let mut applicable = Vec::new();
+    for (index, header) in method_headers.iter().enumerate() {
         budget.poll()?;
         if header.name.raw().0 != invoke.name {
             continue;
@@ -5229,14 +5368,39 @@ pub fn prove_raw_same_class_direct_return_incoming(
         if header.name.raw().0 == invoke.name
             && header.descriptor.raw().0 == invoke.descriptor
             && (header.access_flags & 0x0008 != 0) == is_static_target
+            && target_index.replace(index).is_some()
         {
-            target_headers = target_headers.saturating_add(1);
+            reject_raw_result_call!();
         }
-        if header_descriptor.parameters().len() == descriptor.parameters().len() {
-            same_arity = same_arity.saturating_add(1);
+        if header_descriptor.parameters().len() != descriptor.parameters().len() {
+            continue;
+        }
+        let Some(formals) = raw_erasure_formals(&header.descriptor.raw().0, budget)? else {
+            reject_raw_result_call!();
+        };
+        budget.charge(
+            CountedBudgetDimension::AnalysisSteps,
+            u64::try_from(formals.len()).unwrap_or(u64::MAX),
+        )?;
+        let mut applicable_candidate = true;
+        for (argument, formal) in arguments.iter().zip(&formals) {
+            match overload_source_type_assignable(argument, formal, &[], &[], &[], budget, 0)? {
+                Some(true) => {}
+                Some(false) => {
+                    applicable_candidate = false;
+                    break;
+                }
+                None => reject_raw_result_call!(),
+            }
+        }
+        if applicable_candidate {
+            applicable.push((index, formals));
         }
     }
-    if target_headers != 1 || same_arity != 1 {
+    let Some(target_index) = target_index else {
+        reject_raw_result_call!();
+    };
+    if !raw_same_class_target_is_unique_most_specific(target_index, &applicable, budget)? {
         reject_raw_result_call!();
     }
 

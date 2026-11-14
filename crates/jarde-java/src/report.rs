@@ -430,6 +430,11 @@ pub struct DeclaredGenericTypes {
     /// A physical checkcast may retain already-proved arguments at the same selected erasure.
     /// Its original operation is still emitted; this supplies no new runtime cast.
     pub casts: Vec<(jarde_jvm::method_ir::CanonicalBlockId, u32, usize)>,
+    /// This method keeps a refused inherited consumer on a parameterized application whose
+    /// erased spelling cannot re-select the physical invoke under the same substituted
+    /// hierarchy. The published parameterized class header would not compile beside the
+    /// degraded body, so the class head must drop the parameterization for coherence.
+    pub raw_header_fallback: bool,
 }
 
 /// A source type's identity precedes its spelling. Reference nodes bind to selected definitions;

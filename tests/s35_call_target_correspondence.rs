@@ -22,15 +22,16 @@
 //!    call), with the complete class set compiled as-is and executed against the original
 //!    driver behavior byte for byte.
 //! 2. Overload selection: with `put(T)` and `put(java.util.List)` coexisting, the recovered
-//!    call site that selects the `put(java.util.List)` overload must still recompile to
-//!    `put(Ljava/util/List;)V` — an Object-wrapped degradation would recompile to
-//!    `put(Ljava/lang/Object;)V` and fail the comparison.
-//! 3. The refused overloaded generic target, pinned as-is: a `put(T)`-target call site under a
-//!    coexisting overload refuses the declared consumer and degrades to the erased
-//!    `put((java.lang.Object) ...)` spelling, which does not compile against the projected
-//!    `Holder<java.lang.String>` header. The recovery does not paper over the refusal with an
-//!    invented cast — javac rejects the degraded text, and the text marks itself as not
-//!    claimed to compile.
+//!    call site that selects the `put(java.util.List)` overload is admitted by the strict
+//!    winner proof (the proved `java.util.List` argument strictly converts only to that
+//!    substituted formal) and still recompiles to `put(Ljava/util/List;)V` — an Object-wrapped
+//!    degradation would recompile to `put(Ljava/lang/Object;)V` and fail the comparison.
+//! 3. The overloaded generic target, admitted as-is: a `put(T)`-target call site under a
+//!    coexisting overload is proved by the same strict winner predicate (the proved
+//!    `java.lang.String` argument strictly converts to the substituted `put(java.lang.String)`
+//!    formal and to no other), so the declared consumer commits, the recovered source compiles
+//!    against the projected `Holder<java.lang.String>` header unchanged, and every recompiled
+//!    invoke stays the erasure of the selected declaration.
 //! 4. Missing-evidence negatives: with the parent Header (or the platform `List` header the
 //!    call target needs) removed from the environment, the recovery degrades to the marked
 //!    erasure form. The degraded text compiles only with the real dependency on the javac
@@ -239,10 +240,11 @@ public class Driver {
 }
 "#;
 
-// The refused-overload negative: the same overload-bearing Holder, but the subclass call
-// sites select the `put(T)` member. The declared consumer refuses and the erased fallback
-// spells `put((java.lang.Object) ...)` — inapplicable to both overloads of the projected
-// `Holder<java.lang.String>` receiver, so javac must reject the degraded text.
+// The admitted-overload probe: the same overload-bearing Holder, but the subclass call
+// sites select the `put(T)` member. The strict winner predicate proves each site from the
+// proved `java.lang.String` argument (strictly convertible to the substituted
+// `put(java.lang.String)` formal, to no other), so the declared consumers commit and the
+// recovered source compiles unchanged against the projected `Holder<java.lang.String>` header.
 const STRING_HOLDER_REFUSED_SOURCE: &str = r#"
 public class StringHolder extends Holder<String> {
     public String relay() {
@@ -316,6 +318,9 @@ fn try_compile_sources(
     let mut paths = Vec::new();
     for (name, source) in sources {
         let path = output.join(format!("{name}.java"));
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("the fixture package directory is created");
+        }
         std::fs::write(&path, source).expect("the fixture source is written");
         paths.push(path);
     }
@@ -988,6 +993,398 @@ fn engine_recompiles_the_family_with_the_same_call_targets() {
     );
 }
 
+#[test]
+fn head_rollback_keeps_the_degraded_overload_bodies_compilable() {
+    let scratch = ScratchDirectory::new("rollback");
+    let compiled = compile_sources(
+        &[
+            ("Holder", HOLDER_OVERLOAD_SOURCE),
+            ("RollbackHolder", ROLLBACK_HOLDER_SOURCE),
+        ],
+        &scratch.0,
+    );
+    let engine = Engine::new();
+    let mut open_budget = task_budget(&[]).expect("default open budget");
+    let app = application_snapshot(
+        &engine,
+        &[
+            ("Holder", compiled_class(&compiled, "Holder")),
+            (
+                "RollbackHolder",
+                compiled_class(&compiled, "RollbackHolder"),
+            ),
+        ],
+        &mut open_budget,
+    );
+    let reduced_platform =
+        platform_snapshot_without(&engine, b"java/util/List.class", &mut open_budget);
+    let mut budget = task_budget(&[]).expect("the rollback recovery budget");
+    let holder_report = recover(&engine, &app, &reduced_platform, "Holder", &mut budget);
+    let report = recover(
+        &engine,
+        &app,
+        &reduced_platform,
+        "RollbackHolder",
+        &mut budget,
+    );
+    println!("ROLLBACK_BEGIN\n{}\nROLLBACK_END", report.text);
+    assert!(matches!(report.execution, ExecutionReport::Complete { .. }));
+
+    // The head itself projects (the parent definition is present and proves the arity), but
+    // the method's declared types never bind, so the coherent fallback drops the parent
+    // parameterization instead of publishing a header the degraded bodies cannot compile
+    // against.
+    let declaration = report
+        .declaration
+        .as_ref()
+        .expect("the class declaration is retained");
+    assert!(
+        declaration
+            .declaration
+            .trim_end()
+            .ends_with("public class RollbackHolder extends Holder"),
+        "the head falls back to the raw parent: {}",
+        declaration.declaration
+    );
+    assert!(!declaration.declaration.contains("Holder<"));
+    assert!(
+        declaration
+            .generic_refusal
+            .as_deref()
+            .is_some_and(|refusal| refusal.contains("rolled back")),
+        "the rollback records why the parameterized head is not published: {:?}",
+        declaration.generic_refusal
+    );
+    assert!(
+        !report.text.contains("Holder<java.lang.String>"),
+        "no declared receiver spelling survives the rollback: {}",
+        report.text
+    );
+    assert_eq!(
+        report
+            .text
+            .matches("declared source types and physical consumers committed together")
+            .count(),
+        0,
+        "the degraded bodies commit no declared consumer"
+    );
+    let relay_text = recovered_body(&report, b"relay").text.clone();
+    assert!(
+        relay_text.contains("this.put((java.lang.Object) local2);"),
+        "the put(T)-target call degrades to the erased Object wrap: {relay_text}"
+    );
+    assert!(
+        relay_text.contains("this.put(arg1);"),
+        "the put(List)-target call keeps its List-typed argument: {relay_text}"
+    );
+    assert!(
+        relay_text.contains("java.lang.String local2 = (java.lang.String) this.get();"),
+        "the get consumer keeps its physical checkcast: {relay_text}"
+    );
+
+    // The rolled-back text compiles against the real overload-bearing Holder, and every
+    // recompiled invoke stays the member the original class file carries: the Object-wrapped
+    // argument selects the raw `put(T)` erasure and the List argument selects the overload.
+    let recompiled_scratch = ScratchDirectory::new("rollback-recompiled");
+    compile_sources(&[("Holder", &holder_report.text)], &recompiled_scratch.0);
+    let (success, log) = try_compile_sources(
+        &[("RollbackHolder", &report.text)],
+        &recompiled_scratch.0,
+        &[&recompiled_scratch.0],
+    );
+    assert!(
+        success,
+        "the rolled-back header keeps the degraded bodies compilable: {log}"
+    );
+    let original = parse_javap(&scratch.0, "RollbackHolder");
+    let recompiled = parse_javap(&recompiled_scratch.0, "RollbackHolder");
+    println!("ROLLBACK_ORIGINAL={original:#?}");
+    println!("ROLLBACK_RECOMPILED={recompiled:#?}");
+    assert_call_targets_correspond(&original, &recompiled, "RollbackHolder");
+}
+
+#[test]
+fn hidden_more_specific_overload_refuses_the_declared_consumer() {
+    let scratch = ScratchDirectory::new("hidden");
+    let compiled = compile_sources(
+        &[
+            ("probe/Hidden", HIDDEN_HOLDER_SOURCE),
+            ("HiddenCaller", HIDDEN_CALLER_SOURCE),
+        ],
+        &scratch.0,
+    );
+    let engine = Engine::new();
+    let mut open_budget = task_budget(&[]).expect("default open budget");
+    let app = application_snapshot(
+        &engine,
+        &[
+            ("probe/Hidden", compiled_class(&compiled, "probe/Hidden")),
+            ("HiddenCaller", compiled_class(&compiled, "HiddenCaller")),
+        ],
+        &mut open_budget,
+    );
+    let platform = platform_snapshot(&engine, &mut open_budget);
+    let mut budget = task_budget(&[]).expect("the hidden recovery budget");
+    let report = recover(&engine, &app, &platform, "HiddenCaller", &mut budget);
+    println!("HIDDEN_BEGIN\n{}\nHIDDEN_END", report.text);
+    assert!(matches!(report.execution, ExecutionReport::Complete { .. }));
+
+    // The hidden CharSequence sibling is strictly more specific than the resolved
+    // put(Object) member for the proved String argument, so the strict winner proof cannot
+    // pin the member and the declared consumer refuses.
+    assert_eq!(
+        report
+            .text
+            .matches("declared source types and physical consumers committed together")
+            .count(),
+        0,
+        "the hidden-sibling call site commits no declared consumer"
+    );
+    let relay_text = recovered_body(&report, b"relay").text.clone();
+    assert!(
+        relay_text.contains("arg1.put((java.lang.Object) arg2);"),
+        "the call keeps the erased Object-wrap spelling: {relay_text}"
+    );
+
+    // The erased spelling recompiles to the original invoke's own member: the physical
+    // descriptor pins the target regardless of the sibling the source package cannot see.
+    let recompiled_scratch = ScratchDirectory::new("hidden-recompiled");
+    compile_sources(
+        &[("probe/Hidden", &HIDDEN_HOLDER_SOURCE)],
+        &recompiled_scratch.0,
+    );
+    let (success, log) = try_compile_sources(
+        &[("HiddenCaller", &report.text)],
+        &recompiled_scratch.0,
+        &[&recompiled_scratch.0],
+    );
+    assert!(
+        success,
+        "the erased spelling compiles against the real Hidden class: {log}"
+    );
+    let original = parse_javap(&scratch.0, "HiddenCaller");
+    let recompiled = parse_javap(&recompiled_scratch.0, "HiddenCaller");
+    println!("HIDDEN_ORIGINAL={original:#?}");
+    println!("HIDDEN_RECOMPILED={recompiled:#?}");
+    assert_call_targets_correspond(&original, &recompiled, "HiddenCaller");
+    let targets = recompiled_members(&recompiled_scratch.0, "HiddenCaller", "relay");
+    assert_eq!(targets.len(), 1, "relay issues exactly one invoke");
+    assert_eq!(targets[0].descriptor, "(Ljava/lang/Object;)V");
+}
+
+#[test]
+fn incomparable_hidden_overload_refuses_the_ambiguous_target() {
+    let scratch = ScratchDirectory::new("ambiguous");
+    let compiled = compile_sources(
+        &[
+            ("probe/Ambiguous", AMBIGUOUS_HOLDER_SOURCE),
+            ("AmbiguousCaller", AMBIGUOUS_CALLER_SOURCE),
+        ],
+        &scratch.0,
+    );
+    let engine = Engine::new();
+    let mut open_budget = task_budget(&[]).expect("default open budget");
+    let app = application_snapshot(
+        &engine,
+        &[
+            (
+                "probe/Ambiguous",
+                compiled_class(&compiled, "probe/Ambiguous"),
+            ),
+            (
+                "AmbiguousCaller",
+                compiled_class(&compiled, "AmbiguousCaller"),
+            ),
+        ],
+        &mut open_budget,
+    );
+    let platform = platform_snapshot(&engine, &mut open_budget);
+    let mut budget = task_budget(&[]).expect("the ambiguous recovery budget");
+    let report = recover(&engine, &app, &platform, "AmbiguousCaller", &mut budget);
+    println!("AMBIGUOUS_BEGIN\n{}\nAMBIGUOUS_END", report.text);
+    assert!(matches!(report.execution, ExecutionReport::Complete { .. }));
+
+    // Both visible candidates strictly accept the proved String argument and neither is more
+    // specific: the resolved member is one of two maximally specific overloads, which is the
+    // ambiguity javac would have rejected in one source, so the declared consumer refuses.
+    assert_eq!(
+        report
+            .text
+            .matches("declared source types and physical consumers committed together")
+            .count(),
+        0,
+        "the ambiguous-overload call site commits no declared consumer"
+    );
+    let relay_text = recovered_body(&report, b"relay").text.clone();
+    assert!(
+        relay_text.contains("arg1.put((java.lang.Comparable) arg2);"),
+        "the call keeps the erased Comparable-wrap spelling: {relay_text}"
+    );
+
+    // The erased spelling recompiles to the original invoke's own member.
+    let recompiled_scratch = ScratchDirectory::new("ambiguous-recompiled");
+    compile_sources(
+        &[("probe/Ambiguous", &AMBIGUOUS_HOLDER_SOURCE)],
+        &recompiled_scratch.0,
+    );
+    let (success, log) = try_compile_sources(
+        &[("AmbiguousCaller", &report.text)],
+        &recompiled_scratch.0,
+        &[&recompiled_scratch.0],
+    );
+    assert!(
+        success,
+        "the erased spelling compiles against the real Ambiguous class: {log}"
+    );
+    let original = parse_javap(&scratch.0, "AmbiguousCaller");
+    let recompiled = parse_javap(&recompiled_scratch.0, "AmbiguousCaller");
+    println!("AMBIGUOUS_ORIGINAL={original:#?}");
+    println!("AMBIGUOUS_RECOMPILED={recompiled:#?}");
+    assert_call_targets_correspond(&original, &recompiled, "AmbiguousCaller");
+    let targets = recompiled_members(&recompiled_scratch.0, "AmbiguousCaller", "relay");
+    assert_eq!(targets.len(), 1, "relay issues exactly one invoke");
+    assert_eq!(targets[0].descriptor, "(Ljava/lang/Comparable;)V");
+}
+
+#[test]
+fn same_class_overload_targets_commit_with_their_callers() {
+    let scratch = ScratchDirectory::new("same-class-box");
+    let compiled = compile_sources(
+        &[
+            ("SameClassOverloadBox", SAME_CLASS_BOX_SOURCE),
+            ("Driver", SAME_CLASS_BOX_DRIVER_SOURCE),
+        ],
+        &scratch.0,
+    );
+    let engine = Engine::new();
+    let mut open_budget = task_budget(&[]).expect("default open budget");
+    let app = application_snapshot(
+        &engine,
+        &[(
+            "SameClassOverloadBox",
+            compiled_class(&compiled, "SameClassOverloadBox"),
+        )],
+        &mut open_budget,
+    );
+    let platform = platform_snapshot(&engine, &mut open_budget);
+    let mut budget = task_budget(&[]).expect("the same-class box recovery budget");
+    let report = recover(
+        &engine,
+        &app,
+        &platform,
+        "SameClassOverloadBox",
+        &mut budget,
+    );
+    println!("BOX_BEGIN\n{}\nBOX_END", report.text);
+    assert!(matches!(report.execution, ExecutionReport::Complete { .. }));
+
+    // The whole family commits: put(T) and put(List) keep their declared projections, the
+    // same-class callers store/storeAll consume the selected members, and the `T` field and
+    // get() commit beside them.
+    let declaration = report
+        .declaration
+        .as_ref()
+        .expect("the class declaration is staged");
+    assert!(declaration.generic_refusal.is_none());
+    assert!(
+        declaration
+            .declaration
+            .contains("public class SameClassOverloadBox<T>"),
+        "{}",
+        declaration.declaration
+    );
+    let put_generic = method(&report, b"put");
+    assert!(
+        put_generic
+            .declaration
+            .as_deref()
+            .is_some_and(|text| text.contains("public void put(T arg1)")),
+        "the generic put(T) member keeps its declared projection: {:?}",
+        put_generic.declaration
+    );
+    let value_field = report
+        .fields
+        .iter()
+        .find(|field| field.item.name.raw().0 == b"value")
+        .expect("the physical value field stays");
+    assert!(
+        value_field
+            .declaration
+            .as_deref()
+            .is_some_and(|text| text.contains("protected T value")),
+        "the T field keeps its declared projection: {:?}",
+        value_field.declaration
+    );
+    let get_method = method(&report, b"get");
+    assert!(
+        get_method
+            .declaration
+            .as_deref()
+            .is_some_and(|text| text.contains("public T get()")),
+        "get() keeps its declared projection: {:?}",
+        get_method.declaration
+    );
+    let store = method(&report, b"store");
+    let store_text = projected_member_text(&report, store.item.index)
+        .text
+        .clone();
+    assert!(
+        store_text.contains("put(arg1);") && !store_text.contains("(java.lang.Object)"),
+        "the same-class put(T)-target calls consume the declared consumer: {store_text}"
+    );
+    let store_all = method(&report, b"storeAll");
+    let store_all_text = projected_member_text(&report, store_all.item.index)
+        .text
+        .clone();
+    assert!(
+        store_all_text.contains("put(arg1);") && !store_all_text.contains("(java.lang.Object)"),
+        "the same-class put(List)-target call consumes the declared consumer: {store_all_text}"
+    );
+
+    // The complete family recompiles, keeps every invoke's member, and reproduces the
+    // original driver behavior byte for byte.
+    let recompiled_scratch = ScratchDirectory::new("same-class-box-recompiled");
+    compile_sources(
+        &[
+            ("SameClassOverloadBox", &report.text),
+            ("Driver", SAME_CLASS_BOX_DRIVER_SOURCE),
+        ],
+        &recompiled_scratch.0,
+    );
+    let original = parse_javap(&scratch.0, "SameClassOverloadBox");
+    let recompiled = parse_javap(&recompiled_scratch.0, "SameClassOverloadBox");
+    println!("BOX_ORIGINAL={original:#?}");
+    println!("BOX_RECOMPILED={recompiled:#?}");
+    assert_call_targets_correspond(&original, &recompiled, "SameClassOverloadBox");
+    let store_targets = recompiled_members(&recompiled_scratch.0, "SameClassOverloadBox", "store");
+    assert_eq!(
+        store_targets
+            .iter()
+            .filter(|target| target.descriptor == "(Ljava/lang/Object;)V")
+            .count(),
+        2,
+        "store keeps both put(T)-target invokes"
+    );
+    let store_all_targets =
+        recompiled_members(&recompiled_scratch.0, "SameClassOverloadBox", "storeAll");
+    assert_eq!(
+        store_all_targets
+            .iter()
+            .filter(|target| target.descriptor == "(Ljava/util/List;)V")
+            .count(),
+        1,
+        "storeAll keeps the put(List)-target invoke"
+    );
+    let original_output = run_driver(&scratch.0);
+    let recompiled_output = run_driver(&recompiled_scratch.0);
+    println!("ORIGINAL_OUTPUT={original_output:?}");
+    println!("RECOMPILED_OUTPUT={recompiled_output:?}");
+    assert_eq!(
+        recompiled_output, original_output,
+        "the recompiled recovered family reproduces the original driver behavior"
+    );
+}
+
 fn recompiled_members(directory: &std::path::Path, class: &str, member: &str) -> Vec<InvokeTarget> {
     let parsed = parse_javap(directory, class);
     parsed
@@ -1071,24 +1468,26 @@ fn engine_keeps_the_selected_overload_member_in_the_recompiled_source() {
     assert_eq!(list_overload.item.name.raw().0, b"put");
 
     // The subclass call site that selects the overload consumes the `List`-typed formal. The
-    // declared consumer of an overloaded name refuses (pinned as-is: no declared marker is
-    // committed for this member), so the body keeps the physical spelling `this.put(arg1);` —
-    // which still re-resolves to the overload, because the argument is a `java.util.List` and
-    // only that overload accepts it.
+    // strict winner predicate proves it: the proved `java.util.List` argument strictly converts
+    // only to the substituted `put(java.util.List)` formal, so the overload target is the unique
+    // phase-1 winner whose erasure is the invoke's own descriptor — the declared consumer
+    // commits with the substituted receiver cast and keeps the List-typed argument.
     assert_eq!(
         string_holder_report
             .text
             .matches("declared source types and physical consumers committed together")
             .count(),
-        0,
-        "the overloaded-name call site commits no declared consumer"
+        1,
+        "the admitted overload-target call site commits its declared consumer"
     );
-    let relay_overload_text = recovered_body(&string_holder_report, b"relayOverload")
-        .text
-        .clone();
+    let relay_overload = method(&string_holder_report, b"relayOverload");
+    let relay_overload_text =
+        projected_member_text(&string_holder_report, relay_overload.item.index)
+            .text
+            .clone();
     assert!(
-        relay_overload_text.contains("this.put(arg1);"),
-        "the overload-target call keeps the List-typed argument: {relay_overload_text}"
+        relay_overload_text.contains("((Holder<java.lang.String>) this).put(arg1);"),
+        "the admitted overload-target call consumes the substituted receiver: {relay_overload_text}"
     );
     assert!(
         !relay_overload_text.contains("(java.lang.Object)"),
@@ -1122,7 +1521,11 @@ fn engine_keeps_the_selected_overload_member_in_the_recompiled_source() {
         targets[0].descriptor, "(Ljava/util/List;)V",
         "the recovered source still selects the put(java.util.List) overload"
     );
-    assert_eq!(targets[0].owner, "StringHolder");
+    // The declared receiver cast `((Holder<java.lang.String>) this)` makes javac emit the
+    // parent owner; the original's StringHolder owner selects the same resolved member
+    // (JVMS 5.4.3.3 walks the superclass chain and the subclass declares no same-signature
+    // member), which `assert_call_targets_correspond` above already verified member-wise.
+    assert_eq!(targets[0].owner, "Holder");
 
     // The complete overload family compiles and behaves identically to the original.
     let original_output = run_driver(&scratch.0);
@@ -1136,7 +1539,7 @@ fn engine_keeps_the_selected_overload_member_in_the_recompiled_source() {
 }
 
 #[test]
-fn engine_pins_the_refused_overloaded_generic_target_without_silencing_javac() {
+fn engine_admits_the_overloaded_generic_target_through_the_strict_winner() {
     let scratch = ScratchDirectory::new("refused");
     let compiled = compile_sources(
         &[
@@ -1173,10 +1576,10 @@ fn engine_pins_the_refused_overloaded_generic_target_without_silencing_javac() {
         ExecutionReport::Complete { .. }
     ));
 
-    // The put(T)-target call sites under the coexisting overload refuse the declared
-    // consumer: no declared marker is committed and the bodies keep the physical erased
-    // spelling with the Object wrap. The projected `Holder<java.lang.String>` class header
-    // stays, so the degraded combination is honestly marked not claimed to compile.
+    // The put(T)-target call sites under the coexisting overload are admitted: the proved
+    // `java.lang.String` argument strictly converts to the substituted
+    // `put(java.lang.String)` formal and to no other, so the declared consumers commit with
+    // the substituted receiver cast and the projected `Holder<java.lang.String>` header stays.
     let declaration = string_holder_report
         .declaration
         .as_ref()
@@ -1188,77 +1591,166 @@ fn engine_pins_the_refused_overloaded_generic_target_without_silencing_javac() {
         "the parent Header still projects: {}",
         declaration.declaration
     );
+    assert!(declaration.generic_refusal.is_none());
     assert_eq!(
         string_holder_report
             .text
             .matches("declared source types and physical consumers committed together")
             .count(),
-        0,
-        "the refused put(T)-target call sites commit no declared consumer"
+        1,
+        "the admitted put(T)-target call sites commit their declared consumer"
     );
-    let relay_text = recovered_body(&string_holder_report, b"relay").text.clone();
+    let relay = method(&string_holder_report, b"relay");
+    let relay_text = projected_member_text(&string_holder_report, relay.item.index)
+        .text
+        .clone();
     assert_eq!(
         relay_text
-            .matches("this.put((java.lang.Object) local1);")
+            .matches("((Holder<java.lang.String>) this).put(local1);")
             .count(),
         2,
-        "both put sites degrade to the erased Object wrap: {relay_text}"
+        "both put sites consume the substituted put(java.lang.String) formal: {relay_text}"
     );
     assert!(
-        relay_text.contains("java.lang.String local1 = (java.lang.String) this.get();"),
-        "the get consumer degrades to the erased spelling with its physical checkcast: {relay_text}"
+        relay_text.contains(
+            "java.lang.String local1 = (java.lang.String) ((Holder<java.lang.String>) this).get();",
+        ),
+        "the get consumer consumes the substituted get() result: {relay_text}"
+    );
+    assert!(
+        !relay_text.contains("(java.lang.Object)"),
+        "no argument is wrapped to Object: {relay_text}"
     );
 
-    // javac must reject the degraded text against the real overload-bearing Holder: the
-    // Object-wrapped argument is applicable to neither `put(T)` (as `put(java.lang.String)`)
-    // nor `put(java.util.List)` on the substituted receiver. The recovery does not paper over
-    // the refusal with invented casts — the missing overload support fails loudly instead of
-    // faking a compiling declared reconstruction.
+    // The recovered source compiles as-is against the real overload-bearing Holder: the
+    // strict winner proof admits exactly the member the original invokes carry, so no
+    // degradation step exists to fail javac.
     let recovered_scratch = ScratchDirectory::new("refused-recompiled");
-    compile_sources(&[("Holder", &holder_report.text)], &recovered_scratch.0);
-    let (success, log) = try_compile_sources(
-        &[("StringHolder", &string_holder_report.text)],
+    compile_sources(
+        &[
+            ("Holder", &holder_report.text),
+            ("StringHolder", &string_holder_report.text),
+        ],
         &recovered_scratch.0,
-        &[&recovered_scratch.0],
-    );
-    println!("REFUSED_COMPILE_LOG={log}");
-    assert!(
-        !success,
-        "the degraded put(Object) spelling must not compile against the overload-bearing Holder"
-    );
-    assert!(
-        log.contains("put"),
-        "javac names the refused put member in its diagnostics: {log}"
     );
 
-    // The degraded erasure form compiles only against a raw-Header world: replacing the
-    // projected class header with the raw `extends Holder` restores applicability through the
-    // erased `put(T)` formal, and the recompiled call target still matches the original
-    // invoke (the physical descriptor pins the member). This pins the honest degraded shape.
-    let raw_header_text = string_holder_report.text.replace(
-        "public class StringHolder extends Holder<java.lang.String>",
-        "public class StringHolder extends Holder",
-    );
-    assert!(
-        raw_header_text.contains("public class StringHolder extends Holder "),
-        "the raw-header control is prepared from the degraded text"
-    );
-    let raw_scratch = ScratchDirectory::new("refused-raw");
-    let (raw_success, raw_log) = try_compile_sources(
-        &[("StringHolder", &raw_header_text)],
-        &raw_scratch.0,
-        &[&scratch.0],
-    );
-    assert!(
-        raw_success,
-        "the raw-header erasure form compiles against the original Holder: {raw_log}"
-    );
-    let original = parse_javap(&scratch.0, "StringHolder");
-    let degraded = parse_javap(&raw_scratch.0, "StringHolder");
-    println!("REFUSED_ORIGINAL={original:#?}");
-    println!("REFUSED_DEGRADED={degraded:#?}");
-    assert_call_targets_correspond(&original, &degraded, "StringHolder");
+    // Every recompiled invoke stays the erasure of the selected declaration: the two relay
+    // put sites keep `put(Ljava/lang/Object;)V` (the erasure of the selected `put(T)`
+    // member), and the whole class keeps the original's target correspondence.
+    for class in ["Holder", "StringHolder"] {
+        let original = parse_javap(&scratch.0, class);
+        let recompiled = parse_javap(&recovered_scratch.0, class);
+        println!("{class} ORIGINAL={original:#?}");
+        println!("{class} RECOMPILED={recompiled:#?}");
+        assert_call_targets_correspond(&original, &recompiled, class);
+    }
+    let targets = recompiled_members(&recovered_scratch.0, "StringHolder", "relay");
+    let put_sites = targets
+        .iter()
+        .filter(|target| target.name == "put")
+        .collect::<Vec<_>>();
+    assert_eq!(put_sites.len(), 2, "relay keeps both put call sites");
+    for site in &put_sites {
+        assert_eq!(site.kind, "invokevirtual");
+        assert_eq!(site.descriptor, "(Ljava/lang/Object;)V");
+        assert_eq!(site.owner, "Holder");
+    }
 }
+
+// The coherent-rollback probe: the parameterized head can project (the parent definition is
+// present), but the method's declared types never bind because the platform `List` header the
+// formal needs is absent. Every call point of that method then only has its erased spelling,
+// and the Object-wrapped put(T)-target spelling selects no overload of the projected
+// `Holder<java.lang.String>` receiver — the head drops the parameterization so the degraded
+// bodies and the header stay one compilable, target-faithful world.
+const ROLLBACK_HOLDER_SOURCE: &str = r#"
+public class RollbackHolder extends Holder<String> {
+    public String relay(java.util.List view) {
+        String local1 = this.get();
+        this.put(local1);
+        this.put(view);
+        return local1;
+    }
+}
+"#;
+
+// The hidden more-specific sibling: the `put(java.lang.CharSequence)` overload is
+// package-private in another package, so javac (in the caller's package) selects the public
+// `put(java.lang.Object)` and the invoke carries `(Ljava/lang/Object;)V`. The recovery's
+// closure scan still sees the hidden sibling, the proved `String` argument strictly converts
+// to both formals, and the hidden one is strictly more specific — so the strict winner proof
+// cannot pin the resolved member and the declared consumer refuses while the erased spelling
+// keeps the original target.
+const HIDDEN_HOLDER_SOURCE: &str = r#"
+package probe;
+
+public class Hidden {
+    public int hits;
+    void put(java.lang.CharSequence v) { this.hits = this.hits + 1; }
+    public void put(java.lang.Object v) { this.hits = this.hits + 100; }
+}
+"#;
+
+const HIDDEN_CALLER_SOURCE: &str = r#"
+public class HiddenCaller {
+    public int relay(probe.Hidden h, java.lang.String s) {
+        h.put(s);
+        return h.hits;
+    }
+}
+"#;
+
+// The incomparable hidden sibling: the package-private `put(java.io.Serializable)` overload
+// and the public `put(java.lang.Comparable)` overload both strictly accept the proved
+// `String` argument, and neither is more specific than the other — the resolved member is
+// one of two maximally specific candidates the recovery can see, so the declared consumer
+// refuses and the erased spelling re-selects the physical target.
+const AMBIGUOUS_HOLDER_SOURCE: &str = r#"
+package probe;
+
+public class Ambiguous {
+    public int hits;
+    void put(java.io.Serializable v) { this.hits = this.hits + 1; }
+    public void put(java.lang.Comparable v) { this.hits = this.hits + 100; }
+}
+"#;
+
+const AMBIGUOUS_CALLER_SOURCE: &str = r#"
+public class AmbiguousCaller {
+    public int relay(probe.Ambiguous h, java.lang.String s) {
+        h.put(s);
+        return h.hits;
+    }
+}
+"#;
+
+// The same-class overload family (gap C): `put(T)` and `put(java.util.List)` coexist and the
+// same-class callers select each one. The strict winner proof binds every same-class call
+// inside the caller's own recovery, the physical-target dependency edges close the components,
+// and put(T), put(List), the `T` field and get() all commit.
+const SAME_CLASS_BOX_SOURCE: &str = r#"
+public class SameClassOverloadBox<T> {
+    protected T value;
+    public int overloadHits;
+    public void put(T v) { this.value = v; }
+    public void put(java.util.List l) { this.overloadHits = this.overloadHits + 1; }
+    public T get() { return this.value; }
+    public void store(T v) { put(v); this.put(v); }
+    public void storeAll(java.util.List l) { put(l); }
+}
+"#;
+
+const SAME_CLASS_BOX_DRIVER_SOURCE: &str = r#"
+public class Driver {
+    public static void main(String[] args) {
+        SameClassOverloadBox<String> box = new SameClassOverloadBox<String>();
+        box.store("seed");
+        System.out.println(box.get());
+        box.storeAll(new java.util.ArrayList<String>());
+        System.out.println(box.overloadHits);
+    }
+}
+"#;
 
 #[test]
 fn missing_parent_header_degrades_to_the_marked_erasure_form() {

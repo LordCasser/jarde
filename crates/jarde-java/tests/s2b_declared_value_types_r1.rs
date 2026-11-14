@@ -2118,6 +2118,7 @@ fn declared_call_binding_checks_real_overload_sets_and_propagates_stops() {
         declared_call_binding(
             &mut types.clone(),
             &get,
+            Some(&[]),
             &mut fixture.headers,
             &mut Budget::new(limits())
         ),
@@ -2177,6 +2178,7 @@ fn declared_call_binding_checks_real_overload_sets_and_propagates_stops() {
             declared_call_binding(
                 &mut types,
                 &typed_collision_member,
+                Some(&[string_type]),
                 &mut fixture.headers,
                 &mut Budget::new(limits()),
             )
@@ -2185,7 +2187,21 @@ fn declared_call_binding_checks_real_overload_sets_and_propagates_stops() {
         ),
         "C<String>.set(T) and set(String) have colliding substituted source formals"
     );
-    assert!(!has_unique_call(&types, &set));
+    assert!(
+        has_unique_call(&types, &set),
+        "the raw receiver resolves the String argument to the strictly more specific set(String) member"
+    );
+    assert!(matches!(
+        declared_call_binding(
+            &mut types,
+            &set,
+            None,
+            &mut fixture.headers,
+            &mut Budget::new(limits()),
+        )
+        .expect("the complete CallBox overload set is available"),
+        DependencyResult::Found(false)
+    ));
 
     let analysis = fixture.analyze(
         "typedInfer",
@@ -2203,10 +2219,13 @@ fn declared_call_binding_checks_real_overload_sets_and_propagates_stops() {
     let run = method_binding_for_member(&types, b"run")
         .expect("the fixed-arity String run overload is the actual invocation");
     assert!(!has_unique_call(&types, &run));
+    let string = header(STRING_BYTES, BOOT_LOADER);
+    let run_argument = reference_node_for_header(&types, &string, &[]);
     assert!(matches!(
         declared_call_binding(
             &mut types.clone(),
             &run,
+            Some(&[run_argument]),
             &mut fixture.headers,
             &mut Budget::new(limits())
         ),
@@ -2226,10 +2245,13 @@ fn declared_call_binding_checks_real_overload_sets_and_propagates_stops() {
             && method.access_flags & 0x1000 != 0
     }));
     assert!(!has_unique_call(&types, &echo));
+    let string = header(STRING_BYTES, BOOT_LOADER);
+    let echo_argument = reference_node_for_header(&types, &string, &[]);
     assert!(matches!(
         declared_call_binding(
             &mut types.clone(),
             &echo,
+            Some(&[echo_argument]),
             &mut fixture.headers,
             &mut Budget::new(limits())
         ),
@@ -2241,10 +2263,13 @@ fn declared_call_binding_checks_real_overload_sets_and_propagates_stops() {
     let keep = method_binding_for_member(&types, b"keep")
         .expect("KeepChild.keep(String) overrides the same inherited descriptor");
     assert!(has_unique_call(&types, &keep));
+    let string = header(STRING_BYTES, BOOT_LOADER);
+    let keep_argument = reference_node_for_header(&types, &string, &[]);
     assert!(matches!(
         declared_call_binding(
             &mut types,
             &keep,
+            Some(&[keep_argument]),
             &mut fixture.headers,
             &mut Budget::new(limits())
         ),
@@ -2263,6 +2288,7 @@ fn declared_call_binding_checks_real_overload_sets_and_propagates_stops() {
         declared_call_binding(
             &mut missing_types,
             &missing_get,
+            Some(&[]),
             &mut fixture.headers,
             &mut Budget::new(limits()),
         )
@@ -2280,6 +2306,7 @@ fn declared_call_binding_checks_real_overload_sets_and_propagates_stops() {
         declared_call_binding(
             &mut types,
             &get,
+            Some(&[]),
             &mut fixture.headers,
             &mut Budget::new(bounded)
         ),
@@ -2291,6 +2318,7 @@ fn declared_call_binding_checks_real_overload_sets_and_propagates_stops() {
         declared_call_binding(
             &mut types,
             &get,
+            Some(&[]),
             &mut fixture.headers,
             &mut Budget::with_cancellation_token(limits(), token),
         ),

@@ -2031,13 +2031,194 @@ fn bind_erased_member_types<H: RecoveryHeaders>(
     Ok(DependencyResult::Found((parameters, result)))
 }
 
-/// Prove the source lookup after qualifying a call by its actual declaring application.
-/// This finite domain accepts a single substituted fixed-arity signature. Competing overloads,
-/// method inference and source-hidden bridges need a broader class transaction and remain
-/// unproved here. Walking the same bound hierarchy preserves loader identities and diamonds.
+/// One position of the strict invocation conversion (JLS 5.3 without boxing or primitive
+/// widening): identity, or the widening reference conversion of the bound arena. A raw formal
+/// application accepts any parameterization of the same declaration; array conversion peels one
+/// dimension at a time; a variable source converts through its proved bounds.
+fn strict_reference_widening<H: RecoveryHeaders>(
+    types: &mut DeclaredGenericTypes,
+    source: usize,
+    target: usize,
+    headers: &mut H,
+    budget: &mut Budget,
+    depth: u64,
+) -> std::result::Result<bool, H::Error> {
+    budget.poll()?;
+    budget.charge(Cost::AnalysisSteps, 1)?;
+    if source == target {
+        return Ok(true);
+    }
+    if depth > 16 {
+        return Ok(false);
+    }
+    match (types.types.get(source), types.types.get(target)) {
+        (Some(Ty::Base(from)), Some(Ty::Base(to))) => Ok(from == to),
+        (Some(Ty::Array(from)), Some(Ty::Array(to))) => {
+            let (from, to) = (*from, *to);
+            strict_reference_widening(types, from, to, headers, budget, depth + 1)
+        }
+        (
+            Some(Ty::Reference { .. }),
+            Some(Ty::Reference {
+                declaration: target_declaration,
+                arguments: target_arguments,
+            }),
+        ) => {
+            let target_declaration = target_declaration.clone();
+            let raw_formal = target_arguments.is_empty();
+            let target_arguments = target_arguments.clone();
+            let application =
+                match declared_supertype(types, source, &target_declaration, headers, budget)? {
+                    DependencyResult::Found(application) => application,
+                    _ => return Ok(false),
+                };
+            Ok(match types.types.get(application) {
+                Some(Ty::Reference {
+                    arguments: application_arguments,
+                    ..
+                }) => raw_formal || application_arguments == &target_arguments,
+                _ => false,
+            })
+        }
+        (Some(Ty::Variable { .. }), _) => {
+            let Some((_, bounds)) = types
+                .bounds
+                .iter()
+                .find(|(variable, _)| *variable == source)
+            else {
+                return Ok(false);
+            };
+            let bounds = bounds.clone();
+            if bounds.is_empty() {
+                return Ok(false);
+            }
+            for bound in bounds {
+                if strict_reference_widening(types, bound, target, headers, budget, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Whether every position of `source` widens to the same position of `target`, and the reverse
+/// conversion does not hold: the strict JLS 15.12.2.5 specificity direction.
+fn formal_set_strictly_more_specific<H: RecoveryHeaders>(
+    types: &mut DeclaredGenericTypes,
+    source: &[usize],
+    target: &[usize],
+    headers: &mut H,
+    budget: &mut Budget,
+) -> std::result::Result<bool, H::Error> {
+    let mut wider = source.len() == target.len();
+    let mut narrower = source.len() == target.len();
+    for (source, target) in source.iter().zip(target) {
+        budget.poll()?;
+        if !strict_reference_widening(types, *source, *target, headers, budget, 0)? {
+            wider = false;
+        }
+        if !strict_reference_widening(types, *target, *source, headers, budget, 0)? {
+            narrower = false;
+        }
+        if !wider {
+            break;
+        }
+    }
+    Ok(wider && !narrower)
+}
+
+/// Each argument's proved source node at one invoke, in operand order. The receiver sits at the
+/// lowest consumed stack depth; the arguments above it keep the descriptor's order. A reference
+/// argument needs one proved arena node; a primitive argument carries the exact base type the
+/// invoke's own descriptor states (the verifier already attested that conversion). A missing,
+/// ambiguous or null reference proof returns `None`: the call's declared consumption stays
+/// unproved, and no other admission of the same method changes.
+fn invoke_argument_types(
+    ssa: &jarde_jvm::method_ir::SsaTable,
+    instruction: &jarde_jvm::method_ir::SsaInstruction,
+    descriptor: &[u8],
+    is_static: bool,
+    values: &BTreeMap<jarde_jvm::method_ir::ValueId, BTreeSet<usize>>,
+    types: &mut DeclaredGenericTypes,
+    budget: &mut Budget,
+) -> Result<Option<Vec<usize>>> {
+    use jarde_jvm::method_ir::{Slot, Value};
+    let Ok(facts) = jarde_reader::classfile::descriptor_facts(
+        descriptor,
+        jarde_reader::classfile::DescriptorKind::Method,
+    ) else {
+        return Ok(None);
+    };
+    let parameters: Vec<&[u8]> = facts
+        .parameters()
+        .iter()
+        .filter_map(|parameter| parameter.bytes(descriptor))
+        .collect();
+    let mut operands: Vec<(u32, jarde_jvm::method_ir::ValueId)> = instruction
+        .reads()
+        .iter()
+        .filter_map(|(slot, value)| match slot {
+            Slot::Stack(depth) => Some((*depth, *value)),
+            _ => None,
+        })
+        .collect();
+    if !is_static {
+        let Some(receiver) = operands.iter().map(|(depth, _)| *depth).min() else {
+            return Ok(None);
+        };
+        operands.retain(|(depth, _)| *depth != receiver);
+    }
+    operands.sort_by_key(|(depth, _)| *depth);
+    budget.charge(Cost::IrItems, operands.len() as u64)?;
+    if operands.len() != parameters.len() {
+        return Ok(None);
+    }
+    let mut arguments = Vec::with_capacity(operands.len());
+    for (position, (_, value)) in operands.iter().enumerate() {
+        let parameter = parameters[position];
+        let base = match ssa.value(*value).ty() {
+            Value::Int if matches!(parameter, [b'Z' | b'B' | b'C' | b'S' | b'I']) => parameter[0],
+            Value::Long if parameter == *b"J" => b'J',
+            Value::Float if parameter == *b"F" => b'F',
+            Value::Double if parameter == *b"D" => b'D',
+            Value::Ref(_) | Value::Null => {
+                let Some(nodes) = values.get(value) else {
+                    return Ok(None);
+                };
+                if nodes.len() != 1 {
+                    return Ok(None);
+                }
+                arguments.push(*nodes.iter().next().expect("the single proved node"));
+                continue;
+            }
+            _ => return Ok(None),
+        };
+        budget.charge(Cost::IrItems, 1)?;
+        arguments.push(intern(types, Ty::Base(base), budget)?);
+    }
+    Ok(Some(arguments))
+}
+
+/// Admit one invoke's declared consumption from the published declarations of its receiver
+/// application. `argument_types` carries each argument's proved source node from the current
+/// value state; an absent, non-single or non-convertible argument set leaves the call unproved
+/// (`Found(false)`) without touching any other admission of the same method.
+///
+/// The set of candidates is the same-name, non-bridge, non-synthetic members of the application's
+/// hierarchy closure. Phase 1 (JLS 15.12.2.2) keeps the fixed-arity non-varargs members every
+/// proved argument strictly converts to; the resolved physical member must then be the unique
+/// strictly more specific winner (JLS 15.12.2.5) whose erasure descriptor is the invoke's own
+/// descriptor and whose defining class is the resolver's physical member. Same-erasure candidates
+/// with equal substituted formals are override views of that one member, not competing overloads;
+/// equal substituted formals with a different erasure stay a collision (both maximally specific)
+/// and refuse, exactly as javac reports the ambiguity. Phase 2/3 (boxing, varargs) and unprovable
+/// sibling formals still refuse: only a phase-1 selection is modeled.
 pub fn declared_call_binding<H: RecoveryHeaders>(
     types: &mut DeclaredGenericTypes,
     member: &DeclaredGenericMemberTypes,
+    argument_types: Option<&[usize]>,
     headers: &mut H,
     budget: &mut Budget,
 ) -> std::result::Result<DependencyResult<bool>, H::Error> {
@@ -2059,10 +2240,6 @@ pub fn declared_call_binding<H: RecoveryHeaders>(
         return Ok(DependencyResult::Unknown);
     };
     budget.charge(Cost::IrItems, descriptor.0.len() as u64)?;
-    let original_descriptor = jarde_reader::classfile::descriptor_facts(
-        &descriptor.0,
-        jarde_reader::classfile::DescriptorKind::Method,
-    )?;
     let applications = match walk_hierarchy(types, *application, None, headers, budget)? {
         DependencyResult::Found(applications) => applications,
         DependencyResult::Missing => return Ok(DependencyResult::Missing),
@@ -2070,6 +2247,7 @@ pub fn declared_call_binding<H: RecoveryHeaders>(
         DependencyResult::Unknown => return Ok(DependencyResult::Unknown),
     };
     let mut original = false;
+    let mut applicable = Vec::<(ResolvedMemberRef, Vec<usize>)>::new();
     for application in applications {
         let Ty::Reference {
             declaration: class, ..
@@ -2115,10 +2293,9 @@ pub fn declared_call_binding<H: RecoveryHeaders>(
                 }
                 continue;
             }
-            // Substitution can make two originally different overloads present identical
-            // source formals (C<T>.set(T) / set(String), at T=String). Equality of those
-            // substituted types cannot prove which physical descriptor javac will choose.
-            if facts.parameters() != original_descriptor.parameters() {
+            // Varargs members only compete in a later invocation phase this domain does not
+            // model, so their presence keeps the phase-1 selection unproved.
+            if candidate.access_flags & ACC_VARARGS != 0 {
                 return Ok(DependencyResult::Found(false));
             }
             let candidate_ref = ResolvedMemberRef {
@@ -2130,18 +2307,85 @@ pub fn declared_call_binding<H: RecoveryHeaders>(
                     descriptor: candidate.descriptor.raw().clone(),
                 },
             };
-            match declared_member_types(types, application, &candidate_ref, *bci, headers, budget)?
-            {
+            let candidate_parameters = match declared_member_types(
+                types,
+                application,
+                &candidate_ref,
+                *bci,
+                headers,
+                budget,
+            )? {
                 DependencyResult::Found(DeclaredGenericMemberTypes::Method {
                     parameters: candidate_parameters,
                     ..
-                }) if candidate_parameters == *parameters => {}
+                }) => candidate_parameters,
                 DependencyResult::Found(_) => return Ok(DependencyResult::Found(false)),
+                // A header the substitution still waits for delays the whole admission;
+                // an unprovable sibling formals set only ever breaks the proof, never
+                // creates it, so both refuse this call's declared consumption.
                 DependencyResult::Missing => return Ok(DependencyResult::Missing),
-                DependencyResult::Ambiguous => return Ok(DependencyResult::Ambiguous),
-                DependencyResult::Unknown => return Ok(DependencyResult::Unknown),
+                DependencyResult::Ambiguous | DependencyResult::Unknown => {
+                    return Ok(DependencyResult::Found(false));
+                }
+            };
+            if actual {
+                original = true;
             }
-            original |= actual;
+            // JLS 15.12.2.2 phase 1: every proved argument strictly converts to the
+            // substituted formal. Candidates outside this set cannot carry the selection.
+            if let Some(args) = argument_types
+                && args.len() == candidate_parameters.len()
+            {
+                let mut applicable_candidate = true;
+                for (argument, formal) in args.iter().zip(&candidate_parameters) {
+                    if !strict_reference_widening(types, *argument, *formal, headers, budget, 0)? {
+                        applicable_candidate = false;
+                        break;
+                    }
+                }
+                if applicable_candidate {
+                    applicable.push((candidate_ref, candidate_parameters));
+                }
+            }
+        }
+    }
+    if argument_types.is_none() {
+        return Ok(DependencyResult::Found(false));
+    };
+    if !original {
+        return Ok(DependencyResult::Found(false));
+    }
+    let Some((_, member_formals)) = applicable
+        .iter()
+        .find(|(candidate, _)| candidate == declaration)
+    else {
+        return Ok(DependencyResult::Found(false));
+    };
+    for (other, other_formals) in &applicable {
+        if other == declaration {
+            continue;
+        }
+        let SymbolRef::Method {
+            descriptor: other_descriptor,
+            ..
+        } = &other.member
+        else {
+            return Ok(DependencyResult::Found(false));
+        };
+        // Same erasure and same substituted formals: override views of the one member the
+        // resolver selected, not a competing overload. A different erasure with equal
+        // substituted formals stays a collision and refuses below.
+        if other_descriptor == descriptor && other_formals == member_formals {
+            continue;
+        }
+        if !formal_set_strictly_more_specific(
+            types,
+            member_formals,
+            other_formals,
+            headers,
+            budget,
+        )? {
+            return Ok(DependencyResult::Found(false));
         }
     }
     Ok(DependencyResult::Found(original))
@@ -3056,14 +3300,36 @@ pub fn declared_value_types<H: RecoveryHeaders>(
                 let Some(member) = member else {
                     continue;
                 };
-                if matches!(&member, DeclaredGenericMemberTypes::Method { .. })
-                    && matches!(
-                        declared_call_binding(&mut types, &member, headers, budget)?,
+                if matches!(&member, DeclaredGenericMemberTypes::Method { .. }) {
+                    let SymbolRef::Method {
+                        descriptor: invoke_descriptor,
+                        ..
+                    } = &symbol
+                    else {
+                        continue;
+                    };
+                    let argument_types = invoke_argument_types(
+                        ssa,
+                        instruction,
+                        &invoke_descriptor.0,
+                        is_static,
+                        &values,
+                        &mut types,
+                        budget,
+                    )?;
+                    if matches!(
+                        declared_call_binding(
+                            &mut types,
+                            &member,
+                            argument_types.as_deref(),
+                            headers,
+                            budget,
+                        )?,
                         DependencyResult::Found(true)
-                    )
-                {
-                    budget.charge(Cost::IrItems, 1 + block.block().path().len() as u64)?;
-                    types.unique_calls.push((block.block().clone(), bci));
+                    ) {
+                        budget.charge(Cost::IrItems, 1 + block.block().path().len() as u64)?;
+                        types.unique_calls.push((block.block().clone(), bci));
+                    }
                 }
                 let result = match &member {
                     DeclaredGenericMemberTypes::Field { ty, .. }
@@ -3231,5 +3497,51 @@ pub fn declared_value_types<H: RecoveryHeaders>(
         }
     }
     prove_declared_relations(&mut types, headers, budget)?;
+    // Coherent head fallback: a refused inherited consumer on a parameterized application
+    // whose erased spelling cannot re-select the physical invoke under the same substituted
+    // hierarchy. Publishing the parameterized class header beside such a degraded body would
+    // not compile, so the class head must drop the parameterization.
+    if let Some(receiver) = types.receiver {
+        for (owner, member) in types.members.clone() {
+            let DeclaredGenericMemberTypes::Method {
+                application,
+                bci,
+                erased_parameters,
+                ..
+            } = &member
+            else {
+                continue;
+            };
+            if types
+                .unique_calls
+                .iter()
+                .any(|(block, call)| *block == owner && *call == *bci)
+            {
+                continue;
+            }
+            let inherited =
+                receiver == *application || types.relations.contains(&(receiver, *application));
+            if !inherited {
+                continue;
+            }
+            budget.poll()?;
+            if !has_source_arguments(&types, *application, budget)? {
+                continue;
+            }
+            budget.charge(Cost::IrItems, erased_parameters.len() as u64)?;
+            if !matches!(
+                declared_call_binding(
+                    &mut types,
+                    &member,
+                    Some(erased_parameters),
+                    headers,
+                    budget,
+                )?,
+                DependencyResult::Found(true)
+            ) {
+                types.raw_header_fallback = true;
+            }
+        }
+    }
     Ok(DependencyResult::Found(types))
 }

@@ -7028,6 +7028,7 @@ impl Engine {
                 }
             }
         }
+        let mut raw_header_fallback_required = false;
         let mut class_scope = None;
         let class_signature_present = read
             .facts
@@ -7035,6 +7036,7 @@ impl Engine {
             .iter()
             .any(|attribute| attribute.name.raw().0 == b"Signature");
         let mut class_signature_stop = false;
+        let physical_class_header = declaration.declaration.clone();
         match declaration.project_generic_signature(
             &read.bytes,
             &read.facts.attributes,
@@ -7607,9 +7609,12 @@ impl Engine {
                                 // classes retain the existing census cost.
                                 // A pending class Signature also needs every constructor/use
                                 // accounted for, even when no member has its own Signature.
+                                // The same holds once the fold already projected the head:
+                                // the coherent head fallback must see every inherited use of
+                                // the members whose declared recovery degraded.
                                 capture_member_uses: same_class_census_needed
                                     || generic_call_asts_needed
-                                    || (class_signature_present && class_scope.is_none()),
+                                    || class_signature_present,
                                 capture_member_use_bootstrap: member_use_scans.is_empty(),
                                 retain_generic_call_asts: generic_call_asts_needed,
                                 static_member_target: static_target.as_ref(),
@@ -10247,6 +10252,28 @@ impl Engine {
                 } else {
                     (None, Vec::new())
                 };
+                // The staged declared methods carry the precise per-point rollback proof from
+                // their own declared arenas; a method whose declared types never bound only
+                // has its erased bodies, so any inherited `this` call there stays a potential
+                // unselectable consumer of the parameterized head.
+                for (_, ast, _) in &declared_method_asts {
+                    if jarde_java::report::class_source_declared_types(ast)
+                        .is_some_and(|types| types.raw_header_fallback)
+                    {
+                        raw_header_fallback_required = true;
+                        break;
+                    }
+                }
+                let declared_identities: Vec<_> = declared_method_asts
+                    .iter()
+                    .map(|(identity, _, _)| identity.clone())
+                    .collect();
+                let class_internal = read.facts.this_class.raw().0.clone();
+                // The parent member table is resolved only when a degraded instance body
+                // actually carries a same-class invoke, so classes whose declared recovery
+                // bound everywhere pay no extra header read.
+                let mut parent_members: Option<Vec<(Vec<u8>, Vec<u8>)>> = None;
+                let mut parent_members_resolved = false;
                 if !ends_the_request(&execution)
                     && let Err(error) = project_declared_method_bodies(
                         &mut declaration,
@@ -10270,6 +10297,80 @@ impl Engine {
                 {
                     merge_execution(&mut execution, stop_execution(&error, budget));
                     diagnostics.push(stop_diagnostic(&error, class_provenance.clone()));
+                }
+                // Coherent head fallback (A2.2 gap B): with the parameterized head published,
+                // a refused inherited consumer whose erased spelling cannot re-select its
+                // physical invoke makes the projected head and the degraded body incoherent.
+                // The head drops the parent parameterization; the physical header itself
+                // always re-selects the original invokes, because its formals are the invoke
+                // descriptors' own parameter types.
+                if declaration.declaration != physical_class_header {
+                    let mut fallback = raw_header_fallback_required;
+                    if !fallback {
+                        for scan in &member_use_scans {
+                            let Some(identity) = scan.member.as_ref() else {
+                                continue;
+                            };
+                            if declared_identities
+                                .iter()
+                                .any(|declared| declared == identity)
+                            {
+                                continue;
+                            }
+                            let Some(index) = methods
+                                .iter()
+                                .position(|method| &method.item.identity == identity)
+                            else {
+                                continue;
+                            };
+                            if methods[index].item.access_flags & 0x0008 != 0 {
+                                continue;
+                            }
+                            let inherited_invokes = scan.invokes.iter().any(|invoke| {
+                                // A degraded body's `this`-receiver invokes keep the class's
+                                // own symbolic owner; only those spellings can lose their
+                                // target under the projected head.
+                                invoke.owner.as_slice() == class_internal.as_slice()
+                                    && !invoke.name.starts_with(b"<")
+                            });
+                            if !inherited_invokes {
+                                continue;
+                            }
+                            if !parent_members_resolved {
+                                parent_members_resolved = true;
+                                parent_members = resolve_parent_member_table(
+                                    content,
+                                    environment,
+                                    &mut recovery_headers,
+                                    &mut execution,
+                                    budget,
+                                    &read.facts,
+                                );
+                            }
+                            let inherited_target = scan.invokes.iter().any(|invoke| {
+                                invoke.owner.as_slice() == class_internal.as_slice()
+                                    && !invoke.name.starts_with(b"<")
+                                    && parent_members.as_ref().is_some_and(|members| {
+                                        members.iter().any(|(name, descriptor)| {
+                                            name == &invoke.name && descriptor == &invoke.descriptor
+                                        })
+                                    })
+                            });
+                            if inherited_target {
+                                fallback = true;
+                                break;
+                            }
+                        }
+                    }
+                    if fallback && let Some(raw) = raw_parent_header_line(&declaration.declaration)
+                    {
+                        declaration.declaration = raw;
+                        declaration.generic_refusal = Some(
+                            "projection rolled back: the refused inherited consumers \
+                                 need the raw parent erasure"
+                                .to_owned(),
+                        );
+                    }
                 }
             }
             (
@@ -11872,6 +11973,91 @@ fn project_declared_method_bodies(
     Ok(())
 }
 
+/// The physical parent's own method table, resolved once through the shared header cache.
+/// The coherent head fallback matches a degraded body's same-class invokes against it; a class
+/// whose declared recovery bound everywhere never calls this, so it pays no extra header read.
+fn resolve_parent_member_table(
+    content: &[ArtifactSnapshot],
+    environment: &ResolutionEnvironment,
+    recovery_headers: &mut std::collections::BTreeMap<
+        (String, Vec<u8>),
+        DependencyResult<ReferenceClassHeader>,
+    >,
+    execution: &mut ExecutionReport,
+    budget: &mut Budget,
+    facts: &ClassMemberFacts,
+) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let super_name = facts.super_class.as_ref()?.raw().0.clone();
+    let loader = environment.runtime.load_domain.loader.clone();
+    if let Some(DependencyResult::Found(header)) =
+        recovery_headers.get(&(loader.0.clone(), super_name.clone()))
+    {
+        return Some(
+            header
+                .methods
+                .iter()
+                .map(|method| {
+                    (
+                        method.name.raw().0.clone(),
+                        method.descriptor.raw().0.clone(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    let mut inputs = Vec::new();
+    let mut headers = RecoveryHeaderReads {
+        content,
+        environment,
+        enclosing: None,
+        ir: None,
+        cache: recovery_headers,
+        execution,
+        inputs: &mut inputs,
+    };
+    let DependencyResult::Found(header) =
+        jarde_java::source_proof::RecoveryHeaders::selected_generic_from(
+            &mut headers,
+            &loader,
+            &super_name,
+            budget,
+        )
+        .ok()?
+    else {
+        return None;
+    };
+    Some(
+        header
+            .methods
+            .iter()
+            .map(|method| {
+                (
+                    method.name.raw().0.clone(),
+                    method.descriptor.raw().0.clone(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The projected header line with the parameterized parent spelling reduced to the physical
+/// superclass name. The rollback world claims no parent type arguments; the class's own type
+/// parameters (spelled before `extends`) stay, because its members still consume them.
+fn raw_parent_header_line(projected: &str) -> Option<String> {
+    let extends = projected.find(" extends ")?;
+    let after = &projected[extends + " extends ".len()..];
+    let open = after.find('<')?;
+    let close = open + after[open..].rfind('>')?;
+    let parent = after[..open].trim_end();
+    let rest = after[close + 1..].trim_start();
+    let mut line = format!("{} extends {}", projected[..extends].trim_end(), parent);
+    if !rest.is_empty() {
+        line.push(' ');
+        line.push_str(rest);
+    }
+    Some(line)
+}
+
 /// Only Signatures that mention a class or method binder need the same-class generic-call
 /// transaction. Concrete parameterized declarations keep the ordinary/deferred projection path;
 /// a constructor's own method binders likewise stay on its established constructor route.
@@ -12326,6 +12512,16 @@ fn generic_call_method_init_record(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The member's Signature attribute count: a unique shell means the member's own generic
+/// declaration is stated and can govern overload resolution while its projection is pending.
+fn header_signature_shell_count(header: &MemberHeader) -> usize {
+    header
+        .attributes
+        .iter()
+        .filter(|attribute| attribute.name.raw().0 == b"Signature")
+        .count()
+}
+
 fn prove_generic_call_overload_site(
     invoke: &class_source::SameClassInvokeUse,
     caller: &class_source::SameClassGenericMethodContract,
@@ -12412,12 +12608,20 @@ fn same_class_overload_candidates(
                     .get(&index)
                     .and_then(|input| input.projection_state.as_ref())
             });
-            let generic_signature_projected = projection
+            let projected = projection
                 .map(|state| state.generic_signature_projected)
                 .unwrap_or(record.generic_signature_projected);
             let declaration_present = projection
                 .map(|state| state.declaration.is_some())
                 .unwrap_or(record.declaration.is_some());
+            // A member whose projection is still undecided in its own component has no
+            // emitted form yet. Overload resolution compares the declarations the original
+            // compiler resolved against, so such a sibling presents its own generic
+            // Signature — the physical declaration fact — instead of the erasure fallback
+            // that only a refused projection has earned.
+            let generic_signature_projected = projected
+                || (!record.generic_signature_refused
+                    && header_signature_shell_count(&method_headers[index]) == 1);
             Some((
                 &record.item.identity,
                 generic_signature_projected,
@@ -12446,16 +12650,54 @@ fn same_class_overload_candidates(
                     Err(_) => return Ok(None),
                 };
             let contract = if let Some(state) = projection {
-                class_source::staged_same_class_generic_method_contract_with_state(
-                    record,
-                    state,
-                    header,
-                    &attributes,
-                    bytes,
-                    pool,
-                    class_scope,
-                    budget,
-                )
+                if state.generic_signature_projected {
+                    class_source::staged_same_class_generic_method_contract_with_state(
+                        record,
+                        state,
+                        header,
+                        &attributes,
+                        bytes,
+                        pool,
+                        class_scope,
+                        budget,
+                    )
+                } else {
+                    // The member is still pending in its own component, so no staged
+                    // declaration exists yet. Phase-1 resolution compares the source
+                    // declarations the original compiler resolved against, and the
+                    // header's own generic Signature is that physical fact; only a
+                    // member without a Signature shell stays on its raw erasure
+                    // contract. A member whose admission already refused keeps the
+                    // erased emission contract through the refusal path instead.
+                    match class_source::same_class_generic_method_contract_from_signature(
+                        record.item.identity.clone(),
+                        header,
+                        &attributes,
+                        bytes,
+                        pool,
+                        class_scope,
+                        budget,
+                    ) {
+                        Ok(Some(contract)) => Ok(Some(contract)),
+                        other => {
+                            let raw =
+                                class_source::staged_same_class_generic_method_contract_with_state(
+                                    record,
+                                    state,
+                                    header,
+                                    &attributes,
+                                    bytes,
+                                    pool,
+                                    class_scope,
+                                    budget,
+                                )?;
+                            match other {
+                                Ok(None) => Ok(raw),
+                                error => error.map(|_| raw),
+                            }
+                        }
+                    }
+                }
             } else if record.generic_signature_projected
                 && !record.generic_signature_refused
                 && declaration_present
@@ -12686,12 +12928,6 @@ fn project_generic_call_components(
             if invoke.owner.as_slice() != class_internal || invoke.name.starts_with(b"<") {
                 continue;
             }
-            let Some(arity) = descriptor_facts(&invoke.descriptor, DescriptorKind::Method)
-                .ok()
-                .map(|descriptor| descriptor.parameters().len())
-            else {
-                continue;
-            };
             let Some(caller) = index_for_method(&invoke.physical_caller)
                 .filter(|caller| input_by_index.contains_key(caller))
             else {
@@ -12700,17 +12936,18 @@ fn project_generic_call_components(
             for callee in input_by_index.keys() {
                 budget.poll()?;
                 let header = &method_headers[*callee];
+                // The dependency edge follows the invoke's physical target: the one member
+                // whose name and descriptor the bytecode itself states. Same-arity siblings
+                // stay out — the strict phase-1 winner proof binds the call inside the
+                // caller's own recovery, and each sibling's admission is its own judgment.
                 if header.name.raw().0 != invoke.name
-                    || descriptor_facts(&header.descriptor.raw().0, DescriptorKind::Method)
-                        .ok()
-                        .is_none_or(|descriptor| descriptor.parameters().len() != arity)
+                    || header.descriptor.raw().0 != invoke.descriptor
                 {
                     continue;
                 }
-                // Every pending same-arity sibling is part of overload selection, so a caller
-                // waits for that sibling's header. The caller's own sibling identity is not a
-                // dependency unless the bytecode actually invokes that same physical method;
-                // otherwise this would invent a self-cycle for a call to another overload.
+                // The caller's own sibling identity is not a dependency unless the bytecode
+                // actually invokes that same physical method; otherwise this would invent a
+                // self-cycle for a call to another overload.
                 let is_physical_self_call = methods[caller].item.identity.name.0 == invoke.name
                     && methods[caller].item.identity.descriptor.0 == invoke.descriptor;
                 if *callee != caller || is_physical_self_call {
@@ -28829,21 +29066,39 @@ public class Probe {
         let entries = compiled_entries(false);
         let complete = report(&entries, "demo/Op");
         for dimension in ["output", "read", "ir"] {
-            let mut limits = budget().limits().clone();
-            match dimension {
-                "output" => limits.output_bytes = complete.usage.output_bytes - 1,
-                "read" => limits.read_bytes = complete.usage.read_bytes - 1,
-                "ir" => limits.ir_items = complete.usage.ir_items - 1,
+            let total = match dimension {
+                "output" => complete.usage.output_bytes,
+                "read" => complete.usage.read_bytes,
+                "ir" => complete.usage.ir_items,
                 _ => unreachable!(),
-            }
-            let stopped = report_with_budget(&entries, "demo/Op", Budget::new(limits));
-            assert!(
-                matches!(
-                    stopped.enum_constant_proof,
+            };
+            // The strict call-winner proof reads its assignability evidence inside the same
+            // run, so the enum proof's own stop boundary sits some bytes below the run total;
+            // walk down to it instead of pinning an exact cross-run accounting.
+            let mut stopped = None;
+            let boundary_steps = [
+                1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192,
+            ];
+            'search: for below in boundary_steps {
+                let mut limits = budget().limits().clone();
+                match dimension {
+                    "output" => limits.output_bytes = total - below,
+                    "read" => limits.read_bytes = total - below,
+                    "ir" => limits.ir_items = total - below,
+                    _ => unreachable!(),
+                }
+                let candidate = report_with_budget(&entries, "demo/Op", Budget::new(limits));
+                if matches!(
+                    candidate.enum_constant_proof,
                     crate::enum_constants::ClassSourceEnumConstantProof::Stopped { .. }
-                ),
-                "{dimension}"
-            );
+                ) {
+                    stopped = Some((below, candidate));
+                    break 'search;
+                }
+            }
+            let (below, stopped) =
+                stopped.expect("the enum proof has a budget stop boundary below the run total");
+            println!("{dimension}: boundary at total-{below}");
             assert!(!stopped.text.contains("ADD {"), "{dimension}");
             assert!(!stopped.text.contains("MULTIPLY {"), "{dimension}");
             assert!(
