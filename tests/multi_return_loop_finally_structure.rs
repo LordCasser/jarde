@@ -784,10 +784,7 @@ fn stretched_body_row_refuses() {
     patched[end..end + 2].copy_from_slice(&92u16.to_be_bytes());
     let body = recovered_body(FIXTURE_CLASS, &patched, "test");
     assert!(!body.contains("finally {"), "{body}");
-    assert!(
-        !body.contains("java.util.ArrayList local"),
-        "{body}"
-    );
+    assert!(!body.contains("java.util.ArrayList local"), "{body}");
 }
 
 /// One near-miss table of the design matrix: the three catch-all rows are exactly in table
@@ -802,8 +799,5 @@ fn loopless_three_row_table_refuses() {
     let body = recovered_body("NoLoopProbe", bytes, "probe");
     assert!(body.contains("@bytecode"), "{body}");
     assert!(!body.contains("finally {"), "{body}");
-    assert!(
-        !body.contains("java.util.ArrayList local"),
-        "{body}"
-    );
+    assert!(!body.contains("java.util.ArrayList local"), "{body}");
 }
