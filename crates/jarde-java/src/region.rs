@@ -7819,6 +7819,20 @@ impl Walker<'_> {
             crate::guard::Shape::LockGuardFinally { .. } => self
                 .lock_guard_finally_body(&current, &plan, frame)?
                 .map(|body| (body, None)),
+            // The straight-increment statement's protected body: the same bounded walker, with
+            // the certificate's one row and no saved value — the body is ordinary straight code
+            // the walk recovers, and the builder writes the normal copy as the `finally` body.
+            crate::guard::Shape::StraightIncrementFinally { row_ordinal, .. } => self
+                .bounded_shared_finally_body(
+                    current,
+                    plan.body(),
+                    None,
+                    ((*row_ordinal, plan.body()), None),
+                    &plan,
+                    frame,
+                    None,
+                )?
+                .map(|body| (body, None)),
             crate::guard::Shape::LoopFinally { .. } => self
                 .loop_finally_regions(&current, &plan, frame)?
                 .map(|(body, cleanup)| (body, Some(cleanup))),

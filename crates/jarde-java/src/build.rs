@@ -23910,6 +23910,11 @@ impl<'a> Builder<'a> {
                 normal_cleanup,
                 completion,
                 ..
+            }
+            | guard::Shape::StraightIncrementFinally {
+                normal_cleanup,
+                completion,
+                ..
             } => {
                 // The statement is the one `try { … } finally { … }` the certificate
                 // proved: the protected body is the walk's own region tree (a loop

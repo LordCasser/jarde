@@ -524,6 +524,31 @@ pub enum Shape {
         /// How the normal path completes after its release.
         completion: LockGuardCompletion,
     },
+    /// The straight-increment skeleton: one catch-all row over a protected body whose
+    /// instructions cannot raise, and two cleanup copies that are the **same** run of pure local
+    /// increments — compared as whole `Operation`s, slot and amount together, so `wide iinc` and
+    /// the short form are one statement and a same-slot different-amount pair is refused.
+    ///
+    /// The safety source is the pair of copies itself: both exits of the statement run the same
+    /// pure increment run exactly once — the normal copy after the body, the handler's before it
+    /// rethrows the exception it bound — so one `finally` clause runs that run once per exit path.
+    /// The body's own shape is the region walk's, and the handler block is claimed because the
+    /// shape's own handler edge is one no instruction of the body can take.
+    ///
+    /// This is a shape of its own beside the lock guard, not a widening of it: a cleanup of
+    /// loads, field reads and calls is the lock guard's grammar and a cleanup headed by the
+    /// `this` load is the conditional family's, so neither certificate reads a shape this one
+    /// claims, and no completion beside the run continuing at one block of its own is admitted.
+    StraightIncrementFinally {
+        row_ordinal: u32,
+        /// The increment copy the normal path runs, as an instruction range.
+        normal_cleanup: (u32, u32),
+        /// The increment copy the handler runs, as an instruction range.
+        handler_cleanup: (u32, u32),
+        /// How the normal path completes after its copy: the transfer to the statement's own
+        /// continuation, which is one block of its own the statement does not claim.
+        completion: LockGuardCompletion,
+    },
     /// The row-set resource guard: one resource **local** the protected body's loop reads and both
     /// cleanup copies close, with the row set covering the one `finally` the source wrote.
     ///
@@ -561,9 +586,10 @@ pub enum Shape {
 
 /// How a guarded `finally` statement completes on the normal path.
 ///
-/// The lock guard and the resource guard state their completions with this one enum — the forms are
-/// javac's own normal-path lowerings of `finally` — and each certificate admits its own subset with
-/// its own proof, so a form one shape never produces stays unreachable rather than unchecked.
+/// The lock guard, the resource guard and the straight-increment certificates state their
+/// completions with this one enum — the forms are javac's own normal-path lowerings of `finally`
+/// — and each certificate admits its own subset with its own proof, so a form one shape never
+/// produces stays unreachable rather than unchecked.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LockGuardCompletion {
     /// The method returns a value: the protected body stores it in one local, the release runs, and
@@ -823,6 +849,7 @@ impl Plan {
             | Shape::TwoCatchReturnFinally { .. }
             | Shape::NestedCleanupFinally { .. }
             | Shape::LockGuardFinally { .. }
+            | Shape::StraightIncrementFinally { .. }
             | Shape::ResourceGuardFinally { .. } => &FINALLY,
         }
     }
@@ -6447,6 +6474,321 @@ fn prove_lock_guard_finally(
         nested_finally: None,
         facts: origins,
     }))
+}
+
+/// The straight-increment finally: one catch-all row over a body that states no instruction which
+/// can raise, two cleanup copies that are the same pure `iinc` run, and a normal path whose one
+/// transfer hands the run to one block of its own.
+///
+/// The handler is entered with the exception it binds on the stack, stores it into its parameter,
+/// runs the copy and rethrows that one value — the same chain the lock guard reads its release
+/// with — and the row set states the ordering: the lead before the range is covered by nothing, so
+/// a `finally` folded from the two copies runs once per exit path on the slots the increments
+/// name. The reading keeps the shape the dead handler edge belongs to: nothing in the body can
+/// raise, so the edge the table states is one no instruction takes, and the clause presents what
+/// the flat reading left as an uncovered block.
+fn prove_straight_increment_finally(
+    facts: &mut Facts<'_>,
+    current: &CanonicalBlockId,
+) -> Result<Option<Plan>, StopReason> {
+    let [row] = facts.handlers else {
+        return Ok(None);
+    };
+    if row.catch_type_index.is_some()
+        || row.start_bci >= row.end_bci
+        || row.start_bci < current.bci()
+        || facts.block_of(row.start_bci) != Some(current)
+    {
+        return Ok(None);
+    }
+    let Some(handler) = facts.row_handler(row) else {
+        return Ok(None);
+    };
+    if handler.bci() != row.handler_bci || !facts.view.successor_ids(&handler).is_empty() {
+        return Ok(None);
+    }
+    // The statement's lead: the run this block states before the protected range begins. No row
+    // of the table covers one of its instructions — the ordering the one `finally` needs — and it
+    // completes into the range, so no `return` or `athrow` stands there.
+    let lead: Vec<u32> = facts.bcis((current.bci(), row.start_bci));
+    for bci in &lead {
+        facts.charge(*bci)?;
+        if !facts.covering(*bci).is_empty() {
+            return Ok(None);
+        }
+    }
+    if lead.iter().any(|bci| {
+        matches!(
+            facts.op(*bci),
+            Some(Operation::Return) | Some(Operation::Throw)
+        )
+    }) {
+        return Ok(None);
+    }
+    // The handler's own instructions: bind, copy, reload, rethrow.
+    let exceptional: Vec<u32> = facts
+        .in_block(&handler)
+        .iter()
+        .map(SsaInstruction::bci)
+        .collect();
+    let Some((&primary_store, handler_tail)) = exceptional.split_first() else {
+        return Ok(None);
+    };
+    let Some((&rethrow, handler_middle)) = handler_tail.split_last() else {
+        return Ok(None);
+    };
+    let Some((&primary_load, handler_cleanup)) = handler_middle.split_last() else {
+        return Ok(None);
+    };
+    let (Some(Operation::Store { slot: primary }), Some(Operation::Load { slot: reloaded })) =
+        (facts.op(primary_store), facts.op(primary_load))
+    else {
+        return Ok(None);
+    };
+    if primary != reloaded
+        || facts.op(rethrow) != Some(&Operation::Throw)
+        || !handler_binding(facts, primary_store)
+    {
+        return Ok(None);
+    }
+    let (Some(store), Some(load), Some(throw)) = (
+        facts.step(primary_store),
+        facts.step(primary_load),
+        facts.step(rethrow),
+    ) else {
+        return Ok(None);
+    };
+    let throw_input = stack_operands(throw.instruction);
+    if throw_input.len() != 1
+        || !store.instruction.writes().iter().any(|(slot, written)| {
+            *slot == Slot::Local(*primary)
+                && load
+                    .instruction
+                    .reads()
+                    .iter()
+                    .any(|(_, read)| facts.same(*written, *read))
+        })
+        || !load.instruction.writes().iter().any(|(slot, written)| {
+            matches!(slot, Slot::Stack(_)) && facts.same(*written, throw_input[0].1)
+        })
+    {
+        return Ok(None);
+    }
+    let Some(handler_increments) = straight_increment_copy(facts, handler_cleanup, *primary) else {
+        return Ok(None);
+    };
+    // The normal path: the copy, then the one transfer to the statement's continuation. The
+    // certificate reads no other completion — a saved return, a fused tail or the lock guard's own
+    // bare void `return` is another shape's, and the copies' grammar already told this one.
+    let before_handler = facts.bcis((row.start_bci, handler.bci()));
+    let Some((&normal_last, normal_middle)) = before_handler.split_last() else {
+        return Ok(None);
+    };
+    if facts.op(normal_last) != Some(&Operation::Transfer) {
+        return Ok(None);
+    }
+    let Some(cleanup_start) = normal_middle.len().checked_sub(handler_cleanup.len()) else {
+        return Ok(None);
+    };
+    let normal_cleanup = &normal_middle[cleanup_start..];
+    let Some(normal_block) = facts.block_of(normal_last) else {
+        return Ok(None);
+    };
+    let continuations = facts.view.successor_ids(normal_block);
+    let [continuation] = continuations.as_slice() else {
+        return Ok(None);
+    };
+    let (Some(continuation_node), Some(normal_node)) = (
+        facts.view.index_of(continuation),
+        facts.view.index_of(normal_block),
+    ) else {
+        return Ok(None);
+    };
+    if facts.view.predecessors(continuation_node) != [normal_node] {
+        return Ok(None);
+    }
+    if facts.in_block(continuation).len() == 1
+        && matches!(facts.op(continuation.bci()), Some(Operation::Return))
+        && facts
+            .step(continuation.bci())
+            .is_some_and(|step| stack_operands(step.instruction).is_empty())
+    {
+        return Ok(None);
+    }
+    let Some(normal_increments) = straight_increment_copy(facts, normal_cleanup, *primary) else {
+        return Ok(None);
+    };
+    // The two copies are the same run of increments — slot and amount together. A same-slot
+    // different-amount pair is the two statements the source wrote, not one `finally` both paths
+    // run, so the whole `Operation` is what the comparison reads.
+    if normal_increments != handler_increments {
+        return Ok(None);
+    }
+    // The range the normal copy follows, and the copies' own placement outside it.
+    if row.end_bci != normal_cleanup[0] {
+        return Ok(None);
+    }
+    if normal_cleanup
+        .iter()
+        .chain(handler_cleanup.iter())
+        .any(|bci| row.start_bci <= *bci && *bci < row.end_bci)
+    {
+        return Ok(None);
+    }
+    let cleanup_block = facts.block_of(normal_cleanup[0]);
+    if cleanup_block.is_none()
+        || normal_cleanup
+            .iter()
+            .chain([&normal_last])
+            .any(|bci| facts.block_of(*bci) != cleanup_block)
+    {
+        return Ok(None);
+    }
+    let mut protected_blocks = facts.blocks_in((row.start_bci, row.end_bci));
+    protected_blocks.sort_by_key(CanonicalBlockId::bci);
+    // The body is the region walk's to present, and the shape this certificate reads states no
+    // instruction that can raise: the canonical throw sites name every instruction that can, and
+    // none of them stands in the range — the handler edge this certificate accounts for is one no
+    // instruction takes, which is exactly the presentation gap the clause closes.
+    facts.charge(row.start_bci)?;
+    if facts
+        .canonical
+        .throw_sites()
+        .iter()
+        .any(|site| row.start_bci <= site.bci() && site.bci() < row.end_bci)
+    {
+        return Ok(None);
+    }
+    for block in &protected_blocks {
+        facts.charge(block.bci())?;
+        let mut last_protected = None;
+        for instruction in facts.in_block(block) {
+            if instruction.bci() < row.start_bci || instruction.bci() >= row.end_bci {
+                continue;
+            }
+            last_protected = Some(instruction.bci());
+            if facts.op(instruction.bci()) == Some(&Operation::Return) {
+                return Ok(None);
+            }
+        }
+        let successors = facts.view.successor_ids(block);
+        if successors.is_empty() && facts.end_of(block) <= row.end_bci && last_protected.is_some() {
+            return Ok(None);
+        }
+        // A block that holds the range's own end leaves the range *through* the copy the block
+        // continues into. A block that ends inside the range may not leave it anywhere else —
+        // such an exit would skip the run the one `finally` folds.
+        if facts.end_of(block) <= row.end_bci {
+            for successor in &successors {
+                if !protected_blocks.contains(successor) && successor.bci() != row.end_bci {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    // No other row covers a protected instruction or either copy, and every exception edge out of
+    // the protected range is this row's own to this handler — the handler is entered from the body
+    // and nowhere else.
+    for bci in facts
+        .bcis((row.start_bci, row.end_bci))
+        .into_iter()
+        .chain(normal_cleanup.iter().copied())
+        .chain(handler_cleanup.iter().copied())
+    {
+        facts.charge(bci)?;
+        if facts
+            .covering(bci)
+            .iter()
+            .any(|other| other.ordinal != row.ordinal)
+        {
+            return Ok(None);
+        }
+    }
+    for block in facts.canonical.blocks() {
+        facts.charge(block.id().bci())?;
+        for edge in facts
+            .canonical
+            .edges()
+            .iter()
+            .filter(|edge| edge.from() == block.id())
+        {
+            facts.charge(block.id().bci())?;
+            match edge.kind() {
+                CanonicalEdgeKind::Exception { handler_ordinal } => {
+                    if edge.to() != &handler
+                        || handler_ordinal != row.ordinal
+                        || !protected_blocks.contains(block.id())
+                    {
+                        return Ok(None);
+                    }
+                }
+                CanonicalEdgeKind::Call { .. } => return Ok(None),
+                CanonicalEdgeKind::Normal | CanonicalEdgeKind::Return { .. } => {}
+            }
+        }
+    }
+    // The statement owns the block the range and the copies share, and the handler block — and
+    // nothing else: the shape's own handler edge is one no instruction of the body takes, so
+    // without the claim the uncovered scan quotes the copy the flat reading left. A further block
+    // inside this BCI window is one the run reaches from outside the statement, and claiming it
+    // would drop the statements it holds.
+    let mut owned = facts.blocks_in((current.bci(), handler.bci()));
+    if !owned.contains(&handler) {
+        owned.push(handler);
+    }
+    owned.sort_by_key(CanonicalBlockId::bci);
+    if owned.len() != 2 || !owned.contains(current) {
+        return Ok(None);
+    }
+    let end = facts.span_end(rethrow);
+    let origins: Vec<u32> = facts.bcis((row.start_bci, end));
+    let continuation_block = continuation.clone();
+    if owned.contains(&continuation_block) {
+        return Ok(None);
+    }
+    Ok(Some(Plan {
+        shape: Shape::StraightIncrementFinally {
+            row_ordinal: row.ordinal,
+            normal_cleanup: (
+                normal_cleanup[0],
+                facts.span_end(*normal_cleanup.last().unwrap()),
+            ),
+            handler_cleanup: (
+                handler_cleanup[0],
+                facts.span_end(*handler_cleanup.last().unwrap()),
+            ),
+            completion: LockGuardCompletion::Continues {
+                transfer: normal_last,
+                continuation: Continuation::Block(continuation_block.clone()),
+            },
+        },
+        lead: (current.bci(), row.start_bci),
+        body: (row.start_bci, row.end_bci),
+        owned,
+        join: Some(continuation_block),
+        enclosing: None,
+        finally_fallthrough: None,
+        nested_finally: None,
+        facts: origins,
+    }))
+}
+
+/// One cleanup copy of the straight-increment finally, read as the `Operation`s its instructions
+/// state: every instruction of the copy is an `iinc` — none writes the slot the handler bound, and
+/// the run holds at most four of them — so the two copies compare slot and amount together and
+/// `wide iinc` equals the short form of the same statement.
+fn straight_increment_copy(facts: &Facts<'_>, copy: &[u32], bound: u16) -> Option<Vec<Operation>> {
+    if copy.is_empty() || copy.len() > 4 {
+        return None;
+    }
+    copy.iter()
+        .map(|bci| match facts.op(*bci) {
+            Some(increment @ Operation::Increment { slot, .. }) if *slot != bound => {
+                Some(increment.clone())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// One close copy of the resource guard, read as the two instructions that shape writes: a load of
@@ -13895,7 +14237,18 @@ pub(crate) fn shared_finally_candidate(
     }
     if handlers.len() == 1 {
         let row = &handlers[0];
-        // The lock-guard skeleton is asked first: its lead is the acquisition run *before* the
+        // The straight-increment skeleton is asked first: its two copies are pure `iinc` runs, so
+        // the cheap half reads only the row, the handler's binding store and the normal copy's
+        // first instruction — all before a single fact is charged. A row whose cleanup does not
+        // begin in an increment cannot be this shape, and the lock-guard question below needs the
+        // acquisitions, so the two cheap halves are computed side by side and a shape neither
+        // admits keeps the charge it has today.
+        let straight_increment = row.catch_type_index.is_none()
+            && row.start_bci < row.end_bci
+            && row.start_bci >= current.bci()
+            && matches!(ops.get(row.handler_bci), Some(Operation::Store { .. }))
+            && matches!(ops.get(row.end_bci), Some(Operation::Increment { .. }));
+        // The lock-guard skeleton is asked next: its lead is the acquisition run *before* the
         // protected range — one call, or the nested-lock statement's two — so the entry-anchored
         // precondition below does not describe it. The question asked here is the cheap half of
         // that certificate's own shape — one catch-all row beginning where this block does or after
@@ -13912,6 +14265,7 @@ pub(crate) fn shared_finally_candidate(
         // This private slice begins at the method entry and its normal cleanup begins by
         // loading `this`. Reject other one-row finally shapes before charging a new probe.
         if !lock_guard
+            && !straight_increment
             && (row.catch_type_index.is_some()
                 || row.start_bci != 0
                 || current.bci() != 0
@@ -13926,6 +14280,11 @@ pub(crate) fn shared_finally_candidate(
     facts.charge(current.bci())?;
     if handlers.len() == 1
         && let Some(plan) = prove_lock_guard_finally(&mut facts, current)?
+    {
+        return Ok(Some(plan));
+    }
+    if handlers.len() == 1
+        && let Some(plan) = prove_straight_increment_finally(&mut facts, current)?
     {
         return Ok(Some(plan));
     }
