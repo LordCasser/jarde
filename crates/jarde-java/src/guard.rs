@@ -10806,6 +10806,13 @@ fn entry_field_increment_cleanup(
     Ok(Some(copies))
 }
 
+/// The joined value: each arm's last instruction is the one store of the slot its arms share,
+/// the catch's first instruction being the binding store of a slot of its own. Each arm stores a
+/// value the arm itself produced, and the two stored values differ. The join block is that
+/// slot's load and the return, the load reading a phi whose value inputs are exactly the two
+/// stored values — the statement's own two writes merged, whatever instruction computed each
+/// arm's copy and whatever slot holds it. The binding's own proof and the slot's absence from
+/// the rest of the statement stay with the caller.
 fn shared_joined_boolean_value(
     facts: &mut Facts<'_>,
     named: &ExceptionHandlerFact,
@@ -10814,128 +10821,118 @@ fn shared_joined_boolean_value(
 ) -> Result<Option<[u32; 2]>, StopReason> {
     let body = facts.bcis((named.start_bci, named.end_bci));
     let catch = facts.bcis((named.handler_bci, catch_any.end_bci));
-    let ([receiver, argument, call, first_save], [binding, zero, second_save]) =
-        (body.as_slice(), catch.as_slice())
+    let (Some(&first_save), Some(&binding), Some(&second_save)) =
+        (body.last(), catch.first(), catch.last())
     else {
         return Ok(None);
     };
+    let (
+        Some(Operation::Store { slot: joined_slot }),
+        Some(Operation::Store { slot: bound_slot }),
+        Some(Operation::Store { slot: saved_slot }),
+    ) = (
+        facts.op(first_save),
+        facts.op(binding),
+        facts.op(second_save),
+    )
+    else {
+        return Ok(None);
+    };
+    let joined_slot = *joined_slot;
+    // Each arm stores the joined slot exactly once, as its own last instruction, and the binding
+    // store takes a slot of its own — the merge is of two writes of one variable.
+    let arm_stores = |bcis: &[u32]| {
+        bcis.iter()
+            .copied()
+            .filter(|bci| {
+                matches!(facts.op(*bci), Some(Operation::Store { slot }) if *slot == joined_slot)
+            })
+            .count()
+    };
+    if joined_slot == *bound_slot
+        || *saved_slot != joined_slot
+        || arm_stores(&body) != 1
+        || arm_stores(&catch) != 1
+    {
+        return Ok(None);
+    }
     let join_steps = facts.in_block(join);
     let [reload, returned] = join_steps else {
         return Ok(None);
     };
     let (reload, returned) = (reload.bci(), returned.bci());
-    for bci in [
-        *receiver,
-        *argument,
-        *call,
-        *first_save,
-        *binding,
-        *zero,
-        *second_save,
-        reload,
-        returned,
-    ] {
-        facts.charge(bci)?;
-    }
-    if facts.op(*receiver) != Some(&Operation::Load { slot: 0 })
-        || facts.op(*argument) != Some(&Operation::Load { slot: 1 })
-        || !matches!(facts.op(*call), Some(Operation::Invoke(target))
-            if target.kind() == InvokeKind::Special
-                && target.name() == "exc"
-                && target.descriptor() == "(Ljava/lang/Object;)Z")
-        || facts.op(*first_save) != Some(&Operation::Store { slot: 2 })
-        || facts.op(*binding) != Some(&Operation::Store { slot: 3 })
-        || facts.op(*zero) != Some(&Operation::Push(crate::facts::ConstantValue::Int(0)))
-        || facts.op(*second_save) != Some(&Operation::Store { slot: 2 })
-        || facts.op(reload) != Some(&Operation::Load { slot: 2 })
+    // The join block lies past the caller's instruction census, which ends at the rethrow: its
+    // two instructions bill here, once each, where this certificate reads them.
+    facts.charge(reload)?;
+    facts.charge(returned)?;
+    if facts.op(reload) != Some(&Operation::Load { slot: joined_slot })
         || facts.op(returned) != Some(&Operation::Return)
     {
         return Ok(None);
     }
-    let (
-        Some(receiver_step),
-        Some(argument_step),
-        Some(call_step),
-        Some(zero_step),
-        Some(first_step),
-        Some(second_step),
-        Some(reload_step),
-        Some(return_step),
-    ) = (
-        facts.step(*receiver),
-        facts.step(*argument),
-        facts.step(*call),
-        facts.step(*zero),
-        facts.step(*first_save),
-        facts.step(*second_save),
+    let (Some(first_step), Some(second_step), Some(reload_step), Some(return_step)) = (
+        facts.step(first_save),
+        facts.step(second_save),
         facts.step(reload),
         facts.step(returned),
-    )
-    else {
+    ) else {
         return Ok(None);
     };
-    let (
-        receiver_step,
-        argument_step,
-        call_step,
-        zero_step,
-        first_step,
-        second_step,
-        reload_step,
-        return_step,
-    ) = (
-        receiver_step.instruction,
-        argument_step.instruction,
-        call_step.instruction,
-        zero_step.instruction,
+    let (first_step, second_step, reload_step, return_step) = (
         first_step.instruction,
         second_step.instruction,
         reload_step.instruction,
         return_step.instruction,
     );
-    let stack_output = |step: &SsaInstruction| -> Option<ValueId> {
-        let values: Vec<_> = step
-            .writes()
+    let stored = |step: &SsaInstruction| {
+        step.writes()
             .iter()
-            .filter_map(|(slot, value)| matches!(slot, Slot::Stack(_)).then_some(*value))
-            .collect();
-        match values.as_slice() {
-            [value] => Some(*value),
-            _ => None,
-        }
+            .find_map(|(slot, value)| (*slot == Slot::Local(joined_slot)).then_some(*value))
     };
-    let (
-        Some(receiver_value),
-        Some(argument_value),
-        Some(call_value),
-        Some(zero_value),
-        Some(reload_value),
-    ) = (
-        stack_output(receiver_step),
-        stack_output(argument_step),
-        stack_output(call_step),
-        stack_output(zero_step),
-        stack_output(reload_step),
-    )
+    let (Some(first_value), Some(second_value)) = (stored(first_step), stored(second_step)) else {
+        return Ok(None);
+    };
+    // Each arm stores what the arm itself produced: the try's store reads a value some
+    // instruction of its own range defined, the catch's one a value defined after the binding
+    // store, inside the catch's range — not a value reaching in from elsewhere.
+    let first_operands = stack_operands(first_step);
+    let [(_, first_read)] = first_operands.as_slice() else {
+        return Ok(None);
+    };
+    let Definition::Instruction {
+        bci: first_producer,
+        ..
+    } = facts.ssa.value(facts.resolve(*first_read)).def()
     else {
         return Ok(None);
     };
-    let saved = [first_step, second_step].map(|step| {
-        step.writes()
-            .iter()
-            .find_map(|(slot, value)| (*slot == Slot::Local(2)).then_some(*value))
-    });
-    let [Some(first_value), Some(second_value)] = saved else {
+    let second_operands = stack_operands(second_step);
+    let [(_, second_read)] = second_operands.as_slice() else {
         return Ok(None);
     };
+    let Definition::Instruction {
+        bci: second_producer,
+        ..
+    } = facts.ssa.value(facts.resolve(*second_read)).def()
+    else {
+        return Ok(None);
+    };
+    if !(named.start_bci <= *first_producer && *first_producer < named.end_bci)
+        || !(named.handler_bci < *second_producer && *second_producer < catch_any.end_bci)
+    {
+        return Ok(None);
+    }
     let Some(phi) = facts
         .ssa
         .phis()
         .iter()
-        .find(|phi| phi.block() == join && phi.slot() == Slot::Local(2))
+        .find(|phi| phi.block() == join && phi.slot() == Slot::Local(joined_slot))
     else {
         return Ok(None);
     };
+    // The phi's value inputs — the merge's own content, not its physical entry count — are
+    // exactly the two arms' stored values: one value arriving along both predecessors is one set
+    // entry, and an input naming the phi itself adds no value of its own.
     let inputs = phi
         .inputs()
         .iter()
@@ -10943,30 +10940,26 @@ fn shared_joined_boolean_value(
             PhiInput::Value(value) => Some(facts.resolve(*value)),
             PhiInput::Itself => None,
         })
-        .collect::<Vec<_>>();
-    if inputs.len() != 2
-        || facts.same(first_value, second_value)
-        || !inputs.contains(&facts.resolve(first_value))
-        || !inputs.contains(&facts.resolve(second_value))
-        || !matches!(receiver_step.reads(), [(Slot::Local(0), entry)]
-            if matches!(facts.ssa.value(facts.resolve(*entry)).def(), Definition::Entry { slot: Slot::Local(0), .. }))
-        || !matches!(argument_step.reads(), [(Slot::Local(1), entry)]
-            if matches!(facts.ssa.value(facts.resolve(*entry)).def(), Definition::Entry { slot: Slot::Local(1), .. }))
-        || stack_operands(call_step).len() != 2
-        || !facts.same(stack_operands(call_step)[0].1, receiver_value)
-        || !facts.same(stack_operands(call_step)[1].1, argument_value)
-        || stack_operands(first_step).len() != 1
-        || !facts.same(stack_operands(first_step)[0].1, call_value)
-        || stack_operands(second_step).len() != 1
-        || !facts.same(stack_operands(second_step)[0].1, zero_value)
+        .collect::<BTreeSet<_>>();
+    let written = BTreeSet::from([facts.resolve(first_value), facts.resolve(second_value)]);
+    let reload_writes: Vec<_> = reload_step
+        .writes()
+        .iter()
+        .filter_map(|(slot, value)| matches!(slot, Slot::Stack(_)).then_some(*value))
+        .collect();
+    let [reload_value] = reload_writes.as_slice() else {
+        return Ok(None);
+    };
+    if facts.same(first_value, second_value)
+        || inputs != written
         || reload_step.reads().len() != 1
         || !facts.same(reload_step.reads()[0].1, phi.value())
         || stack_operands(return_step).len() != 1
-        || !facts.same(stack_operands(return_step)[0].1, reload_value)
+        || !facts.same(stack_operands(return_step)[0].1, *reload_value)
     {
         return Ok(None);
     }
-    Ok(Some([*first_save, *second_save]))
+    Ok(Some([first_save, second_save]))
 }
 
 /// A deliberately separate completion contract: the two normal copies end in transfers to one
@@ -11129,21 +11122,14 @@ fn prove_shared_join_finally(
     } else {
         None
     };
-    if field_value {
-        if join_instructions.len() != 2
-            || facts.op(join_instructions[0].bci()) != Some(&Operation::Load { slot: 2 })
-            || facts.op(join_instructions[1].bci()) != Some(&Operation::Return)
-        {
-            return Ok(None);
-        }
-    } else if appended || binding_row.is_some() {
+    if !field_value && (appended || binding_row.is_some()) {
         if join_instructions.len() != 1
             || facts.op(join_instructions[0].bci()) != Some(&Operation::Return)
             || !join_instructions[0].reads().is_empty()
         {
             return Ok(None);
         }
-    } else {
+    } else if !field_value {
         let same_join_field = match (
             facts.op(copies[0].1),
             join_instructions
@@ -11232,8 +11218,20 @@ fn prove_shared_join_finally(
     {
         return Ok(None);
     }
+    // The joined value's slot has no store beside its two saves: the census below already walks
+    // the statement's whole extent once, so it counts the slot's stores as it charges each one.
+    let joined_slot = value_saves.map(|saves| match facts.op(saves[0]) {
+        Some(Operation::Store { slot }) => *slot,
+        _ => unreachable!(),
+    });
+    let mut joined_stores = 0;
     for bci in facts.bcis((start, handler_end)) {
         facts.charge(bci)?;
+        if joined_slot.is_some_and(|slot| {
+            matches!(facts.op(bci), Some(Operation::Store { slot: filled }) if *filled == slot)
+        }) {
+            joined_stores += 1;
+        }
         let expected = if named.start_bci <= bci && bci < named.end_bci {
             &[named.ordinal, try_any.ordinal][..]
         } else if catch_any.start_bci <= bci && bci < catch_any.end_bci {
@@ -11256,6 +11254,9 @@ fn prove_shared_join_finally(
         {
             return Ok(None);
         }
+    }
+    if joined_slot.is_some() && joined_stores != 2 {
+        return Ok(None);
     }
     let protected = facts.blocks_in((named.start_bci, named.end_bci));
     let catch = facts.blocks_in((catch_any.start_bci, catch_any.end_bci));

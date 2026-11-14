@@ -188,6 +188,109 @@ const CATCH_VALUE_TEST7_NEIGHBORS: [(&str, &[u8]); 7] = [
         ),
     ),
 ];
+
+/// The joined value's deformations are compiled at test time so their sources stay auditable: the
+/// arm call renamed and one statement ahead of the try, and the catch arm writing the other
+/// boolean constant. The certificate reads each arm's own last store and the join's phi over the
+/// two stored values, not the sample's call name, its constant or its coordinates.
+const CATCH_VALUE_TEST7_MORPH_RENAMED_OFFSET_SOURCE: &str = r#"
+public class TestTryCatchFinally7MorphDrift {
+
+    public int f = 0;
+
+    private boolean open(Object obj) {
+        return obj != null;
+    }
+
+    public boolean test(Object obj) {
+        this.f = 0;
+        boolean res;
+        try {
+            res = open(obj);
+        } catch (Throwable e) {
+            res = false;
+        } finally {
+            this.f += 1;
+        }
+        return res;
+    }
+}
+"#;
+
+const CATCH_VALUE_TEST7_MORPH_CATCH_TRUE_SOURCE: &str = r#"
+public class TestTryCatchFinally7MorphTrue {
+
+    public int f = 0;
+
+    private boolean exc(Object obj) {
+        return obj != null;
+    }
+
+    public boolean test(Object obj) {
+        boolean res;
+        try {
+            res = exc(obj);
+        } catch (Throwable e) {
+            res = true;
+        } finally {
+            this.f += 1;
+        }
+        return res;
+    }
+}
+"#;
+
+/// The join returns the decoy's slot, not the one the arms write: the merge block is not the
+/// arms' variable's own read, so the statement is no joined-value finally.
+const CATCH_VALUE_TEST7_DECOY_RETURN_SOURCE: &str = r#"
+public class TestTryCatchFinally7DecoyReturn {
+
+    public int f = 0;
+
+    private boolean exc(Object obj) {
+        return obj != null;
+    }
+
+    public boolean test(Object obj) {
+        boolean res = false;
+        boolean decoy = true;
+        try {
+            res = exc(obj);
+        } catch (Throwable e) {
+            res = false;
+        } finally {
+            this.f += 1;
+        }
+        return decoy;
+    }
+}
+"#;
+
+/// A third write of the joined slot stands in the lead, before the try: the two arms' stores are
+/// then not the variable's only writes, and the statement is no joined-value finally.
+const CATCH_VALUE_TEST7_LEAD_STORE_SOURCE: &str = r#"
+public class TestTryCatchFinally7LeadStore {
+
+    public int f = 0;
+
+    private boolean exc(Object obj) {
+        return obj != null;
+    }
+
+    public boolean test(Object obj) {
+        boolean res = false;
+        try {
+            res = exc(obj);
+        } catch (Throwable e) {
+            res = false;
+        } finally {
+            this.f += 1;
+        }
+        return res;
+    }
+}
+"#;
+
 const NULLABLE_RESOURCE_TEST9: &[u8] = include_bytes!(
     "../../../tests/fixtures/recovered-inputs/evidence/java-syntax-2026-09-28/cf16-test9-catch-finally/TestTryCatchFinally9$TestCls.class"
 );
@@ -809,6 +912,120 @@ fn catch_value_test7_budget_and_cancellation_discard_partial_output() {
     let cancelled = recover(Budget::with_cancellation_token(limits(), token));
     assert!(cancelled.text.is_empty() && cancelled.source_map.is_empty());
     assert!(cancelled.stop().is_some_and(StopReason::is_cancelled));
+}
+
+#[test]
+fn catch_value_test7_morph_survives_renamed_call_and_offset_drift() {
+    // `open` computes the arm's value and one statement precedes the try: every coordinate after
+    // the lead moved and the call is not the sample's own name, so the certificate must read each
+    // arm's own last store and the join's phi over the two stored values.
+    let report = recover_method(
+        &compile_morph(
+            CATCH_VALUE_TEST7_MORPH_RENAMED_OFFSET_SOURCE,
+            "TestTryCatchFinally7MorphDrift",
+        ),
+        "test",
+        "(Ljava/lang/Object;)Z",
+        "TestTryCatchFinally7MorphDrift",
+        0x0001,
+        None,
+    );
+    assert!(report.produced(), "{:?}\n{}", report.outcome, report.text);
+    assert!(!report.text.contains("@bytecode"), "{}", report.text);
+    assert_eq!(
+        report.text.matches("finally {").count(),
+        1,
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        report.text.matches("this.f += 1;").count(),
+        1,
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        report.text.matches("return res;").count() + report.text.matches("return local2;").count(),
+        1,
+        "{}",
+        report.text
+    );
+}
+
+#[test]
+fn catch_value_test7_morph_survives_catch_true_arm() {
+    // The catch arm writes `true`, not the sample's `iconst_0`: the merge is of the two arms' own
+    // stored values, whatever constants they are, so the one finally with the joined return
+    // recovers as before.
+    let report = recover_method(
+        &compile_morph(
+            CATCH_VALUE_TEST7_MORPH_CATCH_TRUE_SOURCE,
+            "TestTryCatchFinally7MorphTrue",
+        ),
+        "test",
+        "(Ljava/lang/Object;)Z",
+        "TestTryCatchFinally7MorphTrue",
+        0x0001,
+        None,
+    );
+    assert!(report.produced(), "{:?}\n{}", report.outcome, report.text);
+    assert!(!report.text.contains("@bytecode"), "{}", report.text);
+    assert_eq!(
+        report.text.matches("finally {").count(),
+        1,
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        report.text.matches("this.f += 1;").count(),
+        1,
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        report.text.matches("return res;").count() + report.text.matches("return local2;").count(),
+        1,
+        "{}",
+        report.text
+    );
+}
+
+#[test]
+fn catch_value_test7_decoy_join_return_refuses_finally() {
+    // The join returns the decoy's slot: the merge block does not read the slot the arms write,
+    // so the joined-value certificate refuses and the method keeps its whole-method quote.
+    let report = recover_method(
+        &compile_morph(
+            CATCH_VALUE_TEST7_DECOY_RETURN_SOURCE,
+            "TestTryCatchFinally7DecoyReturn",
+        ),
+        "test",
+        "(Ljava/lang/Object;)Z",
+        "TestTryCatchFinally7DecoyReturn",
+        0x0001,
+        None,
+    );
+    assert!(!report.text.contains("finally {"), "{}", report.text);
+    assert!(report.text.contains("@bytecode"), "{}", report.text);
+}
+
+#[test]
+fn catch_value_test7_lead_store_refuses_finally() {
+    // The lead stores the arms' slot before the try: with a third write of the joined slot, the
+    // two arms' stores are not the variable's only writes, so the certificate refuses.
+    let report = recover_method(
+        &compile_morph(
+            CATCH_VALUE_TEST7_LEAD_STORE_SOURCE,
+            "TestTryCatchFinally7LeadStore",
+        ),
+        "test",
+        "(Ljava/lang/Object;)Z",
+        "TestTryCatchFinally7LeadStore",
+        0x0001,
+        None,
+    );
+    assert!(!report.text.contains("finally {"), "{}", report.text);
+    assert!(report.text.contains("@bytecode"), "{}", report.text);
 }
 
 #[test]
