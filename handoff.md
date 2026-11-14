@@ -26,7 +26,9 @@
 
 **残余②已落地（提交 `23fb8e75`，r9 里程碑门 4360/0）**：`bounded_conditional_finally_region` 的 expected 过滤改为闭区间段落归属（body span ∪ lead ∪ normal/handler cleanup ∪ saved_return，仅 start 块；段外指令仍弃块）。四种 javac 融合形态探针实证：saved-store+清理头融合端到端恢复（morph 钉住）；体尾融合守卫级准入但 exit 解析（region.rs:13416-13426 按 canonical 块 ID）仍拒——**独立缺口已记录**（连带：届时 cleanup walk 融合起始块需 body 段资格）；直线体属 local-null 专有形状；单行 conditional 结构性免疫。switchBody 文案未动。p3_shared_join_finally 44/44。
 
-**下一步顺序**：残余③（`constructor_predicate_local_type` 声明函数去 File/构造器字面量——设计已定性：File 是第二道样本门槛非合同；谓词=两次 null + 两个非 null 产生者证明同一具名引用 T（非 value_type 的 Object 回落）+ return_type==T + 循环所有权不变；构造器签名放开；**区域证书 region.rs:19343-19766 的 File/getName/deleteOnExit 另片**，类型变形端到端当前不承诺）→ 3.8/S3a-4.8 验收门（分母素材已确认：vulhub bcprov-jdk15on-152.jar 含 LongArray + PKIXNameConstraintValidator，363 方法冻结清单需从报告重建）→ exit 解析缺口（②记录）→ 区域证书 File 家族 → 8.x 汇总。E7.1 簇与 S0 资源收据边界不变。
+**残余③已落地（提交 `8e97be5e`，r10 里程碑门 4364/0，447 target 2318s）**：`constructor_predicate_local_type` 去指纹——`java.io.File` 返回类型门槛与 `File(String)` 构造器字面量删除；谓词=两次 null + 两个非 null 产生者证明同一具名引用 T（构造器写帧必须 Named，未知引用 Object 回落不作证据）+ `return_type == T` + 单 gateway Endless 循环所有权不变；`<init>` 名保留（类文件格式规范要求名称）。帧形态核实成立（构造 store 帧具名 File；aaload 经数组帧证元素类型）。单元钉 4 项（原夹具 File、常量池改名 java.net.URL 非 File 正例、A/B 不同拒、未命名构造写拒）；非 File 变形不做端到端（区域证书 region.rs:19343-19766 的 File/getName/deleteOnExit 家族另片）。p3_effectful_exits 12/12；jarde-java --lib 622→626（+4 单元钉）。**证书家族去指纹化到此全部闭环**：⑧多返回/⑨-a nullable/⑨-b joined-boolean/①字段增量/②融合块/③声明函数，guard.rs 与 build.rs 声明规划的生产准入不再含样本专属指纹（区域证书 File 家族与 exit 解析缺口为已记录的独立切片）。
+
+**下一步顺序**：3.8/S3a-4.8 验收门（分母素材已确认：vulhub bcprov-jdk15on-152.jar 含 LongArray + PKIXNameConstraintValidator，363 方法冻结清单需从报告重建；两族矩阵+独立保留集+资源门）→ 区域证书 File 家族 + exit 解析缺口（②记录 region.rs:13416-13426）→ 8.x 汇总。E7.1 簇与 S0 资源收据边界不变。
 
 **残余①已落地（设计 grok-4.7 + 实现 glm-5.3-flash，提交 `fea03751`，r8 里程碑门 4358/0）**：`entry_field_increment_cleanup` 增量值 `iconst_1` → 三份副本共享同一 `Push(Int(n))`（n 不限 1；混合 n 以同一性拒绝，wrong-increment 邻居拒绝者切换）；预算普查从 18 次全扫（594 charge）收敛为单次扫描（50）；槽 0 注释改 JVMS 4.10.1.9 接收者语义（静态方法槽 0 边界如实记录，待 has_receiver 收紧）。`+= 2`/`+= 200` morph 过+混合 n 负例拒。p3_shared_join_finally 42/42。entry_field_increment 家族指纹清零。
 
