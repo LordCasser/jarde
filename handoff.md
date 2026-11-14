@@ -46,7 +46,9 @@
 
 **下一步顺序**：8.x 汇总（8.1 验收 ID 证据汇总，8.2 主规格同步，8.3 工程门与最终交付）。E7.1 簇与 S0 资源收据边界不变。
 
-**下一步顺序**：8.x 汇总（8.1 验收 ID 证据汇总，8.2 主规格同步，8.3 工程门与最终交付）。E7.1 簇与 S0 资源收据边界不变。
+**任务 3.8 已勾选（`16cad76f`，34/65，OpenSpec strict valid）**：验收收口片（`692ea1c8`）交付族C（引用合流族：ASN1Boolean/ASN1Integer/ECPoint 三类 merge 形状 pin + 整类诚实降级格，正证据由 S2a fixture 套件承载）、s41 净收益钉（四格：族级环境接口投影同类字节双恢复对照、Selector 形状计费归因恰三类格、重载准入复用 s35 strict-winner、资源 pin 刷新 4,972,071/4,965,539 含归因——**材料发现：s40 pin 在 `516ad360` 时遗漏刷新，本轮归因修正**）、verification-s38.md（A2.3 五行/A2.4 四行逐条对照、已知错误修正 12 条、退化空清单、重复判据移除 12 条、E1/E6 如实声明、未满足项 6 条分列）。勾选裁决基于 r14 里程碑门 4381/0（453 target）。
+
+**下一步顺序**：S3b（4.3 前后缀/赋值值糖化与消费者失败回退、4.4 字段/数组左值与调用参数组合糖化——依赖 4.8 验收，4.8 组件证据在案但阶段门 A3.5 待验）→ 或 S4（5.1-5.6 区域归属与出口组合，前置 S2/S3 全验收——S3b 未闭则 S4 前置未满足，需先 4.8）。8.x 前置为 S0-S6 全验收，未到。E7.1 簇与 S0 资源收据边界不变。
 
 **conditional cleanup head 融合缺口调查闭环（grok 探针+coder 实证，无引擎改动）**：我构造的两个候选（if/else+单行 iinc finally；lead+iinc finally）实测**基线已恢复**（单行 `Increment` 清理走 guard.rs:13917-13922 单行预检路径，row `[4,7)→13` 不需要 conditional 证书），最初"4..7/7..10 降级"的判断是误读（@bytecode 残留仅 handler 块，属 straight-copy finally 形状缺口的另一问题——row 起点任意+单指令清理的证明，需独立立项）。真正的融合 conditional finally（`if (t != null) t.doFinally();` 清理）在 `prove_conditional_finally` 证书处拒绝：`block_at(normal_entry)` 要求清理头自起 canonical 块（`ssa.blocks()` 与 canonical 1:1，融合布局下 None），且块划分 count 判定与边规则整体假设无块跨段——修复需 **guard.rs 所有片段**（几何读取按指令段归属重做或采用 flag 形状的结构）。region.rs 侧准备好的两处同型改动（cleanup_start 包含式查找+ConditionalFinally body 段条款）已记录待复用。**结论：融合 conditional finally 属 guard.rs 证书级重做，非本批 region 侧小修；队列顺序排在 3.8 验收门之后按独立立项评估。**
 
