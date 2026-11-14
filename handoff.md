@@ -24,6 +24,14 @@
 
 **下一步顺序**：⑨（nullable-resource/joined-boolean 守卫证书去指纹化，同 ⑧ 流程先 grok 设计后 glm 实现）→ 3.5 机制切片（消费 ⑥ 钉住的 A/B/C 缺口）→ 3.8/S3a-4.8 验收门（两族矩阵+独立保留集+固定真实包 bcprov 12 类+资源门；机器上有 ghidra bcprov-jdk18on-1.84 与 vulhub bcprov-jdk15on-152 两份 jar 候选，冻结分母需重建）。磁盘 1.0Ti free；worktree target 已清（会话收尾统一删 worktree）。远程监控在线（origin/main `3aee0545` 已含）。
 
+**切片③④⑨-a⑨-b 与③回归链全部闭环（本地提交链 `20a68f5d`→`e5cf799a`）**：
+
+- **③ cause 保留**（`d5ca636f`）+ **③修复A**（`a0df6236`）+ **③修复B/B2**（`e5cf799a`）：`DeclaredTypesCause{Missing,Ambiguous,Unknown}` envelope 行最终语义=「声明驱动才陈述」——`ReferenceClassHeader::states_declared_cause(&PhysicalMethodId)`（建立被拒/类签名存在/成员签名参数化或类型变量/成员歧义 → true；raw 或无签名成员签名 → false 擦除等价静默）；再发射通道（ClassSourceMethodAstSource/lambda helper/array constructor/enum switch 载体 + `project_class_source_generic_edits` 派生）携带同一 cause，`emit()` 硬编码 None 捷径失去调用方已删。per-member gate 经探针实证正确（每个类源成员独立 recovery run，sum/map 参数化→cause，<init>/main/helper raw→无）。Ambiguous 端到端可达路径=单容器重复条目（同路径双条目 jar；双根同名单不可达——resolver 位置顺序首中）。**教训（r4 事故）**：③首版在签名缺省普通类上误发射 73 项红灯（精确 pin+lambda 折叠文本匹配），里程碑单线程回归 r4 才暴露——文本输出变更的合并前验证面必须覆盖 frozen pin/折叠/指纹派生面，不能只跑聚焦套件。修复链：A=声明驱动谓词+18 pin 更新（逐项 javap 证据）+指纹重生成；B=折叠通道携带 cause；B2=探针实证引擎零改动、P02 证据集 baseline/fixed 双侧镜像插入（baseline 冻结于 `7e333cb1` 早于 cause 特性的陈旧快照）+指纹重生成（8 条目、字节精确吻合）。
+- **④ 重复判据收拢**（`755dcb15`）：语法侧替换家族 324 行纯删除，s2b_signature_paths_r1 四测试迁移 arena 主路径。
+- **⑨-a nullable-resource 证书**（`c88a9984`）：P0-P9+P-split（test9 正文 4 块实证），getResourceAsStream/close 字面量删除，槽位/改名变形过+七邻居逐谓词拒绝；`p3_io_resource_finally`/`p3_multi_resource_twr` 任务勘误（目标不存在，代以 twr_direct/inner + preceded_catches）。
+- **⑨-b joined-boolean 证书**（`2267373a`）：J1-J3（phi 值集合比较非物理条数），iconst_0/exc/槽号钉删除+调用点复检删除；「两臂写同一常量」负例经 SSA 证不可构造（如实记录，守卫接受该语义合法形状）。
+- **里程碑回归**：r4（`c88a9984`，含③缺陷）4351/73；**r5（`e5cf799a`，447 target）4351 passed / 0 failed**。P-split 让路、joined J2 语义声明、staged 再发射字段化均已记录。worktree target 已随各片清理。
+
 **切片③已交付（提交 `d5ca636f`）**：`DeclaredTypesCause{Missing,Ambiguous,Unknown}`（report.rs，`marker_text()` 单一拼写所有者）+ `RecoveryRequest.declared_types_cause` + facade 收敛点双产出 + envelope 单一发射点（emit.rs `emit_for_projection`/`emit_source_map` 同值，commit/replay 不漂移）。实测修正：`<M> M echo(M m)` 形状经 staged 签名通道投影成功、不产生 cause（Unknown 的可达形状是通配符）；Missing=父 Header 缺失；**Ambiguous 端到端可达——双根同名单不可达（resolver 位置顺序首中），单容器重复条目（同路径双条目 jar）触发 `decide` 的 several=>ambiguous**（providers.rs:1849）。两处精确 pin 更新：N0 patrol 夹具（自身既有 Signature/描述符不一致缺陷 → Unknown 显形）与 enum_constants 对齐测试（剥离 cause 行比较 + 断言 class-source 侧有该行；source_map 改 origin 序列比较）。**staged 再发射断裂（记录未贯通）**：投影改写后的成员重发射（report.rs:4394/:8754/:7419 等）不带 cause——后续若需要，归属 emit.rs/ClassSourceMethodAstSource 契约扩展，独立切片。s36 4/4；主工作区复验 8 套件全绿（295/622/92/4/5/6/26/4）。housekeeping：7 个 worktree target 已清（1.0Ti free），主 target 保留。
 
 # 2026-11-11 workspace CI 构建产物有界回收
