@@ -239,6 +239,90 @@ public class TestTryCatchFinally9NullBranch {
 }
 "#;
 
+/// The `long` parameter holds two slots ahead of the resource, so the resource, the saved return
+/// and the binding all land two slots further back than the fixed sample's — the certificate
+/// reads the slots the bytes state, not the sample's own numbering.
+const NULLABLE_RESOURCE_TEST9_MORPH_WIDE_SLOTS_SOURCE: &str = r#"
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.Scanner;
+
+public class TestTryCatchFinally9WideSlots {
+
+    public String test(long pad) throws IOException {
+        InputStream in = null;
+        try {
+            in = getClass().getResourceAsStream("resource");
+            Scanner s = new Scanner(in).useDelimiter("\\A");
+            s.toString();
+            return s.hasNext() ? s.next() : "";
+        } finally {
+            if (in != null) {
+                in.close();
+            }
+        }
+    }
+}
+"#;
+
+/// The resource is acquired through `open` and released through `release`, a type of this file's
+/// own: neither call is the sample's `getResourceAsStream`/`close` pair, and the certificate must
+/// match the two copies against each other, not against one member's name.
+const NULLABLE_RESOURCE_TEST9_MORPH_RENAMED_CALLS_SOURCE: &str = r#"
+import java.util.Scanner;
+
+public class TestTryCatchFinally9Rename {
+
+    static class Connection {
+
+        Connection open(String name) {
+            return this;
+        }
+
+        void release() {
+        }
+    }
+
+    public String test() {
+        Connection in = null;
+        try {
+            in = new Connection().open("resource");
+            Scanner s = new Scanner(in.toString()).useDelimiter("\\A");
+            s.toString();
+            return s.hasNext() ? s.next() : "";
+        } finally {
+            if (in != null) {
+                in.release();
+            }
+        }
+    }
+}
+"#;
+
+/// The assignment sits in one arm only, so the value the normal close reads is the merge of the
+/// lead's null and the assignment — no single body store reaches the normal exit.
+const NULLABLE_RESOURCE_TEST9_ONE_ARM_ASSIGN_SOURCE: &str = r#"
+import java.io.IOException;
+import java.io.InputStream;
+
+public class TestTryCatchFinally9OneArm {
+
+    public String test(boolean flag) throws IOException {
+        InputStream in = null;
+        try {
+            if (flag) {
+                in = getClass().getResourceAsStream("resource");
+            }
+            return in == null ? null : in.toString();
+        } finally {
+            if (in != null) {
+                in.close();
+            }
+        }
+    }
+}
+"#;
+
 fn compile_morph(source: &str, class: &str) -> Vec<u8> {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -891,6 +975,108 @@ fn nullable_resource_test9_morph_types_saved_return_from_frames() {
         "{}",
         report.text
     );
+}
+
+#[test]
+fn nullable_resource_test9_morph_survives_slot_widening() {
+    // A `long` parameter moves the resource, the saved return and the binding two slots back:
+    // the certificate reads each slot from the store that fills it, so the same lowering over a
+    // wider frame still recovers as the one finally with the hoisted declaration.
+    let report = recover_method_with_parameters(
+        &compile_morph(
+            NULLABLE_RESOURCE_TEST9_MORPH_WIDE_SLOTS_SOURCE,
+            "TestTryCatchFinally9WideSlots",
+        ),
+        "test",
+        "(J)Ljava/lang/String;",
+        "TestTryCatchFinally9WideSlots",
+        0x0001,
+        3,
+        None,
+    );
+    assert!(report.produced(), "{:?}\n{}", report.outcome, report.text);
+    assert!(!report.text.contains("@bytecode"), "{}", report.text);
+    assert_eq!(
+        report.text.matches("finally {").count(),
+        1,
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        report.text.matches(".close();").count(),
+        1,
+        "{}",
+        report.text
+    );
+    let declaration = report.text.find("InputStream local3;");
+    let opening_try = report.text.find("try {");
+    assert!(
+        declaration.is_some() && opening_try.is_some() && declaration < opening_try,
+        "the resource's declaration must hoist before the try: {}",
+        report.text
+    );
+}
+
+#[test]
+fn nullable_resource_test9_morph_survives_renamed_resource_calls() {
+    // `open` acquires the resource and `release` closes it: the two copies are matched against
+    // each other — same member, same receiver value, same shape — and no certificate name of the
+    // sample's own pair is consulted.
+    let report = recover_method_with_parameters(
+        &compile_morph(
+            NULLABLE_RESOURCE_TEST9_MORPH_RENAMED_CALLS_SOURCE,
+            "TestTryCatchFinally9Rename",
+        ),
+        "test",
+        "()Ljava/lang/String;",
+        "TestTryCatchFinally9Rename",
+        0x0001,
+        1,
+        None,
+    );
+    assert!(report.produced(), "{:?}\n{}", report.outcome, report.text);
+    assert!(!report.text.contains("@bytecode"), "{}", report.text);
+    assert_eq!(
+        report.text.matches("finally {").count(),
+        1,
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        report.text.matches(".release();").count(),
+        1,
+        "{}",
+        report.text
+    );
+    let declaration = report.text.find("Connection local1;");
+    let opening_try = report.text.find("try {");
+    assert!(
+        declaration.is_some() && opening_try.is_some() && declaration < opening_try,
+        "the resource's declaration must hoist before the try: {}",
+        report.text
+    );
+}
+
+#[test]
+fn nullable_resource_test9_one_arm_assignment_refuses_finally() {
+    // The assignment sits in one arm only: the value the normal close reads is the arm merge, not
+    // the one store's own — the normal path's reaching value is a fact the certificate reads, and
+    // this shape states none.
+    let report = recover_method_with_parameters(
+        &compile_morph(
+            NULLABLE_RESOURCE_TEST9_ONE_ARM_ASSIGN_SOURCE,
+            "TestTryCatchFinally9OneArm",
+        ),
+        "test",
+        "(Z)Ljava/lang/String;",
+        "TestTryCatchFinally9OneArm",
+        0x0001,
+        2,
+        None,
+    );
+    assert!(!report.text.contains("finally {"), "{}", report.text);
+    assert!(report.text.contains("@bytecode"), "{}", report.text);
+    assert!(!report.source_map.is_empty(), "missing fallback origins");
 }
 
 #[test]

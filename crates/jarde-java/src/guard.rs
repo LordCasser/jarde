@@ -7033,6 +7033,10 @@ fn prove_resource_guard_finally(
     }))
 }
 
+/// One guarded-call copy: test load, `ifnull` to the copy's own exit, receiver load, and the one
+/// call. Both loads read the same value of one slot, the load's output is each consumer's only
+/// operand, and the call takes no operand beside its receiver — its owner, name and descriptor
+/// stay whatever the pool states, matched against the other copy by the caller.
 fn nullable_close_copy(
     facts: &Facts<'_>,
     copy: &[u32; 4],
@@ -7048,10 +7052,7 @@ fn nullable_close_copy(
             })
         || facts.op(receiver_load) != Some(&Operation::Load { slot })
         || !matches!(facts.op(close), Some(Operation::Invoke(target))
-            if target.kind() == InvokeKind::Virtual
-                && target.owner() == "java/io/InputStream"
-                && target.name() == "close"
-                && target.descriptor() == "()V")
+            if target.kind() == InvokeKind::Virtual && target.descriptor() == "()V")
     {
         return None;
     }
@@ -7082,62 +7083,72 @@ fn nullable_close_copy(
     Some((local_value, facts.op(close)?.clone()))
 }
 
-/// Expand only the handler's local phi. Its inputs must be the null initialization or the
-/// resource assignment; a same-numbered slot with another producer is not the source variable.
+/// Expand only the handler's local phi. Its leaves are the lead's null and the one assignment; a
+/// same-numbered slot with another producer is not the source variable. A phi met for the first
+/// time charges its own block once, and a cycle ends on the blocks already expanded.
 fn nullable_resource_value(
     facts: &mut Facts<'_>,
     value: ValueId,
-    null_store: ValueId,
-    resource_store: ValueId,
+    null_value: ValueId,
+    resource_value: ValueId,
+    slot: Slot,
+    handler_block: &CanonicalBlockId,
 ) -> Result<bool, StopReason> {
     let mut pending = vec![value];
-    let mut seen = BTreeSet::new();
+    let mut expanded = BTreeSet::new();
     let mut found_resource = false;
     while let Some(value) = pending.pop() {
-        facts.charge(0)?;
         let value = facts.resolve(value);
-        if !seen.insert(value) {
-            continue;
-        }
-        if seen.len() > 64 {
-            return Ok(false);
-        }
-        if facts.same(value, resource_store) {
+        if facts.same(value, resource_value) {
             found_resource = true;
             continue;
         }
-        if facts.same(value, null_store) {
+        if facts.same(value, null_value) {
             continue;
         }
-        let Definition::Phi { block, slot } = facts.ssa.value(value).def() else {
+        let Definition::Phi {
+            block,
+            slot: phi_slot,
+        } = facts.ssa.value(value).def()
+        else {
             return Ok(false);
         };
-        if *slot != Slot::Local(1) {
+        if *phi_slot != slot {
             return Ok(false);
         }
         let Some(phi) = facts.ssa.phis().iter().find(|phi| {
-            phi.block() == block && phi.slot() == *slot && facts.same(phi.value(), value)
+            phi.block() == block && phi.slot() == *phi_slot && facts.same(phi.value(), value)
         }) else {
             return Ok(false);
         };
+        if !expanded.insert(block.clone()) {
+            continue;
+        }
+        facts.charge(block.bci())?;
         for input in phi.inputs() {
             match input {
-                jarde_jvm::method_ir::PhiInput::Value(value) => pending.push(*value),
-                jarde_jvm::method_ir::PhiInput::Itself
-                    if block.bci() == facts.handlers[1].handler_bci => {}
-                jarde_jvm::method_ir::PhiInput::Itself => return Ok(false),
+                PhiInput::Value(input) => pending.push(*input),
+                PhiInput::Itself if block == handler_block => {}
+                PhiInput::Itself => return Ok(false),
             }
         }
     }
     Ok(found_resource)
 }
 
-/// The fixed Java 8 two-row lowering: null initialization, one resource assignment, saved
-/// return, and two conditional closes. Every instruction and edge is accounted for before Plan.
+/// The two-row nullable-resource lowering: null initialization, one resource assignment, saved
+/// return, and two conditional closes. The certificate reads the lowering's structure — the table
+/// shape, the lead, the one assignment, the two copies, the saved return and the edges — with no
+/// slot, call or name pinned: the resource's, binding's and saved return's slots and both calls'
+/// owners and names are whatever the bytes and frames state. Every instruction and edge is
+/// accounted for before Plan.
 fn prove_nullable_resource_finally(
     facts: &mut Facts<'_>,
     current: &CanonicalBlockId,
 ) -> Result<Option<Plan>, StopReason> {
+    // The table shape: two catch-all rows of adjacent ordinals, the self row one instruction wide
+    // and both rows entering the same handler, whose first instruction is the self row's range —
+    // so a self row stretched over the handler's own close is not this lowering.
     let [body_row, self_row] = facts.handlers else {
         return Ok(None);
     };
@@ -7147,15 +7158,13 @@ fn prove_nullable_resource_finally(
         body_row.end_bci,
         body_row.handler_bci,
     );
-    if start != 0
-        || body_row.catch_type_index.is_some()
+    if body_row.catch_type_index.is_some()
         || self_row.catch_type_index.is_some()
         || self_row.ordinal != body_row.ordinal + 1
         || self_row.start_bci != handler_start
         || self_row.handler_bci != handler_start
         || facts.next_bci(self_row.start_bci) != Some(self_row.end_bci)
         || !(start < body_start && body_start < cleanup_start && cleanup_start < handler_start)
-        || facts.order.len() > 64
         || !facts.canonical.unreachable().is_empty()
     {
         return Ok(None);
@@ -7164,81 +7173,16 @@ fn prove_nullable_resource_finally(
         return Ok(None);
     };
     let lead = facts.bcis((start, body_start));
+    let body = facts.bcis((body_start, cleanup_start));
     let normal = facts.bcis((cleanup_start, handler_start));
     let handler = facts.bcis((handler_start, facts.span_end(last_bci)));
+    // The three regions are exactly the shape's own lengths — two, six and seven instructions —
+    // whatever the slots and calls inside them are.
     let (
         [null_push, null_save],
         [n0, n1, n2, n3, return_load, normal_return],
         [primary_store, h0, h1, h2, h3, primary_load, rethrow],
     ) = (lead.as_slice(), normal.as_slice(), handler.as_slice())
-    else {
-        return Ok(None);
-    };
-    let body = facts.bcis((body_start, cleanup_start));
-    let Some(&saved_return) = body.last() else {
-        return Ok(None);
-    };
-    let resource_stores: Vec<u32> = body
-        .iter()
-        .copied()
-        .filter(|bci| facts.op(*bci) == Some(&Operation::Store { slot: 1 }))
-        .collect();
-    let [resource_store] = resource_stores.as_slice() else {
-        return Ok(None);
-    };
-    let Some(resource_call) = facts.previous_bci(*resource_store) else {
-        return Ok(None);
-    };
-    if facts.op(*null_push) != Some(&Operation::Push(crate::facts::ConstantValue::Null))
-        || facts.op(*null_save) != Some(&Operation::Store { slot: 1 })
-        || facts.op(saved_return) != Some(&Operation::Store { slot: 3 })
-        || facts.op(*return_load) != Some(&Operation::Load { slot: 3 })
-        || facts.op(*normal_return) != Some(&Operation::Return)
-        || facts.op(*primary_store) != Some(&Operation::Store { slot: 4 })
-        || facts.op(*primary_load) != Some(&Operation::Load { slot: 4 })
-        || facts.op(*rethrow) != Some(&Operation::Throw)
-        || !matches!(facts.op(resource_call), Some(Operation::Invoke(target))
-            if target.kind() == InvokeKind::Virtual
-                && target.owner() == "java/lang/Class"
-                && target.name() == "getResourceAsStream"
-                && target.descriptor() == "(Ljava/lang/String;)Ljava/io/InputStream;")
-        || facts.next_bci(*rethrow).is_some()
-        || !handler_binding(facts, *primary_store)
-    {
-        return Ok(None);
-    }
-    let (Some((normal_value, normal_call)), Some((handler_value, handler_call))) = (
-        nullable_close_copy(facts, &[*n0, *n1, *n2, *n3], *return_load, 1),
-        nullable_close_copy(facts, &[*h0, *h1, *h2, *h3], *primary_load, 1),
-    ) else {
-        return Ok(None);
-    };
-    if normal_call != handler_call {
-        return Ok(None);
-    }
-    let (
-        Some(null_step),
-        Some(null_save_step),
-        Some(resource_call_step),
-        Some(resource_step),
-        Some(save_step),
-        Some(return_load_step),
-        Some(return_step),
-        Some(primary_step),
-        Some(primary_load_step),
-        Some(throw_step),
-    ) = (
-        facts.step(*null_push),
-        facts.step(*null_save),
-        facts.step(resource_call),
-        facts.step(*resource_store),
-        facts.step(saved_return),
-        facts.step(*return_load),
-        facts.step(*normal_return),
-        facts.step(*primary_store),
-        facts.step(*primary_load),
-        facts.step(*rethrow),
-    )
     else {
         return Ok(None);
     };
@@ -7250,33 +7194,176 @@ fn prove_nullable_resource_finally(
                 (*written_slot == Slot::Local(slot)).then_some(*value)
             })
     };
-    let (Some(null_value), Some(resource_value), Some(saved_value), Some(primary_value)) = (
-        local_written(null_save_step, 1),
-        local_written(resource_step, 1),
-        local_written(save_step, 3),
-        local_written(primary_step, 4),
+    // The lead is exactly `null; store`, into a slot no receiver occupies, both instructions of
+    // the entry block, and the null the store's only operand.
+    let Some(null_save_step) = facts.step(*null_save) else {
+        return Ok(None);
+    };
+    let Some(Operation::Store {
+        slot: resource_slot,
+    }) = facts.op(*null_save)
+    else {
+        return Ok(None);
+    };
+    let resource_slot = *resource_slot;
+    let Some(null_push_step) = facts.step(*null_push) else {
+        return Ok(None);
+    };
+    let Some(null_value) = local_written(null_save_step, resource_slot) else {
+        return Ok(None);
+    };
+    if resource_slot == 0
+        || facts.op(*null_push) != Some(&Operation::Push(crate::facts::ConstantValue::Null))
+        || facts.block_of(*null_push) != Some(current)
+        || facts.block_of(*null_save) != Some(current)
+        || !matches!(stack_operands(null_save_step.instruction).as_slice(), [(_, read)]
+            if null_push_step.instruction.writes().iter().any(|(_, value)| facts.same(*value, *read)))
+    {
+        return Ok(None);
+    }
+    // A body that never leaves the entry block is the one-block lowering the local-null
+    // certificate owns, which runs after this one; this certificate keeps only bodies a statement
+    // of their own has branched.
+    if body.iter().all(|bci| facts.block_of(*bci) == Some(current)) {
+        return Ok(None);
+    }
+    // The handler binds one pending throwable: a store of a slot distinct from the resource's,
+    // whose read value is the reference an exception edge hands this handler.
+    let Some(Operation::Store { slot: binding_slot }) = facts.op(*primary_store) else {
+        return Ok(None);
+    };
+    let binding_slot = *binding_slot;
+    if binding_slot == resource_slot || !handler_binding(facts, *primary_store) {
+        return Ok(None);
+    }
+    // The one assignment: the body stores the resource slot exactly once, from a value some body
+    // instruction produced — not the lead's null, and nothing defined in the lead or the copies.
+    let resource_stores: Vec<u32> = body
+        .iter()
+        .copied()
+        .filter(|bci| {
+            matches!(
+                facts.op(*bci),
+                Some(Operation::Store {
+                    slot: filled,
+                }) if *filled == resource_slot
+            )
+        })
+        .collect();
+    let [resource_store] = resource_stores.as_slice() else {
+        return Ok(None);
+    };
+    let Some(resource_step) = facts.step(*resource_store) else {
+        return Ok(None);
+    };
+    let Some(resource_value) = local_written(resource_step, resource_slot) else {
+        return Ok(None);
+    };
+    let produced_operands = stack_operands(resource_step.instruction);
+    let [(_, produced)] = produced_operands.as_slice() else {
+        return Ok(None);
+    };
+    let Definition::Instruction {
+        bci: producer_bci, ..
+    } = facts.ssa.value(facts.resolve(*produced)).def()
+    else {
+        return Ok(None);
+    };
+    if !(body_start <= *producer_bci && *producer_bci < cleanup_start)
+        || facts.op(*producer_bci) == Some(&Operation::Push(crate::facts::ConstantValue::Null))
+    {
+        return Ok(None);
+    }
+    // The two closes: each copy is the same four-instruction guarded call, and the calls are the
+    // same member whatever its owner and name state.
+    let (Some((normal_value, normal_call)), Some((handler_value, handler_call))) = (
+        nullable_close_copy(facts, &[*n0, *n1, *n2, *n3], *return_load, resource_slot),
+        nullable_close_copy(facts, &[*h0, *h1, *h2, *h3], *primary_load, resource_slot),
     ) else {
         return Ok(None);
     };
-    if !matches!(stack_operands(null_save_step.instruction).as_slice(), [(_, read)]
-            if null_step.instruction.writes().iter().any(|(_, value)| facts.same(*value, *read)))
-        || !matches!(stack_operands(resource_step.instruction).as_slice(), [(_, read)]
-            if resource_call_step.instruction.writes().iter().any(|(slot, value)|
-                matches!(slot, Slot::Stack(_)) && facts.same(*value, *read)))
-        || !facts.same(normal_value, resource_value)
-        || !nullable_resource_value(facts, handler_value, null_value, resource_value)?
+    if normal_call != handler_call {
+        return Ok(None);
+    }
+    // The normal close reads the one assignment's own value: the assignment is what reaches the
+    // normal exit, not a merge and not the lead's null.
+    if !facts.same(normal_value, resource_value) {
+        return Ok(None);
+    }
+    // The handler close reads the handler's own entry value, whose leaves are the lead's null and
+    // the one assignment, in the resource's own slot.
+    let Some(handler_block) = facts.block_of(*primary_store).cloned() else {
+        return Ok(None);
+    };
+    if !nullable_resource_value(
+        facts,
+        handler_value,
+        null_value,
+        resource_value,
+        Slot::Local(resource_slot),
+        &handler_block,
+    )? {
+        return Ok(None);
+    }
+    // The saved return: the body's last instruction stores the statement's value in a slot of its
+    // own, straight before the cleanup; the normal copy's return reads it back, and the handler's
+    // rethrow reads the binding back.
+    let Some(&saved_return) = body.last() else {
+        return Ok(None);
+    };
+    let Some(Operation::Store { slot: saved_slot }) = facts.op(saved_return) else {
+        return Ok(None);
+    };
+    let saved_slot = *saved_slot;
+    if saved_slot == resource_slot
+        || saved_slot == binding_slot
+        || facts.next_bci(saved_return) != Some(cleanup_start)
+    {
+        return Ok(None);
+    }
+    let (
+        Some(save_step),
+        Some(return_load_step),
+        Some(return_step),
+        Some(primary_store_step),
+        Some(primary_load_step),
+        Some(throw_step),
+    ) = (
+        facts.step(saved_return),
+        facts.step(*return_load),
+        facts.step(*normal_return),
+        facts.step(*primary_store),
+        facts.step(*primary_load),
+        facts.step(*rethrow),
+    )
+    else {
+        return Ok(None);
+    };
+    let Some(saved_value) = local_written(save_step, saved_slot) else {
+        return Ok(None);
+    };
+    let Some(binding_value) = local_written(primary_store_step, binding_slot) else {
+        return Ok(None);
+    };
+    if facts.op(*return_load) != Some(&Operation::Load { slot: saved_slot })
+        || facts.op(*normal_return) != Some(&Operation::Return)
+        || facts.op(*primary_load) != Some(&Operation::Load { slot: binding_slot })
         || !return_load_step
             .instruction
             .reads()
             .iter()
-            .any(|(slot, value)| *slot == Slot::Local(3) && facts.same(*value, saved_value))
+            .any(|(slot, value)| {
+                *slot == Slot::Local(saved_slot) && facts.same(*value, saved_value)
+            })
         || !matches!(stack_operands(return_step.instruction).as_slice(), [(_, read)]
             if return_load_step.instruction.writes().iter().any(|(_, value)| facts.same(*value, *read)))
         || !primary_load_step
             .instruction
             .reads()
             .iter()
-            .any(|(slot, value)| *slot == Slot::Local(4) && facts.same(*value, primary_value))
+            .any(|(slot, value)| {
+                *slot == Slot::Local(binding_slot) && facts.same(*value, binding_value)
+            })
         || !matches!(stack_operands(throw_step.instruction).as_slice(), [(_, read)]
             if primary_load_step.instruction.writes().iter().any(|(_, value)| facts.same(*value, *read)))
     {
@@ -7305,9 +7392,6 @@ fn prove_nullable_resource_finally(
     };
     let owned = facts.blocks_in((start, facts.span_end(*rethrow)));
     if owned.len() != facts.canonical.blocks().len()
-        || protected.is_empty()
-        || facts.block_of(*null_push) != Some(current)
-        || facts.block_of(*null_save) != Some(current)
         || facts
             .view
             .successor_ids(&normal_entry)
@@ -7327,6 +7411,13 @@ fn prove_nullable_resource_finally(
         || !facts.view.successor_ids(&return_block).is_empty()
         || !facts.view.successor_ids(&rethrow_block).is_empty()
     {
+        return Ok(None);
+    }
+    // The statement's whole extent, with the rethrow its last instruction: every instruction
+    // covered by exactly the row the shape gives it — the body by the body row, the binding store
+    // by the self row, everything else, both closes included, by none — and the body ends in the
+    // saved return, not in a return of its own.
+    if facts.op(*rethrow) != Some(&Operation::Throw) {
         return Ok(None);
     }
     for bci in facts.bcis((start, facts.span_end(*rethrow))) {
@@ -7351,37 +7442,32 @@ fn prove_nullable_resource_finally(
             return Ok(None);
         }
     }
-    for block in facts.canonical.blocks() {
-        facts.charge(block.id().bci())?;
-        for edge in facts
-            .canonical
-            .edges()
-            .iter()
-            .filter(|edge| edge.from() == block.id())
-        {
-            facts.charge(block.id().bci())?;
-            let valid = match edge.kind() {
-                CanonicalEdgeKind::Exception { handler_ordinal } => {
-                    edge.to() == &handler_entry
-                        && ((protected.contains(block.id()) && handler_ordinal == body_row.ordinal)
-                            || (block.id() == &handler_entry
-                                && handler_ordinal == self_row.ordinal))
-                }
-                CanonicalEdgeKind::Normal if normal_blocks.contains(block.id()) => {
-                    normal_blocks.contains(edge.to())
-                }
-                CanonicalEdgeKind::Normal if protected.contains(block.id()) => {
-                    protected.contains(edge.to()) || edge.to() == &normal_entry
-                }
-                CanonicalEdgeKind::Normal if handler_blocks.contains(block.id()) => {
-                    handler_blocks.contains(edge.to())
-                }
-                CanonicalEdgeKind::Return { .. } => block.id() == &return_block,
-                _ => false,
-            };
-            if !valid {
-                return Ok(None);
+    // Every edge is one the shape states: exception edges from the protected blocks into the
+    // handler and from the handler into itself, normal edges inside the copies and inside the
+    // body (the body's own branches included), and a return edge only out of the return block.
+    // Each edge charges its source block once.
+    for edge in facts.canonical.edges() {
+        facts.charge(edge.from().bci())?;
+        let valid = match edge.kind() {
+            CanonicalEdgeKind::Exception { handler_ordinal } => {
+                edge.to() == &handler_entry
+                    && ((protected.contains(edge.from()) && handler_ordinal == body_row.ordinal)
+                        || (edge.from() == &handler_entry && handler_ordinal == self_row.ordinal))
             }
+            CanonicalEdgeKind::Normal if normal_blocks.contains(edge.from()) => {
+                normal_blocks.contains(edge.to())
+            }
+            CanonicalEdgeKind::Normal if protected.contains(edge.from()) => {
+                protected.contains(edge.to()) || edge.to() == &normal_entry
+            }
+            CanonicalEdgeKind::Normal if handler_blocks.contains(edge.from()) => {
+                handler_blocks.contains(edge.to())
+            }
+            CanonicalEdgeKind::Return { .. } => edge.from() == &return_block,
+            _ => false,
+        };
+        if !valid {
+            return Ok(None);
         }
     }
     let origins = facts.bcis((start, facts.span_end(*rethrow)));
