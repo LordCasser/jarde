@@ -28,7 +28,9 @@
 
 **残余③已落地（提交 `8e97be5e`，r10 里程碑门 4364/0，447 target 2318s）**：`constructor_predicate_local_type` 去指纹——`java.io.File` 返回类型门槛与 `File(String)` 构造器字面量删除；谓词=两次 null + 两个非 null 产生者证明同一具名引用 T（构造器写帧必须 Named，未知引用 Object 回落不作证据）+ `return_type == T` + 单 gateway Endless 循环所有权不变；`<init>` 名保留（类文件格式规范要求名称）。帧形态核实成立（构造 store 帧具名 File；aaload 经数组帧证元素类型）。单元钉 4 项（原夹具 File、常量池改名 java.net.URL 非 File 正例、A/B 不同拒、未命名构造写拒）；非 File 变形不做端到端（区域证书 region.rs:19343-19766 的 File/getName/deleteOnExit 家族另片）。p3_effectful_exits 12/12；jarde-java --lib 622→626（+4 单元钉）。**证书家族去指纹化到此全部闭环**：⑧多返回/⑨-a nullable/⑨-b joined-boolean/①字段增量/②融合块/③声明函数，guard.rs 与 build.rs 声明规划的生产准入不再含样本专属指纹（区域证书 File 家族与 exit 解析缺口为已记录的独立切片）。
 
-**下一步顺序**：3.8/S3a-4.8 验收门（分母素材已确认：vulhub bcprov-jdk15on-152.jar 含 LongArray + PKIXNameConstraintValidator，363 方法冻结清单需从报告重建；两族矩阵+独立保留集+资源门）→ 区域证书 File 家族 + exit 解析缺口（②记录 region.rs:13416-13426）→ 8.x 汇总。E7.1 簇与 S0 资源收据边界不变。
+**区域 File 家族 + exit 解析缺口已落地（提交 `e961f9ad`，r11 里程碑门 4365/0，447 target 1448s）**：exit 解析改「包含 exit 指令的块」（视图查询零记账），融合起始块获 body 段资格——残余②翻转测试由拒转变恢复+受控重编译执行对照（基线因果 stash 验证）；`effectful_dual_exit_loop` 区域证书的全部样本字面量（File/File(String)/getName/equals/deleteOnExit/aload_1/aload_2）删除，类型取 new 自身字节声明、消费/谓词/清理改为任意虚调用+已证接收者/值流，`<init>` 与 0x99 下落形态保留（规范名/记录的收窄）；`constructor_exit` bool → `constructor: Option<&JvmBytes>`；呈现侧常量池渲染未动。Temp(String)/path()/discard() 非 File 变形端到端恢复+四路输入重编译执行对照逐字节一致。p3_effectful_exits 13/13（12 存量+1 变形，9 负例保持）、shared_join 44/44（1 翻转）。constructor_predicate 区域家族指纹清零。诚实记录：一次未复现的并行瞬态失败（无目录残留，隔离×5+并行×3 全绿）；conditional cleanup head 的融合是另一处同型缺口（观察记录）。
+
+**下一步顺序**：3.8/S3a-4.8 验收门（分母素材已确认：vulhub bcprov-jdk15on-152.jar 含 LongArray + PKIXNameConstraintValidator，363 方法冻结清单需从报告重建；两族矩阵+独立保留集+资源门）→ 8.x 汇总。E7.1 簇与 S0 资源收据边界不变。
 
 **残余①已落地（设计 grok-4.7 + 实现 glm-5.3-flash，提交 `fea03751`，r8 里程碑门 4358/0）**：`entry_field_increment_cleanup` 增量值 `iconst_1` → 三份副本共享同一 `Push(Int(n))`（n 不限 1；混合 n 以同一性拒绝，wrong-increment 邻居拒绝者切换）；预算普查从 18 次全扫（594 charge）收敛为单次扫描（50）；槽 0 注释改 JVMS 4.10.1.9 接收者语义（静态方法槽 0 边界如实记录，待 has_receiver 收紧）。`+= 2`/`+= 200` morph 过+混合 n 负例拒。p3_shared_join_finally 42/42。entry_field_increment 家族指纹清零。
 
