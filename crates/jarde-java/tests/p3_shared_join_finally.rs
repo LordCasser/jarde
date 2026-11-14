@@ -291,6 +291,80 @@ public class TestTryCatchFinally7LeadStore {
 }
 "#;
 
+/// The cleanup's shared increment is a shared constant, not a fixed one: `+= 2` pushes
+/// `iconst_2` and `+= 200` pushes `sipush 200`, both decoding to the one `Push(Int(n))` the
+/// three copies must agree on.
+const CATCH_VALUE_TEST7_MORPH_INCREMENT_TWO_SOURCE: &str = r#"
+public class TestTryCatchFinally7MorphIncTwo {
+
+    public int f = 0;
+
+    private boolean exc(Object obj) {
+        return obj != null;
+    }
+
+    public boolean test(Object obj) {
+        boolean res;
+        try {
+            res = exc(obj);
+        } catch (Throwable e) {
+            res = false;
+        } finally {
+            this.f += 2;
+        }
+        return res;
+    }
+}
+"#;
+
+const CATCH_VALUE_TEST7_MORPH_INCREMENT_WIDE_SOURCE: &str = r#"
+public class TestTryCatchFinally7MorphIncWide {
+
+    public int f = 0;
+
+    private boolean exc(Object obj) {
+        return obj != null;
+    }
+
+    public boolean test(Object obj) {
+        boolean res;
+        try {
+            res = exc(obj);
+        } catch (Throwable e) {
+            res = false;
+        } finally {
+            this.f += 200;
+        }
+        return res;
+    }
+}
+"#;
+
+/// The mixed increment's base: one copy of this class's cleanup is rewritten to `iconst_2` after
+/// the compile, so the certificate's copies face one `n` that is no longer shared.
+const CATCH_VALUE_TEST7_MORPH_INCREMENT_MIXED_SOURCE: &str = r#"
+public class TestTryCatchFinally7MorphIncMixed {
+
+    public int f = 0;
+
+    private boolean exc(Object obj) {
+        return obj != null;
+    }
+
+    public boolean test(Object obj) {
+        boolean res;
+        try {
+            res = exc(obj);
+        } catch (Throwable e) {
+            res = false;
+        } finally {
+            this.f += 1;
+        }
+        return res;
+    }
+}
+"#;
+
 const NULLABLE_RESOURCE_TEST9: &[u8] = include_bytes!(
     "../../../tests/fixtures/recovered-inputs/evidence/java-syntax-2026-09-28/cf16-test9-catch-finally/TestTryCatchFinally9$TestCls.class"
 );
@@ -450,6 +524,29 @@ fn compile_morph(source: &str, class: &str) -> Vec<u8> {
     let bytes = std::fs::read(directory.join(format!("{class}.class"))).expect("the morph is read");
     std::fs::remove_dir_all(&directory).expect("the morph build directory is removed");
     bytes
+}
+
+/// The cleanup copies are `aload_0; dup; getfield; <constant>; iadd; putfield`: the rewrite finds
+/// all three by that shape and changes the exception-path copy's constant, so the mixed increment
+/// is built from the source's own bytes rather than a sample's offsets.
+fn rewrite_one_increment_constant(class: &[u8], from: u8, to: u8) -> Vec<u8> {
+    let mut copies = Vec::new();
+    for position in 0..class.len().saturating_sub(9) {
+        let window = &class[position..position + 10];
+        if window[0] == 0x2a
+            && window[1] == 0x59
+            && window[2] == 0xb4
+            && window[5] == from
+            && window[6] == 0x60
+            && window[7] == 0xb5
+        {
+            copies.push(position + 5);
+        }
+    }
+    assert_eq!(copies.len(), 3, "the three cleanup copies are found");
+    let mut rewritten = class.to_vec();
+    rewritten[copies[2]] = to;
+    rewritten
 }
 const NULLABLE_RESOURCE_TEST9_NEIGHBORS: [(&str, &[u8]); 7] = [
     (
@@ -988,6 +1085,113 @@ fn catch_value_test7_morph_survives_catch_true_arm() {
         "{}",
         report.text
     );
+}
+
+#[test]
+fn catch_value_test7_morph_survives_increment_two() {
+    // The three copies share `iconst_2`: the certificate reads the copies' shared constant, not
+    // the sample's own `1`, so the same lowering recovers with the doubled increment.
+    let report = recover_method(
+        &compile_morph(
+            CATCH_VALUE_TEST7_MORPH_INCREMENT_TWO_SOURCE,
+            "TestTryCatchFinally7MorphIncTwo",
+        ),
+        "test",
+        "(Ljava/lang/Object;)Z",
+        "TestTryCatchFinally7MorphIncTwo",
+        0x0001,
+        None,
+    );
+    assert!(report.produced(), "{:?}\n{}", report.outcome, report.text);
+    assert!(!report.text.contains("@bytecode"), "{}", report.text);
+    assert_eq!(
+        report.text.matches("finally {").count(),
+        1,
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        report.text.matches("this.f += 2;").count(),
+        1,
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        report.text.matches("return res;").count() + report.text.matches("return local2;").count(),
+        1,
+        "{}",
+        report.text
+    );
+}
+
+#[test]
+fn catch_value_test7_morph_survives_wide_increment() {
+    // `+= 200` pushes `sipush 200`, the widened encoding of the same `Push(Int(n))`: the shared
+    // increment is read from the copies, not from the one-byte `iconst` forms.
+    let report = recover_method(
+        &compile_morph(
+            CATCH_VALUE_TEST7_MORPH_INCREMENT_WIDE_SOURCE,
+            "TestTryCatchFinally7MorphIncWide",
+        ),
+        "test",
+        "(Ljava/lang/Object;)Z",
+        "TestTryCatchFinally7MorphIncWide",
+        0x0001,
+        None,
+    );
+    assert!(report.produced(), "{:?}\n{}", report.outcome, report.text);
+    assert!(!report.text.contains("@bytecode"), "{}", report.text);
+    assert_eq!(
+        report.text.matches("finally {").count(),
+        1,
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        report.text.matches("this.f += 200;").count(),
+        1,
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        report.text.matches("return res;").count() + report.text.matches("return local2;").count(),
+        1,
+        "{}",
+        report.text
+    );
+}
+
+#[test]
+fn catch_value_test7_morph_mixed_increment_refuses_finally() {
+    // One copy's `iconst_1` is rewritten to `iconst_2`: each copy alone stays a well-formed
+    // increment, but the three copies must share one `n`, so the mixed constant keeps the
+    // whole-method quote. The unrewritten twin recovers, so the refusal below is the mixed `n`
+    // alone.
+    let compiled = compile_morph(
+        CATCH_VALUE_TEST7_MORPH_INCREMENT_MIXED_SOURCE,
+        "TestTryCatchFinally7MorphIncMixed",
+    );
+    let twin = recover_method(
+        &compiled,
+        "test",
+        "(Ljava/lang/Object;)Z",
+        "TestTryCatchFinally7MorphIncMixed",
+        0x0001,
+        None,
+    );
+    assert!(twin.produced(), "{:?}\n{}", twin.outcome, twin.text);
+    assert!(twin.text.contains("finally {"), "{}", twin.text);
+    let mixed = rewrite_one_increment_constant(&compiled, 0x04, 0x05);
+    let report = recover_method(
+        &mixed,
+        "test",
+        "(Ljava/lang/Object;)Z",
+        "TestTryCatchFinally7MorphIncMixed",
+        0x0001,
+        None,
+    );
+    assert!(!report.text.contains("finally {"), "{}", report.text);
+    assert!(report.text.contains("@bytecode"), "{}", report.text);
 }
 
 #[test]

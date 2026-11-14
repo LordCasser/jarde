@@ -10607,14 +10607,29 @@ fn entry_unload_cleanup(
     Ok(Some(copies))
 }
 
-/// The fixed Test7 cleanup is one instance-int increment through the method-entry receiver.
-/// Each stack edge is checked independently, including both copies made by `dup`.
+/// The Test7 cleanup is one instance-int increment through the method-entry receiver: each of the
+/// three copies loads slot 0, dups it, reads the same instance `int` field, pushes one
+/// `Int(n)` — any constant the decode normalized, not just `1` — adds it with `iadd` and writes
+/// the field back. The three copies must share the field and the increment: a copy whose `n`
+/// differs from its siblings refuses. Each stack edge is checked independently, including both
+/// copies made by `dup`.
 fn entry_field_increment_cleanup(
     facts: &mut Facts<'_>,
     starts: [u32; 3],
 ) -> Result<Option<[(u32, u32); 3]>, StopReason> {
+    /// One stack edge of the cleanup: the value one instruction produces, the one instruction
+    /// that must consume it, and what the census observed. `uses == 1` beside `consumer_uses`
+    /// states the value's only stack consumption happens on this edge.
+    struct ConsumedOnce {
+        produced: ValueId,
+        consumer: u32,
+        uses: usize,
+        consumer_uses: bool,
+    }
     let mut copies = [(0, 0); 3];
     let mut field = None;
+    let mut increment = None;
+    let mut edges = Vec::<ConsumedOnce>::new();
     for (index, start) in starts.into_iter().enumerate() {
         let mut cursor = start;
         let mut tail = [0; 5];
@@ -10656,12 +10671,19 @@ fn entry_field_increment_cleanup(
             }
             _ => false,
         };
+        let Some(Operation::Push(crate::facts::ConstantValue::Int(value))) = facts.op(one) else {
+            return Ok(None);
+        };
+        // The receiver loads from slot 0, which JVMS 4.10.1.9 gives an instance method's
+        // receiver. A static method's first parameter occupies the same slot and states the same
+        // `Entry { Local(0) }` definition, so this is not yet a proof of `this`: the boundary
+        // stays open until a `has_receiver` bit exists to tighten it.
         if descriptor.0.as_slice() != b"I"
             || field.as_ref().is_some_and(|prior| prior != &read_field)
+            || increment.is_some_and(|prior| prior != *value)
             || !matching_write
             || facts.op(start) != Some(&Operation::Load { slot: 0 })
             || facts.op(dup) != Some(&Operation::Duplicate)
-            || facts.op(one) != Some(&Operation::Push(crate::facts::ConstantValue::Int(1)))
             || facts.op(add)
                 != Some(&Operation::Arithmetic {
                     op: crate::facts::ArithmeticOp::Add,
@@ -10673,6 +10695,7 @@ fn entry_field_increment_cleanup(
             return Ok(None);
         }
         field = Some(read_field);
+        increment = Some(*value);
         let (
             Some(receiver),
             Some(duplicated),
@@ -10758,50 +10781,66 @@ fn entry_field_increment_cleanup(
         {
             return Ok(None);
         }
-        for (produced, consumer) in [
-            (receiver_values[0], dup),
-            (
+        let read_operand = stack_operands(read_step)[0].1;
+        let edge = |produced: ValueId, consumer: u32| ConsumedOnce {
+            produced,
+            consumer,
+            uses: 0,
+            consumer_uses: false,
+        };
+        edges.extend([
+            edge(receiver_values[0], dup),
+            edge(
                 duplicates[0],
-                if facts.same(duplicates[0], stack_operands(read_step)[0].1) {
+                if facts.same(duplicates[0], read_operand) {
                     read
                 } else {
                     write
                 },
             ),
-            (
+            edge(
                 duplicates[1],
-                if facts.same(duplicates[1], stack_operands(read_step)[0].1) {
+                if facts.same(duplicates[1], read_operand) {
                     read
                 } else {
                     write
                 },
             ),
-            (reads[0], add),
-            (constants[0], add),
-            (added[0], write),
-        ] {
-            let mut uses = 0;
-            for bci in facts.order.clone() {
-                facts.charge(bci)?;
-                if let Some(step) = facts.step(bci) {
-                    uses += stack_operands(step.instruction)
-                        .iter()
-                        .filter(|(_, value)| facts.same(produced, *value))
-                        .count();
-                    if bci == consumer
-                        && !stack_operands(step.instruction)
-                            .iter()
-                            .any(|(_, value)| facts.same(produced, *value))
-                    {
-                        return Ok(None);
-                    }
-                }
-            }
-            if uses != 1 {
-                return Ok(None);
+            edge(reads[0], add),
+            edge(constants[0], add),
+            edge(added[0], write),
+        ]);
+        copies[index] = (start, write);
+    }
+    // One census over the whole body for every edge at once, charged once per instruction; the
+    // view queries here do not bookkeep. Each produced value is consumed exactly once, and by
+    // the instruction its own edge names.
+    for position in 0..facts.order.len() {
+        let bci = facts.order[position];
+        facts.charge(bci)?;
+        let Some(step) = facts.step(bci) else {
+            continue;
+        };
+        let operands = stack_operands(step.instruction);
+        if operands.is_empty() {
+            continue;
+        }
+        for edge in &mut edges {
+            let used = operands
+                .iter()
+                .filter(|(_, value)| facts.same(edge.produced, *value))
+                .count();
+            if used > 0 {
+                edge.uses += used;
+                edge.consumer_uses |= bci == edge.consumer;
             }
         }
-        copies[index] = (start, write);
+    }
+    if edges
+        .iter()
+        .any(|edge| edge.uses != 1 || !edge.consumer_uses)
+    {
+        return Ok(None);
     }
     Ok(Some(copies))
 }
