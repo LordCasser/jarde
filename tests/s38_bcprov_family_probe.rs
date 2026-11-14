@@ -688,36 +688,52 @@ fn bcprov_family_environment_records_denominator_quality() {
 
     // The long tail: whatever the projection answered for the remaining candidates is recorded
     // whole in the probe output; the cells below pin the structural facts only. The two
-    // `Selector` classes carry their raw signatures **unprojected** — an own type variable
-    // handed to a parameterized interface has no inherited-member proof channel yet (the
-    // refusal is the engine's own `class_generic_source_unproved` gate, a recorded boundary,
-    // not this probe's fix).
-    for name in [
-        "org/bouncycastle/jcajce/PKIXCertStoreSelector",
-        "org/bouncycastle/jcajce/PKIXCRLStoreSelector",
+    // `Selector` classes were the recorded boundary of the own-variable channel — a class
+    // handing its own type variable to a parameterized parent interface refused — and that
+    // channel now covers the class shape behind the same raw-superclass gate. Each raw
+    // attribute therefore projects exactly like the `Store` interfaces above: the header pins
+    // are exact, refusal none, and the envelope states the projection.
+    for (name, raw, bound) in [
+        (
+            "org/bouncycastle/jcajce/PKIXCertStoreSelector",
+            "<T:Ljava/security/cert/Certificate;>Ljava/lang/Object;Lorg/bouncycastle/util/Selector<TT;>;",
+            "<T extends java.security.cert.Certificate>",
+        ),
+        (
+            "org/bouncycastle/jcajce/PKIXCRLStoreSelector",
+            "<T:Ljava/security/cert/CRL;>Ljava/lang/Object;Lorg/bouncycastle/util/Selector<TT;>;",
+            "<T extends java.security.cert.CRL>",
+        ),
     ] {
         let row = row_of(&rows, name);
-        assert!(
-            row.signature.is_some(),
-            "{name} declares a class Signature; the report must carry it"
+        assert_eq!(row.request, "performed");
+        assert_eq!(
+            row.signature.as_deref(),
+            Some(raw),
+            "{name}'s own raw class Signature"
         );
-        let refusal = row
-            .signature_refusal
-            .as_deref()
-            .expect("the Selector header projection refuses today");
-        assert!(
-            refusal.contains("class_generic_source_unproved"),
-            "{name}'s unprojected signature is an explicit gate refusal: {refusal}"
+        assert_eq!(
+            row.signature_refusal, None,
+            "{name}'s own-variable `implements` entry projects under the family environment"
+        );
+        let header = row.header.as_deref().expect("performed report header");
+        assert_eq!(
+            header,
+            format!(
+                "public class {}{bound} extends java.lang.Object implements org.bouncycastle.util.Selector<T>",
+                name.rsplit('/').next().unwrap_or(name)
+            ),
+            "{name}'s projected header spells the type variable, its bound and the parameterized Selector contract"
         );
         assert!(
-            !row.signature_projected,
-            "{name} must not claim a projection while its refusal stands"
+            row.signature_projected,
+            "{name} claims the projection its header states"
         );
         assert!(
             row.signature_marker
                 .as_deref()
-                .is_some_and(|marker| marker.contains("` not projected")),
-            "the envelope states the unprojected class Signature: {:?}",
+                .is_some_and(|marker| marker.contains("` projected")),
+            "the envelope states the projected class Signature: {:?}",
             row.signature_marker
         );
     }
@@ -831,25 +847,31 @@ fn bcprov_family_environment_records_denominator_quality() {
     );
 
     // `CollectionStore` hands its own type variable to two parameterized own interfaces —
-    // the same shape the step-one `Selector` boundary recorded, so the same explicit gate
-    // refusal must stand here (the boundary is a shape rule, not a per-class exception).
+    // the class shape of the same own-variable channel, so both entries project: the
+    // boundary is the raw-superclass gate and the proved parent definitions, not the kind.
     let collection_store = row_of(&rows, "org/bouncycastle/util/CollectionStore");
     assert_eq!(collection_store.request, "performed");
-    assert!(
-        collection_store.signature.is_some(),
-        "CollectionStore declares a class Signature; the report must carry it"
+    assert_eq!(
+        collection_store.signature.as_deref(),
+        Some(
+            "<T:Ljava/lang/Object;>Ljava/lang/Object;Lorg/bouncycastle/util/Store<TT;>;Lorg/bouncycastle/util/Iterable<TT;>;"
+        ),
+        "CollectionStore's own raw class Signature"
     );
-    let collection_refusal = collection_store
-        .signature_refusal
-        .as_deref()
-        .expect("the own-variable-to-parameterized-interface shape refuses today");
-    assert!(
-        collection_refusal.contains("class_generic_source_unproved"),
-        "CollectionStore's unprojected signature is the recorded gate refusal: {collection_refusal}"
+    assert_eq!(
+        collection_store.signature_refusal, None,
+        "CollectionStore's own-variable `implements` entries project under the family environment"
+    );
+    assert_eq!(
+        collection_store.header.as_deref(),
+        Some(
+            "public class CollectionStore<T> extends java.lang.Object implements org.bouncycastle.util.Store<T>, org.bouncycastle.util.Iterable<T>"
+        ),
+        "CollectionStore's projected header spells both parameterized own contracts"
     );
     assert!(
-        !collection_store.signature_projected,
-        "CollectionStore must not claim a projection while its refusal stands"
+        collection_store.signature_projected,
+        "CollectionStore claims the projection its header states"
     );
 
     // `StringList` extends a parameterized own interface with a concrete argument and has no
@@ -871,9 +893,10 @@ fn bcprov_family_environment_records_denominator_quality() {
         "StringList's concrete-argument parent projects: {string_list:?}"
     );
 
-    // The class-kind boundary, now evidenced beyond the step-one Selectors: a **class**
-    // carrying an own type variable against a parameterized parent refuses, while the
-    // interface-kind `extends` of the same shape projects above.
+    // The class-kind own-variable cell whose parent definition this probe environment does
+    // not provide: `java/util/Iterator` is neither a jar entry nor the platform interface
+    // fact, so the entry is not proved and the whole header keeps the refusal it had — the
+    // own-variable channel spells an entry only behind a proved definition.
     let arrays_iterator = row_of(&rows, "org/bouncycastle/util/Arrays$Iterator");
     assert_eq!(arrays_iterator.request, "performed");
     assert_eq!(
@@ -884,7 +907,7 @@ fn bcprov_family_environment_records_denominator_quality() {
     let arrays_iterator_refusal = arrays_iterator
         .signature_refusal
         .as_deref()
-        .expect("the class-kind parameterized parent refuses today");
+        .expect("the unproved parent definition keeps the header refusal");
     assert!(
         arrays_iterator_refusal.contains("class_generic_source_unproved"),
         "Arrays$Iterator's unprojected signature is an explicit gate refusal: {arrays_iterator_refusal}"
@@ -895,7 +918,9 @@ fn bcprov_family_environment_records_denominator_quality() {
     );
 
     // The nested implementor of the parameterized `StringList` contract refuses the same way:
-    // the faithful generic header position does not exist for the class shape yet.
+    // its own-header gates answer before any parent channel is asked (and its superclass
+    // entry, not an `implements` entry, carries the parameterization — a different shape than
+    // the own-variable channel covers).
     let string_list_impl = row_of(&rows, "org/bouncycastle/util/Strings$StringListImpl");
     assert_eq!(string_list_impl.request, "performed");
     assert_eq!(

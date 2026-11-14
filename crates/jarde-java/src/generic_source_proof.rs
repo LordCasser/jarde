@@ -8918,37 +8918,39 @@ pub fn class_signature_source_shape(parsed: &ClassSignature) -> Option<(bool, bo
     ))
 }
 
-/// The one `implements` argument shape whose inherited-member substitution is the identity: an
-/// interface that declares its own type parameters and passes exactly those variables to its
-/// parent interfaces — no concrete argument, no wildcard, no nested binary path, no method
-/// variable.
+/// The one `implements` argument shape whose inherited-member substitution is the identity: a
+/// type declaration that declares its own type parameters and passes exactly those variables to
+/// its parent interfaces — no concrete argument, no wildcard, no nested binary path, no method
+/// variable. Both shapes reach it: an interface handing its variable to a parameterized parent
+/// interface (`util/Iterable` → `java/lang/Iterable<TT;>`) and a class doing the same
+/// (`PKIXCertStoreSelector` → `org/bouncycastle/util/Selector<TT;>`). The kind no longer
+/// decides this: what decides is that the branch behind the predicate refuses every header
+/// whose superclass entry is not the raw one-segment argument-free form, so the projected
+/// `extends` clause for either shape is spelled from the physical header and this channel
+/// contributes only the `implements` arguments the raw header left out.
 ///
 /// A parent member reached through such an entry substitutes to the variable itself, and that
 /// variable's erasure is the first bound `prove_class_signature_erasure` already proved from this
 /// class's own header — the same erasure the class file's descriptors were compiled against. The
 /// projection therefore adds a declaration and changes no JVM type on the inheritance path.
 ///
-/// The kind test is a measured boundary, not a proof of safety. A parameterized parent obliges the
-/// class to carry regenerated bridge members, and whether a physical `ACC_BRIDGE` member is
-/// admitted and hidden is decided by the bridge admission, which runs *after* this projection and
-/// is not visible here. Measured on the frozen cohort: publishing
-/// `org/bouncycastle/jcajce/PKIXCRLStoreSelector implements Selector<T>` while its
-/// `match(Object)` bridge stays un-admitted adds two javac errors (a name clash between
-/// `match(Object)` and the inherited `match(T)`); the same bodies under the raw header keep the
-/// former count and no clash. So a `class` refuses here. An `interface` was measured clean on the
-/// same cohort (`PKIXCRLStore`, `PKIXCertStore`: both compile and reflect identically to the
-/// original) — but javac 8 does emit `ACC_BRIDGE` members in interfaces, so an interface carrying
-/// an un-admitted bridge can still reach the same clash. That residual risk is recorded in
-/// `results/s2b-declared-generics-v1/inherited-proof-r1/README.md` as the next increment's
-/// boundary rather than claimed away here.
+/// What this predicate deliberately does not decide is the bridge. A parameterized parent
+/// obliges the declaration to carry regenerated bridge members, and whether a physical
+/// `ACC_BRIDGE` member is admitted and hidden is decided by the bridge admission, which runs
+/// *after* this projection and reads the `header_interface_arguments` record this projection
+/// fills — for both shapes alike, so an entry is recorded exactly when its parent definition
+/// was proved. Publishing a projected header beside a spelled bridge is the name-clash state
+/// the s2b cohort measured (`PKIXCRLStoreSelector implements Selector<T>` with an un-admitted
+/// `match(Object)` adds javac errors against the inherited `match(T)`); the admission's
+/// contract — hide the erased contract's bridge exactly when the projected header spells its
+/// owner entry and the bridge's own proof closes — is what keeps the header and the bridge
+/// spelling from disagreeing, and a bridge whose proof does not close stays spelled under
+/// whatever header the class has. This predicate claims no part of that decision.
 ///
 /// Everything else keeps the separate-inherited-member refusal: a concrete argument needs the
 /// argument-compatibility proof this shape does not carry, and a wildcard or a variable declared
 /// elsewhere has no such erasure identity at all.
-fn own_variable_interface_arguments(parsed: &ClassSignature, flags: u16) -> bool {
-    if flags & ACC_INTERFACE == 0 {
-        return false;
-    }
+fn own_variable_interface_arguments(parsed: &ClassSignature) -> bool {
     let mut carried = false;
     for interface in &parsed.interfaces {
         let [segment] = interface.segments.as_slice() else {
@@ -9286,7 +9288,7 @@ pub fn project_class_signature_source_header(
             return Ok(None);
         }
         projected_interfaces = Some(header_interfaces);
-    } else if own_variable_interface_arguments(&parsed, flags) {
+    } else if own_variable_interface_arguments(&parsed) {
         // This class declares the variables its parent interfaces are handed. The parent's
         // member types then substitute to the variable itself, whose erasure
         // `prove_class_signature_erasure` already proved from this header, so the projected
@@ -9295,6 +9297,14 @@ pub fn project_class_signature_source_header(
         // proved at the claimed arity; an absent definition is not a claim the class file
         // contradicts, but it is also not a proof, so the whole header keeps the refusal it
         // had and no variable is published on a hope.
+        //
+        // This branch covers both kinds, and only because the gates above it bound the shape:
+        // it sits behind the raw-superclass gate (one segment, no arguments), so a class whose
+        // superclass entry carries arguments or a nested path was refused before reaching it,
+        // and an interface whose superclass is the bare `java/lang/Object` segment passes the
+        // same gate. The projected declaration below spells the `extends` clause from the
+        // physical header either way — for a class that is the raw header's own superclass
+        // spelling — so what this branch adds is exactly the `implements` arguments.
         let mut header_interfaces = Vec::with_capacity(parsed.interfaces.len());
         for (interface, physical) in parsed.interfaces.iter().zip(physical_interfaces) {
             let [segment] = interface.segments.as_slice() else {
