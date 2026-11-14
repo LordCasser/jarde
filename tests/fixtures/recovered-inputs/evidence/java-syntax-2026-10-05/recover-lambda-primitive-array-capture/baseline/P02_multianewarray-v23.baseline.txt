@@ -15,6 +15,7 @@ public class P02_multianewarray extends java.lang.Object {
         // jarde: lambda companion call renamed at invokedynamic@17
         // @method sum(Ljava/util/List;)I
         // @declaration a static method of `P02_multianewarray`, member flags 0x0008
+        // jarde: declared types Missing
         // recovered from bytecode; presentation is not claimed to compile
         int[][] local1 = new int[][]{new int[]{0}};
         arg0.forEach((java.util.function.Consumer) ((java.lang.Object p0) -> P02_multianewarray.lambda$sum$0$jarde(local1, (java.lang.Integer) p0)));

@@ -67,7 +67,8 @@ use crate::concat::{self, ConcatRecord};
 use crate::declaration::{self, DeclarationRecord};
 use crate::decode::Operations;
 use crate::emit::{
-    Emitted, emit, emit_class_initializer_value as emit_initializer_value, emit_source_map,
+    Emitted, emit_class_initializer_value as emit_initializer_value, emit_for_projection,
+    emit_source_map,
 };
 use crate::enumswitch::{self, ClassSourceEnumSwitchCandidate, EnumSwitchRecord};
 use crate::evidence::{
@@ -3477,6 +3478,7 @@ pub fn project_class_source_generic_edits(
     let projection = ClassSourceMethodAstSource {
         program,
         declared_types: ast.projection.declared_types.clone(),
+        declared_types_cause: ast.projection.declared_types_cause,
         member: ast.projection.member.clone(),
         declaring_class: ast.projection.declaring_class.clone(),
         parameter_names: ast.projection.parameter_names.clone(),
@@ -4379,11 +4381,13 @@ pub fn emit_class_source_method_artifact(
     }
     let facts = RecoveryFacts::new(method);
     let declaration = declaration::plan(facts.method(), profile);
-    let emitted = emit(
+    let emitted = emit_for_projection(
         &source.program.stmts,
         &facts,
         declaration.declaration(),
         Some(&source.member),
+        &[],
+        source.declared_types_cause,
         budget,
     )?;
     let mut phase = EvidencePhase::new();
@@ -4394,7 +4398,7 @@ pub fn emit_class_source_method_artifact(
         Some(&source.member),
         SegmentPublication::Whole,
         &emitted,
-        None,
+        source.declared_types_cause,
         &mut phase,
         budget,
     )?;
@@ -5142,6 +5146,7 @@ mod instance_array_prefix_tests {
                 accessors_presented: 0,
             },
             declared_types: None,
+            declared_types_cause: None,
             member,
             declaring_class: Some(crate::facts::DeclaringClass::new(
                 "sample.ArrayFieldStore".replace('.', "/"),
@@ -6898,6 +6903,11 @@ pub(crate) struct ClassSourceMethodAstSource {
     pub(crate) program: crate::build::Program,
     /// Node identities in this alternative belong only to this owned arena.
     pub(crate) declared_types: Option<std::sync::Arc<DeclaredGenericTypes>>,
+    /// Why [`Self::declared_types`] is `None`, as the staging request's
+    /// `RecoveryRequest.declared_types_cause` stated it. The envelope a re-emission writes must
+    /// repeat the same comment line the committing pass wrote from the same value, so a member
+    /// whose current text is compared against this emission matches it byte for byte.
+    pub(crate) declared_types_cause: Option<DeclaredTypesCause>,
     pub(crate) member: jarde_reader::model::PhysicalMethodId,
     /// The same-read declaration shares its complete raw row set with every re-emission.
     pub(crate) declaring_class: Option<crate::facts::DeclaringClass>,
@@ -6971,6 +6981,9 @@ pub(crate) struct LambdaHelperProjectionSource {
     pub(crate) program: crate::build::Program,
     pub(crate) facts: crate::facts::RecoveryFacts,
     pub(crate) declaration: Option<crate::declaration::Declaration>,
+    /// The staging request's `RecoveryRequest.declared_types_cause`, so the re-emission repeats
+    /// the envelope's declared-types comment line from the same value the commit wrote.
+    pub(crate) declared_types_cause: Option<DeclaredTypesCause>,
     pub(crate) member: jarde_reader::model::PhysicalMethodId,
 }
 
@@ -6989,6 +7002,9 @@ pub(crate) struct ArrayConstructorProjectionSource {
     pub(crate) program: crate::build::Program,
     pub(crate) facts: crate::facts::RecoveryFacts,
     pub(crate) declaration: Option<crate::declaration::Declaration>,
+    /// The staging request's `RecoveryRequest.declared_types_cause`, so the re-emission repeats
+    /// the envelope's declared-types comment line from the same value the commit wrote.
+    pub(crate) declared_types_cause: Option<DeclaredTypesCause>,
     pub(crate) member: jarde_reader::model::PhysicalMethodId,
 }
 
@@ -7447,11 +7463,13 @@ pub fn emit_class_source_enum_switch(
     if !changed {
         return Ok(None);
     }
-    let emitted = emit(
+    let emitted = emit_for_projection(
         &program.stmts,
         &source.facts,
         source.declaration.as_ref(),
         source.member.as_ref(),
+        &[],
+        source.declared_types_cause,
         budget,
     )?;
     Ok(Some(emitted.text))
@@ -7589,11 +7607,13 @@ pub fn emit_class_source_enum_switch_group(
     {
         return Ok(None);
     }
-    let emitted = emit(
+    let emitted = emit_for_projection(
         &program.stmts,
         &source.facts,
         source.declaration.as_ref(),
         source.member.as_ref(),
+        &[],
+        source.declared_types_cause,
         budget,
     )?;
     Ok(Some(emitted.text))
@@ -7719,11 +7739,13 @@ pub fn emit_class_source_array_constructors(
     };
     expression.origin = origin;
     expression.presented = presented;
-    let emitted = crate::emit::emit(
+    let emitted = emit_for_projection(
         &program.stmts,
         &source.facts,
         source.declaration.as_ref(),
         Some(&source.member),
+        &[],
+        source.declared_types_cause,
         budget,
     )?;
     Ok(Some(emitted.text))
@@ -8717,11 +8739,13 @@ pub fn emit_class_source_lambda_member(
         .as_ref()
         .map(|(statement, _)| std::slice::from_ref(statement))
         .unwrap_or(&caller.program.stmts);
-    let unmodified_emitted = crate::emit::emit(
+    let unmodified_emitted = emit_for_projection(
         unmodified_stmts,
         &caller.facts,
         caller.declaration.as_ref(),
         Some(&caller.member),
+        &[],
+        caller.declared_types_cause,
         budget,
     )?;
     let unmodified = unmodified_emitted.text;
@@ -8740,11 +8764,13 @@ pub fn emit_class_source_lambda_member(
     if unclosed_lambda_quote(&program, &closed, budget)?.is_some() {
         return Ok(None);
     }
-    let edited_emitted = crate::emit::emit(
+    let edited_emitted = emit_for_projection(
         &program.stmts,
         &caller.facts,
         caller.declaration.as_ref(),
         Some(&caller.member),
+        &[],
+        caller.declared_types_cause,
         budget,
     )?;
     let edited_map = emit_source_map(
@@ -8754,7 +8780,7 @@ pub fn emit_class_source_lambda_member(
         Some(&caller.member),
         SegmentPublication::Whole,
         &edited_emitted,
-        None,
+        caller.declared_types_cause,
         &mut EvidencePhase::new(),
         budget,
     )
@@ -13279,6 +13305,7 @@ fn recover_inner(
             program: program.clone(),
             facts: request.facts.clone(),
             declaration: declaration.declaration().cloned(),
+            declared_types_cause: request.declared_types_cause,
             member: member.clone(),
         });
         let mut candidates = Vec::new();
@@ -13601,6 +13628,7 @@ fn recover_inner(
             projection: std::sync::Arc::new(ClassSourceMethodAstSource {
                 program: program.clone(),
                 declared_types: None,
+                declared_types_cause: request.declared_types_cause,
                 member,
                 declaring_class: request.facts.method().declaring_class().cloned(),
                 parameter_names,
@@ -13857,6 +13885,7 @@ fn recover_inner(
                         program: program.clone(),
                         facts: request.facts.clone(),
                         declaration: declaration.declaration().cloned(),
+                        declared_types_cause: request.declared_types_cause,
                         member,
                     });
                     for candidate in &mut candidates {
@@ -13936,6 +13965,7 @@ fn recover_inner(
             program: program.clone(),
             facts: request.facts.clone(),
             declaration: declaration.declaration().cloned(),
+            declared_types_cause: request.declared_types_cause,
             member: member.clone(),
         });
         let exact_helpers = crate::lambda::array_helper_candidates(request.ir);
@@ -16995,6 +17025,7 @@ mod generic_call_ast_projection_tests {
         let source = ClassSourceMethodAstSource {
             program,
             declared_types: None,
+            declared_types_cause: None,
             member,
             declaring_class: Some(crate::facts::DeclaringClass::new(
                 "sample.Box".replace('.', "/"),
@@ -17177,6 +17208,7 @@ mod generic_call_ast_projection_tests {
         let source = ClassSourceMethodAstSource {
             program,
             declared_types: None,
+            declared_types_cause: None,
             member,
             declaring_class: Some(crate::facts::DeclaringClass::new(
                 "sample.Box".replace('.', "/"),
@@ -18993,6 +19025,7 @@ mod lambda_helper_instruction_coverage_tests {
         ClassSourceMethodAstSource {
             program,
             declared_types: None,
+            declared_types_cause: None,
             member,
             declaring_class: None,
             parameter_names: Vec::new(),
@@ -19089,6 +19122,7 @@ mod anonymous_capture_projection_tests {
             projection: std::sync::Arc::new(ClassSourceMethodAstSource {
                 program,
                 declared_types: None,
+                declared_types_cause: None,
                 member,
                 declaring_class: None,
                 parameter_names: Vec::new(),
@@ -20005,6 +20039,7 @@ mod integer_array_name_projection_tests {
             projection: std::sync::Arc::new(ClassSourceMethodAstSource {
                 program,
                 declared_types: None,
+                declared_types_cause: None,
                 member,
                 declaring_class: None,
                 parameter_names: Vec::new(),

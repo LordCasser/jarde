@@ -17603,28 +17603,28 @@
       "path": "tests/fixtures/recovered-inputs/evidence/java-syntax-2026-10-05/package-info-patrol/fixture/pi.jar"
     },
     {
-      "blake3": "89bad3d9236ed6f6d2e59dc37aabb4cc69c1c9b436c600f6219609d2e3c06337",
-      "bytes": 3906,
+      "blake3": "bd0271f51bfd386d2310524091d2fba9a1373ae7d7ef61f0ea5c514de4de1779",
+      "bytes": 3988,
       "path": "tests/fixtures/recovered-inputs/evidence/java-syntax-2026-10-05/recover-lambda-primitive-array-capture/baseline/P02_lambda-v23.baseline.txt"
     },
     {
-      "blake3": "89bad3d9236ed6f6d2e59dc37aabb4cc69c1c9b436c600f6219609d2e3c06337",
-      "bytes": 3906,
+      "blake3": "bd0271f51bfd386d2310524091d2fba9a1373ae7d7ef61f0ea5c514de4de1779",
+      "bytes": 3988,
       "path": "tests/fixtures/recovered-inputs/evidence/java-syntax-2026-10-05/recover-lambda-primitive-array-capture/baseline/P02_lambda-v8.baseline.txt"
     },
     {
-      "blake3": "01e2fd05f55e3e6580b15f2bd3220fc3e28d595e4b41e955bbe6d8109c5a030e",
-      "bytes": 3399,
+      "blake3": "95c4b1c18f1807296275137378d1cc5bf2b95b06a3c4228cdd15107bcd4aeea9",
+      "bytes": 3440,
       "path": "tests/fixtures/recovered-inputs/evidence/java-syntax-2026-10-05/recover-lambda-primitive-array-capture/baseline/P02_multianewarray-v23.baseline.txt"
     },
     {
-      "blake3": "01e2fd05f55e3e6580b15f2bd3220fc3e28d595e4b41e955bbe6d8109c5a030e",
-      "bytes": 3399,
+      "blake3": "95c4b1c18f1807296275137378d1cc5bf2b95b06a3c4228cdd15107bcd4aeea9",
+      "bytes": 3440,
       "path": "tests/fixtures/recovered-inputs/evidence/java-syntax-2026-10-05/recover-lambda-primitive-array-capture/baseline/P02_multianewarray-v8.baseline.txt"
     },
     {
-      "blake3": "d9219d00f8ed260b6b2a8fce2fa8a517b706b248a01ff321feadd76d8dae6507",
-      "bytes": 4176,
+      "blake3": "b0ca24b6fc06fa839c0e1885d96c5c166016e085ed885e69eed1f4824c9a5bce",
+      "bytes": 4258,
       "path": "tests/fixtures/recovered-inputs/evidence/java-syntax-2026-10-05/recover-lambda-primitive-array-capture/fixed/P02_lambda-v23.fixed.txt"
     },
     {
@@ -17633,8 +17633,8 @@
       "path": "tests/fixtures/recovered-inputs/evidence/java-syntax-2026-10-05/recover-lambda-primitive-array-capture/fixed/P02_lambda-v23.recompiled-run.stdout"
     },
     {
-      "blake3": "d9219d00f8ed260b6b2a8fce2fa8a517b706b248a01ff321feadd76d8dae6507",
-      "bytes": 4176,
+      "blake3": "b0ca24b6fc06fa839c0e1885d96c5c166016e085ed885e69eed1f4824c9a5bce",
+      "bytes": 4258,
       "path": "tests/fixtures/recovered-inputs/evidence/java-syntax-2026-10-05/recover-lambda-primitive-array-capture/fixed/P02_lambda-v8.fixed.txt"
     },
     {
@@ -17643,13 +17643,13 @@
       "path": "tests/fixtures/recovered-inputs/evidence/java-syntax-2026-10-05/recover-lambda-primitive-array-capture/fixed/P02_lambda-v8.recompiled-run.stdout"
     },
     {
-      "blake3": "01e2fd05f55e3e6580b15f2bd3220fc3e28d595e4b41e955bbe6d8109c5a030e",
-      "bytes": 3399,
+      "blake3": "95c4b1c18f1807296275137378d1cc5bf2b95b06a3c4228cdd15107bcd4aeea9",
+      "bytes": 3440,
       "path": "tests/fixtures/recovered-inputs/evidence/java-syntax-2026-10-05/recover-lambda-primitive-array-capture/fixed/P02_multianewarray-v23.fixed.txt"
     },
     {
-      "blake3": "01e2fd05f55e3e6580b15f2bd3220fc3e28d595e4b41e955bbe6d8109c5a030e",
-      "bytes": 3399,
+      "blake3": "95c4b1c18f1807296275137378d1cc5bf2b95b06a3c4228cdd15107bcd4aeea9",
+      "bytes": 3440,
       "path": "tests/fixtures/recovered-inputs/evidence/java-syntax-2026-10-05/recover-lambda-primitive-array-capture/fixed/P02_multianewarray-v8.fixed.txt"
     },
     {

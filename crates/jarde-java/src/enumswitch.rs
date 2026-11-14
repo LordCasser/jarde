@@ -91,6 +91,9 @@ pub(crate) struct EnumSwitchProjectionSource {
     pub(crate) program: crate::build::Program,
     pub(crate) facts: crate::facts::RecoveryFacts,
     pub(crate) declaration: Option<crate::declaration::Declaration>,
+    /// The staging request's `RecoveryRequest.declared_types_cause`, so the re-emission repeats
+    /// the envelope's declared-types comment line from the same value the commit wrote.
+    pub(crate) declared_types_cause: Option<crate::report::DeclaredTypesCause>,
     pub(crate) member: Option<jarde_reader::model::PhysicalMethodId>,
 }
 

@@ -106,28 +106,6 @@ fn refuses_void_body(facts: &RecoveryFacts) -> bool {
     )
 }
 
-/// Emits one method body.
-///
-/// `declaration` is what [`crate::declaration`] read of the member's declaration, when the run could
-/// read one: it is written into the envelope, because that comment is the only place in this
-/// artifact that can state what the member *is* without claiming a signature this layer cannot prove
-/// (the descriptor is not parsed into types here — that is 3.x's presentation question).
-///
-/// `member` is the identity of the body being presented, as the payload's own declaration states it
-/// (P3 3.2): every anchor of this body that names no member of its own is recorded as an anchor **of
-/// this member**, which is what makes BCI 3 here tellable from BCI 3 inside a callee's body. `None`
-/// when the run read no member header, in which case the table states that no member is known rather
-/// than one it did not read.
-pub(crate) fn emit(
-    stmts: &[Stmt],
-    facts: &RecoveryFacts,
-    declaration: Option<&Declaration>,
-    member: Option<&PhysicalMethodId>,
-    budget: &mut Budget,
-) -> Result<Emitted, StopReason> {
-    emit_for_projection(stmts, facts, declaration, member, &[], None, budget)
-}
-
 /// Commit the same text, retaining necessary origins when a class projection consumes them.
 ///
 /// `declared_types_cause` is the absent declared source types' own non-`Found` fact, when this
@@ -2064,6 +2042,18 @@ mod tests {
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The plain-body emission the cases below read: no projection needles, and no declared-types
+    /// cause, because these bodies state no declared-types demand at all.
+    fn emit(
+        stmts: &[Stmt],
+        facts: &RecoveryFacts,
+        declaration: Option<&Declaration>,
+        member: Option<&PhysicalMethodId>,
+        budget: &mut Budget,
+    ) -> Result<Emitted, StopReason> {
+        emit_for_projection(stmts, facts, declaration, member, &[], None, budget)
+    }
 
     fn budget_with(output_bytes: u64) -> Budget {
         Budget::new(Limits {
