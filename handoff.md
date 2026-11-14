@@ -40,7 +40,11 @@
 
 **验收门第四步：资源门已落地（提交 `0147279d`，新增 `tests/s40_bcprov_resource_gate.rs`，#[ignore] 默认，实测 6.6s）**：59 类分母逐类独立预算恢复，`UsageLogical` 镜像全部计费维度并剔除 elapsed（分列要求）。逻辑成本精确 pin：开发集 51 类 AnalysisSteps 4,970,744 / IrItems 4,965,500；保留集 8 类 387,690 / 68,942（分区守恒 51+8=59，`StringList` 双重归属只计 holdout）。elapsed 护栏 60s（本机实测 ~6.5s，≈9× 余量，依据写明）；Top5 成本类如实（LongArray steps 1.75M、IrItems 触顶 1<<22 仍 performed——与 s38 partial 记录一致的计费形态）。双跑剥离 elapsed 后逐字节一致。**RSS 诚实记录**：仓库无 RSS 采集设施（support-matrix.md 在案），JSON 记 `rss.collected=false`，S0 RSS 门保持原记录，未自行发明。**验收门四步全部完成**：族级环境探针✓、分母重建（59 类/610 方法）✓、两族矩阵+独立保留集✓、资源门✓。
 
-**验收门收尾说明**：四步证据齐备（分母/矩阵/保留集/资源门，全部经公共 Engine 入口、外部 jar 只读、确定性双跑、诚实降级格如实记账），构成 S3a-4.8 验收报告中「固定真实包净恢复收益」的重建分母证据链。与历史 12 类/363 方法分母的关系：59 类/610 方法是其超集（含全部 11 个可考历史类），报告时按 D9 口径分列（无 oracle 方法只计恢复/编译，行为一致只在受控运行存在处计）。剩余开放项：两族矩阵的完整类覆盖（部分实现类因既有边界诚实降级）、Selector 类形状 inherited-member 证明通道、S0 RSS 原始记录——均为独立事项。
+**验收门收尾说明**：四步证据齐备（分母/矩阵/保留集/资源门，全部经公共 Engine 入口、外部 jar 只读、确定性双跑、诚实降级格如实记账），构成 S3a-4.8 验收报告中「固定真实包净恢复收益」的重建分母证据链。与历史 12 类/363 方法分母的关系：59 类/610 方法是其超集（含全部 11 个可考历史类），报告时按 D9 口径分列（无 oracle 方法只计恢复/编译，行为一致只在受控运行存在处计）。剩余开放项：两族矩阵的完整类覆盖（部分实现类因既有边界诚实降级）、S0 RSS 原始记录——均为独立事项。
+
+**Selector 类形状 own-variable 接口投影已落地（提交 `516ad360`，r13 里程碑门 4381/0，452 target 906s）**：`own_variable_interface_arguments` 删除 ACC_INTERFACE 排除——「父接口实参全为自有类型变量」的普通类（Selector 形状）走与接口相同的投影通道；分支位于 raw-superclass 门之后（superclass 带参/嵌套仍拒，未扩维），类 extends 由物理头拼写（本通道只补 implements 实参），桥接准入 `header_interface_arguments` 无 ACC_INTERFACE 判定直接复用。翻转面恰 3 类格：PKIXCertStoreSelector（投影+`match(Object)` 桥 admitted+projected）、PKIXCRLStoreSelector（投影+桥拼写保持——目标本为 Fallback）、CollectionStore（双条目 Store+Iterable 均证明）；其余 56 类格逐字段无差异。Arrays$Iterator（父定义缺席→Unresolved 整头拒）与 Strings$StringListImpl（自身头部门先行）拒绝保持。新 `tests/own_variable_class_headers.rs` 5 测试（JDK Predicate 形态 morph、三轮等价桥重编译执行对照、三族反例保持）。s38 断言翻转 3 格+2 注释更新（逐条注明）；s39 零翻转（其 family/heldout 集不含 jcajce Selector/CollectionStore）。**Selector 形状既有边界闭合**；剩余相关边界如实记录（member 级单属性门=既有独立边界；Arrays$Iterator 需父定义入库）。
+
+**下一步顺序**：8.x 汇总（8.1 验收 ID 证据汇总，8.2 主规格同步，8.3 工程门与最终交付）。E7.1 簇与 S0 资源收据边界不变。
 
 **下一步顺序**：8.x 汇总（8.1 验收 ID 证据汇总，8.2 主规格同步，8.3 工程门与最终交付）。E7.1 簇与 S0 资源收据边界不变。
 
