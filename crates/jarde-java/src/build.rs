@@ -4868,8 +4868,12 @@ fn accumulates_boolean(
 /// The constructor/predicate two-exit loop has two null writes before its first typed write.
 /// Its Region certificate owns the constructor, array read and both joins; the declaration
 /// decision still needs the type that the first null write cannot state. Read every write's
-/// producer here and admit only the common `File` type, including the array element that the
-/// frame pass conservatively leaves as an unknown reference.
+/// producer here and admit only the **common named reference**: the constructor's written frame
+/// and the array element must prove the same `T`, and the method must return that `T`. The
+/// constructor's owner and descriptor are the constructed class's own facts, not a threshold,
+/// and the `Object` spelling an unknown frame or a null falls back to proves nothing — which is
+/// also why the array element, whose frame the pass conservatively leaves unknown, is answered
+/// by the array's own declared type and never by its frame.
 fn constructor_predicate_local_type(
     variable: &LocalVariable,
     uses: &[SlotUse],
@@ -4879,14 +4883,14 @@ fn constructor_predicate_local_type(
     return_type: Option<&Type>,
     budget: &mut Budget,
 ) -> Result<Option<Type>, StopReason> {
-    let file = Type::Reference("java.io.File".into());
-    if return_type != Some(&file) || uses.iter().filter(|use_| use_.written.is_some()).count() != 4
-    {
+    if uses.iter().filter(|use_| use_.written.is_some()).count() != 4 {
         return Ok(None);
     }
     let mut nulls = 0;
     let mut constructor_block = None;
     let mut element_block = None;
+    let mut constructor_type = None;
+    let mut element_type = None;
     for use_ in uses.iter().filter(|use_| use_.written.is_some()) {
         poll(budget, Some(use_.bci))?;
         charge(
@@ -4919,13 +4923,16 @@ fn constructor_predicate_local_type(
             return Ok(None);
         };
         match operations.get(*producer) {
+            // `<init>` is the name the class-file format itself gives every instance
+            // initialization method; the owner and descriptor stay the constructed class's own
+            // facts. A written frame the pass cannot name states no common type: the
+            // unknown-reference `Object` fallback is not evidence.
             Some(Operation::Invoke(target))
                 if target.kind() == InvokeKind::Special
-                    && target.owner() == "java/io/File"
                     && target.name() == "<init>"
-                    && target.descriptor() == "(Ljava/lang/String;)V"
-                    && written_type(ssa, operations, written) == Ok(Some(file.clone())) =>
+                    && matches!(ssa.value(written).ty(), Value::Ref(RefType::Named { .. })) =>
             {
+                constructor_type = written_type(ssa, operations, written).ok().flatten();
                 if constructor_block.replace(block.clone()).is_some() {
                     return Ok(None);
                 }
@@ -4941,9 +4948,8 @@ fn constructor_predicate_local_type(
                 else {
                     return Ok(None);
                 };
-                if array_element(ssa, operations, array, None) != Some(file.clone())
-                    || element_block.replace(block.clone()).is_some()
-                {
+                element_type = array_element(ssa, operations, array, None);
+                if element_block.replace(block.clone()).is_some() {
                     return Ok(None);
                 }
             }
@@ -4954,6 +4960,12 @@ fn constructor_predicate_local_type(
         return Ok(None);
     };
     if nulls != 2 {
+        return Ok(None);
+    }
+    let (Some(declared), Some(element)) = (constructor_type, element_type) else {
+        return Ok(None);
+    };
+    if declared != element || return_type != Some(&declared) {
         return Ok(None);
     }
     charge(
@@ -4988,7 +5000,7 @@ fn constructor_predicate_local_type(
             }
         });
     }
-    Ok(certified.then_some(file))
+    Ok(certified.then_some(declared))
 }
 
 /// The variable one value denotes a read of, when it denotes a read at all.
@@ -39330,6 +39342,7 @@ mod tests {
         }
     }
     mod array_initializer_budget_tests;
+    mod constructor_predicate_local_type_tests;
     mod field_test_copy_tests;
     mod loop3_constructor_store_tests;
     mod loop5_catch_binding_tests;
