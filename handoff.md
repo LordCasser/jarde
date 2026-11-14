@@ -38,7 +38,11 @@
 
 **验收门第三步：两族矩阵+独立保留集已落地（提交 `7d425fa7`，新增 `tests/s39_bcprov_matrix_holdout.rs`，#[ignore] 默认，实测 10.2-10.4s）**：族 A（6 泛型容器接口，签名投影）solo+族集事务全部可编译；族 B 诚实分列——`Pack` 26 员全 Structured 且 14 项端序/往返断言与原类一致（output-match，code-source 双侧证明无静默回落），`LongArray`/`Arrays` 拒成员致不可编译记「诚实降级」格不计行为一致。独立保留集=59 名按字节字典序尾 8（确定性规则测试内 pin）：5 异常类 output-match（同包 Driver 触达包私有构造器）、接口豁免、2 降级如实；保留集与开发集分列不混计。classpath 选原 jar（恢复文本引用兄弟类，空 classpath 测的是缺依赖非恢复文本）。`JARDE_S39_MATRIX_OUTPUT` 双跑逐字节相同（诊断 `-J-Duser.language=en` 固定英文、code-source 布尔入档无机器路径）。IntArray 缺席显式 pin。**验收门状态：分母重建✓、两族矩阵✓、独立保留集✓；剩资源门（恢复/编译运行的耗时与峰值对照，design.md:200）→ 报告。**
 
-**下一步顺序**：验收门资源门+报告 → 8.x 汇总。E7.1 簇与 S0 资源收据边界不变。
+**验收门第四步：资源门已落地（提交 `0147279d`，新增 `tests/s40_bcprov_resource_gate.rs`，#[ignore] 默认，实测 6.6s）**：59 类分母逐类独立预算恢复，`UsageLogical` 镜像全部计费维度并剔除 elapsed（分列要求）。逻辑成本精确 pin：开发集 51 类 AnalysisSteps 4,970,744 / IrItems 4,965,500；保留集 8 类 387,690 / 68,942（分区守恒 51+8=59，`StringList` 双重归属只计 holdout）。elapsed 护栏 60s（本机实测 ~6.5s，≈9× 余量，依据写明）；Top5 成本类如实（LongArray steps 1.75M、IrItems 触顶 1<<22 仍 performed——与 s38 partial 记录一致的计费形态）。双跑剥离 elapsed 后逐字节一致。**RSS 诚实记录**：仓库无 RSS 采集设施（support-matrix.md 在案），JSON 记 `rss.collected=false`，S0 RSS 门保持原记录，未自行发明。**验收门四步全部完成**：族级环境探针✓、分母重建（59 类/610 方法）✓、两族矩阵+独立保留集✓、资源门✓。
+
+**验收门收尾说明**：四步证据齐备（分母/矩阵/保留集/资源门，全部经公共 Engine 入口、外部 jar 只读、确定性双跑、诚实降级格如实记账），构成 S3a-4.8 验收报告中「固定真实包净恢复收益」的重建分母证据链。与历史 12 类/363 方法分母的关系：59 类/610 方法是其超集（含全部 11 个可考历史类），报告时按 D9 口径分列（无 oracle 方法只计恢复/编译，行为一致只在受控运行存在处计）。剩余开放项：两族矩阵的完整类覆盖（部分实现类因既有边界诚实降级）、Selector 类形状 inherited-member 证明通道、S0 RSS 原始记录——均为独立事项。
+
+**下一步顺序**：8.x 汇总（8.1 验收 ID 证据汇总，8.2 主规格同步，8.3 工程门与最终交付）。E7.1 簇与 S0 资源收据边界不变。
 
 **conditional cleanup head 融合缺口调查闭环（grok 探针+coder 实证，无引擎改动）**：我构造的两个候选（if/else+单行 iinc finally；lead+iinc finally）实测**基线已恢复**（单行 `Increment` 清理走 guard.rs:13917-13922 单行预检路径，row `[4,7)→13` 不需要 conditional 证书），最初"4..7/7..10 降级"的判断是误读（@bytecode 残留仅 handler 块，属 straight-copy finally 形状缺口的另一问题——row 起点任意+单指令清理的证明，需独立立项）。真正的融合 conditional finally（`if (t != null) t.doFinally();` 清理）在 `prove_conditional_finally` 证书处拒绝：`block_at(normal_entry)` 要求清理头自起 canonical 块（`ssa.blocks()` 与 canonical 1:1，融合布局下 None），且块划分 count 判定与边规则整体假设无块跨段——修复需 **guard.rs 所有片段**（几何读取按指令段归属重做或采用 flag 形状的结构）。region.rs 侧准备好的两处同型改动（cleanup_start 包含式查找+ConditionalFinally body 段条款）已记录待复用。**结论：融合 conditional finally 属 guard.rs 证书级重做，非本批 region 侧小修；队列顺序排在 3.8 验收门之后按独立立项评估。**
 
