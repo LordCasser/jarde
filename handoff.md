@@ -30,7 +30,7 @@
 
 **区域 File 家族 + exit 解析缺口已落地（提交 `e961f9ad`，r11 里程碑门 4365/0，447 target 1448s）**：exit 解析改「包含 exit 指令的块」（视图查询零记账），融合起始块获 body 段资格——残余②翻转测试由拒转变恢复+受控重编译执行对照（基线因果 stash 验证）；`effectful_dual_exit_loop` 区域证书的全部样本字面量（File/File(String)/getName/equals/deleteOnExit/aload_1/aload_2）删除，类型取 new 自身字节声明、消费/谓词/清理改为任意虚调用+已证接收者/值流，`<init>` 与 0x99 下落形态保留（规范名/记录的收窄）；`constructor_exit` bool → `constructor: Option<&JvmBytes>`；呈现侧常量池渲染未动。Temp(String)/path()/discard() 非 File 变形端到端恢复+四路输入重编译执行对照逐字节一致。p3_effectful_exits 13/13（12 存量+1 变形，9 负例保持）、shared_join 44/44（1 翻转）。constructor_predicate 区域家族指纹清零。诚实记录：一次未复现的并行瞬态失败（无目录残留，隔离×5+并行×3 全绿）；conditional cleanup head 的融合是另一处同型缺口（观察记录）。
 
-**下一步顺序**：3.8/S3a-4.8 验收门（分母素材已确认：vulhub bcprov-jdk15on-152.jar 含 LongArray + PKIXNameConstraintValidator，363 方法冻结清单需从报告重建；两族矩阵+独立保留集+资源门）→ 8.x 汇总。E7.1 簇与 S0 资源收据边界不变。
+**下一步顺序**：3.8/S3a-4.8 验收门（**分母探针已完成**：vulhub bcprov-jdk15on-152.jar 抽取 PKIXCRLStore*/PKIXCertStore*/PKIXNameConstraintValidator*/LongArray 共 11 类，jarde-cli single-class 全部可分析——PKIXCertStore/CRLStore/NameConstraintValidatorException 零拒绝、Selector 家族 2-4 拒、LongArray 37 拒（与历史 partial 记录一致）、PKIXNameConstraintValidator 44 拒；类签名未投影属已知的 class-source 环境依赖边界，族级恢复需完整环境入口而非 single-class。冻结清单重建路径：从两份 jar 抽族 → 完整环境（依赖 jar 同入 classpath）→ 363 方法报告重建 → 两族矩阵+独立保留集+资源门）→ 8.x 汇总。E7.1 簇与 S0 资源收据边界不变。/tmp/bcprov-probe 探针目录为临时，可删。
 
 **残余①已落地（设计 grok-4.7 + 实现 glm-5.3-flash，提交 `fea03751`，r8 里程碑门 4358/0）**：`entry_field_increment_cleanup` 增量值 `iconst_1` → 三份副本共享同一 `Push(Int(n))`（n 不限 1；混合 n 以同一性拒绝，wrong-increment 邻居拒绝者切换）；预算普查从 18 次全扫（594 charge）收敛为单次扫描（50）；槽 0 注释改 JVMS 4.10.1.9 接收者语义（静态方法槽 0 边界如实记录，待 has_receiver 收紧）。`+= 2`/`+= 200` morph 过+混合 n 负例拒。p3_shared_join_finally 42/42。entry_field_increment 家族指纹清零。
 
