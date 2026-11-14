@@ -32094,22 +32094,49 @@ fn recovery_from_with_class_candidates(
                 execution: &mut execution,
                 inputs: &mut dependencies,
             };
-            match jarde_java::generic_types::declared_value_types(
+            let outcome = jarde_java::generic_types::declared_value_types(
                 analyzed.ir(),
                 &mut headers,
                 budget,
-            )? {
+            )?;
+            // A refusal cause states itself only when the declared-types need is declaration
+            // driven: the class signature participates in member spelling, or the method's own
+            // signature carries a parameterized shape. Raw or absent signatures put the member
+            // on the erasure-equivalent path, where Missing/Unknown is the expected state
+            // rather than a refusal worth an envelope line. An absent cache entry or an
+            // unstated bundle means establishment was refused, which keeps the cause.
+            let carries_generic_information =
+                analyzed.ir().declaration().is_none_or(|declaration| {
+                    match headers
+                        .cache
+                        .get(&(loader.0.clone(), declaration.class_name().0.clone()))
+                    {
+                        Some(DependencyResult::Found(header)) => {
+                            header.states_declared_cause(declaration.identity())
+                        }
+                        Some(DependencyResult::Missing)
+                        | Some(DependencyResult::Ambiguous)
+                        | Some(DependencyResult::Unknown) => true,
+                        None => true,
+                    }
+                });
+            let stated_cause = |cause: jarde_java::report::DeclaredTypesCause| {
+                carries_generic_information.then_some(cause)
+            };
+            match outcome {
                 DependencyResult::Found(types) => (Some(types), None),
-                DependencyResult::Missing => {
-                    (None, Some(jarde_java::report::DeclaredTypesCause::Missing))
-                }
+                DependencyResult::Missing => (
+                    None,
+                    stated_cause(jarde_java::report::DeclaredTypesCause::Missing),
+                ),
                 DependencyResult::Ambiguous => (
                     None,
-                    Some(jarde_java::report::DeclaredTypesCause::Ambiguous),
+                    stated_cause(jarde_java::report::DeclaredTypesCause::Ambiguous),
                 ),
-                DependencyResult::Unknown => {
-                    (None, Some(jarde_java::report::DeclaredTypesCause::Unknown))
-                }
+                DependencyResult::Unknown => (
+                    None,
+                    stated_cause(jarde_java::report::DeclaredTypesCause::Unknown),
+                ),
             }
         } else {
             (None, None)

@@ -13678,13 +13678,13 @@
       "path": "tests/fixtures/recover-unicode-identifiers/ascii/F1.jarde.java"
     },
     {
-      "blake3": "4f85b674d0d369730c3b165a100045781521fb38fdb2bed5744e9a47427546a2",
-      "bytes": 3247,
+      "blake3": "f966f87c276f51b65bd424f72afbc9bdc8176a3cb5f77b5bec1cc4d6cb9d9987",
+      "bytes": 3329,
       "path": "tests/fixtures/recover-unicode-identifiers/ascii/RG.jarde.java"
     },
     {
-      "blake3": "36e8a09d61877133e841fa74598a7237d372742f690bf6501e9ea7020585af05",
-      "bytes": 5192,
+      "blake3": "74ea02ea32c4184d213079d4e01abc446d40ab4100cdd394d6a81f07b6f5783f",
+      "bytes": 5274,
       "path": "tests/fixtures/recover-unicode-identifiers/ascii/SB.jarde.java"
     },
     {
@@ -17013,8 +17013,8 @@
       "path": "tests/fixtures/recovered-inputs/evidence/java-syntax-2026-10-01/inner-enum-args-patrol/fixture/N0.class"
     },
     {
-      "blake3": "b2653f971d8332fb851d983d2740dfef8cdc76fbee1a787cf357575eb31b73ae",
-      "bytes": 993,
+      "blake3": "118ee8dd881f8fe709bd9b56335b14508c94cc7cd5f392fbaa5cee20c5490848",
+      "bytes": 1034,
       "path": "tests/fixtures/recovered-inputs/evidence/java-syntax-2026-10-01/inner-enum-args-patrol/fixture/N0.jarde.java"
     },
     {

@@ -13,6 +13,7 @@ public class RG extends java.lang.Object {
     static java.lang.Comparable max(java.lang.Comparable arg0, java.lang.Comparable arg1) {
         // @method max(Ljava/lang/Comparable;Ljava/lang/Comparable;)Ljava/lang/Comparable;
         // @declaration a static method of `RG`, member flags 0x0008
+        // jarde: declared types Missing
         // recovered from bytecode; presentation is not claimed to compile
         return arg0.compareTo((java.lang.Object) arg1) >= 0 ? arg0 : arg1;
     }
@@ -35,6 +36,7 @@ public class RG extends java.lang.Object {
     static java.util.List callList() {
         // @method callList()Ljava/util/List;
         // @declaration a static method of `RG`, member flags 0x0008
+        // jarde: declared types Missing
         // recovered from bytecode; presentation is not claimed to compile
         return java.util.Collections.singletonList((java.lang.Object) "x");
     }

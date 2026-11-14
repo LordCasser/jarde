@@ -5735,6 +5735,79 @@ impl ReferenceClassHeader {
         }));
         Ok(self)
     }
+
+    /// Whether a declared-types refusal beside this header still states a cause: the class
+    /// signature drives member spelling, or the method's own signature carries a parameterized
+    /// shape. Raw or absent method signatures stay erasure-equivalent, where a refusal is the
+    /// ordinary state rather than an envelope line. Member matching mirrors the declared arena's
+    /// `declared_method_types`, whose duplicate-member and unmatched-member refusals keep the
+    /// cause; an unstated bundle means Signature shells exist but their establishment did not
+    /// converge, which keeps the cause as well.
+    pub fn states_declared_cause(&self, identity: &PhysicalMethodId) -> bool {
+        let Some(signatures) = &self.generic_signatures else {
+            return true;
+        };
+        if signatures.class.is_some() {
+            return true;
+        }
+        let mut selected = None;
+        for (index, member) in self.methods.iter().enumerate() {
+            if member.name.raw() == &identity.name
+                && member.descriptor.raw() == &identity.descriptor
+            {
+                if selected.is_some() {
+                    return true;
+                }
+                selected = Some(index);
+            }
+        }
+        let Some(index) = selected else {
+            return true;
+        };
+        match &signatures.methods[index] {
+            Some((signature, _)) => signature_is_parameterized(signature),
+            None => false,
+        }
+    }
+}
+
+/// Whether a signature type spells a parameterized shape: a class type carrying type arguments
+/// at any depth or a type variable, including through arrays and declared bounds. Bare class
+/// segments and primitives stay on the erasure-equivalent path.
+fn signature_type_is_parameterized(ty: &jarde_reader::signature::SignatureType) -> bool {
+    use jarde_reader::signature::{ClassType, SignatureType};
+    match ty {
+        SignatureType::Base(_) => false,
+        SignatureType::Array(inner) => signature_type_is_parameterized(inner),
+        SignatureType::TypeVariable(_) => true,
+        SignatureType::Class(ClassType { segments }) => {
+            segments.iter().any(|segment| !segment.arguments.is_empty())
+        }
+    }
+}
+
+fn signature_is_parameterized(signature: &jarde_reader::signature::MethodSignature) -> bool {
+    use jarde_reader::signature::TypeParameter;
+    let declared = |parameter: &TypeParameter| {
+        parameter
+            .class_bound
+            .as_ref()
+            .is_some_and(signature_type_is_parameterized)
+            || parameter
+                .interface_bounds
+                .iter()
+                .any(signature_type_is_parameterized)
+    };
+    signature.type_parameters.iter().any(declared)
+        || signature
+            .parameters
+            .iter()
+            .any(signature_type_is_parameterized)
+        || signature
+            .result
+            .as_ref()
+            .is_some_and(signature_type_is_parameterized)
+        || signature.throws.iter().any(signature_type_is_parameterized)
 }
 pub struct SnapshotReferenceShape {
     /// The full Java spelling: a class name or that class name followed by its array rank.

@@ -710,10 +710,40 @@ fn indexed_list_parameter_primitive_result_must_match_signature_exactly() {
             "a {signature_result} descriptor result cannot use a {wrong_result} Signature: {}",
             target.text
         );
+        let malformed_void = method(&report, "voidGetCastString", "(Ljava/util/List;)V");
+        // The malformed Signature withdraws only the class's converged signature bundle: the
+        // untouched method's own parameterized signature still demands declared types, and the
+        // refused establishment states Unknown where the control's converged arena refusal
+        // states Missing. The alignment contract covers the presented body, so the two texts
+        // are compared without that one line while each side asserts the cause it states.
+        let without_cause_line = |text: &str| -> String {
+            text.lines()
+                .filter(|line| !line.contains("jarde: declared types "))
+                .fold(String::new(), |mut joined, line| {
+                    joined.push_str(line);
+                    joined.push('\n');
+                    joined
+                })
+        };
         assert!(
-            method(&report, "voidGetCastString", "(Ljava/util/List;)V").text == control_void.text,
-            "one malformed Signature does not withdraw an independent method: {}",
-            method(&report, "voidGetCastString", "(Ljava/util/List;)V").text
+            malformed_void
+                .text
+                .contains("// jarde: declared types Unknown"),
+            "the refused establishment states its cause: {}",
+            malformed_void.text
+        );
+        assert!(
+            control_void
+                .text
+                .contains("// jarde: declared types Missing"),
+            "the control's own refusal states its cause: {}",
+            control_void.text
+        );
+        assert!(
+            without_cause_line(&malformed_void.text) == without_cause_line(&control_void.text),
+            "one malformed Signature does not withdraw an independent method:\nMALFORMED:\n{}\nCONTROL:\n{}",
+            malformed_void.text,
+            control_void.text
         );
     }
 

@@ -13,6 +13,7 @@ public class SB extends java.lang.Object {
     static java.lang.String acc(java.util.List arg0) {
         // @method acc(Ljava/util/List;)Ljava/lang/String;
         // @declaration a static method of `SB`, member flags 0x0008
+        // jarde: declared types Missing
         // recovered from bytecode; presentation is not claimed to compile
         java.lang.StringBuilder local1;
         local1 = new java.lang.StringBuilder();
@@ -27,6 +28,7 @@ public class SB extends java.lang.Object {
     static java.lang.String cond(java.util.List arg0) {
         // @method cond(Ljava/util/List;)Ljava/lang/String;
         // @declaration a static method of `SB`, member flags 0x0008
+        // jarde: declared types Missing
         // recovered from bytecode; presentation is not claimed to compile
         java.lang.String local1;
         local1 = "";
