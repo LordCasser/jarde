@@ -24,7 +24,9 @@
 
 **3.5 机制已落地（设计 grok-4.7 + 实现 glm-5.3-flash，提交 `d863ffb9`，r7 里程碑门 4355/0）**：真实拒绝点为 `declared_call_binding` :2121（同 arity 擦除形参不同即拒，替换比较从未执行）。准入谓词=JLS 15.12.2.2 phase-1（实参已证源码类型严格转换到替换后形参）+ 15.12.2.5 唯一严格更具体 + 擦除同一性（Winner classfile descriptor == invoke descriptor）+ 物理身份一致；同擦除同形参=override 视图折叠，异擦除相等形参=碰撞拒绝（javac 实证方向一致）；原语实参按 invoke 描述符字节精确化（超出设计字面，方向可证安全，诚实记录）；候选级证据缺失→跳过该候选（胜者判定使冒充不可能）。同类两处 same_arity!=1 删改、依赖边按物理目标、未决兄弟向 phase-1 呈现自身 Signature 形参（编译器所见物理事实；已拒绝保持擦除）、投影头×降级体不可选目标→头回滚 raw extends（正文定稿后判定，惰性父表读）。缺口 C 正例全提交（字段/get 级联恢复）；SCGD 拒绝保持（实参域不放宽，javac 验证若实参可证本应准入）；隐藏更具体兄弟/互不可比双适用新负例拒绝。s35 断言翻转 3 处（拒绝探针→准入、marker 0→1、文本源改 projected_member_text 防过期快照）；s1_generic_cast_source 的 r6 失败由 B3 修复（未决兄弟擦除候选使 Item→Number 不可证）。**r7 里程碑门 4355 passed / 0 failed（447 target）**。诚实记录：.enum budget -1 字节钉改有界搜索；s2b :2190 raw 接收者准入翻转（javac 8 实证）；已知边界=接口实参头回滚未覆盖、SCGD 嵌套裸调用域不放宽、raw_header_fallback 只覆盖接收者应用参数化的继承调用点。
 
-**下一步顺序**：3.8/S3a-4.8 验收门（两族矩阵+独立保留集+固定真实包 bcprov 12 类+资源门；机器上有 ghidra bcprov-jdk18on-1.84 与 vulhub bcprov-jdk15on-152 两份 jar 候选，冻结分母需重建）→ 证书家族残余（entry_field_increment slot0/iconst_1/iadd、region.rs:13377 融合块拒绝原因误归属、constructor_predicate File 名门槛）→ 8.x 汇总。E7.1 簇与 S0 资源收据边界不变。
+**下一步顺序**：残余②（`bounded_conditional_finally_region` 融合块准入——设计已验收：expected 过滤改为闭区间段落归属，非 owned 交集；准入语义变化非纯归属；switchBody 字符串不动）→ 残余③（`constructor_predicate_local_type` 声明函数去 File/构造器字面量——设计已定性：File 是第二道样本门槛非合同；共同类型 T 由两个非 null 产生者证明；**区域证书 region.rs:19343-19766 的 File/getName/deleteOnExit 另片**，本片只动声明函数）→ 3.8/S3a-4.8 验收门（两族矩阵+独立保留集+固定真实包+资源门；**分母素材已确认**：vulhub bcprov-jdk15on-152.jar 含 LongArray + PKIXNameConstraintValidator 等历史关键类，比 ghidra jdk18on 更接近原 12 类分母，363 方法冻结清单需从报告重建）→ 8.x 汇总。E7.1 簇与 S0 资源收据边界不变。
+
+**残余①已落地（设计 grok-4.7 + 实现 glm-5.3-flash，提交 `fea03751`，r8 里程碑门 4358/0）**：`entry_field_increment_cleanup` 增量值 `iconst_1` → 三份副本共享同一 `Push(Int(n))`（n 不限 1；混合 n 以同一性拒绝，wrong-increment 邻居拒绝者切换）；预算普查从 18 次全扫（594 charge）收敛为单次扫描（50）；槽 0 注释改 JVMS 4.10.1.9 接收者语义（静态方法槽 0 边界如实记录，待 has_receiver 收紧）。`+= 2`/`+= 200` morph 过+混合 n 负例拒。p3_shared_join_finally 42/42。entry_field_increment 家族指纹清零。
 
 **切片③④⑨-a⑨-b 与③回归链全部闭环（本地提交链 `20a68f5d`→`e5cf799a`）**：
 
