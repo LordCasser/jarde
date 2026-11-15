@@ -54,7 +54,9 @@
 
 **任务 4.3 已勾选、4.4 部分收口（`67e115b0`，36/65，OpenSpec strict valid）**：S3b 糖化门（`8fdcd394`，新增 `tests/s43_s3b_sugar_gate.rs` 2 测试 + `verification-s3b.md`，零生产代码改动）——4.3 四格全满足勾选（多使用点旧/新值、消费失败不丢更新、未提交不外泄、全局停止不发射基线，格→测试名逐条对照）；机制盘点坐实糖化全部在 jarde-java 已提交链、root 零残留，「迁移」语境关闭。4.4 三格满足（地址单次求值/短路不提前/handler 边界含 monitor 形态新钉）一格如实部分：**volatile × 后缀旧值快照链**（语句单元片有 volatile 门 build.rs :16236，后缀值链无门；`int saved0 = this.n; return this.n++;` 两读对一字节码读，单线程不可分辨、volatile 并发可见）不勾选，待机制决策。uninitializedThis javac 不可产出（口径边界）。基于 r16 里程碑门 4382/0（455 target）。
 
-**下一步顺序**：volatile 子格机制决策（后缀值链补 volatile 门=机制片）→ 4.4 重评勾选 → 4.7（S3b 阶段门：双问题族/holdout/真实包/停止对照，A3.1-A3.4）→ S4（5.1-5.6）→ S5 → S6 → 8.x。E7.1 簇与 S0 资源收据边界不变。
+**任务 4.4 已勾选（`cffd011b`，37/65，OpenSpec strict valid）**：volatile 子格机制闭合（`0839e5f1`）——带追踪探针实证快照文本真出生地=FieldIncrement 认领+deferred binder 补 saved0 组合（非仅 prove_postfix_field），字段旗标门落全部四个认领点（increment_window/prove_postfix_field/prove_field_snapshots 双写臂），`declared_field_flags` helper 镜像单元片匹配规则并返回旗标（表缺失=无信息不拒绝，与单元片 None→false 的差异已在 doc 注释）；volatile/final 拒糖化后落探针实证忠实形态（返回位整窗 quote/前缀消费位一读一写平铺链），非 volatile 糖化 morph 不回退。基于 r17 里程碑门 4383/0（455 target）。**S3b 剩余：4.7 阶段门**（双问题族/holdout/真实包/停止对照，A3.1-A3.4——素材 s42/s43 可复用）。
+
+**下一步顺序**：4.7 S3b 阶段门收口（参照 3.8 收口先例：verification-s3b 补 4.7 对照+净收益/停止对照钉）→ S4（5.1-5.6）→ S5 → S6 → 8.x。E7.1 簇与 S0 资源收据边界不变。
 
 **conditional cleanup head 融合缺口调查闭环（grok 探针+coder 实证，无引擎改动）**：我构造的两个候选（if/else+单行 iinc finally；lead+iinc finally）实测**基线已恢复**（单行 `Increment` 清理走 guard.rs:13917-13922 单行预检路径，row `[4,7)→13` 不需要 conditional 证书），最初"4..7/7..10 降级"的判断是误读（@bytecode 残留仅 handler 块，属 straight-copy finally 形状缺口的另一问题——row 起点任意+单指令清理的证明，需独立立项）。真正的融合 conditional finally（`if (t != null) t.doFinally();` 清理）在 `prove_conditional_finally` 证书处拒绝：`block_at(normal_entry)` 要求清理头自起 canonical 块（`ssa.blocks()` 与 canonical 1:1，融合布局下 None），且块划分 count 判定与边规则整体假设无块跨段——修复需 **guard.rs 所有片段**（几何读取按指令段归属重做或采用 flag 形状的结构）。region.rs 侧准备好的两处同型改动（cleanup_start 包含式查找+ConditionalFinally body 段条款）已记录待复用。**结论：融合 conditional finally 属 guard.rs 证书级重做，非本批 region 侧小修；队列顺序排在 3.8 验收门之后按独立立项评估。**
 
