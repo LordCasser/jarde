@@ -56,7 +56,9 @@
 
 **任务 4.4 已勾选（`cffd011b`，37/65，OpenSpec strict valid）**：volatile 子格机制闭合（`0839e5f1`）——带追踪探针实证快照文本真出生地=FieldIncrement 认领+deferred binder 补 saved0 组合（非仅 prove_postfix_field），字段旗标门落全部四个认领点（increment_window/prove_postfix_field/prove_field_snapshots 双写臂），`declared_field_flags` helper 镜像单元片匹配规则并返回旗标（表缺失=无信息不拒绝，与单元片 None→false 的差异已在 doc 注释）；volatile/final 拒糖化后落探针实证忠实形态（返回位整窗 quote/前缀消费位一读一写平铺链），非 volatile 糖化 morph 不回退。基于 r17 里程碑门 4383/0（455 target）。**S3b 剩余：4.7 阶段门**（双问题族/holdout/真实包/停止对照，A3.1-A3.4——素材 s42/s43 可复用）。
 
-**下一步顺序**：4.7 S3b 阶段门收口（参照 3.8 收口先例：verification-s3b 补 4.7 对照+净收益/停止对照钉）→ S4（5.1-5.6）→ S5 → S6 → 8.x。E7.1 簇与 S0 资源收据边界不变。
+**任务 4.7 已勾选（`fe7ea154`，38/65，OpenSpec strict valid）**：S3b 阶段门收口——对照记录扩于 verification-s3b.md「4.7 阶段门对照」节（glm-5.3-flash 纯文档片 `116b90d7`，零代码改动）：A3.1 如实判定「覆盖保持」（依赖窗口唯一生产增量=guard 层拒绝方向旗标门；s38 探针两边界提交分布逐字节一致+s42 两提交各 1/1+逐类 steps pin 不变）；A3.2 引用 4.3/4.4 逐格对照；A3.3 引用 fuzz workspace 21 corpus（HEAD 代码），Java 阶段收据在 untracked 归档如实声明；A3.4 引用 4.5 已勾套件原样数字+糖化六套件 ignored 重放 11 格本轮补跑全绿；真实包净收益引用 s41 四格；S0 资源门引用 s40 分列 pin；停止对照引用 s42 格⑥三态。重复效果判据记录 2 项（declared_field 旗标匹配规则两份、volatile|final 字面量五处）为后续实现片；postfix 与 compound 之间无重复（snapshot_forbidden 单点仲裁）。勾选基于 r18 里程碑门 4383/0（455 target）。**S3b 全部验收完成（4.3/4.4/4.7 全勾，4.4 volatile 子格已闭合）**。
+
+**下一步顺序**：S4（5.1-5.6 区域归属与出口组合——前置 S2/S3 全验收已满足）：5.1 owner/continuation 整理入口复用（A4.1 CFG/SSA 对账）起步，守卫证书家族去指纹化已为其铺路；后续 S5/S6 → 8.x（前置 S0-S6 全验收）。E7.1 簇与 S0 资源收据边界不变。
 
 **conditional cleanup head 融合缺口调查闭环（grok 探针+coder 实证，无引擎改动）**：我构造的两个候选（if/else+单行 iinc finally；lead+iinc finally）实测**基线已恢复**（单行 `Increment` 清理走 guard.rs:13917-13922 单行预检路径，row `[4,7)→13` 不需要 conditional 证书），最初"4..7/7..10 降级"的判断是误读（@bytecode 残留仅 handler 块，属 straight-copy finally 形状缺口的另一问题——row 起点任意+单指令清理的证明，需独立立项）。真正的融合 conditional finally（`if (t != null) t.doFinally();` 清理）在 `prove_conditional_finally` 证书处拒绝：`block_at(normal_entry)` 要求清理头自起 canonical 块（`ssa.blocks()` 与 canonical 1:1，融合布局下 None），且块划分 count 判定与边规则整体假设无块跨段——修复需 **guard.rs 所有片段**（几何读取按指令段归属重做或采用 flag 形状的结构）。region.rs 侧准备好的两处同型改动（cleanup_start 包含式查找+ConditionalFinally body 段条款）已记录待复用。**结论：融合 conditional finally 属 guard.rs 证书级重做，非本批 region 侧小修；队列顺序排在 3.8 验收门之后按独立立项评估。**
 
