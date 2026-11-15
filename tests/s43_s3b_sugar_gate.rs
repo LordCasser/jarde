@@ -20,12 +20,18 @@
 //! | 4.4 地址不重复求值 | `p3_compound_lvalue_updates`（`receiver()`/`index()` 各一次）、s42 `intToBigEndian`/`bigEndianToLong`/`Arrays.append` |
 //! | 4.4 短路操作不提前执行 | `recover_postfix_condition_positions`（链端位置；中链/第二变量拒绝）、`recover_conditional_rhs_field_compound`（`armCall` 拒绝）、`p3_mixed_short_circuit_*` 重放 |
 //! | 4.4 不移入另一 handler | `p3_postfix_handler_boundary`、`recover_conditional_rhs_field_compound`（`inTry` 拒绝） |
-//! | 4.4 普通规则不放宽 volatile/monitor/未初始化 | volatile：`em23_field_unit_updates`（语句单元片拒绝）+ 本文件两探针；monitor：本文件 monitor 探针；未初始化/异构接收者：`em23_field_unit_updates`（foreign/参数/调用接收者拒绝糖化）与 `p3_field_increment` 两读边界 |
+//! | 4.4 普通规则不放宽 volatile/monitor/未初始化 | volatile：`em23_field_unit_updates`（语句单元片拒绝）+ 本文件复合差分探针（复合值糖不改）与后缀值链拒绝探针（旗标门）；monitor：本文件 monitor 探针；未初始化/异构接收者：`em23_field_unit_updates`（foreign/参数/调用接收者拒绝糖化）与 `p3_field_increment` 两读边界 |
 //!
 //! The volatile probes are differential: the same committed fixture is presented twice, once with
-//! its field's own flag word patched to `ACC_VOLATILE` (byte-walked, low byte of the u2 word) and
-//! once as committed, and the test pins that the presentation is the same while the engine's field
-//! facts carry the flag. The monitor probe compiles one small subject with `javac`, pins the
+//! its field's own flag word patched (`ACC_VOLATILE` or `ACC_FINAL`, byte-walked, low byte of the
+//! u2 word) and once as committed. The compound value sugar is faithful under either flag (one
+//! read, one write, the bytecode's own counts), so that probe pins the presentation unmoved while
+//! the engine's field facts carry the flag. The postfix old-value chains are the flag gate's own
+//! cell: the return-position chain spelled the field twice against the bytecode's one read, so
+//! under `volatile`/`final` the chain refuses its sugar — the return-position window quotes as
+//! one physical interval, the pre-increment and consumer-position windows present the honest
+//! saved-value chains the ordinary statements spell — and the committed presentations stand as
+//! the same-run controls. The monitor probe compiles one small subject with `javac`, pins the
 //! spelled monitor statements and the honest update chains inside them, and replays the
 //! presentation against the original class under `-Xverify:all`.
 
@@ -50,6 +56,12 @@ const BOX: &[u8] = include_bytes!("fixtures/p3-compound-lvalue-updates/v8/Compou
 /// The committed p3 field-increment sample: `post()`/`pre()` return the postfix expression over
 /// `n`, the old-value snapshot chain `int saved0 = this.n; return this.n++;`.
 const BUMP: &[u8] = include_bytes!("fixtures/p3-field-increment/v8/Bump.class");
+
+/// The committed `recover-postfix-old-value-snapshot` consumer-position fixtures: `AD.add` is the
+/// flagship instance-field snapshot (`elems[size++] = t`), `IX.fieldWrite`/`IX.fieldRead` the
+/// same shape over the **static** `idx` (`IX.arr[IX.idx++] = 20` / `IX.arr[IX.idx--]`).
+const AD: &[u8] = include_bytes!("fixtures/recover-postfix-old-value-snapshot/v8/AD.class");
+const IX: &[u8] = include_bytes!("fixtures/recover-postfix-old-value-snapshot/v8/IX.class");
 
 const MONITOR_SOURCE: &str = r#"
 public final class MonitorSugarBoundary {
@@ -196,13 +208,13 @@ fn field_declaration(report: &ClassSourceReport, name: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The byte patch: one field's flag word, ACC_VOLATILE only.
+// The byte patch: one field's flag word, `ACC_VOLATILE` or `ACC_FINAL`.
 // ---------------------------------------------------------------------------------------------
 
-/// Walk the committed class bytes to the named `int` field's own `access_flags` u2 and set
-/// `ACC_VOLATILE` (0x0040, the flag word's low byte). Code, exception tables, stack maps and every
-/// other byte are untouched, which keeps the class verifier-valid.
-fn with_volatile_int_field(class: &[u8], field_name: &str) -> Vec<u8> {
+/// Walk the committed class bytes to the named `int` field's own `access_flags` u2 and set one
+/// flag bit of the word's low byte. Code, exception tables, stack maps and every other byte are
+/// untouched, which keeps the class verifier-valid.
+fn with_patched_int_field_flag(class: &[u8], field_name: &str, flag: u8) -> Vec<u8> {
     fn word_at(bytes: &[u8], at: usize) -> u16 {
         u16::from_be_bytes([bytes[at], bytes[at + 1]])
     }
@@ -275,10 +287,29 @@ fn with_volatile_int_field(class: &[u8], field_name: &str) -> Vec<u8> {
         .unwrap_or_else(|| panic!("the fixture declares the `int` field `{field_name}`"));
     let mut patched = class.to_vec();
     let original = word_at(&patched, flag_word_at);
-    assert_eq!(original & 0x0040, 0, "the committed field is not volatile");
-    patched[flag_word_at + 1] |= 0x40;
-    assert_eq!(word_at(&patched, flag_word_at) & 0x0040, 0x0040);
+    assert_eq!(
+        original & u16::from(flag),
+        0,
+        "the committed field lacks the flag"
+    );
+    patched[flag_word_at + 1] |= flag;
+    assert_eq!(
+        word_at(&patched, flag_word_at) & u16::from(flag),
+        u16::from(flag)
+    );
     patched
+}
+
+/// The `ACC_VOLATILE` patch (0x0040, the flag word's low byte).
+fn with_volatile_int_field(class: &[u8], field_name: &str) -> Vec<u8> {
+    with_patched_int_field_flag(class, field_name, 0x40)
+}
+
+/// The `ACC_FINAL` patch (0x0010, the flag word's low byte). No legal Java program assigns a
+/// final field twice, so a postfix window over one is never a `javac` product — the gate owes it
+/// the same refusal the verifier-valid bytes still carry.
+fn with_final_int_field(class: &[u8], field_name: &str) -> Vec<u8> {
+    with_patched_int_field_flag(class, field_name, 0x10)
 }
 
 fn jar_of(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
@@ -371,12 +402,14 @@ fn execute(dir: &Path, class: &str) -> String {
 // The probes.
 // ---------------------------------------------------------------------------------------------
 
-/// The volatile flag does not change the compound or postfix value presentations: the patched and
-/// committed fixtures present the same bodies, the engine's field facts carry the flag, and the
-/// compound sugar keeps the bytecode's own access counts (one receiver evaluation, one RHS
-/// evaluation, one field read, one field write).
+/// The volatile flag does not change the compound value presentation: the patched and committed
+/// fixtures present the same bodies, the engine's field facts carry the flag, and the compound
+/// sugar keeps the bytecode's own access counts (one receiver evaluation, one RHS evaluation, one
+/// field read, one field write) — a `+=` over either flag is the same one-read, one-write program
+/// the bytecode is, so the sugar is no relaxation here. The postfix old-value chains, whose
+/// spelled text cannot keep the bytecode's own read count, are the next test's cell.
 #[test]
-fn volatile_value_fields_present_the_compound_and_postfix_sugar_unmoved() {
+fn volatile_value_fields_present_the_compound_sugar_unmoved() {
     // The compound pair: the same probe jar is presented twice, once with the committed
     // `CompoundBox` and once with the volatile-patched one.
     let committed = open(&jar_of(&[
@@ -444,45 +477,197 @@ fn volatile_value_fields_present_the_compound_and_postfix_sugar_unmoved() {
             "`{name}` lost the compound sugar control:\n{body}"
         );
     }
+}
 
-    // The postfix value pair: the committed and volatile-patched `Bump` present the same bodies,
-    // the patch is visible in the field facts, and the old-value snapshot keeps its shape.
+/// The postfix old-value snapshot chains keep their sugar only where the class's own field table
+/// states the target as neither `volatile` nor `final` (the suffix value chain's flag gate):
+///
+/// * the **return-position** chain (`Bump.post`/`Bump.pre`, the committed fixtures' `int saved0 =
+///   this.n; return this.n++;`) spells the field twice against the bytecode's one `getfield` —
+///   under `volatile` a concurrent write lands between the two reads, and a `final` field takes
+///   no second assignment in any legal Java program. The gate refuses the sugar: `post` quotes
+///   the whole window as one physical interval, `pre` presents the honest saved-value chain the
+///   ordinary statements spell (one read, one write);
+/// * the **consumer-position** chains (`AD.add`'s `elems[size++] = t` over the instance field,
+///   `IX.fieldWrite`/`IX.fieldRead` over the static one) refuse the same way, presenting the
+///   receiver, the old value and the update as their own statements;
+/// * the committed presentations — the sugar with its saved local — stand unchanged as the
+///   same-run controls, and the field facts carry the patched flag either way.
+#[test]
+fn volatile_and_final_postfix_value_chains_refuse_the_sugar() {
+    // The controls: the committed `Bump` keeps the two-read chain the return-position proof
+    // spells, `AD`/`IX` keep the consumer-position sugars.
     let committed_bump = open(BUMP);
-    let patched_bump = open(&with_volatile_int_field(BUMP, "n"));
-    let patched_bump_report = present_class(&patched_bump, "Bump");
+    let committed_bump_report = present_class(&committed_bump, "Bump");
+    let post = body_of(&committed_bump_report, "post");
+    assert!(
+        post.contains("int saved0 = this.n;") && post.contains("return this.n++;"),
+        "`post` is not the old-value snapshot chain:\n{post}"
+    );
+    let pre = body_of(&committed_bump_report, "pre");
+    assert!(
+        pre.contains("int saved0 = this.n + 1;") && pre.contains("return ++this.n;"),
+        "`pre` is not the pre-increment snapshot chain:\n{pre}"
+    );
+    let committed_ad = open(AD);
+    assert!(
+        body_of(&present_class(&committed_ad, "AD"), "add")
+            .contains("this.elems[this.size++] = arg1;"),
+        "`AD.add` lost the consumer-position snapshot sugar:\n{}",
+        body_of(&present_class(&committed_ad, "AD"), "add")
+    );
+    let committed_ix = open(IX);
+    let committed_ix_report = present_class(&committed_ix, "IX");
+    assert!(
+        body_of(&committed_ix_report, "fieldWrite").contains("IX.arr[IX.idx++] = 20;")
+            && body_of(&committed_ix_report, "fieldRead").contains("return IX.arr[IX.idx--];"),
+        "the static consumer-position snapshots moved:\n{}\n{}",
+        body_of(&committed_ix_report, "fieldWrite"),
+        body_of(&committed_ix_report, "fieldRead")
+    );
+
+    // The return-position flag gate, on the `volatile` patch: the field facts carry the flag,
+    // `post` quotes the whole window (the sugar's own refusal record) and `pre` spells the
+    // faithful chain — one read, one write, the bytecode's own counts.
+    let volatile_bump = open(&with_volatile_int_field(BUMP, "n"));
+    let volatile_bump_report = present_class(&volatile_bump, "Bump");
     assert_eq!(
-        field_declaration(&patched_bump_report, "n"),
+        field_declaration(&volatile_bump_report, "n"),
         "volatile int n",
         "the patched presentation's own field facts carry the flag"
     );
-    for name in ["post", "pre"] {
-        assert_eq!(
-            body_of(&present_class(&committed_bump, "Bump"), name),
-            body_of(&patched_bump_report, name),
-            "`{name}`: the volatile flag moved the postfix presentation"
-        );
-    }
-    let post = body_of(&patched_bump_report, "post");
+    let volatile_post = body_of(&volatile_bump_report, "post");
     assert!(
-        post.contains("int saved0 = this.n;") && post.contains("return this.n++;"),
-        "`post` is not the old-value snapshot chain over the volatile field:\n{post}"
+        volatile_post.contains("// @bytecode 0 1 2 5 6 7 8 11")
+            && volatile_post.contains(
+                "the old-value update ending at BCI 11 has no complete same-target, \
+                 single-consumer, same-handler and evaluation-order proof"
+            ),
+        "`post` did not quote the refused window:\n{volatile_post}"
     );
-    // The presentation spells the field twice: the snapshot's own initializer and the postfix
-    // expression's read. Both anchor to the one `getfield` the run proved (`p3_field_increment`
-    // pins the anchoring), and the anchor map is what keeps the count at one — but a reader who
-    // compiles the text naively performs two reads where the bytecode read once. On a volatile
-    // field that is a concurrency-visible difference the acceptance replay (single-threaded)
-    // cannot observe; the honest record of the cell is therefore split, see
-    // `verification-s3b.md`'s A3.2 row for 4.4's volatile clause.
+    assert!(
+        !volatile_post.contains("this.n") && !volatile_post.contains("saved0"),
+        "`post` still spells the volatile field's update as text:\n{volatile_post}"
+    );
+    let volatile_pre = body_of(&volatile_bump_report, "pre");
+    let volatile_pre_statements = volatile_pre
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.ends_with(';'))
+        .collect::<Vec<_>>();
     assert_eq!(
-        post.matches("this.n").count(),
-        2,
-        "`post` spells the volatile field a third time:\n{post}"
+        volatile_pre_statements,
+        [
+            "int saved0 = this.n + 1;",
+            "this.n = saved0;",
+            "return saved0;"
+        ],
+        "`pre` is not the faithful saved-value chain:\n{volatile_pre}"
     );
-    let pre = body_of(&patched_bump_report, "pre");
     assert!(
-        pre.contains("int saved0 = this.n + 1;") && pre.contains("return ++this.n;"),
-        "`pre` is not the pre-increment snapshot chain over the volatile field:\n{pre}"
+        !volatile_pre.contains("++"),
+        "`pre` kept an increment spelling over the volatile field:\n{volatile_pre}"
+    );
+
+    // The same gate on the `final` patch: no legal Java program performs the update at all, so
+    // the refusals match the volatile ones statement for statement.
+    let final_bump = open(&with_final_int_field(BUMP, "n"));
+    let final_bump_report = present_class(&final_bump, "Bump");
+    assert_eq!(
+        field_declaration(&final_bump_report, "n"),
+        "final int n",
+        "the patched presentation's own field facts carry the flag"
+    );
+    assert_eq!(
+        body_of(&final_bump_report, "post"),
+        body_of(&volatile_bump_report, "post"),
+        "`final` did not refuse the return-position window the way `volatile` did"
+    );
+    assert_eq!(
+        body_of(&final_bump_report, "pre"),
+        body_of(&volatile_bump_report, "pre"),
+        "`final` did not refuse the pre-increment chain the way `volatile` did"
+    );
+
+    // The consumer-position flag gate, on the instance field: the receiver, the old value and
+    // the update stand as their own statements — one read of `size`, one write.
+    let volatile_ad = open(&with_volatile_int_field(AD, "size"));
+    let volatile_ad_report = present_class(&volatile_ad, "AD");
+    assert!(
+        field_declaration(&volatile_ad_report, "size").contains("volatile"),
+        "the patched presentation's own field facts carry the flag: {:?}",
+        field_declaration(&volatile_ad_report, "size")
+    );
+    let volatile_add = body_of(&volatile_ad_report, "add");
+    let volatile_add_statements = volatile_add
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.ends_with(';'))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        volatile_add_statements,
+        [
+            "java.lang.Object[] saved0 = this.elems;",
+            "int saved1 = this.size;",
+            "this.size = saved1 + 1;",
+            "saved0[saved1] = arg1;",
+            "return;",
+        ],
+        "`AD.add` is not the faithful saved-value chain over the volatile field:\n{volatile_add}"
+    );
+    assert!(
+        !volatile_add.contains("++"),
+        "`AD.add` kept an increment spelling over the volatile field:\n{volatile_add}"
+    );
+
+    // The consumer-position flag gate, on the static field: the same chain, spelled with the
+    // class's own name — one read of `idx`, one write, on both the write and the read side.
+    let volatile_ix = open(&with_volatile_int_field(IX, "idx"));
+    let volatile_ix_report = present_class(&volatile_ix, "IX");
+    assert!(
+        field_declaration(&volatile_ix_report, "idx").contains("volatile"),
+        "the patched presentation's own field facts carry the flag: {:?}",
+        field_declaration(&volatile_ix_report, "idx")
+    );
+    let volatile_field_write = body_of(&volatile_ix_report, "fieldWrite");
+    let volatile_field_write_statements = volatile_field_write
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.ends_with(';'))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        volatile_field_write_statements,
+        [
+            "int[] saved0 = IX.arr;",
+            "int saved1 = IX.idx;",
+            "IX.idx = saved1 + 1;",
+            "saved0[saved1] = 20;",
+            "return;",
+        ],
+        "`IX.fieldWrite` is not the faithful saved-value chain over the volatile field:\
+         \n{volatile_field_write}"
+    );
+    let volatile_field_read = body_of(&volatile_ix_report, "fieldRead");
+    let volatile_field_read_statements = volatile_field_read
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.ends_with(';'))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        volatile_field_read_statements,
+        [
+            "int[] saved0 = IX.arr;",
+            "int saved1 = IX.idx;",
+            "IX.idx = saved1 - 1;",
+            "return saved0[saved1];",
+        ],
+        "`IX.fieldRead` is not the faithful saved-value chain over the volatile field:\
+         \n{volatile_field_read}"
+    );
+    assert!(
+        !volatile_field_write.contains("++") && !volatile_field_read.contains("--"),
+        "the static chains kept increment spellings over the volatile field:\n\
+         {volatile_field_write}\n{volatile_field_read}"
     );
 }
 

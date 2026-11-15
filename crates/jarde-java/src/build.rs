@@ -10382,6 +10382,7 @@ pub(crate) fn build(
         direct_super_class: inputs.direct_super_class,
         direct_interfaces: inputs.direct_interfaces,
         class_methods: inputs.class_methods,
+        class_fields: inputs.class_fields,
         bridge: inputs.bridge,
         sites: inputs.sites,
         prologues: inputs.prologues,
@@ -10489,6 +10490,8 @@ pub(crate) fn build(
                 builder.ssa,
                 builder.operations,
                 builder.fields,
+                builder.class_fields,
+                builder.declaring_class,
                 &legacy_returns,
                 builder.budget,
             )?
@@ -11715,6 +11718,9 @@ struct Builder<'a> {
     direct_interfaces: &'a [jarde_reader::model::JvmString],
     /// The current class's member headers from that same class header, when available.
     class_methods: Option<&'a [jarde_reader::classfile::MemberHeader]>,
+    /// The current class's field headers from that same class header, when available: the table
+    /// the suffix value chain's own flag gate reads (`declared_field_flags`).
+    class_fields: Option<&'a [jarde_reader::classfile::MemberHeader]>,
     /// The `bridge@1` rule's verdict for this body, when it has one (P3 2.2).
     bridge: Option<&'a bridge::Plan>,
     /// The construction sites this body builds (P3 2.3).
@@ -14853,6 +14859,8 @@ impl PostfixUpdates {
         ssa: &SsaTable,
         operations: &Operations,
         fields: &field::Plan,
+        class_fields: Option<&[jarde_reader::classfile::MemberHeader]>,
+        declaring_class: Option<&str>,
         legacy_returns: &BTreeSet<u32>,
         budget: &mut Budget,
     ) -> Result<Self, StopReason> {
@@ -14873,13 +14881,19 @@ impl PostfixUpdates {
                 poll(budget, Some(at))?;
                 charge(budget, CountedBudgetDimension::AnalysisSteps, 1, Some(at))?;
                 let window = &block.instructions()[position - 6..=position];
-                let proved =
-                    match prove_postfix_field(ssa, operations, fields, block, window, budget)? {
-                        Some(update) => Some(update),
-                        None => {
-                            prove_postfix_array(ssa, operations, fields, block, window, budget)?
-                        }
-                    };
+                let proved = match prove_postfix_field(
+                    ssa,
+                    operations,
+                    fields,
+                    class_fields,
+                    declaring_class,
+                    block,
+                    window,
+                    budget,
+                )? {
+                    Some(update) => Some(update),
+                    None => prove_postfix_array(ssa, operations, fields, block, window, budget)?,
+                };
                 if let Some(update) = proved {
                     if effects.is_none() {
                         effects = Some(index_postfix_effects(ssa, budget)?);
@@ -15942,6 +15956,21 @@ impl Builder<'_> {
                 {
                     continue;
                 }
+                // The suffix value chain's fidelity gate: a `volatile` field's snapshot spells the
+                // field a second time, and a concurrent write lands between the two reads; a
+                // `final` field takes no second assignment in any legal Java program. The window
+                // keeps its ordinary statement-level presentation.
+                if declared_field_flags(
+                    self.class_fields,
+                    self.declaring_class,
+                    &write.owner,
+                    &write.name,
+                    write.is_static,
+                )
+                .is_some_and(|flags| flags & (ACC_VOLATILE_FIELD | ACC_FINAL_FIELD) != 0)
+                {
+                    continue;
+                }
                 let stored = stack_operands(store_instruction);
                 let stored_matches = match (stored.as_slice(), middle) {
                     ([(_, value)], None) => *value == sum,
@@ -16234,6 +16263,36 @@ fn declared_field_is_updateable_int(
     matches.next().is_none()
         && (field.access_flags & crate::facts::ACC_STATIC != 0) == is_static
         && field.access_flags & (ACC_VOLATILE_FIELD | ACC_FINAL_FIELD) == 0
+}
+
+/// The declared flags of the one matching field of the class this run declares, when the run
+/// carries that class's own field table and the updated member is the declaring class's own —
+/// the only field table this layer can read. The match is the statement-unit slice's own
+/// (`declared_field_is_updateable_int`): the unique `int`-typed field of that name, static or
+/// instance as the access states. `None` states "no flag evidence here", which the value-chain
+/// fidelity gate reads as "nothing to refuse on": unlike the unit slice — whose own contract
+/// requires the declaration proof for the update it spells — the suffix chain's gate only
+/// refuses on a flag word it has actually read from the same class header.
+fn declared_field_flags(
+    class_fields: Option<&[jarde_reader::classfile::MemberHeader]>,
+    declaring_class: Option<&str>,
+    owner: &JvmBytes,
+    name: &JvmBytes,
+    is_static: bool,
+) -> Option<u16> {
+    if *owner != JvmBytes::from_unicode(declaring_class?) {
+        return None;
+    }
+    let mut matches = class_fields?.iter().filter(|field| {
+        field.name.raw().0.as_slice() == name.0.as_slice()
+            && field.descriptor.raw().0.as_slice() == b"I"
+    });
+    let field = matches.next()?;
+    if matches.next().is_some() || (field.access_flags & crate::facts::ACC_STATIC != 0) != is_static
+    {
+        return None;
+    }
+    Some(field.access_flags)
 }
 
 fn unit_handlers_are_empty(
@@ -18599,10 +18658,13 @@ fn prove_array_update(
 /// `dup; getfield; dup_x1; iconst_1; iadd; putfield; ireturn` is a postfix only when
 /// each of the three `dup_x1` outputs has its exact, different consumer. In particular the
 /// return must take the bottom copy of the read value while the store takes the sum.
+#[allow(clippy::too_many_arguments)]
 fn prove_postfix_field(
     ssa: &SsaTable,
     operations: &Operations,
     fields: &field::Plan,
+    class_fields: Option<&[jarde_reader::classfile::MemberHeader]>,
+    declaring_class: Option<&str>,
     block: &jarde_jvm::method_ir::SsaBlock,
     window: &[SsaInstruction],
     budget: &mut Budget,
@@ -18645,6 +18707,20 @@ fn prove_postfix_field(
         || read_field.descriptor != write_field.descriptor
         || read_shape.writes()
         || !write_shape.writes()
+    {
+        return Ok(None);
+    }
+    // The suffix value chain's fidelity gate: a `volatile` field's old-value snapshot spells the
+    // field a second time, and a concurrent write lands between the two reads; a `final` field
+    // takes no second assignment in any legal Java program. The window keeps the refusal it had.
+    if declared_field_flags(
+        class_fields,
+        declaring_class,
+        &write_field.owner,
+        &write_field.name,
+        write_field.is_static,
+    )
+    .is_some_and(|flags| flags & (ACC_VOLATILE_FIELD | ACC_FINAL_FIELD) != 0)
     {
         return Ok(None);
     }
@@ -30138,6 +30214,22 @@ impl<'a> Builder<'a> {
         if read.owner != write.owner
             || read.name != write.name
             || read.descriptor != write.descriptor
+        {
+            return None;
+        }
+        // The suffix value chain's fidelity gate: a `volatile` field's update spelled as one
+        // `n++` beside the deferred binder's saved old value reads the field twice where the
+        // bytecode read once, and a concurrent write lands between the two reads; a `final`
+        // field takes no second assignment in any legal Java program. The window stays
+        // unclaimed and keeps the ordinary statement-level presentation.
+        if declared_field_flags(
+            self.class_fields,
+            self.declaring_class,
+            &read.owner,
+            &read.name,
+            read.is_static,
+        )
+        .is_some_and(|flags| flags & (ACC_VOLATILE_FIELD | ACC_FINAL_FIELD) != 0)
         {
             return None;
         }
@@ -47080,6 +47172,7 @@ mod tests {
             direct_super_class,
             direct_interfaces,
             class_methods,
+            class_fields: None,
             bridge: None,
             sites,
             prologues,
