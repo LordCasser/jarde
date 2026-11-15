@@ -246,9 +246,9 @@ S1有限退出汇总：[acceptance.json](results/architecture-completion-v1/acce
 - [x] 4.3 依赖 4.8，迁移前后缀/赋值值糖化与消费者失败回退；验证 **A3.2**：多个使用点保留旧/新值，消费失败不丢更新，未提交内容不外泄，全局停止不再发射基线。
 
 4.3 收口（2026-11-15）：糖化机制盘点确认全部在 `jarde-java/src/build.rs` 已提交链（`PostfixUpdates` :13841、`prove_snapshots`、postfix 系列），root crate 零残留——「迁移」在本 change 语境已达成，剩余为验收收口。A3.2 四格逐条钉于 [s43 糖化门](tests/s43_s3b_sugar_gate.rs) 与既有套件（格→测试名对照见 [verification-s3b.md](verification-s3b.md)）：多使用点旧/新值（`recover_postfix_old_value_snapshot` 双编译腿+`p3_field_increment` 旧值/和值）、消费失败不丢更新（7 套件的拒绝/边界格）、未提交不外泄（三维度 N-1+迟取消无产物）、全局停止不发射基线（方法级+类级+s42 真实包全局停止格）。勾选基于 r16 里程碑门 4382/0（455 target）。
-- [ ] 4.4 依赖 4.8，在已验收顺序基线上糖化字段/数组左值与普通调用参数组合；验证 **A3.2**：地址不重复求值，短路操作不提前执行，不移入另一 handler，普通规则不放宽 volatile/monitor/未初始化对象。
+- [x] 4.4 依赖 4.8，在已验收顺序基线上糖化字段/数组左值与普通调用参数组合；验证 **A3.2**：地址不重复求值，短路操作不提前执行，不移入另一 handler，普通规则不放宽 volatile/monitor/未初始化对象。
 
-4.4 部分收口（2026-11-15）：三格满足（地址单次求值 s42+`p3_compound_lvalue_updates`+`p3_nested_int_array_compound_updates`；短路不提前 `recover_postfix_condition_positions`+`recover_conditional_rhs_field_compound`；handler 边界 `p3_postfix_handler_boundary`+monitor 形态新钉 s43）；**volatile × 后缀旧值快照链子格未满足**——语句单元片有 volatile 门（build.rs :16236），后缀值链无门，`int saved0 = this.n; return this.n++;` 对字段做两次读（单线程重放不可分辨、volatile 并发写可见），机制修补待独立决策；uninitializedThis 形状 javac 不可产出（口径边界由 p2_frame 既有格承载）。逐格对照见 [verification-s3b.md](verification-s3b.md)。不勾选，待 volatile 子格机制决策后重评。
+4.4 收口（2026-11-15）：三格满足（地址单次求值 s42+`p3_compound_lvalue_updates`+`p3_nested_int_array_compound_updates`；短路不提前 `recover_postfix_condition_positions`+`recover_conditional_rhs_field_compound`；handler 边界 `p3_postfix_handler_boundary`+monitor 形态钉 s43）。volatile 子格机制闭合（`0839e5f1`）：带追踪探针实证快照文本的真出生地是 FieldIncrement 认领 + deferred binder 补 saved0 的组合（非仅 `prove_postfix_field`），字段旗标门落在全部四个认领点（`increment_window`/`prove_postfix_field`/`prove_field_snapshots` 双写臂），`declared_field_flags` helper 镜像单元片匹配规则（本类唯一 int 字段+static 位一致）并返回旗标供调用方判定，表缺失=无信息不拒绝；volatile/final 字段拒糖化后落到探针实证的忠实形态（返回位整窗 quote；前缀与消费位一读一写平铺链），非 volatile 糖化 morph 不回退。uninitializedThis 形状 javac 不可产出（口径边界由 p2_frame 既有格承载）。逐格对照见 [verification-s3b.md](verification-s3b.md)（volatile 行按新探针重评）。勾选基于 r17 里程碑门 4383/0（455 target）。
 - [ ] 4.7 依赖 4.1–4.6、4.8，执行双问题族、holdout、真实包与停止对照，清理重复效果判据；验证 **A3.1–A3.4**：合法顺序基线可用覆盖增加，拒绝糖化不丢有效表示，真实包净收益与 S0 资源门通过。
 
 ## 5. S4 — 区域归属与出口组合
