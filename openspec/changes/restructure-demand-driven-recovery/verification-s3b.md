@@ -1,4 +1,4 @@
-# S3b 验证记录（4.3–4.4 / A3.2 收口对照）
+# S3b 验证记录（4.3–4.4 / A3.2 收口对照；4.7 / A3.1–A3.4 阶段门对照）
 
 ## 记录身份
 
@@ -6,6 +6,7 @@
 - 机制基线：4.3/4.4 所验收的糖化机制全部已在已提交链上的正确所有者 `crates/jarde-java/src/build.rs`（本轮实测核对：`PostfixUpdates` :13841、`prove_snapshots` :15418 调用点、`prove_postfix_field` :18602、`prove_local_postfix_element` :17478、`index_postfix_effects` :16477、`postfix_handlers_match` :16546（含 :16543–16545 的同 handler 序列证明约束）、`increment_expression` :38230、`Operation::Increment` 语句渲染 :29003 一带；语句单元片的 volatile/final 排除与空 handler 门在 :16198/:16236 一带）。**root crate 无糖化机制残留**（`src/` 门面仅请求编排与结果适配；s42 门已按参数求值格消费该边界）。
 - 实测在 `e85d9286`（"Record the 4.8 closure and the S3b next steps"）之上的隔离 worktree 完成；本轮改动为 `tests/s43_s3b_sugar_gate.rs`（新增，两测试）与本文件。**本轮零生产代码改动**；未合并，tasks.md 的 4.3/4.4 勾选状态不动，留主 agent r16 后裁决。
 - 下列判定只覆盖本轮实测能支持的结论；未运行项与不可得项在「未满足/不可得项」如实分列。
+- **4.7 收口扩展（同日）**：本文件新增「4.7 阶段门对照」节，实测在 `e602f0d3`（4.4 收口态 `cffd011b` 之上）的隔离 worktree 完成；该节为纯文档收口（零测试/生产代码改动，未改本文件以上各节的记录），tasks.md 的 4.7 勾选状态不动，留主 agent r18 后裁决。
 
 ## 「迁移」语义澄清（本轮声明的盘点结论）
 
@@ -95,3 +96,93 @@ tasks.md 4.3（「迁移前后缀/赋值值糖化与消费者失败回退」）�
 ## 勾选决定
 
 tasks.md 的 4.3 与 4.4 **保持未勾**。本文件提供逐格判定与证据；4.3 四格满足、4.4 三格满足一格部分（volatile 后缀旧值链为未满足子格），是否存在由主 agent 在 r16 里程碑门后裁决。
+
+## 4.7 阶段门对照（A3.1–A3.4）
+
+### 记录身份（4.7 节）
+
+- 实测在 `e602f0d3` 之上的隔离 worktree 完成。4.7 依赖窗口（4.8 收口 `e85d9286` → `e602f0d3`）的全部改动为：`crates/jarde-java/src/build.rs`（唯一生产增量 = `0839e5f1` 的 volatile/final 后缀值链旗标门，guard 层：糖化 → 诚实链/整窗 quote，拒绝方向）、`tests/s43_s3b_sugar_gate.rs` 与文档。**无 S3a/S3b 机制新增**。
+- 本节为纯文档收口，未新增探针测试文件：A3.1 的前后对照跨两个构建（不能落于单测试文件），可复验程序 = 双 worktree 构建 + `JARDE_S38_PROBE_OUTPUT=<file>` 两次收集 + 字节级 diff（下文原样记录）；代表类恢复形态钉已由 s42 在两提交各自通过承载。复用既有钉，不另增实体。
+- tasks.md 的 4.7 勾选状态不动，留主 agent r18 后裁决。
+
+### A3.1 判定：合法顺序基线可用覆盖 = **覆盖保持**（无伪造增加）
+
+**口径**：A3.1 的「合法顺序基线可用覆盖增加」其交付主体是 4.1–4.8 已验收的顺序基线机制本身（含 r12 straight-increment `e3a18ca1`，已冻结于 s38 分母记录与 s42 ⑧ 网格）；4.7 是验收收口任务（「执行双问题族、holdout、真实包与停止对照，清理重复效果判据」），窗口内机制增量为零，唯一 guard 层变更（volatile/final 门）按构造是拒绝方向、不新增可用覆盖。因此 4.7 的 A3.1 如实判定为**覆盖保持**：以 s38 分母（59 类/610 方法 quality 分布）+ s42 代表类直查（双提交重跑对比 git 记录形态）证明近期批次前后零呈现漂移；不把已冻结的覆盖数据改述为本轮新增。
+
+**证据一（分母整表，字节级一致）**：`tests/s38_bcprov_family_probe.rs` 在 `e85d9286`（before）与 `e602f0d3`（after）两 worktree 各自 `-- --ignored` + `JARDE_S38_PROBE_OUTPUT` 收集，两份 JSON **`diff` 逐字节一致**（`diff` 无输出）。聚合（两侧同值）：59 类 / 610 方法；planes `Structured 411 / Conservative 0 / Fallback 152` × `Java 411 / Mixed 148 / Bytecode 4`；outcomes `recovered 563 / no_body 46 / unspelled 1 / refused 0`；`@bytecode` 引用 148、refused body 30。volatile/final 门对 59 类分母的呈现**零漂移**（bcprov 1.52 该 59 类内不存在「本类唯一 int 字段 + volatile/final 旗标」的后缀值链形状可被门改变）。
+
+**证据二（代表类直查，双提交一致）**：`tests/s42_s3a_order_gate.rs -- --ignored` 在 `e85d9286` 与 `e602f0d3` 各自 **1 passed / 0 failed**（1.14s / 1.16s）。六个开发格成员的整段语句序列（`Pack.bigEndianToInt` 读改写链、`Tnaf.approximateDivisionByN` 临时链、`Arrays.append` 单值三消费、`Pack.intToBigEndian` 地址间 iinc、`SimpleBigDecimal.<init>` 字段左值、`Pack.bigEndianToLong` 参数单次求值）与三个 holdout 成员（`Strings.toLowerCase`/`toByteArray`/`StringListImpl.toStringArray`）在两提交逐行钉同一文本；⑦ 的逐类 `analysis_steps` pin（37,102 / 322,029 / 83,003 / 86,853 / 134,691 / 237,431 / 265,684，a41c30c3 基线值）在门后 HEAD 复跑不变。
+
+**证据三（⑧ 网格，HEAD 新采与 4.8 门记录同数）**：`JARDE_S42_GATE_OUTPUT` 本轮新采：154 员中 **107 Structured+Java、115 含语句、45 诚实降级**；开发格 6/6、holdout 格 3/3 完整顺序表示、负例格 2/2 拒糖化保链——与 4.8 收口记录（tasks.md 4.8 行）逐数一致。
+
+**判定结论**：**(b) 覆盖保持**——近期批次前后无任何覆盖变化可列，也无任何回退；「增加」本体由 4.1–4.8 已验收批次交付并冻结，不冒称本轮新增。
+
+### 双问题族 / holdout / 真实包 / 停止对照（4.7 口径汇总，引用 s42/s43 格）
+
+| 对照 | 格与判定 | 本轮复跑 |
+| --- | --- | --- |
+| 双问题族正例 | s42 ①：族一 `Pack.bigEndianToInt`/`Tnaf.approximateDivisionByN`/`Arrays.append`，族二 `Pack.intToBigEndian`/`SimpleBigDecimal.<init>`/`Pack.bigEndianToLong`，语句序列整段逐行钉 | **6/6 完整顺序表示**（HEAD 新采网格 `development_cells_complete_ordered: 6`） |
+| 双问题族负例（=「拒绝糖化不丢有效表示」格） | s42 ③：多消费字段更新诚实语句链、交叉效果恰位于地址与索引语句之间，两形状拒糖化、BCI 全保留 | `negative_cells_sugar_refused: 2`；糖化侧拒绝格套件全绿（下节复跑数） |
+| holdout | s42 ④：s39 同规则尾 8 类中顺序成员 3 个（`Strings` ×2、`Strings$StringListImpl` ×1） | **3/3 完整顺序表示**（`holdout_cells_complete_ordered: 3`） |
+| 真实包 | s42 ⑧ 网格（154/107/115/45，上节证据三）+ s38 分母（上节证据一）+ s43 monitor 探针（javac 真实编译目标，`-Xverify:all` 重放） | s42 1/1、s43 ignored 1/1 |
+| 停止对照 | s42 ⑥ 三态：真实包预算停止（`Tnaf.tauAdicNaf` → `Partial{BudgetExceeded{ArchiveEntries}}`、文本空）；零体预算（Pack 声明保留、体成员零语句泄漏、类文本无 ` = `）；预取消（`Incomplete`/`Cancelled`、无文本）。方法级/类级停止格沿用上文 A3.2 表 | s42 ⑥ 三断言随 1/1 通过复跑绿 |
+| 首异常/资源门 | s42 ⑤（`SimpleBigDecimal.<init>`/`Arrays.append` 三方钉）与 ⑦（上节证据二 pin 数） | 随 1/1 通过复跑绿 |
+
+### A3.3：4.6 fuzz 证据引用
+
+- **4.6 收据本体**：`results/s3a-ordered-baseline-v1/component-receipt-r4.json`（tasks.md 既有引用口径）——`results/` 未被 git 跟踪，本 worktree 不可读；按本文件既有口径**不引用其内容、不冒称重跑**。
+- **仓库内 fuzz 面**：`fuzz/` 独立 workspace（钉 `nightly-2026-07-20` + cargo-fuzz 0.13.2）。目标 `method_analysis` 经 `jarde_fuzz::exercise_method_analysis` 驱动九个请求形状（阶段前缀全序 + 乱序/重复归一 + 饿预算 + clone 饿预算），其契约断言即 A3.3 词汇的机制实现（`fuzz/src/lib.rs::assert_analysis_contract`）：**实际进入阶段数单列**（scheduled 前缀 = 请求前缀、逐阶段状态、停止后阶段恒 `NotPerformed`）、**无 panic**（断言全绿）、**无假 Complete**（全阶段 `Completed` ⇔ `ExecutionReport::Complete`；任何停相 ⇒ 非 Complete 且具名诊断）、**越预算具名**（失败码 → 同码诊断）、**不执行变异目标**（fuzz 内零编译/执行）。corpus 回放测试同 driver 同断言（`fuzz/src/lib.rs` `mod corpus`）。
+- **本轮聚焦子集实测**：`cd fuzz && cargo test --locked` → **21 passed / 0 failed / 0 ignored**（对当前 HEAD 代码，path 依赖 `jarde = { path = ".." }`；与 handoff 2026-11-11 CI 记录同数）。关键格：`the_method_analysis_driver_reaches_every_shape_for_every_seed`（种子回放非空转）、`damaged_seeds_are_reported_instead_of_claiming_completeness`（无假 Complete）、`the_analysis_check_rejects_a_phase_after_a_stop` / `the_analysis_check_rejects_a_schedule_that_stops_before_a_requested_phase` / `the_analysis_check_rejects_a_stop_without_a_diagnostic`（阶段数单列与停止契约）、`the_clone_starved_shape_stops_the_canonicalization_at_its_bound`（越预算）、`the_committed_method_analysis_seeds_keep_their_recorded_sizes`（种子内容钉）。
+- **如实边界**：该面按 design 证据表既有行「fuzz 只到方法 IR」——Java/类级呈现的 fuzz 延伸是 design 既有调整落点（S0/S3/S5 行），**不是本轮新发现的缺口**；「实际进入 Java 阶段的有效输入数」的本体证据在上述 untracked 收据。S3b 轮次的 Java 阶段到达证据由恢复套件的完整类 javac/java 重放承载（s43 monitor 重放、下节 A3.4 套件），非 fuzz 形态，不互相冒充。
+
+### A3.4：4.5 异常/数值边界套件引用（原样数字，本轮实测）
+
+`cargo test -p jarde --test <suite>`（默认）与 `-- --ignored`（javac/java 受控 oracle 重放，JDK 23.0.1），全部通过：
+
+| 域 | 套件 → 默认 / 重放 |
+| --- | --- |
+| 异常位置（throw/call 抛错点） | `p3_short_circuit_exception_chain` 1/—、`p3_short_circuit_exception_edge` 1/—、`p3_exception_scope` 1/—、`p3_throw` 7/1、`p3_mixed_short_circuit_argument` 3/—、`_array` 4/—、`_field` 2/—、`_instance_field` 4/—、`_local` 5/—、`_return` 4/—、`p3_boolean_short_circuit_return` 2/—（mixed 六套件的 javac/java 完整类重放为默认内嵌测试，含抛错实参居中格） |
+| cast | `p3_reference_cast` 5/1（整类编译执行） |
+| 窄化/溢出 | `p3_narrow_integer_returns` 2/1、`p3_narrow_return_boundaries` 3/—、`p3_narrow_integer_return_contract` 3/—、`p3_narrow_field_stores` 2/1、`p3_narrow_array_stores` 3/1、`p3_narrow_array_store_order` 0/1（全重放）、`p3_shift_negative_boundaries` 2/—、`p3_shift_expressions` 5/—、`p3_unary_negation` 7/1 |
+| 装箱/浮点 | `p3_floating_constants` 3/1、`p3_numeric_comparison` 7/1、`recover_boxed_number_widening` 3/1、`p3_bitwise` 3/2、`p3_primitive_conversions` 3/1、`p3_integer_boolean_return_boundaries` 1/— |
+
+合计默认 **86** + 重放 **12**，0 失败。类初始化/特殊状态保留边界由既有格承载（`p3_final_static`、`p2_frame` 等，4.5 已勾域，本轮未改其证据）。糖化侧六套件此前的 ignored 重放缺口（上文「未满足/不可得项」3，属 4.3/4.4 轮记录）本轮补齐：`p3_postfix_lvalue_values` 2、`recover_postfix_old_value_snapshot` 1、`recover_postfix_condition_positions` 1、`recover_conditional_rhs_field_compound` 1、`p3_nested_int_array_compound_updates` 3、`p3_local_postfix_array_elements` 2，共 **11 格重放全绿**。
+
+### 重复效果判据判定（4.7「清理重复效果判据」）
+
+**结论：糖化侧存在两处可记录的机制内重复判据；postfix 与 compound 之间无重复的效果判据。** 七批守卫证书去指纹化（`68e33e09`…`1f89cf49`）清理的是样本专属指纹；下述两项是机制内同一判据的多份拼写，**只记录清单，本轮不改**（清理属实现片，交后续实现任务）：
+
+1. **字段旗标匹配规则两份**：`declared_field_is_updateable_int`（`crates/jarde-java/src/build.rs` :16248，语句单元片准入，accept-bool 含旗标折叠）与 `declared_field_flags`（:16276，后缀值链门，flags-out + owner==declaring-class）各自实现「本类唯一同名 `int` 字段 + static 位一致」的匹配核心；两 helper 契约有意不同（单元片需要声明证明才拼写更新，值链门只在读到旗标词时拒绝——:16270 起文档注释在案），合并候选 = 共享匹配核心返回旗标、单元片自行折叠 `== 0`。
+2. **`volatile|final` 拒绝谓词字面量五处**：:14149（内部静态 root 字段糖）、:16265（语句单元片准入）、:15970 / :18723 / :30232（后缀值链三认领点）——同一「volatile/final 字段不糖化」决定跨三机制五处拼写；清理候选 = 共享 `flags` 判定谓词。
+
+**非重复的依据（查证过，不列清单）**：postfix（`prove_postfix_field` :18662 / `prove_local_postfix_element` :17537）与 compound（`prove_field_snapshots` :15783 / `prove_local_snapshots` :15600）对同一 `dup`/`dup_x1`/iinc 窗口各自认领**不同产物**（值糖 vs 旧值快照/元素语句），所有权经 `snapshot_forbidden`/`already_owned`（:15446）单点仲裁，无同一语义判定两处拼写；handler 边界三份谓词语义不同（单元片全空 `unit_handlers_are_empty` :16298、后缀值链同序列 `postfix_handlers_match` :16605、数组初始化同序列 :17113/:17511），compound 窗口无自有 handler 门（由语句块归属 + 区域行走承载）——均为各片自有契约，非重复判据。
+
+### 4.7 节聚焦回归数字（原样）
+
+本轮 worktree、最终文件状态实测（cargo 串行执行，同机）：
+
+- `cargo test -p jarde --lib`：**295 passed / 0 failed / 0 ignored**。
+- `cargo test -p jarde-java --lib`：**626 passed / 0 failed / 0 ignored**。
+- `cargo test -p jarde --test s38_bcprov_family_probe -- --ignored`：**1 passed / 0 failed**（6.30s；`JARDE_S38_PROBE_OUTPUT` 双提交收集字节级一致）。
+- `cargo test -p jarde --test s39_bcprov_matrix_holdout -- --ignored`：**1 passed / 0 failed**（11.87s）。
+- `cargo test -p jarde --test s40_bcprov_resource_gate -- --ignored`：**1 passed / 0 failed**（6.54s）。
+- `cargo test -p jarde --test s41_bcprov_net_benefit -- --ignored`：**2 passed / 0 failed**（0.38s）。
+- `cargo test -p jarde --test s42_s3a_order_gate -- --ignored`：**1 passed / 0 failed**（1.16s；双提交各 1/1）。
+- `cargo test -p jarde --test s43_s3b_sugar_gate`：**2 passed / 0 failed / 1 ignored**（0.13s）；`-- --ignored`：**1 passed / 0 failed**（0.81s）。
+- fuzz corpus（`cd fuzz && cargo test --locked`，钉 `nightly-2026-07-20`）：**21 passed / 0 failed / 0 ignored**。
+- A3.4 套件默认 **86** + JDK 重放 **12** 全绿（逐套件数见上表）；糖化侧重放补齐 **11** 格全绿（逐套件数见上节）。
+- `cargo fmt --all -- --check`：通过。
+- `cargo clippy -p jarde --tests`：本轮零代码改动，告警全为存量基线（jarde-java lib 300、jarde lib 79、既有测试散点，未触碰）。
+- `openspec validate restructure-demand-driven-recovery --strict`：**valid**。
+- 未跑全 workspace（按任务边界）；里程碑门（r18 单线程全量回归）不属本轮。
+
+### 4.7 节未满足/不可得项（如实）
+
+1. **A3.3 的 Java 阶段 fuzz 收据不可重跑**：4.6 收据在 untracked 原型归档（上文）；仓库内 fuzz 面到方法 IR（design 既有行），Java/类级呈现 fuzz 延伸保持 design 既有的 S0/S3/S5 调整落点。本轮以仓库内 corpus 回放（21/0）+ 恢复套件端到端重放承载可得的证据面。
+2. **A3.1 判定为「覆盖保持」，无可归因增加**：窗口内机制增量为零（唯一 guard 层变更按构造是拒绝方向）；三组证据（分母字节级 diff、代表类双提交直查、网格同数）支持「零漂移」。若里程碑门要求「增加」的机制性证据，须由后续机制任务交付，本收口不伪造。
+3. **零体预算停止的体成员计数**（s42 ⑥ `zero-body Pack: 1 body members end without published statements`）来自零预算下成员行走提前停止的形状，其计数非 pin 对象（s42 只钉「全部体成员整成员拒绝或停止无文本」谓词），本轮按 s42 原样通过，未另行解读。
+4. **机制层重复判据清单的行号**（上节 :14149/:15970/:16248/:16265/:16276/:18723/:30232）为本轮静态读 `build.rs` 所记；未逐字节重读全文件，行号漂移以符号名（`declared_field_is_updateable_int`/`declared_field_flags`/`ACC_VOLATILE_FIELD | ACC_FINAL_FIELD`）为准。
+
+### 勾选决定（4.7）
+
+tasks.md 的 4.7 **保持未勾**。本节提供 A3.1–A3.4 逐条判定（A3.1 覆盖保持、A3.2 引用汇总 + 重放补齐、A3.3 仓库内证据面 + untracked 边界、A3.4 原样数字）与重复判据清单（只记录）；是否存在由主 agent 在 r18 里程碑门后裁决。
