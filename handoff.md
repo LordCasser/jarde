@@ -1,3 +1,16 @@
+# 2026-11-19 S4-5.3 续项一：保护体内 break 拒绝链的精确诊断（所有权横跨问题；修复待专门切片）
+
+本轮接续 5.3 起步（提交 `14063050`）的问题族二诊断，把「保护体内 break 整方法 quote」的拒绝链推进到**所有权语义的精确定位**。本轮无生产改动（探针与诊断全部回退，工作树回到 `14063050`），产出是可实施的精确修复输入。任务 5.3 继续不勾选。
+
+**数据侦察（5.2 base morph vs family 2 的树对比）**：
+- **组合成功的形状（LoopBreakBase，`if (c != '.') { ... break; }`）**：break 的 goto 与前语句**同块**（javac 融合：`sipush;istore;goto` 同块）——该块由侧体的 Straight 区域拥有；树中 `LoopBreak src=… owned=∅` 只是拼写标记，块本身有主（`Straight owned=[23]` / EndlessInts 的 `Straight owned=[7, 24]`）。
+- **拒绝的形状（family 2，`if (i == 3) break;`）**：break 的 goto 是 **if 跳转目标块（独立纯 goto 块）**——路由收集 owners={该块}、证书通过、选举通过（stay==update），attach 后体走法走该块：region_at 的转移分类在**break 目标块**上触发，并把**目标块一起累积进臂的 Straight**——臂拥有 {goto 块 + break 目标块}，而 break 目标块（try 的正常出口桥，`goto 46`）属于 try 的体——**账目恰等失败（account ≠ expected）→ LoopShape 整循环 quote**。
+- **所有权横跨的精确描述**：region_at_inner 的转移分类（`target.break_target == Some(node)` 在行走到的目标块上触发，Straight 吞掉 prefix 含目标块）与「循环臂的账目必须恰等 expected（自然集 − header + 路由 owners）」的组合语义冲突——目标块是循环臂与外层结构（try 出口桥/外层序列延续）的共享落点。EndlessInts 不冲突：其 break 目标块（return 块）就是循环的词汇延续，由顶层序列拥有，循环的 exit 字段指向它；protected body 内的目标块的延续是 try 的出口桥——两个结构都想让它归自己。
+- **修复路线裁定**：①「叶子拥有其块」不可行（与 Straight 的前语句融合形状双重拥有冲突，base 树已证）；②「join 选举扩展 + goto-only 不 attach」不完整（叶子 claim 无主 → 账户门 MissingOwnership，5.1 的 uncovered 语义会 quote 它）；③ 正确路线 = **臂的 Straight 的所有权边界重设计**——转移分类在 break 目标块上的 Straight 累积必须止于臂的 own 边界（owners/expected），目标块的归属交给外层结构（try 出口桥/序列延续），或账目的 expected 显式容纳目标块并与外层结构的走法协调。此为循环域（钉最密的机械）的所有权边界重设计，需专门诊断-修复-变形闭环，配 cf09/p3_loop_break_body_tests/loop5/morph 全谱回归。
+
+**本轮产出**：① 精确诊断（上述，含两形状树的块级对比数据）；② 探针与诊断代码全部回退，工作树干净；③ handoff 记录。**教训补充**：5.3 起步轮的修复草图（「叶子+join 扩展路线」）在数据侦察后被否——草图假设叶子 claim 无主可行，实际账户门与 uncovered 语义都会拒绝；正确修复在所有权边界。
+
+**下一步顺序**：5.3 续项一 = 按③实施臂 Straight 的所有权边界重设计（先原型：arm 走法的 Straight 累积在 break 目标块上止步 + expected 协调 + cf09 全谱回归）→ family 2 三 morph 转正 → 5.3 勾选；续项二/三（Guard 隐式 catch-all、边骨架共享）顺延。E7.1 簇与 S0 资源收据边界不变。
 # 2026-11-19 S4-5.3 起步：named catch × loop 组合的发现与 retry 域账目验收迁入（5.3 未勾选）
 
 本轮接续「下一步顺序」的 S4-5.3，完成侦察 + 变形发现 + retry 域账目验收迁移。**任务 5.3 不勾选**——A4.2 的「两问题族恢复」中，问题族二（catch 保护体内循环及非局部退出）的代表性形状整方法 quote，其修复（保护体内 mid-body break 组合）诊断完成但实现超出本轮预算，作为 5.3 续项的第一个实施项。基于 r21 里程碑门 **4390 passed / 0 failed**（全量单线程 all-features，JDK 23 javac；较 r20 +2 = family-1 的两个常开 morph，family-2 三态 `#[ignore]` 在案）。
