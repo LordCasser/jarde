@@ -306,3 +306,286 @@ fn the_bcprov_package_reconciles_with_the_cfg_and_ssa_of_the_same_run() {
     );
     assert!(account.recovered > 0, "the bcprov sweep drove no method");
 }
+
+/// The S4-5.3 gate-level probe for the protected-loop break shape (the diagnosis behind the
+/// three ignored family-two morphs): the shape's own walker drives
+/// [`super::Walker::loop_break_body_candidate_routes`] and [`super::Walker::prove_for_header`]
+/// directly, so each gate's answer is readable without walking the whole try body. The finding
+/// this probe pins: the natural set holds the break's fall-through goto block (it is the
+/// branch's own body block), so the route's inside/outside split finds no outside arm and
+/// returns no candidates -- the attach never happens, and the loop quotes on its own coverage.
+/// `cargo test -p jarde-java --lib diagnostic_gate_level -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn diagnostic_gate_level_protected_loop() {
+    use crate::concat::Plan;
+    use crate::init::Sites;
+    use jarde_jvm::engine::analyze_method_ir;
+    use jarde_jvm::environment::ResolutionEnvironment;
+    use jarde_jvm::ir::{AnalysisStage, MethodAnalysisRequest};
+    use jarde_reader::artifact::{ArtifactInput, ArtifactSnapshot};
+    use jarde_reader::model::{
+        ClassBytesId, Digest, JvmBytes, PhysicalClassLocation, PhysicalDefinitionId,
+        PhysicalMethodId, PhysicalVariant,
+    };
+    use jarde_reader::view::{
+        DelegationPolicy, LayoutMode, LoadDomain, LoadRoot, LoaderId, ModuleMode,
+        MultiReleasePolicy, PhysicalScope, PhysicalView, RuntimeProfile, RuntimeUncertainty,
+        RuntimeView,
+    };
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("jarde-diag-gates-{nonce}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = r#"
+public class CatchProtectedLoop {
+    public static int test(int n) {
+        int acc = 0;
+        int i = 0;
+        try {
+            for (; i < n; i++) {
+                acc += 10 / (i == 1 ? 0 : 1);
+                if (i == 3) {
+                    break;
+                }
+            }
+        } catch (ArithmeticException e) {
+            acc += 100;
+        }
+        return acc;
+    }
+}
+"#;
+    std::fs::write(dir.join("CatchProtectedLoop.java"), source).unwrap();
+    let compiled = std::process::Command::new("javac")
+        .args(["--release", "8", "-g:none", "-Xlint:-options"])
+        .arg(dir.join("CatchProtectedLoop.java"))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let bytes = std::fs::read(dir.join("CatchProtectedLoop.class")).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let mut budget = Budget::new({
+        let mut limits = <jarde_reader::budget::Limits as Default>::default();
+        limits.input_bytes = 1 << 20;
+        limits.archive_entries = 100;
+        limits.entry_bytes = 1 << 20;
+        limits.read_bytes = 1 << 20;
+        limits.class_bytes = 1 << 20;
+        limits.attribute_bytes = 1 << 20;
+        limits.code_bytes = 1 << 20;
+        limits.result_items = 1 << 20;
+        limits.output_bytes = 1 << 20;
+        limits.class_headers = 100;
+        limits.method_bodies = 100;
+        limits.ir_items = 1 << 20;
+        limits.ir_edges = 1 << 20;
+        limits.analysis_steps = 1 << 20;
+        limits.normalization_clones = 1 << 20;
+        limits.nested_depth = 32;
+        limits.dependency_depth = 32;
+        limits.elapsed_millis = u64::MAX;
+        limits
+    });
+    let snapshot = ArtifactSnapshot::open(ArtifactInput::bytes(bytes.to_vec()), &mut budget)
+        .expect("the shape opens");
+    let owner = PhysicalDefinitionId {
+        location: PhysicalClassLocation::StandaloneRoot {
+            snapshot: snapshot.id().clone(),
+        },
+        class_bytes: ClassBytesId {
+            digest: Digest(blake3::hash(&bytes).to_hex().to_string()),
+            length: u64::try_from(bytes.len()).unwrap(),
+        },
+        variant: PhysicalVariant::Base,
+    };
+    let domain = LoadDomain {
+        loader: LoaderId("app".to_owned()),
+        parent_loader: None,
+        delegation: DelegationPolicy::ParentFirst,
+        roots: vec![LoadRoot::StandaloneClass {
+            snapshot: snapshot.id().clone(),
+        }],
+        module_mode: ModuleMode::ClassPath,
+        external_override: RuntimeUncertainty::None,
+        runtime_transformation: RuntimeUncertainty::None,
+    };
+    let analysis = analyze_method_ir(
+        &[snapshot.clone()],
+        &MethodAnalysisRequest {
+            environment: ResolutionEnvironment {
+                runtime: RuntimeView {
+                    physical: PhysicalView {
+                        snapshot: snapshot.id().clone(),
+                        scope: PhysicalScope::SnapshotAll,
+                    },
+                    profile: RuntimeProfile {
+                        java_release: 8,
+                        multi_release: MultiReleasePolicy::Disabled,
+                        layout: LayoutMode::Generic,
+                    },
+                    load_domain: domain.clone(),
+                },
+                domains: vec![domain],
+                providers: Vec::new(),
+            },
+            method: PhysicalMethodId {
+                owner,
+                name: JvmBytes(b"test".to_vec()),
+                descriptor: JvmBytes(b"(I)I".to_vec()),
+            },
+            stages: AnalysisStage::ALL.to_vec(),
+        },
+        &mut budget,
+    )
+    .expect("the shape analyzes");
+    let ir = analysis.ir();
+    let canonical = ir.canonical().expect("canonical");
+    let ssa = ir.ssa().expect("ssa");
+    let code = ir.code().expect("code");
+    let pool = ir.constant_pool();
+    let operations = Operations::of(code, pool);
+    let view = crate::normal_flow::NormalFlowView::build(canonical, &mut budget).expect("view");
+    let chains = Plan::empty();
+    let sites = Sites::empty();
+    let mut gate_budget = Budget::new({
+        let mut limits = <jarde_reader::budget::Limits as Default>::default();
+        limits.input_bytes = 1 << 20;
+        limits.archive_entries = 100;
+        limits.entry_bytes = 1 << 20;
+        limits.read_bytes = 1 << 20;
+        limits.class_bytes = 1 << 20;
+        limits.attribute_bytes = 1 << 20;
+        limits.code_bytes = 1 << 20;
+        limits.result_items = 1 << 20;
+        limits.output_bytes = 1 << 20;
+        limits.class_headers = 100;
+        limits.method_bodies = 100;
+        limits.ir_items = 1 << 20;
+        limits.ir_edges = 1 << 20;
+        limits.analysis_steps = 1 << 20;
+        limits.normalization_clones = 1 << 20;
+        limits.nested_depth = 32;
+        limits.dependency_depth = 32;
+        limits.elapsed_millis = u64::MAX;
+        limits
+    });
+    let mut gate_walker = super::Walker {
+        canonical,
+        view: &view,
+        ssa,
+        operations: &operations,
+        pool,
+        chains: &chains,
+        sites: &sites,
+        code,
+        method_synchronized: Some(false),
+        has_reachable_explicit_monitor: false,
+        return_is_boolean: false,
+        handlers: &code.exception_handlers,
+        profile: &crate::pass::JAVA_8,
+        budget: &mut gate_budget,
+        catch_joins: std::collections::BTreeSet::new(),
+        loop_catch_terminal_owners: Vec::new(),
+        fragmented: None,
+        excluded_edge_nodes: std::collections::BTreeSet::new(),
+        visited: std::collections::BTreeSet::new(),
+        unclosed_tail_at: None,
+        own_monitor: None,
+        depth: 0,
+    };
+
+    eprintln!(
+        "blocks: {:?}",
+        canonical
+            .blocks()
+            .iter()
+            .map(|b| (b.id().bci(), b.end_bci()))
+            .collect::<Vec<_>>()
+    );
+    eprintln!(
+        "handlers: {:?}",
+        code.exception_handlers
+            .iter()
+            .map(|r| (r.ordinal, r.start_bci, r.end_bci, r.handler_bci))
+            .collect::<Vec<_>>()
+    );
+
+    // The loop header: the first natural-loop header in the walk's order.
+    let header_node = (0..view.len())
+        .find(|node| view.is_loop_header(*node))
+        .expect("a loop header");
+    let header = view.id_of(header_node).expect("header id").clone();
+    eprintln!("header_node={header_node} header_bci={}", header.bci());
+    let loop_of = view.loop_entered_at(header_node).expect("loop fact");
+    let blocks = loop_of.blocks().clone();
+    eprintln!(
+        "natural blocks: {:?}",
+        blocks.iter().copied().collect::<Vec<_>>()
+    );
+    let exits = gate_walker.loop_exit_nodes(&blocks);
+    eprintln!(
+        "exits: {:?}",
+        exits
+            .iter()
+            .filter_map(|n| view.id_of(*n).map(|id| id.bci()))
+            .collect::<Vec<_>>()
+    );
+    let outside_node = view
+        .successors(header_node)
+        .into_iter()
+        .find(|node| !blocks.contains(node))
+        .expect("outside successor");
+    let exit_node = outside_node;
+    let outside_id = view.id_of(exit_node).expect("outside id").clone();
+    eprintln!("exit_node={exit_node} exit_bci={}", outside_id.bci());
+    let continue_target = header_node;
+    eprintln!("continue_target(header fallback)={continue_target}");
+
+    let frame = super::Frame::default();
+    let routes = gate_walker
+        .loop_break_body_candidate_routes(header_node, &blocks, &exits, Some(exit_node), &frame)
+        .expect("candidate routes are bounded");
+    eprintln!("candidate routes: {}", routes.len());
+    for candidate in &routes {
+        eprintln!(
+            "  route branch={} entry={} stay={} exit={} owners={:?}",
+            candidate.branch,
+            candidate.entry,
+            candidate.stay,
+            candidate.exit,
+            candidate.owners.iter().copied().collect::<Vec<_>>()
+        );
+    }
+    let terminal_returns = gate_walker
+        .loop_terminal_returns(&blocks, Some(exit_node), &frame)
+        .expect("terminal returns are bounded");
+    eprintln!(
+        "terminal_returns: {:?}",
+        terminal_returns.iter().copied().collect::<Vec<_>>()
+    );
+    let for_header = gate_walker
+        .prove_for_header(
+            &header,
+            header_node,
+            &blocks,
+            &terminal_returns,
+            &std::collections::BTreeSet::new(),
+        )
+        .expect("for-header proof is bounded");
+    eprintln!(
+        "for_header: {:?}",
+        for_header
+            .as_ref()
+            .map(|f| (f.slot, f.init_bci, f.update_bci))
+    );
+}

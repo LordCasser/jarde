@@ -1,3 +1,24 @@
+# 2026-11-19 S4-5.3 续项一：attach 门根因确定——路由二分裂不容纳 fall-through break 块（修复设计就绪）
+
+本轮按门级单元诊断方法（handoff 上上条的方法教训）完成 attach 门的定位。**根因确定，修复设计就绪，实施留待下一增量**（四改动均在 loop_break_body 域内，但须与 builder 的 break 拼写机制核对，本回合预算不安全）。任务 5.3 继续不勾选。
+
+**门级单元诊断（常驻 `#[ignore]` 探针 `diagnostic_gate_level_protected_loop`，summary_corpus_tests）**：protected-loop 形状（hoisted 归纳、尾 break）的 walker 直接驱动 `loop_break_body_candidate_routes` 与 `prove_for_header`，各门输出一次可读。**数据**：
+- 自然集（view 的 `loop_entered_at`）：**含 break 的 fall-through goto 块 (21,22)**——它是分支的体块（每个迭代流经分支，块从 header 可达）——view 的自然集计算按可达性把它纳入。
+- `exits = {39, (21,22)}`（len 2 ✓ contains(exit) ✓）；`for_header = Some((slot 2, init 3, update 33))` ✓ 健康。
+- **`candidate routes: 0`**——路由收集的 inside/outside 二分裂：分支 (17,21) 的两后继 = [goto 块 (21,22) ∈ 自然集, update (33,39) ∈ 自然集]——**两臂都 ∈ blocks → outside 为空 → `([stay], [entry])` 不匹配 → continue** → 无候选 → 无 attach → 循环 covers 失败（(21,22) ∈ expected 未被 claim——叶子不拥有块）→ LoopShape 整循环 quote。
+- 这修正了前两轮的诊断层次：所有权横跨（臂 Straight 吞目标块）是**第二层**冲突（attach 成功后才会遇到）；第一层在路由分裂。plain 语境与 named-catch 语境同根（自然集计算与帧无关）。
+
+**修复设计（四改动，全部在 loop_break_body 域，下一增量实施）**：
+1. **路由分裂改造**：break 臂按「后继恰为 `[exit]`」识别（无论该块 ∈ blocks 与否——fall-through 与 jump-target 两形态统一），stay 臂 = 其余后继（须 ∈ blocks）；现有 jump-target 形状（侧体 ∉ blocks）走同一判定 ✓。
+2. **路由收集准入**：`blocks.contains(&node)` 拒绝对 break 臂块豁免（它 ∈ blocks 但后继恰 [exit]，路由自身已有末指令 0xa7/0xc8 + 单后继规则约束）。
+3. **attach 禁令豁免**：`owners ∩ blocks ≠ ∅ → 拒`与 `entry ∈ blocks → 拒`对纯转移块豁免（G ∈ natural 是它作为分支体块的合法身份）；**expected 不变**（G 已 ∈ natural）——attach 后臂的 Straight{G} 拥有 G，账目恰等 ✓。
+4. **臂走法边界**：certified 臂的 `arm_frame.scope` 排除 `proof.exit`（上轮原型），straight-run 在侧体边界停步——**臂产出 [Straight{goto 块}] 且 arm_next == proof.exit**；two_way 的臂完成需接受 `arm_next == proof.exit`（臂跳出循环，不要求 == join）。
+5. **拼写核对（实施前置）**：EndlessInts 的成功树为 `Sequence[Straight(break 块), LoopBreak(src)]`——Straight 拥块、叶子拼写标记；新路径的臂产出 [Straight{goto 块}] 无叶子——**须核对 builder 对直块末 goto→循环 exit 的拼写是否为 break**（EndlessInts 的叶子可能正是拼写要素；若然，臂产出须含叶子——由 two_way 的 join 臂构造 `join_arm = LoopBreak`（region.rs 7114-7129 的先例）在 join==break 目标时补挂）。
+6. **join 选举**：尾 break 的 if 为 one_armed（join=update=continue target，恰一臂为 join）——现有 one_armed 逻辑命中即可，可能无需 continue_target_join 扩展；实施时验证。
+
+**验收路径**：四改动落地 → plain 语境 hoisted 形状组合（隔离 named-catch 帧）→ protected-loop 三 morph 转正（去 `#[ignore]`）→ 全套件 + r22 门 → cf09/p3_loop_break_body_tests/loop5/morph 全谱回归 → 5.3 勾选裁决。
+
+**下一步顺序**：5.3 续项一实施（上述四改动 + 拼写核对）→ morph 转正与 5.3 勾选 → 续项二（Guard 隐式 catch-all + throw-site 归属）→ 续项三（边骨架共享）。E7.1 簇与 S0 资源收据边界不变。
 # 2026-11-19 S4-5.3 续项一：修复原型推进两层，attach 门定位（续项继续）
 
 本轮在上一条精确诊断（提交 `b9af52e5`）的基础上继续 5.3 续项一，原型推进两层并定位到 **attach 门**（路由收集或选举）为当前拒绝点。本轮无生产改动留存（原型与插装全部回退，工作树回到 `14063050`），产出为推进后的诊断状态。任务 5.3 继续不勾选。
