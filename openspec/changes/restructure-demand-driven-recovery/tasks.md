@@ -257,7 +257,7 @@ S1有限退出汇总：[acceptance.json](results/architecture-completion-v1/acce
 
 前置：S2、S3 全部验收通过（含 S2b / 3.8 与 S3b / 4.7），继续消费完整变量与效果合同；不以 3.9/4.8 的局部里程碑代替。问题族：循环体内分支/catch；catch 保护体/处理体内循环及非局部退出。现有 finally/TWR/monitor 作为回归边界。
 
-- [ ] 5.1 复用 owner/continuation 整理入口、拥有块、出口、throw site/handler 和跨边界值；验证 **A4.1**：与 CFG/SSA 对账，无遗漏/重叠拥有，出口与跨边界声明/边复制可证明。
+- [x] 5.1 复用 owner/continuation 整理入口、拥有块、出口、throw site/handler 和跨边界值；验证 **A4.1**：与 CFG/SSA 对账，无遗漏/重叠拥有，出口与跨边界声明/边复制可证明。
 - [ ] 5.2 依赖 5.1，将可约循环/分支组合迁入共同合同；验证 **A4.1**：嵌套 break/continue/return/throw 保持目标及先行效果，前后语句/变量变形不依赖固定布局。
 - [ ] 5.3 依赖 5.1–5.2，将闭合普通 named catch 与循环组合接入共同检查；验证 **A4.2**：两问题族恢复，handler 顺序和 throw site 保护归属不变，外来入口、交叠保护、未决出口与重复归属拒绝。
 - [ ] 5.4 依赖 5.2–5.3，收拢试探回退并按接受域替换固定形状判据、复用边索引；验证 **A4.2**：列出实际替代规则与命中证据，失败不污染 owner/visited，合法 BCI 来源保留，不以删除数组数量充当泛化收益。
