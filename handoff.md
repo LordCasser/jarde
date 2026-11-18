@@ -1,3 +1,19 @@
+# 2026-11-19 S4-5.3 起步：named catch × loop 组合的发现与 retry 域账目验收迁入（5.3 未勾选）
+
+本轮接续「下一步顺序」的 S4-5.3，完成侦察 + 变形发现 + retry 域账目验收迁移。**任务 5.3 不勾选**——A4.2 的「两问题族恢复」中，问题族二（catch 保护体内循环及非局部退出）的代表性形状整方法 quote，其修复（保护体内 mid-body break 组合）诊断完成但实现超出本轮预算，作为 5.3 续项的第一个实施项。基于 r21 里程碑门 **4390 passed / 0 failed**（全量单线程 all-features，JDK 23 javac；较 r20 +2 = family-1 的两个常开 morph，family-2 三态 `#[ignore]` 在案）。
+
+**侦察结论（Explore 代理）**：六套 handler 记账族（finally/segmented/multi_return/monitor 四族为证书自有行集的平行实现，named_catch/edges_accounted_by_catches 两族走共享的 `exception_edge_takeable`+`exception_edge_accounted` 词汇）在两个分派点（region_at_inner 6371-6393、header_tested_loop 20307-20323）作为「允许写进 frame 所保护语句」的准入证明；A4.2 四类拒绝（外来入口/交叠保护/未决出口/重复归属）在各臂已有分布（fragmented prove 248/102-107/294-298/130、retry_owner_edges_closed 5437-5441、named_catch_rows_for_shape 2244-2246、exit_gateways 恰等 19002、retry_owned_regions_complete 10933-10946）；fragmented `prove()` 的验证段（逐行物理闭包 135-200 + 间隙覆盖 203-227）就是该形状的 throw-site 保护归属证明，四类拒绝的负例钉全在 tests/p3_java_recovery.rs。**裁决边界**：prove() 等候选发现证明 = 5.4 保留清单输入；账户门 = 发布事实。
+
+**变形发现（新 `tests/p3_named_catch_loop_morphs.rs`，运行时 javac 夹具）**：
+- **问题族一（循环体内 catch）恢复**：base 与 rename 变形整类结构化 Java 呈现、受控重编译运行逐字节一致；直语句前置变形（`sum += i * 3;` 置于 throw 前）同样通过。**记录的边界**：保护体内引入新局部（`int mark = i * 3;`）触发局部定义-use 切片的「local escapes catch parameter scope」拒绝——S2a 局部命名域的既有边界，非本轮组合回归，如实记录。
+- **问题族二（catch 保护体内循环及非局部退出）整方法 quote**：三轴变形（base/rename/槽位）全部拒绝。**拒绝链完整定位**（region 级诊断 + 探针）：try 的体走法在 composed_prefix_loop 臂之前拒绝循环——① 循环的 break 在体内任意位置（尾 break 亦然）时，break-carrying 分支的外侧臂是**单个 goto 块**（goto-only 侧体）；② 该侧体的路由证书通过、选举通过（stay==update ✓），attach 后 `covers(expected ⊇ {goto 块})` 失败——**transfer leaf（LoopBreak）不 claim 任何块**，goto 块永不被拥有，循环覆盖检查必然失败 → LoopShape 整循环 quote；③ mid-body 形状另有 join 选举缺口：break 臂跳到本 loop 自己的 break 目标不是 `continue_target_join` 可识别的桥（其桥检查只认 continue 目标与 enclosing 目的地），`ArmsDoNotMeet` 拒绝。④ 顺序证据：无 try 的 plain mid-body break 形状同样拒绝（变体 D 实测），**缺口在 break-body 域的 stay 选举/覆盖语义本身，与 named-catch 帧无关**；`effectful_dual_exit_loop` 证书也在该形状上拒绝（双出口到同一目标）。三个 family-2 morph 以 `#[ignore]` 带完整诊断理由钉在案（`cargo test -p jarde --test p3_named_catch_loop_morphs -- --ignored` 可复现）。
+- **修复草图（续项实施输入）**：goto-only 侧体不 attach 证明（叶子 + join 选举接管；join 选举需扩展「臂为裸 transfer 到本 loop break 目标 → join = 兄弟臂」）；或 attach 时将 goto 块排除出 expected 并由叶子 claim（需覆盖语义修订）。两条路都触及 `effectful_dual_exit_loop` 与 `loop_exit_gateway_pair` 的辖界——需一次专门的诊断-修复-变形闭环。
+
+**机制迁移（retry 域发布账目验收，5.2 模式复制）**：`retry_owned_regions_complete` 的手写集合代数（body_owners/catch_owners 的逐块 node 映射 + 长度重复检查）删除，改为 `summaries_of` + `composed_account`：body 账目恰含循环 header、clause 账目恰等 `proof.handler_owners`，各一 claim；handler-branch 形状证明与试探纪律（`added == proof.owners`）保留。`RetryLoopFacts.handler_node` 字段随之失去唯一读者，字段与两处构造点删除。**替代判据清单**：retry 域 body/catch 块集合代数 → 发布账目恰等（与 5.2 break-body 臂同一判据）。retry 钉测试（prefixed_catch_retry_tests 251/268/353/447/606、finite_loop_catch_tests 八 lane/迟停不发布、summary_tests:112、tests/p3_java_recovery.rs cf18 全套）全绿。
+
+**本轮尝试并回退的路径（诚实记录）**：为修问题族二曾放宽 break-body 选举的 stay 门（stay==continue_target → 任意自然后继），释放了 mid-body 形状但破坏 cf09 复杂 if 边界钉（`&&` 链第二测试的 false 臂直达共享出口，路由把它当 break 侧体选举，叶子不 claim 导致覆盖失败与结构漂移）——**放宽必须与 goto-only 侧体的覆盖/join 语义同批落地**，单独放宽是错误的；已完整回退（is_named_natural_latch 与 stay 门原样恢复，r20 状态保持；两阶段拆分 candidate_routes/election 与 for-header 侧域豁免保留——它们是正交的真实改进：侧体读归纳槽的形状此前被 for-header 全方法扫描误拒）。
+
+**下一步顺序**：5.3 续项一 = 保护体内 break 组合修复（按上述修复草图走专门诊断-修复-变形闭环，两条路线二选一先试叶子+join 扩展）；续项二 = Guard 计划隐式 catch-all 进 Plan 字段 + throw-site 归属逐候选 enforcement（5.1 队列）；续项三 = named_catch/edges_accounted_by_catches 共享骨架（价值边际，与计费差异一并评估）。E7.1 簇与 S0 资源收据边界不变。
 # 2026-11-19 S4-5.2 loop-break-body 域迁入共同合同（候选路由/选举拆分 + 发布账目验收 + 变形证据）
 
 本轮接续上一条「下一步顺序」（S4-5.2：可约循环/分支组合迁入共同合同），完成 loop_break_body 组合域的迁移切片。两处提交：机制与证据合一。基于 r20 里程碑门 **4388 passed / 0 failed**（全量单线程 all-features，JDK 23 javac；较 r19 +4 = 本轮变形 morph 测试）。

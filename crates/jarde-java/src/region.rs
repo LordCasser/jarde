@@ -5473,7 +5473,6 @@ struct RetryLoopFacts {
     header_node: usize,
     exit_node: usize,
     handler: CanonicalBlockId,
-    handler_node: usize,
     protected_end: u32,
     row_ordinal: u32,
     continue_source_bci: u32,
@@ -10301,7 +10300,6 @@ impl Walker<'_> {
             header_node,
             exit_node,
             handler,
-            handler_node,
             protected_end: row.end_bci,
             row_ordinal: row.ordinal,
             continue_source_bci,
@@ -10852,7 +10850,6 @@ impl Walker<'_> {
             header_node,
             exit_node,
             handler,
-            handler_node,
             protected_end: row.end_bci,
             row_ordinal: row.ordinal,
             continue_source_bci,
@@ -10883,31 +10880,29 @@ impl Walker<'_> {
         if !body.is_structured() || !catch_body.is_structured() {
             return Ok(false);
         }
-        let body_blocks = body.blocks();
-        let catch_blocks = catch_body.blocks();
-        let work = body_blocks.len().saturating_add(catch_blocks.len());
-        charge(
+        // The body's and the handler's published accounts are the composition's acceptance facts
+        // (S4-5.3, the same vocabulary the break-body domain reads): the shared consolidation of
+        // the walked regions must claim exactly the loop's header for the body and exactly the
+        // proof's handler owners for the clause, one claim each. The handler-branch shape keeps
+        // its own region proof, and the trial discipline (`added`) stays the trial's own.
+        let body_summaries = summary::summaries_of(
+            std::slice::from_ref(body),
+            self.ssa,
+            self.operations,
             self.budget,
-            CountedBudgetDimension::AnalysisSteps,
-            u64::try_from(work).unwrap_or(u64::MAX),
-            Some(proof.header.bci()),
         )?;
-        let mut body_owners = BTreeSet::new();
-        for block in &body_blocks {
-            poll(self.budget, Some(block.bci()))?;
-            let Some(node) = self.view.index_of(block) else {
-                return Ok(false);
-            };
-            body_owners.insert(node);
-        }
-        let mut catch_owners = BTreeSet::new();
-        for block in &catch_blocks {
-            poll(self.budget, Some(block.bci()))?;
-            let Some(node) = self.view.index_of(block) else {
-                return Ok(false);
-            };
-            catch_owners.insert(node);
-        }
+        let Some(body_account) = summary::composed_account(&body_summaries) else {
+            return Ok(false);
+        };
+        let catch_summaries = summary::summaries_of(
+            std::slice::from_ref(catch_body),
+            self.ssa,
+            self.operations,
+            self.budget,
+        )?;
+        let Some(catch_account) = summary::composed_account(&catch_summaries) else {
+            return Ok(false);
+        };
         let visited_work = self.visited.len().saturating_add(checkpoint.len());
         charge(
             self.budget,
@@ -10915,7 +10910,7 @@ impl Walker<'_> {
             u64::try_from(visited_work).unwrap_or(u64::MAX),
             Some(proof.header.bci()),
         )?;
-        if body_blocks.len() != body_owners.len() || catch_blocks.len() != catch_owners.len() {
+        if body_account.len() != 1 || !body_account.contains(&proof.header) {
             return Ok(false);
         }
         let handler_shape_complete = if let Some(branch) = &proof.handler_branch {
@@ -10928,7 +10923,15 @@ impl Walker<'_> {
                     &proof.header,
                 )
         } else {
-            catch_owners == BTreeSet::from([proof.handler_node])
+            let Some(handler_expected) = proof
+                .handler_owners
+                .iter()
+                .map(|node| self.view.id_of(*node))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(false);
+            };
+            catch_account == handler_expected.into_iter().collect::<BTreeSet<_>>()
         };
         let mut added = BTreeSet::new();
         for node in &self.visited {
@@ -10940,10 +10943,7 @@ impl Walker<'_> {
                 added.insert(*node);
             }
         }
-        Ok(body_owners == BTreeSet::from([proof.header_node])
-            && handler_shape_complete
-            && catch_owners == proof.handler_owners
-            && added == proof.owners)
+        Ok(handler_shape_complete && added == proof.owners)
     }
 
     /// The protected range and the clauses of the `try` that begins in one block, when this block
@@ -20370,10 +20370,6 @@ impl Walker<'_> {
             &terminal_returns,
             &side_domain_owners,
         )?;
-        let loop_continue_target = for_header
-            .as_ref()
-            .and_then(|proof| self.view.index_of(&proof.update_block))
-            .unwrap_or(header_node);
         let mut all_exits: BTreeSet<usize> = frame
             .loop_targets
             .iter()
@@ -20395,6 +20391,10 @@ impl Walker<'_> {
         if let Some((gateway, _, _)) = exit_gateway {
             transfer_sources.insert(gateway);
         }
+        let loop_continue_target = for_header
+            .as_ref()
+            .and_then(|proof| self.view.index_of(&proof.update_block))
+            .unwrap_or(header_node);
         let loop_break_body = self.loop_break_branch_body(
             break_body_candidates,
             loop_continue_target,
