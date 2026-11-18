@@ -1,3 +1,16 @@
+# 2026-11-19 S4-5.3 续项一：修复原型推进两层，attach 门定位（续项继续）
+
+本轮在上一条精确诊断（提交 `b9af52e5`）的基础上继续 5.3 续项一，原型推进两层并定位到 **attach 门**（路由收集或选举）为当前拒绝点。本轮无生产改动留存（原型与插装全部回退，工作树回到 `14063050`），产出为推进后的诊断状态。任务 5.3 继续不勾选。
+
+**原型推进记录**：
+1. **模板确认（EndlessInts 树数据）**：组合成功的双 break 形状里，break goto 块由循环顶层的 `Straight owned=[7, 24]` 拥有（goto 块 + return 块同区），`LoopBreak src=… owned=∅` 只是拼写标记挂在 Sequence 里；循环的 `exit=Some(break 块)`、`gateways=[7, 21]` 登记隐藏转移。**成功形状的 break goto 与前语句同块（javac 融合，Straight 拥有）；family 2 的 goto 是 if 跳转目标独立块**。
+2. **所有权横跨确认**：region_at_inner 的转移分类（`target.break_target == Some(当前块)` 在走到的目标块上触发）把目标块累积进臂的 Straight——protected body 内该目标块是 try 的出口桥，两个结构都要它 → attach 后账目恰等失败。
+3. **原型（scope 排除）**：certified break-body 臂的 `arm_frame.scope` 移除 `proof.exit`（利用 `stops_at` 的 scope 检查让臂的 straight-run 在侧体边界停步，目标块交还 try 的延续）。结果：**拒绝点前移**——账户门探针显示 `exact_side_owners=None`（break-body **attach 本身未发生**：路由收集或选举返回空/None），循环以 covers 失败 quote（division 块 22 的 ExceptionEdge quote 是 try 体首次走法的产物，伴随现象）。
+4. **剩余诊断面**：attach 门的具体失败检查未定位——需系统化插装 `loop_break_body_candidate_routes` 的逐道门（自然出口计数 `natural_exits.len() != 2`、路由的 scope/leaving_edge 检查、`for (; i < n; i++)` 提升归纳后 `prove_for_header` 的 preheader 形状、选举的 stay==continue_target）与 composed_prefix_loop 臂的进入条件（`body == [Straight(prefix)]` 是否成立——try 体首次走法在循环 header 的行为决定臂是否进入）。hoisted 形状的 for_header 是否证明（preheader=istore_2 块）也是待验证项。
+
+**方法论教训**：断点式探针逐门排查在这类多层候选机制里效率低；下一增量应先写**门级单元诊断**（直接以合成块集调用 candidate_routes/for_header_candidate 断言各门输出，参照 loop_break_body_tests 的 walker 构造模式），一次拿到全部门的状态再改机制。改动建议保持小步：先让 hoisted 形状在**无 try 的 plain 语境**组合（隔离 named-catch 帧），再回到 protected 语境。
+
+**下一步顺序**：5.3 续项一继续（门级单元诊断 → attach 门修复 → protected-loop 三 morph 转正）；续项二/三顺延。E7.1 簇与 S0 资源收据边界不变。
 # 2026-11-19 S4-5.3 续项一：保护体内 break 拒绝链的精确诊断（所有权横跨问题；修复待专门切片）
 
 本轮接续 5.3 起步（提交 `14063050`）的问题族二诊断，把「保护体内 break 整方法 quote」的拒绝链推进到**所有权语义的精确定位**。本轮无生产改动（探针与诊断全部回退，工作树回到 `14063050`），产出是可实施的精确修复输入。任务 5.3 继续不勾选。
