@@ -5,7 +5,7 @@ const DV: &[u8] =
 const DF: &[u8] =
     include_bytes!("../../../../tests/fixtures/java8/loop-body-catch-patrol/javac8/DF.class");
 
-fn ample_budget() -> Budget {
+pub(super) fn ample_budget() -> Budget {
     Budget::new(jarde_reader::budget::Limits {
         input_bytes: 1 << 20,
         archive_entries: 100,
@@ -66,6 +66,35 @@ pub(super) fn with_frozen_method_ir(
         &Recovered,
     ),
 ) {
+    try_with_frozen_method_ir(
+        class_bytes,
+        method_name,
+        descriptor,
+        |canonical, view, ssa, operations, code, recovered| {
+            check(canonical, view, ssa, operations, code, recovered);
+            Ok(())
+        },
+    )
+    .expect("frozen method drive completes");
+}
+
+/// The graceful core of [`with_frozen_method_ir`]: the same drive over the same frozen
+/// environment, with every stage's unavailability returned as a reason instead of a panic, and
+/// the caller's own check allowed to fail. The sweep (`summary_corpus_tests`) drives whole
+/// corpora through this and accounts for the methods that never reach a completed tree.
+pub(super) fn try_with_frozen_method_ir(
+    class_bytes: &[u8],
+    method_name: &[u8],
+    descriptor: &[u8],
+    check: impl FnOnce(
+        &CanonicalCfg,
+        &NormalFlowView,
+        &SsaTable,
+        &Operations,
+        &MethodCodeFacts,
+        &Recovered,
+    ) -> Result<(), String>,
+) -> Result<(), String> {
     use jarde_jvm::engine::analyze_method_ir;
     use jarde_jvm::environment::ResolutionEnvironment;
     use jarde_jvm::ir::{AnalysisStage, MethodAnalysisRequest};
@@ -85,7 +114,7 @@ pub(super) fn with_frozen_method_ir(
         ArtifactInput::bytes(class_bytes.to_vec()),
         &mut reader_budget,
     )
-    .expect("frozen class opens");
+    .map_err(|error| format!("the frozen class does not open: {error:?}"))?;
     let definition = PhysicalDefinitionId {
         location: PhysicalClassLocation::StandaloneRoot {
             snapshot: snapshot.id().clone(),
@@ -135,11 +164,17 @@ pub(super) fn with_frozen_method_ir(
         },
         &mut reader_budget,
     )
-    .expect("reader analyzes the frozen method");
+    .map_err(|error| format!("the reader does not analyze the frozen method: {error:?}"))?;
     let ir = analysis.ir();
-    let canonical = ir.canonical().expect("canonical CFG exists");
-    let ssa = ir.ssa().expect("SSA exists");
-    let code = ir.code().expect("decoded method facts exist");
+    let Some(canonical) = ir.canonical() else {
+        return Err("no canonical CFG".to_owned());
+    };
+    let Some(ssa) = ir.ssa() else {
+        return Err("no SSA".to_owned());
+    };
+    let Some(code) = ir.code() else {
+        return Err("no decoded method facts".to_owned());
+    };
     let operations = Operations::of(code, ir.constant_pool());
     let chains = crate::concat::plan_four_conditional_strings(
         ssa,
@@ -148,9 +183,9 @@ pub(super) fn with_frozen_method_ir(
         &crate::build::FieldCopies::default(),
         &mut reader_budget,
     )
-    .expect("existing concat planning completes");
+    .map_err(|error| format!("concat planning does not complete: {error:?}"))?;
     let view = NormalFlowView::build(canonical, &mut reader_budget)
-        .expect("normal-flow projection exists");
+        .map_err(|error| format!("the normal-flow projection does not exist: {error:?}"))?;
     let mut recovery_budget = ample_budget();
     let recovered = recover(
         canonical,
@@ -166,8 +201,8 @@ pub(super) fn with_frozen_method_ir(
         &crate::pass::JAVA_8,
         &mut recovery_budget,
     )
-    .expect("frozen method recovery completes");
-    check(canonical, &view, ssa, &operations, code, &recovered);
+    .map_err(|error| format!("the frozen method recovery stops: {error:?}"))?;
+    check(canonical, &view, ssa, &operations, code, &recovered)
 }
 
 fn assert_finite_owner(

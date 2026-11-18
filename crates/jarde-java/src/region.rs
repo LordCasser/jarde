@@ -3444,16 +3444,15 @@ pub(crate) fn recover(
         .map(|block| block.id().clone())
         .filter(|id| !canonical.unreachable().contains(id))
         .filter(|id| !quoted.contains(id))
-        .filter(|id| {
-            !walker
-                .view
-                .index_of(id)
-                .is_some_and(|node| walker.visited.contains(&node))
-        })
         .collect();
     if !uncovered.is_empty() {
         // Stated, never dropped: a live block the walk could not claim (a handler body, a
-        // subroutine clone) becomes a region of its own whose text quotes the bytecode.
+        // subroutine clone) becomes a region of its own whose text quotes the bytecode. The
+        // walk's claim record is deliberately not consulted here: a block it visited but never
+        // published into a region is exactly the leak this scan exists to name — a claim the
+        // completed tree does not honor would otherwise vanish from the artifact, its
+        // instructions silently dropped (Tnaf.tauAdicWNaf's second loop test, the r1 sweep's
+        // `ClaimedOutsideOwned`/`MissingOwnership` pair).
         let bcis = uncovered.iter().map(|id| id.bci()).collect();
         regions.push(Region::Fallback {
             blocks: uncovered,
@@ -34772,3 +34771,7 @@ mod prefixed_catch_retry_tests;
 #[cfg(test)]
 #[path = "region/summary_tests.rs"]
 mod summary_tests;
+
+#[cfg(test)]
+#[path = "region/summary_corpus_tests.rs"]
+mod summary_corpus_tests;

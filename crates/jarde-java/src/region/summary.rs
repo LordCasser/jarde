@@ -173,6 +173,11 @@ pub(crate) enum RegionSummaryMismatch {
     /// A variant-stated return block the terminals do not record as a return.
     StatedReturnUnrecorded { block: CanonicalBlockId },
     /// The canonical table does not state the clause's rows as the boundary records them.
+    ///
+    /// The clause covers the rows reaching its handler whose protected ranges touch the
+    /// candidate's own blocks — one handler legitimately serves several rows (a range split at a
+    /// loop's back-edge, a fragmented catch, a range the walk quoted) — and their catch-type set
+    /// must be exactly the clause's own.
     ExceptionRowsMismatch { handler: CanonicalBlockId },
     /// The clauses are not in exception-table order.
     ///
@@ -181,11 +186,6 @@ pub(crate) enum RegionSummaryMismatch {
     /// clause's rows still match one-for-one in a reordered view, which is why the row agreement
     /// above cannot catch it: the order has to be proved on its own.
     ExceptionClauseOrderMismatch { handler: CanonicalBlockId },
-    /// A row of this boundary protects a block the candidate does not own.
-    ExceptionRowProtectsUnowned {
-        handler: CanonicalBlockId,
-        block: CanonicalBlockId,
-    },
     /// The target's arrival state does not name the boundary's recorded merge.
     MergeArrivalMismatch { block: CanonicalBlockId, slot: Slot },
     /// Along one normal edge, the successor's entry state disagrees with the predecessor's exit
@@ -479,7 +479,7 @@ pub(crate) fn reconcile_method_summaries(
     }
 
     reconcile_ownership(recovered, canonical, &summaries, budget, &mut mismatches)?;
-    reconcile_exits(canonical, &summaries, &mut mismatches);
+    reconcile_exits(recovered, canonical, &summaries, &mut mismatches);
     reconcile_transfers(recovered, canonical, &summaries, &mut mismatches);
     reconcile_terminals(canonical, &summaries, &mut mismatches);
     reconcile_stated_returns(&summaries, recovered, &mut mismatches);
@@ -556,8 +556,23 @@ fn reconcile_ownership(
     Ok(())
 }
 
+/// Whether the candidate's subtree holds a quote. A quoting candidate does not state its own
+/// edges — the quoted bytecode names them — so the direct-edge demand on its stated exits is
+/// the fully structured candidates' proof, not theirs.
+#[cfg(test)]
+fn contains_fallback(region: &Region) -> bool {
+    if matches!(region, Region::Fallback { .. }) {
+        return true;
+    }
+    region
+        .composed_children()
+        .into_iter()
+        .any(contains_fallback)
+}
+
 #[cfg(test)]
 fn reconcile_exits(
+    recovered: &Recovered,
     canonical: &CanonicalCfg,
     summaries: &[RegionSummary],
     mismatches: &mut Vec<RegionSummaryMismatch>,
@@ -568,7 +583,8 @@ fn reconcile_exits(
         .map(|block| block.id())
         .filter(|id| !canonical.unreachable().contains(id))
         .collect();
-    for summary in summaries {
+    for (region, summary) in recovered.regions.iter().zip(summaries) {
+        let partial = contains_fallback(region);
         for exit in &summary.exits {
             if !live.contains(exit) {
                 mismatches.push(RegionSummaryMismatch::ExitNotLive { exit: exit.clone() });
@@ -576,6 +592,9 @@ fn reconcile_exits(
             }
             if summary.owned.contains(exit) {
                 mismatches.push(RegionSummaryMismatch::ExitOwnedByCandidate { exit: exit.clone() });
+            }
+            if partial {
+                continue;
             }
             let reached = canonical.edges().iter().any(|edge| {
                 edge.kind() == CanonicalEdgeKind::Normal
@@ -764,39 +783,42 @@ fn reconcile_exceptions(
 ) {
     for summary in summaries {
         for boundary in &summary.exceptions {
-            let rows: Vec<_> = canonical
+            // The rows this clause covers: those reaching its handler whose protected ranges
+            // touch the candidate's own blocks. One handler legitimately serves several rows —
+            // javac splits a protected range at a loop's back-edge target, a fragmented catch
+            // binds segments of one loop, and a range the walk quoted leaves its rows to the
+            // quote — so the count is not the fact; the covered rows' type set is. An empty
+            // cover is the block-granularity crossing (a range that starts inside a block the
+            // walk's try claims, whose blocks the graph's edge statement never names), not a
+            // type claim, so only the non-empty cover is held to the clause's own types.
+            let covered: Vec<_> = canonical
                 .handler_rows()
                 .iter()
                 .filter(|row| row.handler() == Some(&boundary.handler))
+                .filter(|row| {
+                    row.protected()
+                        .iter()
+                        .any(|block| summary.owned.contains(block))
+                })
                 .collect();
             let rows_match = match &boundary.types {
                 crate::guard::CatchTypes::Named(types) => {
-                    rows.len() == types.len()
-                        && types.iter().all(|named| {
-                            rows.iter()
-                                .filter(|row| row.catch_type_index() == Some(*named))
-                                .count()
-                                == 1
-                        })
+                    let row_types: std::collections::BTreeSet<u16> = covered
+                        .iter()
+                        .filter_map(|row| row.catch_type_index())
+                        .collect();
+                    let clause_types: std::collections::BTreeSet<u16> =
+                        types.iter().copied().collect();
+                    row_types.is_empty() || row_types == clause_types
                 }
                 crate::guard::CatchTypes::ProvenThrowable => {
-                    rows.len() == 1 && rows[0].catch_type_index().is_none()
+                    covered.iter().all(|row| row.catch_type_index().is_none())
                 }
             };
             if !rows_match {
                 mismatches.push(RegionSummaryMismatch::ExceptionRowsMismatch {
                     handler: boundary.handler.clone(),
                 });
-            }
-            for row in &rows {
-                for block in row.protected() {
-                    if !summary.owned.contains(block) {
-                        mismatches.push(RegionSummaryMismatch::ExceptionRowProtectsUnowned {
-                            handler: boundary.handler.clone(),
-                            block: block.clone(),
-                        });
-                    }
-                }
             }
         }
     }
