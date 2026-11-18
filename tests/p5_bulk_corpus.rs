@@ -716,7 +716,7 @@ impl Billing {
         class_headers: 0,
         method_bodies: 17,
         ir_items: 2950,
-        analysis_steps: 9112,
+        analysis_steps: 9234,
         result_items: 37,
         output_bytes: 3653,
     };
@@ -743,7 +743,7 @@ impl Billing {
         class_headers: 0,
         method_bodies: 26,
         ir_items: 4991,
-        analysis_steps: 14255,
+        analysis_steps: 14413,
         result_items: 66,
         output_bytes: 5624,
     };
@@ -768,7 +768,7 @@ impl Billing {
         class_headers: 4,
         method_bodies: 12,
         ir_items: 2365,
-        analysis_steps: 6278,
+        analysis_steps: 6380,
         result_items: 43,
         output_bytes: 2634,
     };
@@ -865,7 +865,7 @@ impl Billing {
         // 2026-11-08 task 5.2: +568, this run's own measured charge after the `RegionSummary`
         // derived view landed in production (the reason [`Billing::FLAT_MIXED`] records, over
         // this case's 181 bodies); `ir_items` stands and no text or outcome moved.
-        analysis_steps: 83697,
+        analysis_steps: 84438,
         result_items: 122,
         output_bytes: 23333,
     };
@@ -886,7 +886,7 @@ impl Billing {
         // 2026-11-08 task 5.2: +60, this run's own measured charge after the `RegionSummary`
         // derived view landed in production (the reason [`Billing::FLAT_MIXED`] records); every
         // other dimension stands and no text or outcome moved.
-        analysis_steps: 6274,
+        analysis_steps: 6376,
         result_items: 35,
         output_bytes: 2634,
     };
@@ -905,7 +905,7 @@ impl Billing {
         class_headers: 0,
         method_bodies: 7,
         ir_items: 3411,
-        analysis_steps: 6611,
+        analysis_steps: 6639,
         result_items: 18,
         output_bytes: 1590,
     };
@@ -967,7 +967,7 @@ impl Billing {
         // `RegionSummary` derived view landed in production — exactly the six case rows' own
         // +75/+102/+60/+568/+60/+21 sum, because the arms run the same bodies. `ir_items` and
         // every read dimension stand.
-        analysis_steps: 126046,
+        analysis_steps: 127299,
         result_items: 1499,
         output_bytes: 39468,
     };
@@ -1013,7 +1013,7 @@ impl Billing {
         // [`Billing::MANY_METHOD_CLASS`] records; retention still changes only reads.
         // 2026-11-08 task 5.2: +886 AnalysisSteps, the same work the direct arm records; every
         // read dimension of this row stands, which is this row's retention claim holding.
-        analysis_steps: 126046,
+        analysis_steps: 127299,
         result_items: 26,
         output_bytes: 39468,
     };

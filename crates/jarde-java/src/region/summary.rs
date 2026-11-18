@@ -4,13 +4,18 @@
 //! [`Region::blocks`]' own folded semantics, its boundaries are the continuation fields the
 //! variants already carry (`If`'s join, `Loop`'s exit, `Guard`'s plan, `SwitchBreak`'s join), and
 //! the method-level account stays the walk's own enforced check ([`super::overlapping_owner`] plus
-//! the uncovered-blocks closure of [`super::recover`]). Nothing here refuses: the view is computed
-//! and then *proved* against the canonical CFG/SSA the same run produced, and the proof's failures
-//! come back as [`RegionSummaryMismatch`] values for the caller to assert on. The composition
-//! contracts of the next increments consume the view; until one of them wires a production call
-//! site, the module is compiled for the tests that pin the proof only.
+//! the uncovered-blocks closure of [`super::recover`]). The view is computed and then *proved*
+//! against the canonical CFG/SSA the same run produced: the proof's failures come back as
+//! [`RegionSummaryMismatch`] values, and the recovery publishes them as a whole-body refusal
+//! ([`super::FallbackReason::SummaryAccountMismatch`]) — a tree whose own account contradicts the
+//! graph of its run may not be presented as that run's Java. The composition contracts of the next
+//! increments consume the view; the sweeps in [`super::summary_corpus_tests`] pin the proof over
+//! the fixture corpus and the fixed real package.
 
-use jarde_jvm::method_ir::{CanonicalBlockId, PhiInput, Slot, SsaTable, ValueId};
+use jarde_jvm::method_ir::{
+    CanonicalBlockId, CanonicalCfg, CanonicalEdgeKind, Definition, PhiInput, Slot, SsaTable,
+    ValueId,
+};
 use jarde_reader::budget::{Budget, CountedBudgetDimension};
 
 use crate::decode::Operations;
@@ -19,19 +24,14 @@ use crate::stop::{StopReason, charge, poll};
 
 pub(crate) use super::composition::RegionTransfer;
 
-#[cfg(test)]
 pub(crate) use super::composition::RegionTransferKind;
 
-use super::Region;
+use super::{LoopForm, Region};
 
 #[cfg(test)]
+use super::Recovered;
+
 use std::collections::BTreeSet;
-
-#[cfg(test)]
-use jarde_jvm::method_ir::{CanonicalCfg, CanonicalEdgeKind, Definition};
-
-#[cfg(test)]
-use super::{LoopForm, Recovered};
 
 /// What one candidate region consolidates, as its tree states it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -127,11 +127,12 @@ pub(crate) struct RegionEffects {
 
 /// One way the derived view failed to match the canonical CFG/SSA or the walk's own accounts.
 ///
-/// The A4.1 reconciliation is a **stage proof**, not a per-run self-check: it is run by the fixture
-/// suite that pins the view, never by an ordinary recovery. So the proof and this vocabulary are
-/// compiled for the tests that assert on them, while the view itself ([`RegionSummary`] and its
-/// [`RegionSummary::derive`]) is production code the composition contracts consume.
-#[cfg(test)]
+/// How one completed tree's own account disagrees with the canonical CFG/SSA of the same run.
+///
+/// Every variant is a fact about the tree the recovery was about to publish, so the recovery
+/// publishes none of it: the mismatches become a whole-body refusal
+/// ([`super::FallbackReason::SummaryAccountMismatch`]) whose BCIs are these values' own. The
+/// sweeps in [`super::summary_corpus_tests`] pin the empty list over whole corpora.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RegionSummaryMismatch {
     /// One candidate's `owned` names the same physical block twice.
@@ -332,11 +333,13 @@ fn stated_exits(region: &Region) -> Vec<CanonicalBlockId> {
             join.iter().cloned().collect()
         }
         Region::Loop { exit, .. } => exit.iter().cloned().collect(),
-        Region::EntrySplitLoop { exit, .. } => vec![exit.clone()],
         Region::Guard { plan, .. } => plan.join().cloned().into_iter().collect(),
         // A sequence's and a try's normal continuation is their lexical successor, a straight
         // run's is the structure that ends it, a value graph's boundary is its own consumer
-        // block, and a fallback quotes — none of these names a target block of its own.
+        // block, and a fallback quotes — none of these names a target block of its own. An
+        // entry-split loop's `exit` is the fifth physical block the variant itself owns, not a
+        // continuation a parent has to reach: naming it here would make the exit proof refuse
+        // the variant's own claim.
         Region::Sequence { .. }
         | Region::Straight { .. }
         | Region::ShortCircuitValue { .. }
@@ -344,6 +347,7 @@ fn stated_exits(region: &Region) -> Vec<CanonicalBlockId> {
         | Region::LoopBreak { .. }
         | Region::LoopContinue { .. }
         | Region::SwitchBreak { .. }
+        | Region::EntrySplitLoop { .. }
         | Region::Fallback { .. }
         | Region::Try { .. } => Vec::new(),
     }
@@ -408,7 +412,6 @@ fn collect_gateway_origins(region: &Region, out: &mut Vec<u32>) {
 }
 
 /// Every loop the tree holds, outermost first.
-#[cfg(test)]
 fn collect_loops<'a>(region: &'a Region, out: &mut Vec<&'a Region>) {
     if matches!(region, Region::Loop { .. }) {
         out.push(region);
@@ -417,7 +420,6 @@ fn collect_loops<'a>(region: &'a Region, out: &mut Vec<&'a Region>) {
 }
 
 /// Every return block a variant states itself (`TwoExitReturn`'s two exits).
-#[cfg(test)]
 fn collect_stated_returns(region: &Region, out: &mut Vec<CanonicalBlockId>) {
     if let Region::TwoExitReturn {
         true_return,
@@ -433,7 +435,6 @@ fn collect_stated_returns(region: &Region, out: &mut Vec<CanonicalBlockId>) {
 
 /// The value a state names, followed to the end of its replacement chain: a phi the pass removed
 /// as trivial names the merge it stood for through its own `replaced_by`.
-#[cfg(test)]
 fn resolved(ssa: &SsaTable, value: ValueId) -> ValueId {
     let mut current = value;
     while let Some(next) = ssa.value(current).replaced_by() {
@@ -445,7 +446,6 @@ fn resolved(ssa: &SsaTable, value: ValueId) -> ValueId {
 /// Whether one canonical block's physical span holds an instruction: a block stands for the
 /// contiguous original runs from its own start to its end, so a terminal transfer or an elided
 /// close at a mid-block BCI belongs to exactly the block whose span covers it.
-#[cfg(test)]
 fn block_holds(canonical: &CanonicalCfg, id: &CanonicalBlockId, bci: u32) -> bool {
     canonical
         .blocks()
@@ -454,16 +454,19 @@ fn block_holds(canonical: &CanonicalCfg, id: &CanonicalBlockId, bci: u32) -> boo
         .is_some_and(|entry| entry.id().bci() <= bci && bci < entry.end_bci())
 }
 
-/// Derive every top-level candidate's summary and prove the whole method's view against the
-/// canonical CFG/SSA and the walk's own accounts. An empty mismatch list is the A4.1 proof: no
-/// missing or overlapping ownership, every stated exit reached from inside its candidate, every
-/// transfer's destination resolved and edged, every boundary's rows and SSA handoffs consistent.
-#[cfg(test)]
-pub(crate) fn reconcile_method_summaries(
-    recovered: &Recovered,
+/// Prove the whole method's derived view against the canonical CFG/SSA and the walk's own
+/// accounts. An empty mismatch list is the A4.1 proof: no missing or overlapping ownership, every
+/// stated exit reached from inside its candidate, every transfer's destination resolved and
+/// edged, every boundary's rows and SSA handoffs consistent.
+///
+/// The summaries are the ones [`summaries_of`] already derived for the same regions — the proof
+/// re-derives nothing. [`reconcile_method_summaries`] is the sweeps' wrapper that derives first.
+pub(crate) fn reconcile_account(
+    regions: &[Region],
+    summaries: &[RegionSummary],
+    claimed: &BTreeSet<usize>,
     canonical: &CanonicalCfg,
     ssa: &SsaTable,
-    operations: &Operations,
     budget: &mut Budget,
 ) -> Result<Vec<RegionSummaryMismatch>, StopReason> {
     charge(
@@ -473,21 +476,81 @@ pub(crate) fn reconcile_method_summaries(
         None,
     )?;
     let mut mismatches = Vec::new();
-    let mut summaries = Vec::new();
-    for region in &recovered.regions {
-        summaries.push(RegionSummary::derive(region, ssa, operations, budget)?);
-    }
 
-    reconcile_ownership(recovered, canonical, &summaries, budget, &mut mismatches)?;
-    reconcile_exits(recovered, canonical, &summaries, &mut mismatches);
-    reconcile_transfers(recovered, canonical, &summaries, &mut mismatches);
-    reconcile_terminals(canonical, &summaries, &mut mismatches);
-    reconcile_stated_returns(&summaries, recovered, &mut mismatches);
-    reconcile_exceptions(canonical, &summaries, &mut mismatches);
-    reconcile_exception_order(canonical, recovered, &mut mismatches);
-    reconcile_boundary_edges(canonical, ssa, &summaries, &mut mismatches);
-    reconcile_effects(canonical, &summaries, &mut mismatches);
+    reconcile_ownership(
+        regions,
+        claimed,
+        canonical,
+        summaries,
+        budget,
+        &mut mismatches,
+    )?;
+    reconcile_exits(regions, canonical, summaries, &mut mismatches);
+    reconcile_transfers(regions, canonical, summaries, &mut mismatches);
+    reconcile_terminals(canonical, summaries, &mut mismatches);
+    reconcile_stated_returns(summaries, regions, &mut mismatches);
+    reconcile_exceptions(canonical, summaries, &mut mismatches);
+    reconcile_exception_order(canonical, regions, &mut mismatches);
+    reconcile_boundary_edges(canonical, ssa, summaries, &mut mismatches);
+    reconcile_effects(canonical, summaries, &mut mismatches);
     Ok(mismatches)
+}
+
+/// Derive every top-level candidate's summary, then prove the whole method's view: the sweeps'
+/// convenience over a completed [`Recovered`].
+#[cfg(test)]
+pub(crate) fn reconcile_method_summaries(
+    recovered: &Recovered,
+    canonical: &CanonicalCfg,
+    ssa: &SsaTable,
+    operations: &Operations,
+    budget: &mut Budget,
+) -> Result<Vec<RegionSummaryMismatch>, StopReason> {
+    let summaries = summaries_of(&recovered.regions, ssa, operations, budget)?;
+    reconcile_account(
+        &recovered.regions,
+        &summaries,
+        &recovered.claimed,
+        canonical,
+        ssa,
+        budget,
+    )
+}
+
+/// The BCIs the mismatches name, ascending and deduplicated: the whole-body refusal's own
+/// coordinates. An [`OwnerCountsDisagree`] names none — its fact is a count, not a place.
+impl RegionSummaryMismatch {
+    pub(crate) fn bcis(&self) -> Vec<u32> {
+        match self {
+            Self::DuplicateOwned { block }
+            | Self::OverlappingOwned { block }
+            | Self::MissingOwnership { block }
+            | Self::ExitNotLive { exit: block }
+            | Self::ExitOwnedByCandidate { exit: block }
+            | Self::ExitUnreached { exit: block }
+            | Self::TerminalLeavesUnexpectedly { block }
+            | Self::StatedReturnUnrecorded { block }
+            | Self::ExceptionRowsMismatch { handler: block }
+            | Self::ExceptionClauseOrderMismatch { handler: block } => vec![block.bci()],
+            Self::ClaimedOutsideOwned { .. } => {
+                // The record states a block index, not a BCI, and the pair it usually fires
+                // with (`MissingOwnership`) names the block itself.
+                Vec::new()
+            }
+            Self::OwnerCountsDisagree => Vec::new(),
+            Self::TransferSourceUnresolved { source_bci }
+            | Self::TransferEdgeMissing { source_bci }
+            | Self::EffectBciUnowned { bci: source_bci } => vec![*source_bci],
+            Self::TransferLoopMissing { loop_header } => vec![loop_header.bci()],
+            Self::TransferDestinationMissing {
+                source_bci,
+                destination,
+            } => vec![*source_bci, destination.bci()],
+            Self::MergeArrivalMismatch { block, .. }
+            | Self::BoundaryEdgeDisagreement { from: block, .. }
+            | Self::MergeOperandMissing { to: block, .. } => vec![block.bci()],
+        }
+    }
 }
 
 /// The ownership proof: each candidate's owned set is duplicate-free, the candidates partition the
@@ -495,9 +558,9 @@ pub(crate) fn reconcile_method_summaries(
 /// candidate owner counts agree where the candidate collector applies. This re-derives the
 /// enforced check ([`super::overlapping_owner`] and the uncovered closure) as an A4.1 fact; it
 /// replaces no enforced check.
-#[cfg(test)]
 fn reconcile_ownership(
-    recovered: &Recovered,
+    regions: &[Region],
+    claimed: &BTreeSet<usize>,
     canonical: &CanonicalCfg,
     summaries: &[RegionSummary],
     budget: &mut Budget,
@@ -531,7 +594,7 @@ fn reconcile_ownership(
             });
         }
     }
-    for index in &recovered.claimed {
+    for index in claimed {
         let Some(block) = canonical.blocks().get(*index) else {
             mismatches.push(RegionSummaryMismatch::ClaimedOutsideOwned { index: *index });
             continue;
@@ -543,9 +606,10 @@ fn reconcile_ownership(
     // The candidate collector's own rule (`candidate_region_owner_counts`): where it applies, its
     // counts must agree with the derived sets. A tree holding a guard or a fallback has no
     // candidate inventory — `Region::blocks` is the single ownership rule there.
-    if let Some(counts) =
-        super::candidate_region_owner_counts(&recovered.regions, budget, true, true)?
-    {
+    // The inventory is billed as analysis steps, never as IR items: the gate reads the tree the
+    // walk already built, and a recovery whose IR budget ran out still completes with its quoted
+    // prefix -- the end-of-run checks all bill this way.
+    if let Some(counts) = super::candidate_region_owner_counts(regions, budget, true, false)? {
         if counts.values().any(|count| *count != 1)
             || counts.len() != union.len()
             || !counts.keys().all(|block| union.contains(block))
@@ -559,7 +623,6 @@ fn reconcile_ownership(
 /// Whether the candidate's subtree holds a quote. A quoting candidate does not state its own
 /// edges — the quoted bytecode names them — so the direct-edge demand on its stated exits is
 /// the fully structured candidates' proof, not theirs.
-#[cfg(test)]
 fn contains_fallback(region: &Region) -> bool {
     if matches!(region, Region::Fallback { .. }) {
         return true;
@@ -570,9 +633,8 @@ fn contains_fallback(region: &Region) -> bool {
         .any(contains_fallback)
 }
 
-#[cfg(test)]
 fn reconcile_exits(
-    recovered: &Recovered,
+    regions: &[Region],
     canonical: &CanonicalCfg,
     summaries: &[RegionSummary],
     mismatches: &mut Vec<RegionSummaryMismatch>,
@@ -583,7 +645,7 @@ fn reconcile_exits(
         .map(|block| block.id())
         .filter(|id| !canonical.unreachable().contains(id))
         .collect();
-    for (region, summary) in recovered.regions.iter().zip(summaries) {
+    for (region, summary) in regions.iter().zip(summaries) {
         let partial = contains_fallback(region);
         for exit in &summary.exits {
             if !live.contains(exit) {
@@ -608,15 +670,14 @@ fn reconcile_exits(
     }
 }
 
-#[cfg(test)]
 fn reconcile_transfers(
-    recovered: &Recovered,
+    regions: &[Region],
     canonical: &CanonicalCfg,
     summaries: &[RegionSummary],
     mismatches: &mut Vec<RegionSummaryMismatch>,
 ) {
     let mut loops = Vec::new();
-    for region in &recovered.regions {
+    for region in regions {
         collect_loops(region, &mut loops);
     }
     let loop_headers: BTreeSet<&CanonicalBlockId> = loops
@@ -626,23 +687,37 @@ fn reconcile_transfers(
             _ => None,
         })
         .collect();
+    // The blocks the method's account holds, across every candidate: a hidden transfer's source
+    // instruction is anchored where the transfer states it, and a sibling's shared block can be
+    // that anchor — the shared latch a continue jumps through, the exit block a loop's structure
+    // stands for. What has to hold is that the account covers the BCI at all, and that the
+    // transfer's destination is a normal successor of the instruction the transfer names. Clones
+    // of one body are isomorphic, so the union of the holding blocks' successors is the one
+    // edge set the BCI's instruction has.
+    let owned_anywhere: Vec<&CanonicalBlockId> = summaries
+        .iter()
+        .flat_map(|summary| summary.owned.iter())
+        .collect();
     for summary in summaries {
         for transfer in &summary.transfers {
-            let sources: Vec<&CanonicalBlockId> = summary
-                .owned
+            let holders: Vec<&CanonicalBlockId> = owned_anywhere
                 .iter()
+                .copied()
                 .filter(|block| block_holds(canonical, block, transfer.source_bci))
                 .collect();
-            let Some(source) = sources.first().copied().filter(|_| sources.len() == 1) else {
+            if holders.is_empty() {
                 mismatches.push(RegionSummaryMismatch::TransferSourceUnresolved {
                     source_bci: transfer.source_bci,
                 });
                 continue;
-            };
-            let successors: Vec<&CanonicalBlockId> = canonical
-                .edges()
+            }
+            let successors: BTreeSet<&CanonicalBlockId> = holders
                 .iter()
-                .filter(|edge| edge.kind() == CanonicalEdgeKind::Normal && edge.from() == source)
+                .flat_map(|source| {
+                    canonical.edges().iter().filter(move |edge| {
+                        edge.kind() == CanonicalEdgeKind::Normal && edge.from() == *source
+                    })
+                })
                 .map(|edge| edge.to())
                 .collect();
             if successors.is_empty() {
@@ -673,12 +748,21 @@ fn reconcile_transfers(
                         continue;
                     }
                     // A break's destination is the named loop's exit when the loop states one;
-                    // an endless body's breaks are its exits, which no field names.
+                    // an endless body's breaks are its exits, which no field names. An exit the
+                    // loop states may itself be a gather block — an endless body's exit field
+                    // names the first break's own `goto` — so a break that lands beside what the
+                    // exit block hands control to leaves the loop exactly the same way.
                     if let Some(Region::Loop {
                         exit: Some(exit), ..
                     }) = named_loop(loop_header)
                     {
-                        if !successors.contains(&exit) {
+                        let lands_with_the_exit = successors.contains(&exit)
+                            || canonical.edges().iter().any(|edge| {
+                                edge.kind() == CanonicalEdgeKind::Normal
+                                    && edge.from() == exit
+                                    && successors.contains(edge.to())
+                            });
+                        if !lands_with_the_exit {
                             mismatches.push(RegionSummaryMismatch::TransferDestinationMissing {
                                 source_bci: transfer.source_bci,
                                 destination: exit.clone(),
@@ -723,7 +807,6 @@ fn reconcile_transfers(
     }
 }
 
-#[cfg(test)]
 fn reconcile_terminals(
     canonical: &CanonicalCfg,
     summaries: &[RegionSummary],
@@ -751,14 +834,13 @@ fn reconcile_terminals(
     }
 }
 
-#[cfg(test)]
 fn reconcile_stated_returns(
     summaries: &[RegionSummary],
-    recovered: &Recovered,
+    regions: &[Region],
     mismatches: &mut Vec<RegionSummaryMismatch>,
 ) {
     let mut stated = Vec::new();
-    for region in &recovered.regions {
+    for region in regions {
         collect_stated_returns(region, &mut stated);
     }
     for block in stated {
@@ -775,7 +857,6 @@ fn reconcile_stated_returns(
     }
 }
 
-#[cfg(test)]
 fn reconcile_exceptions(
     canonical: &CanonicalCfg,
     summaries: &[RegionSummary],
@@ -835,10 +916,9 @@ fn reconcile_exceptions(
 /// The order is read from the tree, and the table is what it must agree with. A statement holds at
 /// least two clauses for the fact to have content, and a clause whose rows the table does not
 /// resolve is the row agreement's business, not this proof's.
-#[cfg(test)]
 fn reconcile_exception_order(
     canonical: &CanonicalCfg,
-    recovered: &Recovered,
+    regions: &[Region],
     mismatches: &mut Vec<RegionSummaryMismatch>,
 ) {
     fn visit(
@@ -875,7 +955,7 @@ fn reconcile_exception_order(
             visit(child, canonical, mismatches);
         }
     }
-    for region in &recovered.regions {
+    for region in regions {
         visit(region, canonical, mismatches);
     }
 }
@@ -883,7 +963,6 @@ fn reconcile_exception_order(
 /// The SSA boundary proof: every merge a stated exit records is what the target's arrival state
 /// names, and along every normal edge the successor's entry state is what the predecessor's exit
 /// state hands over — the target's own phi naming the merge whose operands carry the edge's copy.
-#[cfg(test)]
 fn reconcile_boundary_edges(
     canonical: &CanonicalCfg,
     ssa: &SsaTable,
@@ -963,21 +1042,33 @@ fn reconcile_boundary_edges(
     }
 }
 
-#[cfg(test)]
 fn reconcile_effects(
     canonical: &CanonicalCfg,
     summaries: &[RegionSummary],
     mismatches: &mut Vec<RegionSummaryMismatch>,
 ) {
+    // Every BCI any candidate names as an implicitly performed effect must be held by the
+    // method's account — a phantom instruction names an effect nothing performs. A candidate's
+    // own elided cleanup has to sit inside its own blocks: the guard absorbed those instructions
+    // from its own span. A gateway origin may sit one block over: the hidden transfer a loop's
+    // structure stands for is the `goto` at its exit, and the exit block is the one block the
+    // loop states without owning — control leaves the candidate exactly there.
+    let owned_anywhere: Vec<&CanonicalBlockId> = summaries
+        .iter()
+        .flat_map(|summary| summary.owned.iter())
+        .collect();
     for summary in summaries {
-        for bci in summary
-            .effects
-            .elided_cleanup_bcis
-            .iter()
-            .chain(summary.effects.gateway_origin_bcis.iter())
-        {
+        for bci in &summary.effects.elided_cleanup_bcis {
             if !summary
                 .owned
+                .iter()
+                .any(|block| block_holds(canonical, block, *bci))
+            {
+                mismatches.push(RegionSummaryMismatch::EffectBciUnowned { bci: *bci });
+            }
+        }
+        for bci in &summary.effects.gateway_origin_bcis {
+            if !owned_anywhere
                 .iter()
                 .any(|block| block_holds(canonical, block, *bci))
             {

@@ -95,6 +95,25 @@ pub(super) fn try_with_frozen_method_ir(
         &Recovered,
     ) -> Result<(), String>,
 ) -> Result<(), String> {
+    try_with_frozen_method_ir_debug(class_bytes, method_name, descriptor, Some(false), check)
+}
+
+/// The same drive with the recovery's own debug flag exposed: the engine passes the class's own
+/// debug-table presence, and a shape the debug walk alone produces is reachable only here.
+pub(super) fn try_with_frozen_method_ir_debug(
+    class_bytes: &[u8],
+    method_name: &[u8],
+    descriptor: &[u8],
+    debug: Option<bool>,
+    check: impl FnOnce(
+        &CanonicalCfg,
+        &NormalFlowView,
+        &SsaTable,
+        &Operations,
+        &MethodCodeFacts,
+        &Recovered,
+    ) -> Result<(), String>,
+) -> Result<(), String> {
     use jarde_jvm::engine::analyze_method_ir;
     use jarde_jvm::environment::ResolutionEnvironment;
     use jarde_jvm::ir::{AnalysisStage, MethodAnalysisRequest};
@@ -196,7 +215,7 @@ pub(super) fn try_with_frozen_method_ir(
         &chains,
         &crate::init::Sites::empty(),
         code,
-        Some(false),
+        debug,
         false,
         &crate::pass::JAVA_8,
         &mut recovery_budget,

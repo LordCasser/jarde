@@ -13,7 +13,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::Recovered;
-use super::finite_loop_catch_tests::{ample_budget, try_with_frozen_method_ir};
+use super::finite_loop_catch_tests::{
+    ample_budget, try_with_frozen_method_ir, try_with_frozen_method_ir_debug,
+};
 use super::summary::{RegionSummaryMismatch, reconcile_method_summaries};
 use jarde_jvm::method_ir::{CanonicalCfg, SsaTable};
 use jarde_reader::budget::Budget;
@@ -43,6 +45,10 @@ const SWEEP_FAMILIES: &[&str] = &[
     "enum-string-field-name",
     "recovered-inputs",
     "p3-loop-catch-retry",
+    "cf08-entry-split",
+    "java8/cf11-for-condition",
+    "p3-loop-gateway",
+    "shared-latch-nested-loops",
 ];
 
 /// The budget the jar-level sweep operations (open, enumerate, read) run under: the corpus is
@@ -301,4 +307,92 @@ fn the_bcprov_package_reconciles_with_the_cfg_and_ssa_of_the_same_run() {
         account.failures.join("\n")
     );
     assert!(account.recovered > 0, "the bcprov sweep drove no method");
+}
+
+#[test]
+#[ignore]
+fn diagnostic_s3_nested_break() {
+    const CLASS: &[u8] =
+        include_bytes!("../../../../tests/fixtures/shared-latch-nested-loops/S3.class");
+    try_with_frozen_method_ir_debug(
+        CLASS,
+        b"nestedBreak",
+        b"(Ljava/util/Map;Ljava/lang/String;)Ljava/util/List;",
+        Some(true),
+        |canonical, _view, ssa, operations, _code, recovered| {
+            eprintln!("=== blocks ===");
+            for block in canonical.blocks() {
+                eprintln!("block bci {} end {}", block.id().bci(), block.end_bci());
+            }
+            eprintln!("=== tree ===");
+            fn render(region: &super::Region, depth: usize) {
+                let indent = "  ".repeat(depth);
+                let owned: Vec<u32> = region.blocks().iter().map(|b| b.bci()).collect();
+                match region {
+                    super::Region::Loop {
+                        header,
+                        exit,
+                        tests,
+                        ..
+                    } => eprintln!(
+                        "{indent}Loop header={} exit={:?} tests={:?} owned={owned:?}",
+                        header.bci(),
+                        exit.as_ref().map(|b| b.bci()),
+                        tests.iter().map(|(t, _, _)| t.bci()).collect::<Vec<_>>()
+                    ),
+                    super::Region::LoopContinue {
+                        source_bci,
+                        loop_header,
+                        ..
+                    } => eprintln!(
+                        "{indent}LoopContinue src={} header={}",
+                        source_bci,
+                        loop_header.bci()
+                    ),
+                    super::Region::LoopBreak { source_bci, .. } => {
+                        eprintln!("{indent}LoopBreak src={}", source_bci)
+                    }
+                    super::Region::If { join, .. } => eprintln!(
+                        "{indent}If join={:?} owned={owned:?}",
+                        join.iter().map(|b| b.bci()).collect::<Vec<_>>()
+                    ),
+                    _ => eprintln!(
+                        "{indent}{} owned={owned:?}",
+                        std::any::type_name_of_val(region)
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or("?")
+                    ),
+                }
+                for child in region.composed_children() {
+                    render(child, depth + 1);
+                }
+            }
+            for region in &recovered.regions {
+                render(region, 0);
+            }
+            let summaries = super::summary::summaries_of(
+                &recovered.regions,
+                ssa,
+                operations,
+                &mut ample_budget(),
+            )
+            .unwrap();
+            let mismatches = super::summary::reconcile_account(
+                &recovered.regions,
+                &summaries,
+                &recovered.claimed,
+                canonical,
+                ssa,
+                &mut ample_budget(),
+            )
+            .unwrap();
+            eprintln!("=== mismatches ===");
+            for mismatch in &mismatches {
+                eprintln!("{mismatch:?}");
+            }
+            Ok(())
+        },
+    )
+    .expect("drive completes");
 }

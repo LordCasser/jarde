@@ -63,9 +63,10 @@ use self::composition::{
 /// leaves*. The walk's composition sites consume it instead of matching the variants themselves.
 mod composition;
 
-/// The per-candidate consolidation of the facts a recovered tree states (A4.1). Its
-/// construction is production code the composition contracts consume; its reconciliation against
-/// the canonical CFG/SSA is the stage proof of the tests that pin it.
+/// The per-candidate consolidation of the facts a recovered tree states (A4.1). Its construction
+/// and its reconciliation against the canonical CFG/SSA are production code: the recovery proves
+/// the completed tree's account before publishing it, and the composition contracts consume the
+/// view.
 mod summary;
 
 /// Why one region could only be kept as bytecode.
@@ -207,6 +208,11 @@ pub enum FallbackReason {
     /// The block's own evidence is incomplete: it branches but the names table states no last
     /// instruction for it, so which instruction branches cannot be stated.
     MissingEvidence { block_bci: u32 },
+    /// The completed tree's own account — the per-candidate summaries (A4.1) — contradicts the
+    /// canonical CFG/SSA of the same run: ownership that misses or doubles, an exit no edge
+    /// reaches, a transfer the graph does not name, a boundary the SSA hands over differently.
+    /// The BCIs are the disagreements' own coordinates, ascending.
+    SummaryAccountMismatch { bcis: Vec<u32> },
 }
 
 impl FallbackReason {
@@ -234,6 +240,7 @@ impl FallbackReason {
             Self::UncoveredBlocks { .. } => "jre_region_uncovered_blocks",
             Self::UnaccountedInstructions { .. } => "jre_region_unaccounted_instruction",
             Self::MissingEvidence { .. } => "jre_region_missing_evidence",
+            Self::SummaryAccountMismatch { .. } => "jre_region_summary_account_mismatch",
         }
     }
 
@@ -383,6 +390,12 @@ impl FallbackReason {
             ),
             Self::MissingEvidence { block_bci } => format!(
                 "block at BCI {block_bci} has no last instruction the names table states, so its branch cannot be named"
+            ),
+            Self::SummaryAccountMismatch { bcis } => format!(
+                "the completed region tree's own account disagrees with the graph of the same run{}: no candidate owns what the tree claims, an exit or transfer no edge names, or a boundary the SSA hands over differently; the whole method is quoted",
+                bcis.is_empty()
+                    .then(|| String::new())
+                    .unwrap_or_else(|| format!(" at {bcis:?}"))
             ),
             Self::Guard { message, .. } => message.clone(),
         }
@@ -3513,6 +3526,38 @@ pub(crate) fn recover(
         });
     }
     let summaries = summary::summaries_of(&regions, ssa, operations, walker.budget)?;
+    // The account gate (A4.1): the completed tree's own consolidated view is proved against the
+    // canonical CFG/SSA of the same run before anything is published. A tree that survives the
+    // walk's per-site checks can still state an account the graph contradicts — the sweeps caught
+    // exactly that on the fixed real package (a claimed-but-unpublished block, an exit no edge
+    // reaches) — and a body whose account disagrees with its graph may not be presented as that
+    // graph's Java. The refusals keep the walk's own shape: the whole method is quoted, the claim
+    // record cleared, and the disagreement's coordinates named.
+    let mismatches = summary::reconcile_account(
+        &regions,
+        &summaries,
+        &walker.visited,
+        canonical,
+        ssa,
+        walker.budget,
+    )?;
+    if !mismatches.is_empty() {
+        if std::env::var_os("JRE_SUMMARY_PROBE").is_some() {
+            eprintln!("SUMMARY MISMATCH {mismatches:?}");
+        }
+        let mut bcis = BTreeSet::new();
+        for mismatch in &mismatches {
+            bcis.extend(mismatch.bcis());
+        }
+        walker.visited.clear();
+        return Ok(quoted_whole(
+            live,
+            FallbackReason::SummaryAccountMismatch {
+                bcis: bcis.into_iter().collect(),
+            },
+            canonical,
+        ));
+    }
     Ok(Recovered {
         regions,
         claimed: walker.visited,

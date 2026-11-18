@@ -195,10 +195,12 @@ fn holdout_tail8(universe: &[(&'static str, &'static str)]) -> BTreeSet<&'static
 /// AnalysisSteps, `PKIXCRLStoreSelector` +11, `CollectionStore` +1305 steps and +39 IrItems,
 /// every other class's billing byte-identical, holdout untouched. The same measurement is the
 /// gate's evidence that the new projection path bills into the same dimensions as the work it
-/// performs.
-const DEVELOPMENT_TOTAL_ANALYSIS_STEPS: u64 = 4_972_071;
+/// performs. The S4 account gate (A4.1, `jre_region_summary_account_mismatch`) later added its
+/// own per-method proof pass on top: +8,104 AnalysisSteps over the 59-class development
+/// partition (~+0.16%), holdout billed the same way, every other dimension byte-identical.
+const DEVELOPMENT_TOTAL_ANALYSIS_STEPS: u64 = 4_980_175;
 const DEVELOPMENT_TOTAL_IR_ITEMS: u64 = 4_965_539;
-const HOLDOUT_TOTAL_ANALYSIS_STEPS: u64 = 387_690;
+const HOLDOUT_TOTAL_ANALYSIS_STEPS: u64 = 388_268;
 const HOLDOUT_TOTAL_IR_ITEMS: u64 = 68_942;
 
 /// The elapsed guard rail: the sum of all 59 per-class `elapsed_millis` readings must stay under
