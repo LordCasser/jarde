@@ -13,8 +13,8 @@
 //! the fixture corpus and the fixed real package.
 
 use jarde_jvm::method_ir::{
-    CanonicalBlockId, CanonicalCfg, CanonicalEdgeKind, Definition, PhiInput, Slot, SsaTable,
-    ValueId,
+    CanonicalBlockId, CanonicalCfg, CanonicalEdge, CanonicalEdgeKind, Definition, PhiInput, Slot,
+    SsaTable, ValueId,
 };
 use jarde_reader::budget::{Budget, CountedBudgetDimension};
 
@@ -324,6 +324,22 @@ pub(crate) fn summaries_of(
     Ok(summaries)
 }
 
+/// The block account a trial walk published, as the composition contracts read it (S4-5.2): the
+/// union of the per-candidate owned sets. `None` names a candidate tree that claims one block
+/// twice — siblings of one body never overlap, so a doubled block is a tree that cannot jointly
+/// describe its own body and the composition refuses it instead of publishing the claim.
+pub(crate) fn composed_account(summaries: &[RegionSummary]) -> Option<BTreeSet<&CanonicalBlockId>> {
+    let mut account = BTreeSet::new();
+    for summary in summaries {
+        for block in &summary.owned {
+            if !account.insert(block) {
+                return None;
+            }
+        }
+    }
+    Some(account)
+}
+
 /// The normal continuation targets the candidate's own variant states.
 fn stated_exits(region: &Region) -> Vec<CanonicalBlockId> {
     match region {
@@ -609,13 +625,12 @@ fn reconcile_ownership(
     // The inventory is billed as analysis steps, never as IR items: the gate reads the tree the
     // walk already built, and a recovery whose IR budget ran out still completes with its quoted
     // prefix -- the end-of-run checks all bill this way.
-    if let Some(counts) = super::candidate_region_owner_counts(regions, budget, true, false)? {
-        if counts.values().any(|count| *count != 1)
+    if let Some(counts) = super::candidate_region_owner_counts(regions, budget, true, false)?
+        && (counts.values().any(|count| *count != 1)
             || counts.len() != union.len()
-            || !counts.keys().all(|block| union.contains(block))
-        {
-            mismatches.push(RegionSummaryMismatch::OwnerCountsDisagree);
-        }
+            || !counts.keys().all(|block| union.contains(block)))
+    {
+        mismatches.push(RegionSummaryMismatch::OwnerCountsDisagree);
     }
     Ok(())
 }
@@ -960,6 +975,73 @@ fn reconcile_exception_order(
     }
 }
 
+/// One slot's disagreement along a normal edge, as the boundary proof classifies it.
+pub(crate) enum BoundaryDisagreement {
+    /// The target's own merge for this slot does not carry the edge's copy among its operands.
+    MergeOperandMissing { slot: Slot, value: ValueId },
+    /// Along this edge, the successor's entry state disagrees with the predecessor's exit state
+    /// for a slot neither merges.
+    BoundaryEdgeDisagreement { slot: Slot },
+}
+
+/// The first slot where one normal edge's SSA handoff disagrees -- the method-level boundary
+/// proof and the composition contracts read the same predicate, so one handoff vocabulary
+/// answers both. `None` says every slot the predecessor hands over agrees (an endpoint the
+/// entry cannot reach has no SSA names; the live boundary agreement is what these proofs are
+/// about).
+pub(crate) fn boundary_edge_disagreement(
+    ssa: &SsaTable,
+    edge: &CanonicalEdge,
+) -> Option<BoundaryDisagreement> {
+    let (Some(from), Some(to)) = (ssa.block(edge.from()), ssa.block(edge.to())) else {
+        return None;
+    };
+    for (slot, out_value) in from.exit() {
+        let Some((_, in_value)) = to.entry().iter().find(|(entry_slot, _)| entry_slot == slot)
+        else {
+            continue;
+        };
+        if resolved(ssa, *out_value) == resolved(ssa, *in_value) {
+            continue;
+        }
+        // The target's own merge for this slot: the edge's copy must be one of its operands.
+        let merge = to
+            .entry()
+            .iter()
+            .find(|(entry_slot, value)| {
+                entry_slot == slot
+                    && matches!(
+                        ssa.value(*value).def(),
+                        Definition::Phi { block, .. } if block == edge.to()
+                    )
+            })
+            .and_then(|(_, value)| {
+                ssa.phis()
+                    .iter()
+                    .find(|phi| phi.block() == edge.to() && phi.value() == *value)
+            });
+        match merge {
+            Some(phi)
+                if phi.inputs().iter().any(|input| match input {
+                    PhiInput::Value(operand) => {
+                        resolved(ssa, *operand) == resolved(ssa, *out_value)
+                    }
+                    // The edge hands the merge's own value back, which this disagreement
+                    // branch cannot be: the arrival would already name it.
+                    PhiInput::Itself => false,
+                }) => {}
+            Some(_) => {
+                return Some(BoundaryDisagreement::MergeOperandMissing {
+                    slot: *slot,
+                    value: *out_value,
+                });
+            }
+            None => return Some(BoundaryDisagreement::BoundaryEdgeDisagreement { slot: *slot }),
+        }
+    }
+    None
+}
+
 /// The SSA boundary proof: every merge a stated exit records is what the target's arrival state
 /// names, and along every normal edge the successor's entry state is what the predecessor's exit
 /// state hands over — the target's own phi naming the merge whose operands carry the edge's copy.
@@ -988,56 +1070,22 @@ fn reconcile_boundary_edges(
         if edge.kind() != CanonicalEdgeKind::Normal {
             continue;
         }
-        let (Some(from), Some(to)) = (ssa.block(edge.from()), ssa.block(edge.to())) else {
-            // An endpoint the entry cannot reach has no SSA names; the live boundary agreement
-            // is what this proof is about.
-            continue;
-        };
-        for (slot, out_value) in from.exit() {
-            let Some((_, in_value)) = to.entry().iter().find(|(entry_slot, _)| entry_slot == slot)
-            else {
-                continue;
-            };
-            if resolved(ssa, *out_value) == resolved(ssa, *in_value) {
-                continue;
-            }
-            // The target's own merge for this slot: the edge's copy must be one of its operands.
-            let merge = to
-                .entry()
-                .iter()
-                .find(|(entry_slot, value)| {
-                    entry_slot == slot
-                        && matches!(
-                            ssa.value(*value).def(),
-                            Definition::Phi { block, .. } if block == edge.to()
-                        )
-                })
-                .and_then(|(_, value)| {
-                    ssa.phis()
-                        .iter()
-                        .find(|phi| phi.block() == edge.to() && phi.value() == *value)
-                });
-            match merge {
-                Some(phi)
-                    if phi.inputs().iter().any(|input| match input {
-                        PhiInput::Value(operand) => {
-                            resolved(ssa, *operand) == resolved(ssa, *out_value)
-                        }
-                        // The edge hands the merge's own value back, which this disagreement
-                        // branch cannot be: the arrival would already name it.
-                        PhiInput::Itself => false,
-                    }) => {}
-                Some(_) => mismatches.push(RegionSummaryMismatch::MergeOperandMissing {
+        match boundary_edge_disagreement(ssa, edge) {
+            Some(BoundaryDisagreement::MergeOperandMissing { slot, value }) => {
+                mismatches.push(RegionSummaryMismatch::MergeOperandMissing {
                     to: edge.to().clone(),
-                    slot: *slot,
-                    value: *out_value,
-                }),
-                None => mismatches.push(RegionSummaryMismatch::BoundaryEdgeDisagreement {
+                    slot,
+                    value,
+                });
+            }
+            Some(BoundaryDisagreement::BoundaryEdgeDisagreement { slot }) => {
+                mismatches.push(RegionSummaryMismatch::BoundaryEdgeDisagreement {
                     from: edge.from().clone(),
                     to: edge.to().clone(),
-                    slot: *slot,
-                }),
+                    slot,
+                });
             }
+            None => {}
         }
     }
 }

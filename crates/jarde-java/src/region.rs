@@ -391,12 +391,16 @@ impl FallbackReason {
             Self::MissingEvidence { block_bci } => format!(
                 "block at BCI {block_bci} has no last instruction the names table states, so its branch cannot be named"
             ),
-            Self::SummaryAccountMismatch { bcis } => format!(
-                "the completed region tree's own account disagrees with the graph of the same run{}: no candidate owns what the tree claims, an exit or transfer no edge names, or a boundary the SSA hands over differently; the whole method is quoted",
-                bcis.is_empty()
-                    .then(|| String::new())
-                    .unwrap_or_else(|| format!(" at {bcis:?}"))
-            ),
+            Self::SummaryAccountMismatch { bcis } => {
+                let coordinates = if bcis.is_empty() {
+                    String::new()
+                } else {
+                    format!(" at {bcis:?}")
+                };
+                format!(
+                    "the completed region tree's own account disagrees with the graph of the same run{coordinates}: no candidate owns what the tree claims, an exit or transfer no edge names, or a boundary the SSA hands over differently; the whole method is quoted"
+                )
+            }
             Self::Guard { message, .. } => message.clone(),
         }
     }
@@ -20345,8 +20349,31 @@ impl Walker<'_> {
             }
             None => None,
         };
-        let for_header = self.prove_for_header(header, header_node, blocks, &terminal_returns)?;
         let exits = self.loop_exit_nodes(blocks);
+        // The break-body candidates gather first, so the for-header proof's whole-method scan
+        // knows the side bodies a composition could own: a side body reading the induction slot
+        // sits inside the presented `for`'s braces, and the scan that refuses every outside
+        // touch would otherwise refuse exactly the shapes this domain composes (S4-5.2).
+        let break_body_candidates = if side_exit.is_none() && exit_gateway.is_none() {
+            self.loop_break_body_candidate_routes(header_node, blocks, &exits, exit_node, frame)?
+        } else {
+            Vec::new()
+        };
+        let side_domain_owners: BTreeSet<usize> = break_body_candidates
+            .iter()
+            .flat_map(|candidate| candidate.owners.iter().copied())
+            .collect();
+        let for_header = self.prove_for_header(
+            header,
+            header_node,
+            blocks,
+            &terminal_returns,
+            &side_domain_owners,
+        )?;
+        let loop_continue_target = for_header
+            .as_ref()
+            .and_then(|proof| self.view.index_of(&proof.update_block))
+            .unwrap_or(header_node);
         let mut all_exits: BTreeSet<usize> = frame
             .loop_targets
             .iter()
@@ -20368,21 +20395,13 @@ impl Walker<'_> {
         if let Some((gateway, _, _)) = exit_gateway {
             transfer_sources.insert(gateway);
         }
-        let loop_break_body = if side_exit.is_none() && exit_gateway.is_none() {
-            self.loop_break_branch_body(
-                header_node,
-                blocks,
-                &exits,
-                exit_node,
-                for_header
-                    .as_ref()
-                    .and_then(|proof| self.view.index_of(&proof.update_block))
-                    .unwrap_or(header_node),
-                frame,
-            )?
-        } else {
-            None
-        };
+        let loop_break_body = self.loop_break_branch_body(
+            break_body_candidates,
+            loop_continue_target,
+            header_node,
+            blocks,
+            frame,
+        )?;
         let mut body_frame = frame.loop_body(
             blocks,
             header_node,
@@ -20564,18 +20583,33 @@ impl Walker<'_> {
         if let Some(proof) = &loop_break_body {
             expected.extend(proof.owners.iter().copied());
         }
-        let exact_side_owners = (side_exit.is_some() || loop_break_body.is_some()).then(|| {
-            let actual = body
-                .iter()
-                .flat_map(Region::blocks)
-                .map(|block| self.view.index_of(block))
-                .collect::<Option<Vec<_>>>();
-            actual.is_some_and(|nodes| {
-                let actual_set = nodes.iter().copied().collect::<BTreeSet<_>>();
-                nodes.len() == actual_set.len()
-                    && actual_set == expected
-                    && loop_break_body.as_ref().is_none_or(|_| {
-                        body_state.as_ref().is_some_and(|state| {
+        let exact_side_owners = if loop_break_body.is_some() {
+            // The break-body side domain's acceptance reads the account the trial walk published
+            // (S4-5.2): the shared consolidation of the walked body regions must cover exactly
+            // the expected blocks and claim none twice — the composition contract's own
+            // vocabulary, retiring this arm's handwritten set algebra. The route certificates
+            // stay candidate-discovery filters on the graph side; the trial discipline stays:
+            // the claims the attempt added must be exactly the side domain's blocks.
+            let summaries =
+                match summary::summaries_of(&body, self.ssa, self.operations, self.budget) {
+                    Ok(summaries) => summaries,
+                    Err(stop) => {
+                        if let Some(state) = body_state.take() {
+                            self.restore_trial_state(&state);
+                        }
+                        return Err(stop);
+                    }
+                };
+            Some(match summary::composed_account(&summaries) {
+                None => false,
+                Some(account) => {
+                    let expected_blocks = expected
+                        .iter()
+                        .map(|node| self.view.id_of(*node))
+                        .collect::<Option<BTreeSet<_>>>();
+                    let covered = expected_blocks.is_some_and(|blocks| blocks == account);
+                    covered
+                        && body_state.as_ref().is_some_and(|state| {
                             let mut newly_visited = self
                                 .visited
                                 .difference(state.visited())
@@ -20584,9 +20618,23 @@ impl Walker<'_> {
                             newly_visited.remove(&header_node);
                             newly_visited == expected
                         })
-                    })
+                }
             })
-        });
+        } else if side_exit.is_some() {
+            Some({
+                let actual = body
+                    .iter()
+                    .flat_map(Region::blocks)
+                    .map(|block| self.view.index_of(block))
+                    .collect::<Option<Vec<_>>>();
+                actual.is_some_and(|nodes| {
+                    let actual_set = nodes.iter().copied().collect::<BTreeSet<_>>();
+                    nodes.len() == actual_set.len() && actual_set == expected
+                })
+            })
+        } else {
+            None
+        };
         if (side_exit.is_some() || loop_break_body.is_some())
             && let Err(stop) = poll(self.budget, Some(header.bci()))
         {
@@ -20595,7 +20643,16 @@ impl Walker<'_> {
             }
             return Err(stop);
         }
-        if !self.covers(&expected) || exact_side_owners == Some(false) {
+        // For the break-body arm the account itself proves the coverage: the walked regions own
+        // exactly the expected blocks, and a region's blocks are the walk's own claims. The
+        // side-exit arm keeps the covered check until its own slice migrates; a plain loop has
+        // no side domain and is held to the covered check as before.
+        let side_uncovered = if loop_break_body.is_some() {
+            false
+        } else {
+            !self.covers(&expected)
+        };
+        if exact_side_owners == Some(false) || side_uncovered {
             if let Some(state) = body_state.take() {
                 self.restore_trial_state(&state);
             }
@@ -21730,6 +21787,7 @@ impl Walker<'_> {
         header_node: usize,
         blocks: &BTreeSet<usize>,
         terminal_returns: &BTreeSet<usize>,
+        side_domain_owners: &BTreeSet<usize>,
     ) -> Result<Option<ForHeader>, StopReason> {
         let at = Some(header.bci());
         poll(self.budget, at)?;
@@ -21747,7 +21805,13 @@ impl Walker<'_> {
             u64::try_from(items).unwrap_or(u64::MAX),
             at,
         )?;
-        self.for_header_candidate(header, header_node, blocks, terminal_returns)
+        self.for_header_candidate(
+            header,
+            header_node,
+            blocks,
+            terminal_returns,
+            side_domain_owners,
+        )
     }
 
     fn for_header_candidate(
@@ -21756,6 +21820,7 @@ impl Walker<'_> {
         header_node: usize,
         blocks: &BTreeSet<usize>,
         terminal_returns: &BTreeSet<usize>,
+        side_domain_owners: &BTreeSet<usize>,
     ) -> Result<Option<ForHeader>, StopReason> {
         let terminal_body = self.loop_catch_terminal_body(header_node)?;
         let Some((proof, preheader, invariants)) = (|| {
@@ -22048,6 +22113,13 @@ impl Walker<'_> {
             };
             for instruction in names.instructions() {
                 let body_owner = blocks.contains(&node) || terminal_body.contains(&node);
+                // A break-body candidate's side body is part of the presented `for`'s own
+                // braces: its reads and writes of the induction slot are the loop statement's
+                // business (the side body's every path leaves at the break, so it feeds no
+                // back edge and the header's phi stays the two-input merge the proof checked).
+                // The candidates were gathered before this proof ran; blocks nothing elected
+                // still refuses here and lands in the quote they would earn anyway.
+                let side_domain = side_domain_owners.contains(&node);
                 if body_owner
                     && instruction.bci() != proof.update_bci
                     && instruction
@@ -22064,7 +22136,7 @@ impl Walker<'_> {
                 {
                     return Ok(None);
                 }
-                if !body_owner && node != preheader {
+                if !body_owner && node != preheader && !side_domain {
                     let reads_induction = instruction
                         .reads()
                         .iter()
@@ -23550,17 +23622,22 @@ impl Walker<'_> {
     /// Prove one top-level header-tested loop branch whose external conditional body closes at
     /// this loop's exact break target. The natural loop remains unchanged; only the closed side-body
     /// owners are returned for the current body frame.
-    fn loop_break_branch_body(
+    /// The routes a top-tested loop's branch candidates gather, **before** the for-header proof
+    /// runs: the side bodies a break-body composition could own. The election by continue target
+    /// is [`Self::loop_break_branch_body`]'s, because the continue target comes from the
+    /// for-header proof -- and that proof's whole-method scan must know these candidates' blocks
+    /// (a side body reading the induction slot is inside the presented `for`'s braces, not a
+    /// stray touch), so the gathering has to precede it.
+    fn loop_break_body_candidate_routes(
         &mut self,
         header: usize,
         blocks: &BTreeSet<usize>,
         natural_exits: &BTreeSet<usize>,
         break_target: Option<usize>,
-        continue_target: usize,
         frame: &Frame,
-    ) -> Result<Option<LoopBreakBodyProof>, StopReason> {
+    ) -> Result<Vec<LoopBreakBodyProof>, StopReason> {
         let Some(exit) = break_target else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let named_row_context = frame.own_try.is_some()
             && frame
@@ -23599,23 +23676,23 @@ impl Walker<'_> {
             || self.unclosed_tail_at.is_some()
             || self.own_monitor.is_some()
         {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if !blocks.contains(&header) || blocks.contains(&exit) || self.visited.contains(&header) {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let Some(loop_of) = self.view.loop_entered_at(header) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         if loop_of.blocks() != blocks {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         poll(
             self.budget,
             self.view.id_of(header).map(CanonicalBlockId::bci),
         )?;
         if natural_exits.len() != 2 || !natural_exits.contains(&exit) {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let candidate_scan_bound = blocks
             .len()
@@ -23630,7 +23707,7 @@ impl Walker<'_> {
             u64::try_from(candidate_scan_bound).unwrap_or(u64::MAX),
             self.view.id_of(header).map(CanonicalBlockId::bci),
         )?;
-        let mut candidate = None;
+        let mut candidates = Vec::new();
         for &branch in blocks {
             poll(
                 self.budget,
@@ -23646,7 +23723,7 @@ impl Walker<'_> {
                 continue;
             }
             let Some(branch_id) = self.view.id_of(branch) else {
-                return Ok(None);
+                return Ok(Vec::new());
             };
             let Some(branch_bci) = self.terminal_bci(branch_id) else {
                 continue;
@@ -23696,10 +23773,7 @@ impl Walker<'_> {
             let ([stay], [entry]) = (inside.as_slice(), outside.as_slice()) else {
                 continue;
             };
-            let stay_is_named_latch = *stay != continue_target
-                && named_row_context
-                && self.is_named_natural_latch(*stay, header, blocks, frame)?;
-            if (*stay != continue_target && !stay_is_named_latch) || *entry == exit {
+            if *entry == exit {
                 continue;
             }
             let Some(owners) =
@@ -23707,9 +23781,53 @@ impl Walker<'_> {
             else {
                 continue;
             };
+            candidates.push(LoopBreakBodyProof {
+                header,
+                branch,
+                entry: *entry,
+                stay: *stay,
+                exit,
+                owners,
+            });
+        }
+        Ok(candidates)
+    }
+
+    /// Elect the one break-body candidate the loop's continue target admits: the stay side is
+    /// the update the for-header proved (or, in the named-row context, the certified natural
+    /// latch), and the named context's scope edges bind the candidate's own span. More than one
+    /// admissible candidate refuses the whole domain -- the shape is ambiguous, not a lottery.
+    fn loop_break_branch_body(
+        &mut self,
+        candidates: Vec<LoopBreakBodyProof>,
+        continue_target: usize,
+        header: usize,
+        blocks: &BTreeSet<usize>,
+        frame: &Frame,
+    ) -> Result<Option<LoopBreakBodyProof>, StopReason> {
+        let named_row_context = frame.own_try.is_some()
+            && frame
+                .named_catch_rows
+                .as_ref()
+                .is_some_and(|rows| !rows.is_empty());
+        let mut elected = Vec::new();
+        for candidate in candidates {
+            let stay_is_named_latch = candidate.stay != continue_target
+                && named_row_context
+                && self.is_named_natural_latch(candidate.stay, header, blocks, frame)?;
+            if candidate.stay != continue_target && !stay_is_named_latch {
+                continue;
+            }
             if named_row_context {
+                let branch_bci = self
+                    .view
+                    .id_of(candidate.branch)
+                    .map_or(0, CanonicalBlockId::bci);
                 poll(self.budget, Some(branch_bci))?;
-                let scope_copy_cost = blocks.len().saturating_add(owners.len()).saturating_add(1);
+                let scope_copy_cost = blocks
+                    .len()
+                    .saturating_add(candidate.owners.len())
+                    .saturating_add(1);
                 charge(
                     self.budget,
                     CountedBudgetDimension::AnalysisSteps,
@@ -23719,8 +23837,8 @@ impl Walker<'_> {
                 let mut scoped = BTreeSet::new();
                 for node in blocks
                     .iter()
-                    .chain(owners.iter())
-                    .chain(std::iter::once(&exit))
+                    .chain(candidate.owners.iter())
+                    .chain(std::iter::once(&candidate.exit))
                 {
                     let Some(id) = self.view.id_of(*node) else {
                         return Ok(None);
@@ -23731,19 +23849,12 @@ impl Walker<'_> {
                     continue;
                 }
             }
-            if candidate.is_some() {
-                return Ok(None);
-            }
-            candidate = Some(LoopBreakBodyProof {
-                header,
-                branch,
-                entry: *entry,
-                stay: *stay,
-                exit,
-                owners,
-            });
+            elected.push(candidate);
         }
-        Ok(candidate)
+        if elected.len() != 1 {
+            return Ok(None);
+        }
+        Ok(elected.into_iter().next())
     }
 
     /// Close the conditional route outside a natural loop before lending any of its nodes to the
@@ -28307,7 +28418,13 @@ mod tests {
             vec![22]
         );
         let candidate = walker
-            .for_header_candidate(header_id, header_node, &blocks, &terminal_returns)
+            .for_header_candidate(
+                header_id,
+                header_node,
+                &blocks,
+                &terminal_returns,
+                &BTreeSet::new(),
+            )
             .expect("real candidate analysis completes");
         assert!(
             candidate.is_some(),
@@ -28649,7 +28766,13 @@ mod tests {
 
         let mut proof_budget = steps(1 << 20);
         let for_proof = real_walker!(proof_budget)
-            .prove_for_header(header, header_node, &blocks, &terminal_returns)
+            .prove_for_header(
+                header,
+                header_node,
+                &blocks,
+                &terminal_returns,
+                &BTreeSet::new(),
+            )
             .expect("real ForHeader proof completes")
             .expect("computed init and return leaf prove one ForHeader");
         let proof_steps = proof_budget.usage().analysis_steps;
@@ -28661,7 +28784,13 @@ mod tests {
         let mut missing_leaf_proof_budget = steps(1 << 20);
         assert!(
             real_walker!(missing_leaf_proof_budget)
-                .prove_for_header(header, header_node, &blocks, &no_terminal_returns)
+                .prove_for_header(
+                    header,
+                    header_node,
+                    &blocks,
+                    &no_terminal_returns,
+                    &BTreeSet::new()
+                )
                 .expect("missing terminal certificate is a refusal, not a budget stop")
                 .is_none()
         );
@@ -28735,7 +28864,13 @@ mod tests {
         assert_eq!(header.bci(), 5);
         let mut limited_proof = steps(proof_limit);
         let stop = real_walker!(limited_proof)
-            .prove_for_header(header, header_node, &blocks, &terminal_returns)
+            .prove_for_header(
+                header,
+                header_node,
+                &blocks,
+                &terminal_returns,
+                &BTreeSet::new(),
+            )
             .expect_err("one fewer AnalysisSteps stops the real ForHeader proof atomically");
         assert_eq!(
             stop,
@@ -28764,7 +28899,13 @@ mod tests {
         let mut cancelled_proof_walker = real_walker!(cancelled_proof);
         proof_cancel.cancel();
         let stop = cancelled_proof_walker
-            .prove_for_header(header, header_node, &blocks, &terminal_returns)
+            .prove_for_header(
+                header,
+                header_node,
+                &blocks,
+                &terminal_returns,
+                &BTreeSet::new(),
+            )
             .expect_err("post-facts cancellation stops at ForHeader proof entry");
         assert_eq!(
             stop,
@@ -34018,7 +34159,13 @@ mod tests {
                 &mut proof_budget,
             );
             let for_header = walker
-                .prove_for_header(&header, header_node, &blocks, &BTreeSet::new())
+                .prove_for_header(
+                    &header,
+                    header_node,
+                    &blocks,
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                )
                 .expect("ample induction proof budget")
                 .expect("the original loop has a proved for-header");
             let update = view
@@ -34288,6 +34435,7 @@ mod tests {
                         &control_header,
                         control_header_node,
                         &control_blocks,
+                        &BTreeSet::new(),
                         &BTreeSet::new(),
                     )
                     .expect("bypass-update refusal is not a budget stop"),

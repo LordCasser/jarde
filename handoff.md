@@ -1,3 +1,20 @@
+# 2026-11-19 S4-5.2 loop-break-body 域迁入共同合同（候选路由/选举拆分 + 发布账目验收 + 变形证据）
+
+本轮接续上一条「下一步顺序」（S4-5.2：可约循环/分支组合迁入共同合同），完成 loop_break_body 组合域的迁移切片。两处提交：机制与证据合一。基于 r20 里程碑门 **4388 passed / 0 failed**（全量单线程 all-features，JDK 23 javac；较 r19 +4 = 本轮变形 morph 测试）。
+
+**侦察与选域**：Explore 代理盘点 Walker 的专用组合臂/Frame 上下文/试探分级（TrialState 四级 restore、`continuation_claims_are_exact` 五处调用）与六个候选域（loop_break_body / loop arm returns / nested side exits / shared latch / prefixed retry / short-circuit 家族），推荐 **loop_break_body**——审计表点名形状四层齐备（专用证明结构 + 专用允许表 + 专用证书 + 专用消费选举）、域语义与 D6 合同逐条对应、钉测试最全（region/loop_break_body_tests 5 项 + summary_tests:241 + 公开语料 + 账户门扫测）。
+
+**机制一：发布账目验收迁入（替代手写集合代数）**。`header_tested_loop` 的 `exact_side_owners` 里 break-body 臂的手写集合代数（`actual_set == expected && nodes.len() == actual_set.len()`）删除，改为 `summary::summaries_of(&body)` 派生试走后发布账目 + 新共享词汇 **`composed_account`**（各候选 owned 的并集，双claim 即 None——兄弟区域不重叠，双 claim 是「不能共同描述自己身体」的树）覆盖恰等。试探纪律（newly_visited == expected）保留——它是试探归 5.4 的范畴，不是合同事实。侧体 side_exit 臂保留原代数（其迁移独立切片）。该臂的 `covers(&expected)` 随之删除：账目恰等蕴含覆盖（region 的块即 walk 的 claim），普通循环与非 break-body 臂的 covers 保持原样。
+
+**机制二：候选路由/选举拆分，for-header 证明消费组合候选事实（真实组合缺陷修复）**。变形 morph 夹具暴露：侧体内任何读取归纳槽的语句（`int pad = i + 3;`）令 `for_header=None`——`for_header_candidate` 的全方法 SSA 扫描拒绝自然集之外对归纳槽的一切读写（certified-return 例外），它不知道 break-body 候选的侧体是呈现为 `for` 语句括号内的合法领地；而 `loop_break_branch_body` 的 continue_target 又来自 for_header——**循环依赖**（候选需要 continue_target 选举，for_header 需要候选的领地豁免）。拆分解环：`loop_break_body_candidate_routes`（允许表 + 逐分支路由收集 + 闭合/无环/投影前驱证书，**不做** continue_target 选举）先跑；其候选 owners 并集传入 `prove_for_header`/`for_header_candidate` 新参数 `side_domain_owners`，全方法扫描对候选领地豁免（豁免合理性：侧体每条路径都从 break 离开、不馈回边，header 的 phi 仍是证明过的双输入合并；未被选举的候选块照旧拒绝并落 quote）；`loop_break_branch_body(candidates, continue_target, ...)` 只做选举（stay==continue_target 或 named 语境的认证 latch；named scope 边绑定随选举走；≥2 个可入选 → 整域拒绝——形状歧义非抽签）。`prove_for_header`/`for_header_candidate` 签名加参，4 处测试调用点传空集。
+
+**替代判据清单（S4 审查要求）**：① `exact_side_owners` break-body 臂的手写集合代数 → 发布账目（composed_account）；② 该臂 `covers` → 账目恰等蕴含。**保留并记录（5.4 继续）**：route 收集/闭合/无环/投影前驱证书 = 候选发现与消歧过滤器（其裁决对象是候选，账目裁决的是发布事实）；`for_header_candidate` 全方法扫描本身（豁免替代其覆盖面）；named-row 记账族（5.3 范围）。计费：候选路由收集提前至 for_header 之前（对被选举跳过的候选新增收集计费），试走后新增 summaries_of 计费——p5_bulk_corpus 形状钉复跑零漂移（该语料无 break-body 形状），s40/s42 复跑全绿零漂移（bcprov 语料本轮形态未触该域计费差）。
+
+**A4.1 证据（新 `tests/p3_loop_break_body_morphs.rs`，运行时 javac 夹具）**：域形状四变形——base（域形状本身）、rename（全名变形）、prefix（侧体条件之前的前置语句）、variable（额外局部改全槽位）——每条：javac 编译 → 公共 Engine `class_source` 恢复 → 断言整类 Java 呈现（无 @bytecode；break/for 拼写）→ 恢复文本受控重编译 → 运行输出与原类逐字节一致。**prefix 与 variable 两形状在迁移前整方法 quote（for_header×break-body 循环依赖），迁移后恢复为结构化 Java 且行为一致**——变形不依赖固定布局的直接证据。负例钉（外来入口/多余出口/异常/环/占用/parent scope/预算/取消）原样保持（loop_break_body_tests 6 项 + loop5_return_tail_tests 两阶段改写）。
+
+**发现且如实记录的域边界**：侧体内**嵌套条件语句**（`if (pad > 100) { m = -7; }` 置于 c==1||c==2 之前）在路由收集阶段被拒——候选消歧等价类判定（stay/entry 与 continue_target 的关系）依赖 continue_target，而该形状的分支内侧后继是侧体入口（属于路由收集的 inside/outside 分裂，stay 恰为 update）——修正后 for_header 恢复但该形状仍不组合，整方法 quote（诊断在案）。这是 route 语法（直块 + 目标精确匹配比较链）的真边界，非本轮回归；morph 的 prefix 变形改用直语句（pad/pad2 store）表达「前置语句」轴。扩宽该语法留 5.4（按接受域替换固定形状判据的既有队列）。
+
+**下一步顺序**：S4-5.2 收尾裁决（本轮切片 + r20 门 → 勾选）→ 5.3（named catch+loop 组合接入共同检查，承接 throw-site 归属队列）→ 5.4（收拢试探回退、按接受域替换固定形状判据——本轮记录的保留清单即其输入）。E7.1 簇与 S0 资源收据边界不变。
 # 2026-11-19 S4-5.1 A4.1 账户门与广谱对账扫测（两切片）
 
 本轮接续 handoff 顶部的「下一步顺序」（S4 起步，5.1 owner/continuation 整理入口复用 + A4.1 CFG/SSA 对账），完成两切片：**切片A（`cd27c85d`）广谱 A4.1 对账扫测与三个真实修复；切片B（`77866ba5`）对账接入生产 recover() 成为账户门**。任务 5.1 已勾选（39/65），基于 r19 里程碑门 **4384 passed / 0 failed**（全量单线程 all-features，JDK 23 javac——见环境注记）。

@@ -356,16 +356,18 @@ fn loop5_named_break_body_proof_binds_one_row_and_rejects_scope_drift() {
                         .clone(),
                 )
                 .unwrap();
+            let routes = walker
+                .loop_break_body_candidate_routes(
+                    header,
+                    &blocks,
+                    &exits,
+                    Some(exit_index),
+                    &no_named_context,
+                )
+                .expect("candidate routes are bounded");
             assert!(
                 walker
-                    .loop_break_branch_body(
-                        header,
-                        &blocks,
-                        &exits,
-                        Some(exit_index),
-                        header,
-                        &no_named_context,
-                    )
+                    .loop_break_branch_body(routes, header, header, &blocks, &no_named_context)
                     .expect("missing named scope is a bounded refusal")
                     .is_none()
             );
@@ -374,28 +376,36 @@ fn loop5_named_break_body_proof_binds_one_row_and_rejects_scope_drift() {
                 named_catch_rows: Some(std::sync::Arc::new(BTreeSet::from([1]))),
                 ..Frame::default()
             };
+            let routes = walker
+                .loop_break_body_candidate_routes(
+                    header,
+                    &blocks,
+                    &exits,
+                    Some(exit_index),
+                    &foreign_row,
+                )
+                .expect("foreign row is a bounded refusal");
             assert!(
                 walker
-                    .loop_break_branch_body(
-                        header,
-                        &blocks,
-                        &exits,
-                        Some(exit_index),
-                        header,
-                        &foreign_row,
-                    )
+                    .loop_break_branch_body(routes, header, header, &blocks, &foreign_row)
                     .expect("foreign row is a bounded refusal")
                     .is_none()
             );
             let header_id = view.id_of(header).unwrap().clone();
             assert!(
                 walker
-                    .prove_for_header(&header_id, header, &blocks, &BTreeSet::new())
+                    .prove_for_header(
+                        &header_id,
+                        header,
+                        &blocks,
+                        &BTreeSet::new(),
+                        &BTreeSet::new()
+                    )
                     .expect("ordinary for-header proof is bounded")
                     .is_none()
             );
-            let proof = walker
-                .loop_break_branch_body(
+            let routes = walker
+                .loop_break_body_candidate_routes(
                     header,
                     &blocks,
                     &exits,
@@ -411,9 +421,11 @@ fn loop5_named_break_body_proof_binds_one_row_and_rejects_scope_drift() {
                         )
                         .unwrap(),
                     ),
-                    header,
                     &frame,
                 )
+                .expect("candidate proof is bounded");
+            let proof = walker
+                .loop_break_branch_body(routes, header, header, &blocks, &frame)
                 .expect("candidate proof is bounded")
                 .expect("single named-row break side body");
             assert_eq!(

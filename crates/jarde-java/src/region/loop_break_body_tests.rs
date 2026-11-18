@@ -300,15 +300,17 @@ fn reader_proof_owns_only_the_closed_route_and_refuses_occupied_or_scoped_candid
             &mut budget,
         );
         let exits = w.loop_exit_nodes(&blocks);
-        let proof = w
-            .loop_break_branch_body(
+        let routes = w
+            .loop_break_body_candidate_routes(
                 header,
                 &blocks,
                 &exits,
                 Some(exit),
-                update,
                 &Frame::default(),
             )
+            .expect("route proof completes within budget");
+        let proof = w
+            .loop_break_branch_body(routes, update, header, &blocks, &Frame::default())
             .expect("route proof completes within budget")
             .expect("the real route has one closed certificate");
         let owners: BTreeSet<_> = proof
@@ -320,25 +322,30 @@ fn reader_proof_owns_only_the_closed_route_and_refuses_occupied_or_scoped_candid
 
         let entry = proof.entry;
         w.visited.insert(entry);
-        assert!(
-            w.loop_break_branch_body(
+        let routes = w
+            .loop_break_body_candidate_routes(
                 header,
                 &blocks,
                 &exits,
                 Some(exit),
-                update,
-                &Frame::default()
+                &Frame::default(),
             )
-            .expect("occupied refusal is not a stop")
-            .is_none()
+            .expect("occupied refusal is not a stop");
+        assert!(
+            w.loop_break_branch_body(routes, update, header, &blocks, &Frame::default())
+                .expect("occupied refusal is not a stop")
+                .is_none()
         );
         w.visited.clear();
         let parent_scope = Frame {
             scope: Some(blocks.clone()),
             ..Frame::default()
         };
+        let routes = w
+            .loop_break_body_candidate_routes(header, &blocks, &exits, Some(exit), &parent_scope)
+            .expect("parent scope refusal is not a stop");
         assert!(
-            w.loop_break_branch_body(header, &blocks, &exits, Some(exit), update, &parent_scope)
+            w.loop_break_branch_body(routes, update, header, &blocks, &parent_scope)
                 .expect("parent scope refusal is not a stop")
                 .is_none()
         );
@@ -641,7 +648,7 @@ fn comparison_gate_refuses_switch_and_budget_or_cancellation_stays_a_stop() {
         let exit = (0..view.len())
             .find(|node| view.id_of(*node).is_some_and(|id| id.bci() == 42))
             .expect("exit block 42 exists");
-        let update = (0..view.len())
+        let _update = (0..view.len())
             .find(|node| view.id_of(*node).is_some_and(|id| id.bci() == 36))
             .expect("update block 36 exists");
 
@@ -656,12 +663,11 @@ fn comparison_gate_refuses_switch_and_budget_or_cancellation_stays_a_stop() {
         );
         let exits = tiny_walker.loop_exit_nodes(&blocks);
         assert!(matches!(
-            tiny_walker.loop_break_branch_body(
+            tiny_walker.loop_break_body_candidate_routes(
                 header,
                 &blocks,
                 &exits,
                 Some(exit),
-                update,
                 &Frame::default()
             ),
             Err(StopReason::Budget {
@@ -687,12 +693,11 @@ fn comparison_gate_refuses_switch_and_budget_or_cancellation_stays_a_stop() {
         );
         let exits = cancelled_walker.loop_exit_nodes(&blocks);
         assert!(matches!(
-            cancelled_walker.loop_break_branch_body(
+            cancelled_walker.loop_break_body_candidate_routes(
                 header,
                 &blocks,
                 &exits,
                 Some(exit),
-                update,
                 &Frame::default()
             ),
             Err(StopReason::Cancelled { at: Some(5) })
