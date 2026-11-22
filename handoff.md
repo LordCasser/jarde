@@ -1,3 +1,19 @@
+# 2026-11-23 S5-6.1 收口：类级有限修改计划与交叠/共享隐藏成员冲突检测（6.1 已勾选，转入 S5-6.2）
+
+任务 6.1 已与独立架构子代理 `magpie/gpt-6.2-sol` 达成一致并完成全部三切片落地与 A5.1 验证：
+
+1. **Java 计划核与锚点归位（Slice 1）**：
+   - `MemberFamilyDerivedProjection` / `MemberFamilyDerivedKind` / `MemberFamilyPhysicalAnchor` 迁入 `crates/jarde-java/src/source_map.rs` 并在 `src/class_source.rs` 保持公开重导出（JSON 与公共 API 零变化）。
+   - 新增 `crates/jarde-java/src/class_source_plan.rs` 实现 `ClassModificationPlan` 请求局部账本、`CandidatePlan`（声明/使用/效果/依赖/origins/编辑/文本放置）、完整物理身份键、16 种冲突检测（`SameSlotWrite`、`WriteHiddenTarget`、`HideWrittenTarget`、`SharedHide`、`ChildScopeConflict`、双向 `BrokenDependency`、`IncompleteUseClosure`、窄 `CompositionContract` 等）、惰性 BLAKE3 `TextRevision` 绑定、UTF-8 字符边界与重叠校验、`Assembly` 未改间隙逐字节验证及派生区间偏移重定位（含增补字符），单元测试 **27/27 通过**。
+2. **全 23 类级通道统一接入与既有缺陷顺修（Slice 2 + 3A）**：
+   - `src/facade.rs` 的 `prepare_physical_class_source`（11 个一阶段通道）与 `class_source_with_evidence`（12 个装配后通道）全部接入同一请求局部 `ClassModificationPlan`，所有通道仅在 `plan.commit(...)` 成功后安装载荷，失败零污染；同时修正 `EnumConstants` 构造器/clinit 自冲突与 `DoubleBrace` 方法局部派生坐标未平移/未重定位的既有错位（`DBS` 与多创建点 `DB` 全部实切验证通过）。
+   - `class_source_plan_tests` 在 `Engine::class_source_with_evidence` 真实提交边界验证数组构造器/断言/`DoubleBrace` 收据及竞争声明注入后的原子拒绝与前序独立提交存活（`jarde --lib` **300/300 通过**）。
+3. **A5.1 端到端与零退化门（Slice 3B）**：
+   - 新增 `tests/s51_class_modification_plan.rs`（**4/4 通过**）：变形数组构造器与断言糖重编译运行一致（含 `-ea`）、隐藏成员的原始 `fields`/`methods` 与 `Engine::query` `MentionsSymbol` 保持可用、`essential`/`SourceMap`/`all` 三档正文逐字节一致、`DB` 多创建点派生区间实切准确、8 个无关多方法类邻域下零无理由全包 Body 解码与 `MethodBodies=1` 停止无半隐藏。
+   - `s38`/`s39`/`s40`/`s41` 全绿，`s40` 逻辑计费 **0 变化**（开发集 `4,981,431 / 4,965,645`，保留集 `388,268 / 68,942`）；`s46` 4/4 通过；`cargo fmt --all -- --check` clean；`cargo test --workspace --offline` **453 targets / 4,366 passed / 0 failed / 139 ignored**；`openspec validate --strict` valid。
+
+**下一步**：进入 **S5 任务 6.2**（泛型声明与受影响调用/赋值共同检查与提交），先启动独立架构子代理 `magpie/gpt-6.2-sol` 对齐设计。
+
 # 2026-11-23 S4-5.6 与整个 S4（5.1–5.6）阶段门收口（5.6 已勾选，转入 S5-6.1）
 
 S4（区域归属与出口组合，5.1–5.6）已全部完成并通过阶段门，详细对照见 `openspec/changes/restructure-demand-driven-recovery/verification-s4.md`：

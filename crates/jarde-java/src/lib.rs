@@ -64,6 +64,7 @@ mod asserts;
 mod assignability;
 pub mod ast;
 pub mod bridge;
+pub mod class_source_plan;
 pub mod concat;
 pub(crate) mod ctor_order;
 pub mod declaration;

@@ -55,7 +55,9 @@
 
 use std::collections::BTreeSet;
 
-use jarde_reader::model::{OriginMember, PhysicalMethodId};
+use serde::Serialize;
+
+use jarde_reader::model::{JvmBytes, OriginMember, PhysicalDefinitionId, PhysicalMethodId};
 
 /// Where one anchor of a node's text comes from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize)]
@@ -391,6 +393,89 @@ impl SourceMap {
         );
         self.segments.push(segment);
     }
+}
+
+/// A source-unit byte range created by the proved family writer. It never replaces a physical
+/// method's recovery map: the range is in the root report's `text`, while every anchor names its
+/// own physical definition and member.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberFamilyDerivedProjection {
+    pub kind: MemberFamilyDerivedKind,
+    pub start: usize,
+    pub end: usize,
+    pub anchors: Vec<MemberFamilyPhysicalAnchor>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberFamilyDerivedKind {
+    IntegerConstantName,
+    NestedEnumDeclaration,
+    NestedAnnotationDeclaration,
+    NestedEnumTypeReference,
+    MemberConstruction,
+    MemberReturnType,
+    MemberGenericSignature,
+    MemberConstructorName,
+    MemberClassDeclaration,
+    MemberMethodDeclaration,
+    CapturedOuterRead,
+    OuterSuperCall,
+    HiddenCaptureField,
+    HiddenConstructorParameter,
+    HiddenCaptureWrite,
+    HiddenOuterSuperBridge,
+    NestedAnonymousExpression,
+    /// One reference a static member fold re-spelled: a pool `$` name of a folded member became
+    /// the nested source spelling inside the fold's own text. The anchors name the physical
+    /// evidence (field, method point, or member signature) beside both class definitions.
+    StaticMemberTypeReference,
+    /// One javac access bridge a member fold hid from the root's text: the anchors name the
+    /// bridge's own method identity beside the passthrough field it read.
+    HiddenAccessBridge,
+    /// One access-bridge call site a member fold re-spelled into the qualified field access the
+    /// bridge forwarded: the anchors name the invokestatic site and the hidden bridge.
+    AccessBridgeCall,
+    /// The javac assert switch field the assert projection hid from the class's text: the
+    /// anchors name the physical field beside the class definition it was proved against, and
+    /// the span is the header the field's declaration would have followed.
+    HiddenAssertSwitchField,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MemberFamilyPhysicalAnchor {
+    ClassDefinition {
+        definition: PhysicalDefinitionId,
+    },
+    Field {
+        field: jarde_reader::model::PhysicalMemberId,
+        index: u64,
+    },
+    MethodPoint {
+        method: PhysicalMethodId,
+        bci: u32,
+    },
+    ConstructorParameter {
+        method: PhysicalMethodId,
+        index: u32,
+    },
+    MethodSignature {
+        method: PhysicalMethodId,
+    },
+    /// The bridge's raw MethodRef and the exact selected target declaration are retained together.
+    OuterSuperTarget {
+        method: PhysicalMethodId,
+        owner: JvmBytes,
+        name: JvmBytes,
+        descriptor: JvmBytes,
+    },
+    EnumConstantGroup {
+        definition: PhysicalDefinitionId,
+        constants: Vec<jarde_reader::model::PhysicalMemberId>,
+        initializer: PhysicalMethodId,
+    },
 }
 
 #[cfg(test)]

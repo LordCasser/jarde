@@ -23,6 +23,11 @@ use crate::resolver::{
     ResolutionRequest, ResolutionState, ResolvedMemberRef,
 };
 use jarde_java::ast::Type as JavaType;
+use jarde_java::class_source_plan::{
+    CandidatePlan, ClassModificationPlan, CompositionContract, Conflict, Declaration, Dependency,
+    Edit, EffectKind, EffectRequirement, HiddenRendering, OriginSeed, Placement, ProjectionKind,
+    RelatedUses, Slot, Splice, UseDisposition, UseScope, UseSite, paired_spans_for_assembly,
+};
 use jarde_java::generic_source_proof::{
     classify_field_read_consumers, field_write_source, prove_generic_call_site_from_ast,
     prove_generic_method_body, same_class_invoke_value_fact,
@@ -1370,6 +1375,8 @@ impl Engine {
         evidence: &RecoveryEvidenceRequest,
         budget: &mut Budget,
     ) -> Result<OperationOutcome<ClassSourceReport>> {
+        #[cfg(test)]
+        let _class_plan_observation = class_source_plan_tests::Observation::enter();
         // The identity the caller gave is checked against the request's own physical view before the
         // environment is built, exactly as `bind_method` checks it: a foreign identity is an input
         // error of the request and must not be hidden behind a policy problem of a declaration the
@@ -1427,6 +1434,7 @@ impl Engine {
             _anonymous_return_sites,
             root_nesting,
             static_target,
+            class_plan,
         ) = self.prepare_physical_class_source(
             content,
             request,
@@ -1441,6 +1449,10 @@ impl Engine {
             false,
             budget,
         )?;
+        // Drop records the root ledger after every post-assembly commit, including the early
+        // returns below. Nested class-source calls sit at a deeper observation depth and do not
+        // overwrite it.
+        let mut class_plan = RootClassPlan { plan: class_plan };
         if ends_the_request(&report.execution) {
             report.usage = budget.usage();
             report.execution = with_usage(report.execution, budget.usage());
@@ -1593,16 +1605,66 @@ impl Engine {
             merge_execution(&mut report.execution, projection_execution);
             match projected {
                 Ok(Ok((text, derived))) => {
-                    report.text = text;
-                    match &mut report.member_family {
-                        class_source::ClassSourceMemberFamily::Prepared { projection, .. }
-                        | class_source::ClassSourceMemberFamily::PreparedPair {
-                            projection, ..
-                        } => {
-                            *projection =
-                                class_source::ClassSourceMemberProjection::Projected { derived };
+                    let (channel, children) = match &report.member_family {
+                        class_source::ClassSourceMemberFamily::PreparedPair { members, .. } => (
+                            ProjectionKind::DeclarationPair,
+                            members
+                                .iter()
+                                .map(|member| member.relation.child.clone())
+                                .collect::<Vec<_>>(),
+                        ),
+                        class_source::ClassSourceMemberFamily::Prepared { relation, .. } => {
+                            (ProjectionKind::MemberFamily, vec![relation.child.clone()])
                         }
-                        _ => {}
+                        _ => (ProjectionKind::MemberFamily, Vec::new()),
+                    };
+                    match commit_embedded_assembly(
+                        &mut class_plan,
+                        channel,
+                        &report,
+                        &children,
+                        &report.text,
+                        text,
+                        derived,
+                    ) {
+                        Ok((text, derived)) => {
+                            report.text = text;
+                            match &mut report.member_family {
+                                class_source::ClassSourceMemberFamily::Prepared {
+                                    projection,
+                                    ..
+                                }
+                                | class_source::ClassSourceMemberFamily::PreparedPair {
+                                    projection,
+                                    ..
+                                } => {
+                                    *projection =
+                                        class_source::ClassSourceMemberProjection::Projected {
+                                            derived,
+                                        };
+                                }
+                                _ => {}
+                            }
+                        }
+                        Err(conflict) => {
+                            let reason = projection_conflict_reason(&conflict);
+                            match &mut report.member_family {
+                                class_source::ClassSourceMemberFamily::Prepared {
+                                    projection,
+                                    ..
+                                }
+                                | class_source::ClassSourceMemberFamily::PreparedPair {
+                                    projection,
+                                    ..
+                                } => {
+                                    *projection =
+                                        class_source::ClassSourceMemberProjection::Refused {
+                                            reason,
+                                        };
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
                 Ok(Err(reason)) => match &mut report.member_family {
@@ -1699,13 +1761,53 @@ impl Engine {
             merge_execution(&mut report.execution, projection_execution);
             match projected {
                 Ok(Ok((text, derived))) => {
-                    report.text = text;
-                    if let class_source::ClassSourceNestedEnumFamily::Prepared {
-                        projection, ..
-                    } = &mut report.nested_enum_family
-                    {
-                        *projection =
-                            class_source::ClassSourceNestedEnumProjection::Projected { derived };
+                    let children = match &report.nested_enum_family {
+                        class_source::ClassSourceNestedEnumFamily::Prepared {
+                            relation, ..
+                        } => {
+                            vec![relation.child.clone()]
+                        }
+                        _ => Vec::new(),
+                    };
+                    match commit_embedded_assembly(
+                        &mut class_plan,
+                        ProjectionKind::NestedEnum,
+                        &report,
+                        &children,
+                        &report.text,
+                        text,
+                        derived,
+                    ) {
+                        Ok((text, derived)) => {
+                            report.text = text;
+                            if let class_source::ClassSourceNestedEnumFamily::Prepared {
+                                projection,
+                                ..
+                            } = &mut report.nested_enum_family
+                            {
+                                *projection =
+                                    class_source::ClassSourceNestedEnumProjection::Projected {
+                                        derived,
+                                    };
+                            }
+                        }
+                        Err(conflict) => {
+                            let reason = projection_conflict_reason(&conflict);
+                            report.diagnostics.push(nested_enum_refusal_diagnostic(
+                                &reason,
+                                definition_provenance(&report.class),
+                            ));
+                            if let class_source::ClassSourceNestedEnumFamily::Prepared {
+                                projection,
+                                ..
+                            } = &mut report.nested_enum_family
+                            {
+                                *projection =
+                                    class_source::ClassSourceNestedEnumProjection::Refused {
+                                        reason,
+                                    };
+                            }
+                        }
                     }
                 }
                 Ok(Err(reason)) => {
@@ -1802,16 +1904,54 @@ impl Engine {
             merge_execution(&mut report.execution, projection_execution);
             match projected {
                 Ok(Ok((text, derived))) => {
-                    report.text = text;
-                    if let class_source::ClassSourceNestedAnnotationFamily::Prepared {
-                        projection,
-                        ..
-                    } = &mut report.nested_annotation_family
-                    {
-                        *projection =
-                            class_source::ClassSourceNestedAnnotationProjection::Projected {
-                                derived,
-                            };
+                    let children = match &report.nested_annotation_family {
+                        class_source::ClassSourceNestedAnnotationFamily::Prepared {
+                            relation,
+                            ..
+                        } => vec![relation.child.clone()],
+                        _ => Vec::new(),
+                    };
+                    match commit_embedded_assembly(
+                        &mut class_plan,
+                        ProjectionKind::NestedAnnotation,
+                        &report,
+                        &children,
+                        &report.text,
+                        text,
+                        derived,
+                    ) {
+                        Ok((text, derived)) => {
+                            report.text = text;
+                            if let class_source::ClassSourceNestedAnnotationFamily::Prepared {
+                                projection,
+                                ..
+                            } = &mut report.nested_annotation_family
+                            {
+                                *projection =
+                                    class_source::ClassSourceNestedAnnotationProjection::Projected {
+                                        derived,
+                                    };
+                            }
+                        }
+                        Err(conflict) => {
+                            let reason = projection_conflict_reason(&conflict);
+                            report
+                                .diagnostics
+                                .push(nested_annotation_refusal_diagnostic(
+                                    &reason,
+                                    definition_provenance(&report.class),
+                                ));
+                            if let class_source::ClassSourceNestedAnnotationFamily::Prepared {
+                                projection,
+                                ..
+                            } = &mut report.nested_annotation_family
+                            {
+                                *projection =
+                                    class_source::ClassSourceNestedAnnotationProjection::Refused {
+                                        reason,
+                                    };
+                            }
+                        }
                     }
                 }
                 Ok(Err(reason)) => {
@@ -2043,14 +2183,27 @@ impl Engine {
                             );
                             match joint_projection {
                                 Ok(Ok((text, derived))) => {
-                                    family = class_source::ClassSourceMemberFamily::PreparedFold {
-                                        members: plan.members.clone(),
-                                        projection:
-                                            class_source::ClassSourceMemberProjection::Projected {
-                                                derived,
-                                            },
-                                    };
-                                    projected_text = Some(text);
+                                    let children = plan
+                                        .members
+                                        .iter()
+                                        .map(|member| member.relation.child.clone())
+                                        .collect::<Vec<_>>();
+                                    if let Ok((text, derived)) = commit_member_fold(
+                                        &mut class_plan,
+                                        &report,
+                                        &children,
+                                        text,
+                                        derived,
+                                    ) {
+                                        family = class_source::ClassSourceMemberFamily::PreparedFold {
+                                            members: plan.members.clone(),
+                                            projection:
+                                                class_source::ClassSourceMemberProjection::Projected {
+                                                    derived,
+                                                },
+                                        };
+                                        projected_text = Some(text);
+                                    }
                                 }
                                 Ok(Err(_reason)) => {}
                                 Err(error) => {
@@ -2087,6 +2240,10 @@ impl Engine {
                     return Ok(OperationOutcome::Performed(report));
                 }
                 if projected_text.is_none() && !pure_instance_road {
+                    let child_defs = members
+                        .iter()
+                        .map(|member| member.relation.child.clone())
+                        .collect::<Vec<_>>();
                     let projected = project_class_source_member_fold(
                         content,
                         &environment,
@@ -2103,17 +2260,39 @@ impl Engine {
                     merge_execution(&mut report.execution, projection_execution);
                     match projected {
                         Ok(Ok((text, derived))) => {
-                            if let class_source::ClassSourceMemberFamily::PreparedStatic {
-                                projection,
-                                ..
-                            } = &mut family
-                            {
-                                *projection =
-                                    class_source::ClassSourceMemberProjection::Projected {
-                                        derived,
-                                    };
+                            match commit_member_fold(
+                                &mut class_plan,
+                                &report,
+                                &child_defs,
+                                text,
+                                derived,
+                            ) {
+                                Ok((text, derived)) => {
+                                    if let class_source::ClassSourceMemberFamily::PreparedStatic {
+                                        projection,
+                                        ..
+                                    } = &mut family
+                                    {
+                                        *projection =
+                                            class_source::ClassSourceMemberProjection::Projected {
+                                                derived,
+                                            };
+                                    }
+                                    projected_text = Some(text);
+                                }
+                                Err(conflict) => {
+                                    if let class_source::ClassSourceMemberFamily::PreparedStatic {
+                                        projection,
+                                        ..
+                                    } = &mut family
+                                    {
+                                        *projection =
+                                            class_source::ClassSourceMemberProjection::Refused {
+                                                reason: projection_conflict_reason(&conflict),
+                                            };
+                                    }
+                                }
                             }
-                            projected_text = Some(text);
                         }
                         Ok(Err(reason)) => {
                             if let class_source::ClassSourceMemberFamily::PreparedStatic {
@@ -2194,6 +2373,7 @@ impl Engine {
                     evidence,
                     &mut report,
                     &nested_members,
+                    &mut class_plan,
                     budget,
                 )?;
             }
@@ -2232,6 +2412,7 @@ impl Engine {
                 &mut report,
                 &_root_method_asts,
                 &root_nesting,
+                &mut class_plan,
                 budget,
             ) {
                 Ok(()) => {}
@@ -2272,6 +2453,7 @@ impl Engine {
                 &_root_method_asts,
                 &_anonymous_return_sites,
                 &root_nesting,
+                &mut class_plan,
                 budget,
             ) {
                 Ok(()) => {}
@@ -2288,7 +2470,13 @@ impl Engine {
             }
         }
         if matches!(report.execution, ExecutionReport::Complete { .. }) {
-            match project_direct_override_annotations(content, &environment, &mut report, budget) {
+            match project_direct_override_annotations(
+                content,
+                &environment,
+                &mut report,
+                &mut class_plan,
+                budget,
+            ) {
                 Ok(()) => {}
                 Err(error) => {
                     merge_execution(&mut report.execution, stop_execution(&error, budget));
@@ -2315,6 +2503,7 @@ impl Engine {
                 class_source::ClassSourceAnonymousInterfaceProjection::Absent
             ) {
                 if let Err(error) = project_class_source_integer_constant_names(
+                    &mut class_plan,
                     &mut report,
                     &_root_method_asts,
                     budget,
@@ -2492,7 +2681,7 @@ impl Engine {
                 ));
             }
         };
-        let (mut child, _, _, _, child_nesting, _) = self.prepare_physical_class_source(
+        let (mut child, _, _, _, child_nesting, _, _) = self.prepare_physical_class_source(
             content,
             &child_request,
             evidence,
@@ -2677,7 +2866,7 @@ impl Engine {
                 ));
             }
         };
-        let (child, _, _, _, _, _) = self.prepare_physical_class_source(
+        let (child, _, _, _, _, _, _) = self.prepare_physical_class_source(
             content,
             &child_request,
             evidence,
@@ -2982,7 +3171,7 @@ impl Engine {
             },
             environment: request.environment.clone(),
         };
-        let (child, _, _child_method_asts, _child_anonymous_sites, _child_nesting, _) = self
+        let (child, _, _child_method_asts, _child_anonymous_sites, _child_nesting, _, _) = self
             .prepare_physical_class_source(
                 content,
                 &child_request,
@@ -3246,7 +3435,7 @@ impl Engine {
                 },
                 environment: request.environment.clone(),
             };
-            let (child, _, _, _, _, _) = self.prepare_physical_class_source(
+            let (child, _, _, _, _, _, _) = self.prepare_physical_class_source(
                 content,
                 &child_request,
                 evidence,
@@ -3413,7 +3602,7 @@ impl Engine {
                 },
                 environment: request.environment.clone(),
             };
-            let (child, _, _, _, _, _) = self.prepare_physical_class_source(
+            let (child, _, _, _, _, _, _) = self.prepare_physical_class_source(
                 content,
                 &child_request,
                 evidence,
@@ -3499,6 +3688,7 @@ impl Engine {
             jarde_java::report::AnonymousSiteShape,
         )],
         root_nesting: &class_source::ClassSourceAssemblyContext,
+        plan: &mut ClassModificationPlan,
         budget: &mut Budget,
     ) -> DependencyProofResult<()> {
         #[cfg(test)]
@@ -3567,6 +3757,7 @@ impl Engine {
                 child_definition,
                 child_read,
                 child_execution,
+                plan,
                 budget,
             );
         }
@@ -3682,7 +3873,7 @@ impl Engine {
             },
             environment: request.environment.clone(),
         };
-        let (child, _, child_asts, _, _, _) = self.prepare_physical_class_source(
+        let (child, _, child_asts, _, _, _, _) = self.prepare_physical_class_source(
             content,
             &child_request,
             evidence,
@@ -3749,6 +3940,7 @@ impl Engine {
                 &child,
                 &interface_name,
                 nested_site,
+                plan,
                 budget,
             );
         }
@@ -3833,10 +4025,25 @@ impl Engine {
             )
             .into());
         };
-        root.text = projected_text;
-        root.methods[method_index].text = projected_method.text;
-        root.anonymous_interface_projection =
-            class_source::ClassSourceAnonymousInterfaceProjection::Projected { derived };
+        if let Err(conflict) = commit_anonymous_projection(
+            plan,
+            ProjectionKind::AnonymousInterface,
+            root,
+            method_index,
+            root_method,
+            *root_bci,
+            *constructor_bci,
+            &[child_definition],
+            projected_text,
+            projected_method.text,
+            derived,
+            true,
+        ) {
+            root.anonymous_interface_projection =
+                class_source::ClassSourceAnonymousInterfaceProjection::Refused {
+                    reason: projection_conflict_reason(&conflict),
+                };
+        }
         root.usage = budget.usage();
         Ok(())
     }
@@ -3863,6 +4070,7 @@ impl Engine {
         parent_report: &ClassSourceReport,
         parent_interface: &[u8],
         site: ProvedNestedAnonymousSite<'_>,
+        plan: &mut ClassModificationPlan,
         budget: &mut Budget,
     ) -> DependencyProofResult<()> {
         if !matches!(
@@ -4240,7 +4448,7 @@ impl Engine {
             },
             environment: request.environment.clone(),
         };
-        let (grandchild, _, grandchild_asts, _, _, _) = self.prepare_physical_class_source(
+        let (grandchild, _, grandchild_asts, _, _, _, _) = self.prepare_physical_class_source(
             content,
             &grandchild_request,
             evidence,
@@ -4479,10 +4687,27 @@ impl Engine {
             )
             .into());
         };
-        root.text = projected_text;
-        root.methods[root_index].text = projected_method.text;
-        root.anonymous_interface_projection =
-            class_source::ClassSourceAnonymousInterfaceProjection::Projected { derived };
+        if let Err(conflict) = commit_anonymous_projection(
+            plan,
+            ProjectionKind::NestedAnonymousInterface,
+            root,
+            root_index,
+            root_method,
+            root_allocation_bci,
+            root_constructor_bci,
+            &[parent_definition.clone(), grandchild_definition.clone()],
+            projected_text,
+            projected_method.text,
+            derived,
+            true,
+        ) {
+            root.anonymous_interface_projection =
+                class_source::ClassSourceAnonymousInterfaceProjection::Refused {
+                    reason: projection_conflict_reason(&conflict),
+                };
+            root.usage = budget.usage();
+            return Ok(());
+        }
         merge_execution(&mut root.execution, parent_report.execution.clone());
         merge_execution(&mut root.execution, grandchild.execution.clone());
         root.usage = budget.usage();
@@ -4553,6 +4778,7 @@ impl Engine {
             Option<jarde_java::report::AnonymousAllocationScan>,
         )],
         root_nesting: &class_source::ClassSourceAssemblyContext,
+        plan: &mut ClassModificationPlan,
         budget: &mut Budget,
     ) -> DependencyProofResult<()> {
         let Some(root_name) = root
@@ -4627,9 +4853,71 @@ impl Engine {
             if root.text.match_indices(&original).count() != 1 {
                 continue;
             }
-            root.text = root.text.replacen(&original, &text, 1);
+            let Some(offset) = root.text.find(&original) else {
+                continue;
+            };
+            let method_identity = record.item.identity.clone();
+            let method_index = record.item.index;
+            if declaration_hidden(plan, &method_identity) {
+                continue;
+            }
+            let child =
+                ranges.iter().find_map(|projection| {
+                    projection.anchors.iter().find_map(|anchor| match anchor {
+                        class_source::MemberFamilyPhysicalAnchor::ClassDefinition {
+                            definition,
+                        } if definition != &root.class => Some(definition.clone()),
+                        _ => None,
+                    })
+                });
+            let base = plan.ensure_text_bound(&root.text);
+            let mut edits = vec![Edit::Write {
+                slot: Slot::MethodBody {
+                    id: method_identity.clone(),
+                    index: method_index,
+                },
+                payload: (),
+                compose: None,
+                origins: derived_origin_seeds(&ranges),
+            }];
+            if let Some(child) = child
+                && !child_hidden(plan, &child)
+            {
+                edits.push(Edit::Hide {
+                    target: Declaration::Child(child.clone()),
+                    rendering: HiddenRendering::Omitted,
+                    origins: vec![class_definition_origin(&child)],
+                });
+            }
+            let candidate = CandidatePlan {
+                channel: ProjectionKind::DoubleBrace,
+                primary: Declaration::Method {
+                    id: method_identity,
+                    index: method_index,
+                },
+                uses: RelatedUses::NoAffectedUses,
+                effects: Vec::new(),
+                dependencies: Vec::new(),
+                edits,
+                placement: Placement::Splices {
+                    base,
+                    edits: vec![Splice {
+                        old: offset..offset + original.len(),
+                        replacement: text.clone(),
+                        derived: ranges,
+                    }],
+                    derived: Vec::new(),
+                },
+                require_closed_uses: false,
+            };
+            let Ok(committed) = commit_post(plan, candidate) else {
+                continue;
+            };
+            root.text = committed
+                .new_text
+                .expect("a splice placement produces text");
             root.methods[index].text = text;
-            derived.extend(ranges);
+            derived = double_brace_derived(plan);
         }
         if derived.is_empty() {
             return Ok(());
@@ -4834,7 +5122,7 @@ impl Engine {
             true,
             budget,
         );
-        let (child, _, child_asts, _, _, _) = match prepared {
+        let (child, _, child_asts, _, _, _, _) = match prepared {
             Ok(prepared) => prepared,
             Err(error) if error_ends_the_request(&error, budget) => return Err(error.into()),
             Err(_) => return Ok(None),
@@ -5115,6 +5403,7 @@ impl Engine {
         child_definition: PhysicalDefinitionId,
         child_read: ConfirmedRead,
         mut child_execution: ExecutionReport,
+        plan: &mut ClassModificationPlan,
         budget: &mut Budget,
     ) -> DependencyProofResult<()> {
         let root_name = root
@@ -5462,7 +5751,7 @@ impl Engine {
             },
             environment: request.environment.clone(),
         };
-        let (child, _, child_asts, _, _, _) = self.prepare_physical_class_source(
+        let (child, _, child_asts, _, _, _, _) = self.prepare_physical_class_source(
             content,
             &child_request,
             evidence,
@@ -6031,8 +6320,26 @@ impl Engine {
             )
             .into());
         }
-        root.text = root.text.replacen(original, &projected, 1);
-        root.methods[index].text = projected;
+        let projected_text = root.text.replacen(original, &projected, 1);
+        if commit_anonymous_projection(
+            plan,
+            ProjectionKind::AnonymousSuper,
+            root,
+            index,
+            root_method,
+            allocation_bci,
+            constructor_bci,
+            &[child_definition.clone()],
+            projected_text,
+            projected,
+            Vec::new(),
+            false,
+        )
+        .is_err()
+        {
+            root.usage = budget.usage();
+            return Ok(());
+        }
         root.usage = budget.usage();
         Ok(())
     }
@@ -6607,7 +6914,9 @@ impl Engine {
         )>,
         class_source::ClassSourceAssemblyContext,
         Option<jarde_java::report::StaticMemberTargetInput>,
+        ClassModificationPlan,
     )> {
+        let mut class_plan = ClassModificationPlan::new();
         let source_target = request.source_target;
         let BoundClass {
             read,
@@ -6687,6 +6996,7 @@ impl Engine {
                 Vec::new(),
                 class_source::ClassSourceAssemblyContext::default(),
                 None,
+                class_plan,
             ));
         }
         let class_provenance = Some(definition_provenance(&definition));
@@ -8354,6 +8664,8 @@ impl Engine {
                             &read.bytes,
                             &pool,
                             facts,
+                            &definition,
+                            &mut class_plan,
                             budget,
                         )
                     })();
@@ -8479,6 +8791,7 @@ impl Engine {
             let mut array_projection_markers = Vec::new();
             let mut array_projection_members: Vec<(u64, Vec<u64>)> = Vec::new();
             let mut array_original_member_texts: Vec<(u64, String)> = Vec::new();
+            let mut helper_drafts: Vec<FirstPassHelperDraft> = Vec::new();
             // The re-spellable half of the lambda channel's staged members: the emitted body, the
             // projection notes placed beside it, and the emission's own anchor table. Retained with
             // the report so the member-fold channel can re-spell a reference inside a projected body
@@ -8557,9 +8870,79 @@ impl Engine {
                     budget,
                 )
             {
-                methods = projected_methods;
-                for proof_index in projected_proof_indices {
-                    enum_switch_proofs[proof_index].projected = true;
+                for (index, projected) in projected_methods.iter().enumerate() {
+                    let current = &methods[index];
+                    if current.text == projected.text && current.markers == projected.markers {
+                        continue;
+                    }
+                    let proof_indices = projected_proof_indices
+                        .iter()
+                        .copied()
+                        .filter(|proof_index| {
+                            enum_switch_proofs[*proof_index].member == projected.item.identity
+                        })
+                        .collect::<Vec<_>>();
+                    let mut sites = Vec::new();
+                    let mut origins = vec![method_signature_origin(&projected.item.identity)];
+                    for proof_index in &proof_indices {
+                        let proof = &enum_switch_proofs[*proof_index];
+                        for bci in [proof.switch_bci, proof.read_bci] {
+                            sites.push(UseSite::MethodPoint {
+                                caller: projected.item.identity.clone(),
+                                bci,
+                                disposition: UseDisposition::Rewritten,
+                            });
+                            origins.push(method_bci_origin(&projected.item.identity, bci));
+                        }
+                        for entry in &proof.entries {
+                            for bci in [
+                                entry.store_bci,
+                                entry.table_read_bci,
+                                entry.handler_bci,
+                                entry.ordinal_bci,
+                            ] {
+                                sites.push(UseSite::MethodPoint {
+                                    caller: projected.item.identity.clone(),
+                                    bci,
+                                    disposition: UseDisposition::Rewritten,
+                                });
+                                origins.push(method_bci_origin(&projected.item.identity, bci));
+                            }
+                        }
+                    }
+                    let candidate = member_slots_plan(
+                        ProjectionKind::EnumSwitch,
+                        Declaration::Method {
+                            id: projected.item.identity.clone(),
+                            index: projected.item.index,
+                        },
+                        RelatedUses::Closed {
+                            scope: UseScope::CurrentClass(definition.clone()),
+                            sites,
+                        },
+                        Vec::new(),
+                        vec![Edit::Write {
+                            slot: Slot::MethodBody {
+                                id: projected.item.identity.clone(),
+                                index: projected.item.index,
+                            },
+                            payload: (),
+                            compose: None,
+                            origins,
+                        }],
+                        true,
+                    );
+                    if commit_first_pass(
+                        &mut class_plan,
+                        FirstPassBoundary::EnumSwitch,
+                        &definition,
+                        candidate,
+                    ) {
+                        methods[index] = projected.clone();
+                        for proof_index in proof_indices {
+                            enum_switch_proofs[proof_index].projected = true;
+                        }
+                    }
                 }
             }
             let mut array_projection_stopped = false;
@@ -8637,6 +9020,7 @@ impl Engine {
                             }
                         }
                         let mut staged = Vec::new();
+                        let mut staged_sites: Vec<(PhysicalMethodId, Vec<u32>)> = Vec::new();
                         let mut accepted = true;
                         for (member, candidate) in candidate_by_member {
                             let mut member_matches = methods
@@ -8727,6 +9111,10 @@ impl Engine {
                                 break;
                             }
                             staged.push((method_index, method.item.index, full_text));
+                            staged_sites.push((
+                                member,
+                                candidate.sites.iter().map(|site| site.use_site).collect(),
+                            ));
                         }
                         let overlaps_existing = staged.iter().any(|(_, member_index, _)| {
                             array_projection_members
@@ -8750,8 +9138,8 @@ impl Engine {
                                     staged.iter().map(|(_, index, text)| (*index, text.clone())),
                                 );
                                 array_helper_method_indices.push(helper_method.item.index);
-                                array_projection_markers.push(marker);
-                                let member_indices = staged
+                                array_projection_markers.push(marker.clone());
+                                let member_indices: Vec<u64> = staged
                                     .iter()
                                     .map(|(method_index, member_index, _)| {
                                         array_original_member_texts.push((
@@ -8762,7 +9150,76 @@ impl Engine {
                                     })
                                     .collect();
                                 array_projection_members
-                                    .push((helper_method.item.index, member_indices));
+                                    .push((helper_method.item.index, member_indices.clone()));
+                                let mut edits = Vec::new();
+                                let mut sites = Vec::new();
+                                let mut origins =
+                                    vec![method_signature_origin(&helper_method.item.identity)];
+                                for (caller, bcis) in &staged_sites {
+                                    let Some(method) = methods
+                                        .iter()
+                                        .find(|method| method.item.identity == *caller)
+                                    else {
+                                        continue;
+                                    };
+                                    let call_origins = bcis
+                                        .iter()
+                                        .copied()
+                                        .map(|bci| method_bci_origin(caller, bci))
+                                        .collect::<Vec<_>>();
+                                    origins.extend(call_origins.iter().cloned());
+                                    edits.push(Edit::Write {
+                                        slot: Slot::MethodBody {
+                                            id: caller.clone(),
+                                            index: method.item.index,
+                                        },
+                                        payload: (),
+                                        compose: None,
+                                        origins: call_origins,
+                                    });
+                                    for bci in bcis {
+                                        sites.push(UseSite::MethodPoint {
+                                            caller: caller.clone(),
+                                            bci: *bci,
+                                            disposition: UseDisposition::Rewritten,
+                                        });
+                                    }
+                                }
+                                edits.push(Edit::Hide {
+                                    target: Declaration::Method {
+                                        id: helper_method.item.identity.clone(),
+                                        index: helper_method.item.index,
+                                    },
+                                    rendering: HiddenRendering::Omitted,
+                                    origins: vec![method_signature_origin(
+                                        &helper_method.item.identity,
+                                    )],
+                                });
+                                edits.push(Edit::Marker {
+                                    line: marker.clone(),
+                                    origins: vec![method_signature_origin(
+                                        &helper_method.item.identity,
+                                    )],
+                                });
+                                helper_drafts.push(FirstPassHelperDraft {
+                                    boundary: FirstPassBoundary::ArrayConstructorHelper,
+                                    helper_indices: vec![helper_method.item.index],
+                                    _member_indices: member_indices,
+                                    candidate: member_slots_plan(
+                                        ProjectionKind::ArrayConstructorHelper,
+                                        Declaration::Method {
+                                            id: helper_method.item.identity.clone(),
+                                            index: helper_method.item.index,
+                                        },
+                                        RelatedUses::Closed {
+                                            scope: UseScope::CurrentClass(definition.clone()),
+                                            sites,
+                                        },
+                                        Vec::new(),
+                                        edits,
+                                        true,
+                                    ),
+                                });
                             }
                         }
                         continue;
@@ -9341,6 +9798,7 @@ impl Engine {
                     }
                     if commit_ready && !commit_plan.is_empty() {
                         let mut committed_members: Vec<u64> = Vec::new();
+                        let mut installed_lambda: Vec<(String, u64, bool, Vec<u64>)> = Vec::new();
                         for (marker, helper_index, omit, group_members) in commit_plan {
                             let mut group_texts = Vec::new();
                             let mut complete = true;
@@ -9385,8 +9843,175 @@ impl Engine {
                             if omit {
                                 array_helper_method_indices.push(helper_index);
                             }
+                            installed_lambda.push((
+                                marker.clone(),
+                                helper_index,
+                                omit,
+                                group_members.clone(),
+                            ));
                             array_projection_markers.push(marker);
                             array_projection_members.push((helper_index, group_members));
+                        }
+                        let mut component_of: Vec<usize> = (0..installed_lambda.len()).collect();
+                        for left in 0..installed_lambda.len() {
+                            for right in (left + 1)..installed_lambda.len() {
+                                let shares = installed_lambda[left]
+                                    .3
+                                    .iter()
+                                    .any(|member| installed_lambda[right].3.contains(member));
+                                if !shares {
+                                    continue;
+                                }
+                                let mut root_left = left;
+                                while component_of[root_left] != root_left {
+                                    root_left = component_of[root_left];
+                                }
+                                let mut root_right = right;
+                                while component_of[root_right] != root_right {
+                                    root_right = component_of[root_right];
+                                }
+                                component_of[root_right] = root_left;
+                            }
+                        }
+                        let mut seen_roots = Vec::new();
+                        for index in 0..installed_lambda.len() {
+                            let mut root = index;
+                            while component_of[root] != root {
+                                root = component_of[root];
+                            }
+                            if seen_roots.contains(&root) {
+                                continue;
+                            }
+                            seen_roots.push(root);
+                            let group = installed_lambda
+                                .iter()
+                                .enumerate()
+                                .filter(|(item, _)| {
+                                    let mut item_root = *item;
+                                    while component_of[item_root] != item_root {
+                                        item_root = component_of[item_root];
+                                    }
+                                    item_root == root
+                                })
+                                .map(|(_, item)| item)
+                                .collect::<Vec<_>>();
+                            let mut member_indices = Vec::new();
+                            let mut helper_indices = Vec::new();
+                            for (_, helper_index, _, members) in &group {
+                                helper_indices.push(*helper_index);
+                                for member in members.iter().copied() {
+                                    if !member_indices.contains(&member) {
+                                        member_indices.push(member);
+                                    }
+                                }
+                            }
+                            let mut edits = Vec::new();
+                            let mut sites = Vec::new();
+                            let mut written_methods = Vec::new();
+                            for member_index in &member_indices {
+                                let Some(method) = methods
+                                    .iter()
+                                    .find(|method| method.item.index == *member_index)
+                                else {
+                                    continue;
+                                };
+                                let renamed = group.iter().any(|(_, helper_index, omit, _)| {
+                                    !*omit && *helper_index == *member_index
+                                });
+                                let origins = vec![method_signature_origin(&method.item.identity)];
+                                if renamed {
+                                    edits.push(Edit::Write {
+                                        slot: Slot::MethodDeclaration {
+                                            id: method.item.identity.clone(),
+                                            index: method.item.index,
+                                        },
+                                        payload: (),
+                                        compose: None,
+                                        origins: origins.clone(),
+                                    });
+                                }
+                                edits.push(Edit::Write {
+                                    slot: Slot::MethodBody {
+                                        id: method.item.identity.clone(),
+                                        index: method.item.index,
+                                    },
+                                    payload: (),
+                                    compose: None,
+                                    origins,
+                                });
+                                written_methods.push(method.item.identity.clone());
+                            }
+                            for (marker, helper_index, omit, _) in &group {
+                                let Some(method) = methods
+                                    .iter()
+                                    .find(|method| method.item.index == *helper_index)
+                                else {
+                                    continue;
+                                };
+                                if *omit && !written_methods.contains(&method.item.identity) {
+                                    edits.push(Edit::Hide {
+                                        target: Declaration::Method {
+                                            id: method.item.identity.clone(),
+                                            index: method.item.index,
+                                        },
+                                        rendering: HiddenRendering::Omitted,
+                                        origins: vec![method_signature_origin(
+                                            &method.item.identity,
+                                        )],
+                                    });
+                                }
+                                edits.push(Edit::Marker {
+                                    line: (*marker).clone(),
+                                    origins: vec![method_signature_origin(&method.item.identity)],
+                                });
+                                if let Some(projection) = projections.iter().find(|projection| {
+                                    methods[projection.helper_vec_index].item.index == *helper_index
+                                }) {
+                                    let bci = match &projection.edit {
+                                        jarde_java::report::ClassSourceLambdaSiteEdit::Inline {
+                                            use_site,
+                                            ..
+                                        }
+                                        | jarde_java::report::ClassSourceLambdaSiteEdit::RenameCall {
+                                            use_site,
+                                            ..
+                                        } => *use_site,
+                                    };
+                                    sites.push(UseSite::MethodPoint {
+                                        caller: methods[projection.caller_vec_index]
+                                            .item
+                                            .identity
+                                            .clone(),
+                                        bci,
+                                        disposition: UseDisposition::Rewritten,
+                                    });
+                                }
+                            }
+                            let Some(primary_method) = methods
+                                .iter()
+                                .find(|method| method.item.index == helper_indices[0])
+                            else {
+                                continue;
+                            };
+                            helper_drafts.push(FirstPassHelperDraft {
+                                boundary: FirstPassBoundary::LambdaCompanion,
+                                helper_indices,
+                                _member_indices: member_indices,
+                                candidate: member_slots_plan(
+                                    ProjectionKind::LambdaCompanion,
+                                    Declaration::Method {
+                                        id: primary_method.item.identity.clone(),
+                                        index: primary_method.item.index,
+                                    },
+                                    RelatedUses::Closed {
+                                        scope: UseScope::CurrentClass(definition.clone()),
+                                        sites,
+                                    },
+                                    Vec::new(),
+                                    edits,
+                                    true,
+                                ),
+                            });
                         }
                         // Only members whose staged text the commit actually placed stay
                         // re-spellable: a staged emission whose group could not commit is not the
@@ -9504,10 +10129,53 @@ impl Engine {
             if bridge_projection_ready {
                 if let Some(staged) = staged_bridge_projections {
                     for (method_index, marker) in staged {
+                        let method = &methods[method_index];
+                        let Some(proof) = bridge_proofs
+                            .iter()
+                            .find(|proof| proof.admitted && proof.member == method.item.identity)
+                        else {
+                            continue;
+                        };
+                        let mut origins = Vec::new();
+                        if let Some(bci) = proof.call_bci {
+                            origins.push(method_bci_origin(&proof.member, bci));
+                        }
+                        if let Some(target) = &proof.target {
+                            origins.push(method_signature_origin(target));
+                        }
+                        origins.push(method_signature_origin(&proof.member));
+                        let candidate = member_slots_plan(
+                            ProjectionKind::Bridge,
+                            Declaration::Method {
+                                id: method.item.identity.clone(),
+                                index: method.item.index,
+                            },
+                            RelatedUses::BridgeRegenerationContract,
+                            Vec::new(),
+                            vec![Edit::Hide {
+                                target: Declaration::Method {
+                                    id: method.item.identity.clone(),
+                                    index: method.item.index,
+                                },
+                                rendering: HiddenRendering::ProofComment,
+                                origins,
+                            }],
+                            false,
+                        );
+                        if !commit_first_pass(
+                            &mut class_plan,
+                            FirstPassBoundary::Bridge,
+                            &definition,
+                            candidate,
+                        ) {
+                            continue;
+                        }
                         methods[method_index].project_bridge(marker);
-                    }
-                    for proof in &mut bridge_proofs {
-                        proof.projected = proof.admitted;
+                        if let Some(proof) = bridge_proofs.iter_mut().find(|proof| {
+                            proof.admitted && proof.member == methods[method_index].item.identity
+                        }) {
+                            proof.projected = true;
+                        }
                     }
                 }
             }
@@ -9549,6 +10217,10 @@ impl Engine {
             } else {
                 ClassSourceInitializerProof::NotApplicable
             };
+            let field_declarations_before = fields
+                .iter()
+                .map(|field| field.declaration.clone())
+                .collect::<Vec<_>>();
             let initializer_field_order = match project_static_initializer_group(
                 &initializer_proof,
                 source_names,
@@ -9557,7 +10229,30 @@ impl Engine {
                 &initializer_candidate_runs,
                 budget,
             ) {
-                Ok(order) => order,
+                Ok(order) => order.and_then(|order| {
+                    if !commit_static_initializer(
+                        &mut class_plan,
+                        &definition,
+                        &initializer_proof,
+                        &fields,
+                        &methods,
+                        &field_declarations_before,
+                        &order,
+                    ) {
+                        for (field, declaration) in fields.iter_mut().zip(field_declarations_before)
+                        {
+                            field.declaration = declaration;
+                        }
+                        initializer_proof = ClassSourceInitializerProof::Refused {
+                            reason:
+                                "static initializer projection conflicted with an earlier claim"
+                                    .to_owned(),
+                        };
+                        None
+                    } else {
+                        Some(order)
+                    }
+                }),
                 Err(InitializerProjectionFailure::Refused(reason)) => {
                     initializer_proof = ClassSourceInitializerProof::Refused { reason };
                     None
@@ -9598,6 +10293,11 @@ impl Engine {
                     already_staged_members.push(*member);
                 }
                 if !ended {
+                    let field_declarations_before = fields
+                        .iter()
+                        .map(|field| field.declaration.clone())
+                        .collect::<Vec<_>>();
+                    let staged_text_len = array_projection_method_texts.len();
                     match project_instance_array_initializer_group(
                         &declaration,
                         &read.facts.methods,
@@ -9610,7 +10310,23 @@ impl Engine {
                         &already_staged_members,
                         budget,
                     ) {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            if !commit_instance_array_initializer(
+                                &mut class_plan,
+                                &definition,
+                                &fields,
+                                &methods,
+                                &field_declarations_before,
+                                &array_projection_method_texts[staged_text_len..],
+                            ) {
+                                for (field, declaration) in
+                                    fields.iter_mut().zip(field_declarations_before)
+                                {
+                                    field.declaration = declaration;
+                                }
+                                array_projection_method_texts.truncate(staged_text_len);
+                            }
+                        }
                         Err(InitializerProjectionFailure::Refused(_)) => {}
                         Err(InitializerProjectionFailure::Stopped(stop)) => {
                             let (stop, diagnostic) = initializer_projection_stop(
@@ -10121,26 +10837,70 @@ impl Engine {
                     }
                 }
             }
-            let invalid_array_helpers: std::collections::BTreeSet<u64> = array_projection_members
-                .iter()
-                .filter_map(|(helper_index, member_indices)| {
-                    let changed = member_indices.iter().any(|member_index| {
-                        let originals = array_original_member_texts
-                            .iter()
-                            .filter(|(index, _)| index == member_index)
-                            .collect::<Vec<_>>();
-                        let current = methods
-                            .iter()
-                            .filter(|method| method.item.index == *member_index)
-                            .collect::<Vec<_>>();
-                        match (originals.as_slice(), current.as_slice()) {
-                            ([(_, original)], [method]) => method.text != *original,
-                            _ => true,
-                        }
-                    });
-                    changed.then_some(*helper_index)
-                })
-                .collect();
+            if let Some(projection) = enum_projection.as_ref() {
+                let retained = projection.retained();
+                if !commit_enum_constants(
+                    &mut class_plan,
+                    &definition,
+                    &fields,
+                    &methods,
+                    &retained,
+                ) {
+                    enum_projection = None;
+                    enum_constant_proof =
+                        crate::enum_constants::ClassSourceEnumConstantProof::Refused {
+                            reason: "enum constant projection conflicted with an earlier claim"
+                                .to_owned(),
+                        };
+                }
+            }
+            let mut invalid_array_helpers: std::collections::BTreeSet<u64> =
+                array_projection_members
+                    .iter()
+                    .filter_map(|(helper_index, member_indices)| {
+                        let changed = member_indices.iter().any(|member_index| {
+                            let originals = array_original_member_texts
+                                .iter()
+                                .filter(|(index, _)| index == member_index)
+                                .collect::<Vec<_>>();
+                            let current = methods
+                                .iter()
+                                .filter(|method| method.item.index == *member_index)
+                                .collect::<Vec<_>>();
+                            match (originals.as_slice(), current.as_slice()) {
+                                ([(_, original)], [method]) => method.text != *original,
+                                _ => true,
+                            }
+                        });
+                        changed.then_some(*helper_index)
+                    })
+                    .collect();
+            for draft in &helper_drafts {
+                if draft
+                    .helper_indices
+                    .iter()
+                    .any(|index| invalid_array_helpers.contains(index))
+                {
+                    invalid_array_helpers.extend(draft.helper_indices.iter().copied());
+                }
+            }
+            for draft in &helper_drafts {
+                if draft
+                    .helper_indices
+                    .iter()
+                    .any(|index| invalid_array_helpers.contains(index))
+                {
+                    continue;
+                }
+                if !commit_first_pass(
+                    &mut class_plan,
+                    draft.boundary,
+                    &definition,
+                    draft.candidate.clone(),
+                ) {
+                    invalid_array_helpers.extend(draft.helper_indices.iter().copied());
+                }
+            }
             if !invalid_array_helpers.is_empty() {
                 let rejected_members: std::collections::BTreeSet<u64> = array_projection_members
                     .iter()
@@ -10183,6 +10943,13 @@ impl Engine {
                     jarde_java::report::class_source_anonymous_return_site(ast).is_some()
                 });
                 let prior_staged_texts = array_projection_method_texts.clone();
+                let method_texts_before = methods
+                    .iter()
+                    .map(|method| method.text.clone())
+                    .collect::<Vec<_>>();
+                let staged_text_len = array_projection_method_texts.len();
+                let staged_emission_len = staged_member_emissions.len();
+                let omitted_len = array_helper_method_indices.len();
                 #[cfg(test)]
                 assert_group_source_policy_tests::at_boundary(&methods, budget);
                 match project_class_source_assert_statements(
@@ -10205,7 +10972,27 @@ impl Engine {
                     &mut array_helper_method_indices,
                     budget,
                 ) {
-                    Ok(Some(assert)) => hidden_assert_fields.push(assert.field_index),
+                    Ok(Some(assert_projection)) => {
+                        if commit_assert_statements(
+                            &mut class_plan,
+                            &definition,
+                            &fields,
+                            &methods,
+                            &method_texts_before,
+                            &enum_switch_field_use_runs,
+                            &array_helper_method_indices[omitted_len..],
+                            assert_projection.field_index,
+                        ) {
+                            hidden_assert_fields.push(assert_projection.field_index);
+                        } else {
+                            for (method, text) in methods.iter_mut().zip(method_texts_before) {
+                                method.text = text;
+                            }
+                            array_projection_method_texts.truncate(staged_text_len);
+                            staged_member_emissions.truncate(staged_emission_len);
+                            array_helper_method_indices.truncate(omitted_len);
+                        }
+                    }
                     Ok(None) => {}
                     Err(InitializerProjectionFailure::Refused(_)) => {}
                     Err(InitializerProjectionFailure::Stopped(stop)) => {
@@ -10274,6 +11061,10 @@ impl Engine {
                 // bound everywhere pay no extra header read.
                 let mut parent_members: Option<Vec<(Vec<u8>, Vec<u8>)>> = None;
                 let mut parent_members_resolved = false;
+                let header_before = declaration_snapshot(&declaration);
+                let mut declared_undo = DeclaredInstallUndo::default();
+                let declared_text_len = array_projection_method_texts.len();
+                let declared_emission_len = staged_member_emissions.len();
                 if !ends_the_request(&execution)
                     && let Err(error) = project_declared_method_bodies(
                         &mut declaration,
@@ -10292,6 +11083,7 @@ impl Engine {
                         source_target,
                         &mut array_projection_method_texts,
                         &mut staged_member_emissions,
+                        &mut declared_undo,
                         budget,
                     )
                 {
@@ -10372,6 +11164,25 @@ impl Engine {
                         );
                     }
                 }
+                if !commit_declared_generic_types(
+                    &mut class_plan,
+                    &definition,
+                    &declaration,
+                    &header_before,
+                    &methods,
+                    &fields,
+                    &declared_undo,
+                ) {
+                    restore_declaration(&mut declaration, header_before);
+                    for (index, state) in declared_undo.methods {
+                        methods[index].install_generic_call_projection_state(state);
+                    }
+                    for (index, field) in declared_undo.fields {
+                        fields[index] = field;
+                    }
+                    array_projection_method_texts.truncate(declared_text_len);
+                    staged_member_emissions.truncate(declared_emission_len);
+                }
             }
             (
                 bridge_proofs,
@@ -10425,7 +11236,17 @@ impl Engine {
                     match budget.poll().and_then(|()| {
                         budget.charge(CountedBudgetDimension::OutputBytes, output_len)
                     }) {
-                        Ok(()) => text = package_text,
+                        Ok(()) => {
+                            if commit_package_info(
+                                &mut class_plan,
+                                &definition,
+                                &text,
+                                Some(&package_text),
+                                None,
+                            ) {
+                                text = package_text;
+                            }
+                        }
                         Err(error) => {
                             merge_execution(&mut execution, stop_execution(&error, budget));
                             diagnostics.push(stop_diagnostic(&error, class_provenance.clone()));
@@ -10438,7 +11259,17 @@ impl Engine {
                     match budget.poll().and_then(|()| {
                         budget.charge(CountedBudgetDimension::OutputBytes, marker_len)
                     }) {
-                        Ok(()) => text.insert_str(0, &marker),
+                        Ok(()) => {
+                            if commit_package_info(
+                                &mut class_plan,
+                                &definition,
+                                &text,
+                                None,
+                                Some(&marker),
+                            ) {
+                                text.insert_str(0, &marker);
+                            }
+                        }
                         Err(error) => {
                             merge_execution(&mut execution, stop_execution(&error, budget));
                             diagnostics.push(stop_diagnostic(&error, class_provenance.clone()));
@@ -10566,8 +11397,1070 @@ impl Engine {
             anonymous_return_sites,
             assembly_context,
             static_target,
+            class_plan,
         ))
     }
+}
+
+/// The first-pass commit boundaries a test can preempt with a competing claim.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FirstPassBoundary {
+    GenericCallComponent,
+    EnumSwitch,
+    ArrayConstructorHelper,
+    LambdaCompanion,
+    Bridge,
+    StaticInitializer,
+    InstanceArrayInitializer,
+    EnumConstants,
+    AssertStatement,
+    DeclaredGenericTypes,
+    PackageInfo,
+}
+
+/// One array or lambda group held until the late revalidation point. The staged vectors stay
+/// populated so later channels see the same texts they do today; validation either commits the
+/// candidate or drops the whole group.
+struct FirstPassHelperDraft {
+    boundary: FirstPassBoundary,
+    helper_indices: Vec<u64>,
+    _member_indices: Vec<u64>,
+    candidate: CandidatePlan<()>,
+}
+
+fn commit_first_pass(
+    plan: &mut ClassModificationPlan,
+    boundary: FirstPassBoundary,
+    definition: &PhysicalDefinitionId,
+    candidate: CandidatePlan<()>,
+) -> bool {
+    #[cfg(test)]
+    class_source_plan_tests::before_boundary(boundary, definition, plan, &candidate);
+    #[cfg(not(test))]
+    let _ = (boundary, definition);
+    plan.commit(candidate).is_ok()
+}
+
+/// The root ledger, recorded when the request returns. Drop covers every early return after
+/// preparation; nested class-source calls sit at a deeper observation depth and do not overwrite
+/// the root receipts.
+struct RootClassPlan {
+    plan: ClassModificationPlan,
+}
+
+impl std::ops::Deref for RootClassPlan {
+    type Target = ClassModificationPlan;
+
+    fn deref(&self) -> &ClassModificationPlan {
+        &self.plan
+    }
+}
+
+impl std::ops::DerefMut for RootClassPlan {
+    fn deref_mut(&mut self) -> &mut ClassModificationPlan {
+        &mut self.plan
+    }
+}
+
+impl Drop for RootClassPlan {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        class_source_plan_tests::record(std::mem::take(&mut self.plan));
+    }
+}
+
+fn commit_post(
+    plan: &mut ClassModificationPlan,
+    candidate: CandidatePlan<()>,
+) -> std::result::Result<jarde_java::class_source_plan::CommittedCandidate<()>, Conflict> {
+    #[cfg(test)]
+    class_source_plan_tests::before_post_assembly(candidate.channel, plan, &candidate);
+    plan.commit(candidate)
+}
+
+fn projection_conflict_reason(conflict: &Conflict) -> String {
+    format!("projection refused by the class modification plan: {conflict:?}")
+}
+
+fn derived_origin_seeds(
+    derived: &[class_source::MemberFamilyDerivedProjection],
+) -> Vec<OriginSeed> {
+    derived
+        .iter()
+        .map(|projection| OriginSeed::Derived {
+            kind: projection.kind,
+            anchors: projection.anchors.clone(),
+        })
+        .collect()
+}
+
+fn child_hidden(plan: &ClassModificationPlan, child: &PhysicalDefinitionId) -> bool {
+    plan.committed().iter().any(|receipt| {
+        receipt.hidden_targets.iter().any(
+            |(target, _)| matches!(target, Declaration::Child(definition) if definition == child),
+        )
+    })
+}
+
+fn double_brace_derived(
+    plan: &ClassModificationPlan,
+) -> Vec<class_source::MemberFamilyDerivedProjection> {
+    let ids: Vec<_> = plan
+        .committed()
+        .iter()
+        .filter(|receipt| receipt.channel == ProjectionKind::DoubleBrace)
+        .map(|receipt| receipt.id)
+        .collect();
+    plan.live_derived()
+        .iter()
+        .filter(|(id, _)| ids.contains(id))
+        .map(|(_, projection)| projection.clone())
+        .collect()
+}
+
+fn method_table_index(report: &ClassSourceReport, method: &PhysicalMethodId) -> u64 {
+    report
+        .methods
+        .iter()
+        .find(|item| item.item.identity == *method)
+        .map(|item| item.item.index)
+        .unwrap_or(0)
+}
+
+/// Hides a capture field or a bridge the projected text actually omitted, and only when this
+/// ledger does not already own that declaration. Assert-switch fields stay on their first-pass hide.
+fn push_projection_hides(
+    plan: &ClassModificationPlan,
+    report: &ClassSourceReport,
+    derived: &[class_source::MemberFamilyDerivedProjection],
+    edits: &mut Vec<Edit<()>>,
+) {
+    let mut fields = Vec::new();
+    let mut methods = Vec::new();
+    for projection in derived {
+        let hide_field = matches!(
+            projection.kind,
+            class_source::MemberFamilyDerivedKind::HiddenCaptureField
+        );
+        let hide_method = matches!(
+            projection.kind,
+            class_source::MemberFamilyDerivedKind::HiddenOuterSuperBridge
+                | class_source::MemberFamilyDerivedKind::HiddenAccessBridge
+        );
+        if !hide_field && !hide_method {
+            continue;
+        }
+        for anchor in &projection.anchors {
+            match anchor {
+                class_source::MemberFamilyPhysicalAnchor::Field { field, index }
+                    if hide_field && field_unclaimed(plan, field) && !fields.contains(field) =>
+                {
+                    fields.push(field.clone());
+                    edits.push(Edit::Hide {
+                        target: Declaration::Field {
+                            id: field.clone(),
+                            index: *index,
+                        },
+                        rendering: HiddenRendering::Omitted,
+                        origins: vec![field_anchor(field, *index)],
+                    });
+                }
+                class_source::MemberFamilyPhysicalAnchor::MethodSignature { method }
+                | class_source::MemberFamilyPhysicalAnchor::MethodPoint { method, .. }
+                    if hide_method
+                        && method_unclaimed(plan, method)
+                        && !methods.contains(method) =>
+                {
+                    methods.push(method.clone());
+                    edits.push(Edit::Hide {
+                        target: Declaration::Method {
+                            id: method.clone(),
+                            index: method_table_index(report, method),
+                        },
+                        rendering: HiddenRendering::Omitted,
+                        origins: vec![method_signature_origin(method)],
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn commit_assembled(
+    plan: &mut ClassModificationPlan,
+    channel: ProjectionKind,
+    primary: Declaration,
+    uses: RelatedUses,
+    dependencies: Vec<Dependency>,
+    edits: Vec<Edit<()>>,
+    base_text: &str,
+    text: String,
+    derived: Vec<class_source::MemberFamilyDerivedProjection>,
+) -> std::result::Result<jarde_java::class_source_plan::CommittedCandidate<()>, Conflict> {
+    let base = plan.ensure_text_bound(base_text);
+    let spans = paired_spans_for_assembly(base_text, &text);
+    commit_post(
+        plan,
+        CandidatePlan {
+            channel,
+            primary,
+            uses,
+            effects: Vec::new(),
+            dependencies,
+            edits,
+            placement: Placement::Assembly {
+                base,
+                text,
+                edits: spans,
+                derived,
+            },
+            require_closed_uses: false,
+        },
+    )
+}
+
+fn commit_embedded_assembly(
+    plan: &mut ClassModificationPlan,
+    channel: ProjectionKind,
+    report: &ClassSourceReport,
+    children: &[PhysicalDefinitionId],
+    base_text: &str,
+    text: String,
+    derived: Vec<class_source::MemberFamilyDerivedProjection>,
+) -> std::result::Result<(String, Vec<class_source::MemberFamilyDerivedProjection>), Conflict> {
+    let mut edits = Vec::new();
+    for child in children {
+        edits.push(Edit::Write {
+            slot: Slot::ChildPlacement(child.clone()),
+            payload: (),
+            compose: None,
+            origins: vec![class_definition_origin(child)],
+        });
+    }
+    push_projection_hides(plan, report, &derived, &mut edits);
+    if let Some(Edit::Write { origins, .. }) = edits.first_mut() {
+        origins.extend(derived_origin_seeds(&derived));
+    }
+    let primary = children
+        .first()
+        .map(|child| Declaration::Child(child.clone()))
+        .unwrap_or_else(|| Declaration::Class(report.class.clone()));
+    let committed = commit_assembled(
+        plan,
+        channel,
+        primary,
+        RelatedUses::NoAffectedUses,
+        Vec::new(),
+        edits,
+        base_text,
+        text,
+        derived,
+    )?;
+    Ok((
+        committed
+            .new_text
+            .expect("an assembly placement produces text"),
+        committed.placed_derived,
+    ))
+}
+
+fn commit_member_fold(
+    plan: &mut ClassModificationPlan,
+    report: &ClassSourceReport,
+    children: &[PhysicalDefinitionId],
+    text: String,
+    derived: Vec<class_source::MemberFamilyDerivedProjection>,
+) -> std::result::Result<(String, Vec<class_source::MemberFamilyDerivedProjection>), Conflict> {
+    let mut edits = Vec::new();
+    for child in children {
+        edits.push(Edit::Write {
+            slot: Slot::ChildPlacement(child.clone()),
+            payload: (),
+            compose: None,
+            origins: vec![class_definition_origin(child)],
+        });
+    }
+    push_projection_hides(plan, report, &derived, &mut edits);
+    let hidden_methods: Vec<PhysicalMethodId> = edits
+        .iter()
+        .filter_map(|edit| match edit {
+            Edit::Hide {
+                target: Declaration::Method { id, .. },
+                ..
+            } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    for method in &report.methods {
+        if declaration_hidden(plan, &method.item.identity)
+            || hidden_methods.contains(&method.item.identity)
+            || method.text.is_empty()
+            || report.text.match_indices(&method.text).count() != 1
+            || text.contains(&method.text)
+        {
+            continue;
+        }
+        edits.push(Edit::Write {
+            slot: Slot::MethodBody {
+                id: method.item.identity.clone(),
+                index: method.item.index,
+            },
+            payload: (),
+            compose: method_body_written(plan, &method.item.identity)
+                .then_some(CompositionContract::FoldRespellEmission),
+            origins: vec![method_signature_origin(&method.item.identity)],
+        });
+    }
+    if let Some(Edit::Write { origins, .. }) = edits.first_mut() {
+        origins.extend(derived_origin_seeds(&derived));
+    }
+    let primary = children
+        .first()
+        .map(|child| Declaration::Child(child.clone()))
+        .unwrap_or_else(|| Declaration::Class(report.class.clone()));
+    let committed = commit_assembled(
+        plan,
+        ProjectionKind::MemberFold,
+        primary,
+        RelatedUses::NoAffectedUses,
+        Vec::new(),
+        edits,
+        &report.text,
+        text,
+        derived,
+    )?;
+    Ok((
+        committed
+            .new_text
+            .expect("an assembly placement produces text"),
+        committed.placed_derived,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_anonymous_projection(
+    plan: &mut ClassModificationPlan,
+    channel: ProjectionKind,
+    root: &mut ClassSourceReport,
+    method_index: usize,
+    root_method: &PhysicalMethodId,
+    allocation_bci: u32,
+    constructor_bci: u32,
+    children: &[PhysicalDefinitionId],
+    projected_text: String,
+    projected_method_text: String,
+    derived: Vec<class_source::MemberFamilyDerivedProjection>,
+    publish_derived: bool,
+) -> std::result::Result<(), Conflict> {
+    let method_index_in_table = root.methods[method_index].item.index;
+    let mut edits = vec![Edit::Write {
+        slot: Slot::MethodBody {
+            id: root_method.clone(),
+            index: method_index_in_table,
+        },
+        payload: (),
+        compose: None,
+        origins: derived_origin_seeds(&derived),
+    }];
+    for child in children {
+        if child_hidden(plan, child) {
+            continue;
+        }
+        edits.push(Edit::Hide {
+            target: Declaration::Child(child.clone()),
+            rendering: HiddenRendering::Omitted,
+            origins: vec![class_definition_origin(child)],
+        });
+    }
+    let committed = commit_assembled(
+        plan,
+        channel,
+        Declaration::Method {
+            id: root_method.clone(),
+            index: method_index_in_table,
+        },
+        RelatedUses::Closed {
+            scope: UseScope::CurrentClass(root.class.clone()),
+            sites: vec![UseSite::CreationSite {
+                caller: root_method.clone(),
+                allocation_bci,
+                constructor_bci,
+                disposition: UseDisposition::Rewritten,
+            }],
+        },
+        Vec::new(),
+        edits,
+        &root.text,
+        projected_text,
+        derived,
+    )?;
+    root.text = committed
+        .new_text
+        .expect("an assembly placement produces text");
+    root.methods[method_index].text = projected_method_text;
+    if publish_derived {
+        root.anonymous_interface_projection =
+            class_source::ClassSourceAnonymousInterfaceProjection::Projected {
+                derived: committed.placed_derived,
+            };
+    }
+    Ok(())
+}
+
+fn method_signature_origin(method: &PhysicalMethodId) -> OriginSeed {
+    OriginSeed::Metadata(class_source::MemberFamilyPhysicalAnchor::MethodSignature {
+        method: method.clone(),
+    })
+}
+
+fn method_bci_origin(method: &PhysicalMethodId, bci: u32) -> OriginSeed {
+    OriginSeed::MethodBci {
+        method: method.clone(),
+        bci,
+    }
+}
+
+fn field_anchor(field: &PhysicalMemberId, index: u64) -> OriginSeed {
+    OriginSeed::Metadata(class_source::MemberFamilyPhysicalAnchor::Field {
+        field: field.clone(),
+        index,
+    })
+}
+
+fn method_body_written(plan: &ClassModificationPlan, method: &PhysicalMethodId) -> bool {
+    plan.committed().iter().any(|receipt| {
+        receipt
+            .written_slots
+            .iter()
+            .any(|slot| matches!(slot, Slot::MethodBody { id, .. } if id == method))
+    })
+}
+
+fn method_declaration_written(plan: &ClassModificationPlan, method: &PhysicalMethodId) -> bool {
+    plan.committed().iter().any(|receipt| {
+        receipt
+            .written_slots
+            .iter()
+            .any(|slot| matches!(slot, Slot::MethodDeclaration { id, .. } if id == method))
+    })
+}
+
+fn field_declaration_written(plan: &ClassModificationPlan, field: &PhysicalMemberId) -> bool {
+    plan.committed().iter().any(|receipt| {
+        receipt
+            .written_slots
+            .iter()
+            .any(|slot| matches!(slot, Slot::FieldDeclaration { id, .. } if id == field))
+    })
+}
+
+fn declaration_hidden(plan: &ClassModificationPlan, key_method: &PhysicalMethodId) -> bool {
+    plan.committed().iter().any(|receipt| {
+        receipt
+            .hidden_targets
+            .iter()
+            .any(|(target, _)| matches!(target, Declaration::Method { id, .. } if id == key_method))
+    })
+}
+
+fn member_slots_plan(
+    channel: ProjectionKind,
+    primary: Declaration,
+    uses: RelatedUses,
+    effects: Vec<EffectRequirement>,
+    edits: Vec<Edit<()>>,
+    require_closed_uses: bool,
+) -> CandidatePlan<()> {
+    CandidatePlan {
+        channel,
+        primary,
+        uses,
+        effects,
+        dependencies: Vec::new(),
+        edits,
+        placement: Placement::MemberSlots,
+        require_closed_uses,
+    }
+}
+
+#[derive(Default)]
+struct DeclaredInstallUndo {
+    methods: Vec<(usize, class_source::GenericCallProjectionState)>,
+    fields: Vec<(usize, ClassSourceField)>,
+}
+
+fn projection_overlay(method: &ClassSourceMethod) -> class_source::GenericCallProjectionState {
+    class_source::GenericCallProjectionState {
+        declaration: method.declaration.clone(),
+        text: method.text.clone(),
+        markers: method.markers.clone(),
+        same_class_generic_body_proof: method.same_class_generic_body_proof.clone(),
+        generic_signature_refused: method.generic_signature_refused,
+        generic_signature_projected: method.generic_signature_projected,
+        enum_constructor_source_tail: method.enum_constructor_source_tail,
+        enum_constructor_signature_erasure_refused: method
+            .enum_constructor_signature_erasure_refused,
+    }
+}
+
+fn declaration_snapshot(declaration: &ClassSourceDeclaration) -> ClassSourceDeclaration {
+    ClassSourceDeclaration {
+        item: declaration.item.clone(),
+        name: declaration.name.clone(),
+        declaration: declaration.declaration.clone(),
+        annotation_attributes: declaration.annotation_attributes.clone(),
+        annotation_uses: declaration.annotation_uses.clone(),
+        annotation_refusals: declaration.annotation_refusals.clone(),
+        generic_signature: declaration.generic_signature.clone(),
+        generic_refusal: declaration.generic_refusal.clone(),
+        generic_type_parameters: declaration.generic_type_parameters.clone(),
+        generic_scope: declaration.generic_scope.clone(),
+        header_interface_arguments: declaration.header_interface_arguments.clone(),
+    }
+}
+
+fn restore_declaration(declaration: &mut ClassSourceDeclaration, snapshot: ClassSourceDeclaration) {
+    *declaration = snapshot;
+}
+
+fn class_definition_origin(definition: &PhysicalDefinitionId) -> OriginSeed {
+    OriginSeed::Metadata(class_source::MemberFamilyPhysicalAnchor::ClassDefinition {
+        definition: definition.clone(),
+    })
+}
+
+fn field_hidden(plan: &ClassModificationPlan, field: &PhysicalMemberId) -> bool {
+    plan.committed().iter().any(|receipt| {
+        receipt
+            .hidden_targets
+            .iter()
+            .any(|(target, _)| matches!(target, Declaration::Field { id, .. } if id == field))
+    })
+}
+
+fn method_unclaimed(plan: &ClassModificationPlan, method: &PhysicalMethodId) -> bool {
+    !declaration_hidden(plan, method)
+        && !method_body_written(plan, method)
+        && !method_declaration_written(plan, method)
+}
+
+fn field_unclaimed(plan: &ClassModificationPlan, field: &PhysicalMemberId) -> bool {
+    !field_hidden(plan, field) && !field_declaration_written(plan, field)
+}
+
+fn commit_static_initializer(
+    plan: &mut ClassModificationPlan,
+    definition: &PhysicalDefinitionId,
+    proof: &ClassSourceInitializerProof,
+    fields: &[ClassSourceField],
+    methods: &[ClassSourceMethod],
+    declarations_before: &[Option<String>],
+    order: &[usize],
+) -> bool {
+    let mut edits = vec![Edit::Write {
+        slot: Slot::FieldOrder(definition.clone()),
+        payload: (),
+        compose: None,
+        origins: vec![class_definition_origin(definition)],
+    }];
+    let mut effects = Vec::new();
+    if let ClassSourceInitializerProof::Proved { fields: proved } = proof {
+        for proved_field in proved {
+            let Some(field) = fields
+                .iter()
+                .find(|field| field.item.index == proved_field.field_index)
+            else {
+                continue;
+            };
+            let position = order
+                .iter()
+                .position(|slot| {
+                    fields
+                        .get(*slot)
+                        .is_some_and(|field| field.item.index == proved_field.field_index)
+                })
+                .unwrap_or(proved_field.write_order);
+            effects.push(EffectRequirement {
+                kind: EffectKind::ClinitWriteOrder,
+                order: u32::try_from(position).unwrap_or(u32::MAX),
+                anchor: Some(class_source::MemberFamilyPhysicalAnchor::Field {
+                    field: field.item.identity.clone(),
+                    index: field.item.index,
+                }),
+                description: "static field initializer write order".to_owned(),
+            });
+        }
+    }
+    for (index, field) in fields.iter().enumerate() {
+        if declarations_before.get(index) != Some(&field.declaration) {
+            edits.push(Edit::Write {
+                slot: Slot::FieldDeclaration {
+                    id: field.item.identity.clone(),
+                    index: field.item.index,
+                },
+                payload: (),
+                compose: field_declaration_written(plan, &field.item.identity)
+                    .then_some(CompositionContract::FieldInitializerAppend),
+                origins: vec![field_anchor(&field.item.identity, field.item.index)],
+            });
+        }
+    }
+    if let Some(clinit) = methods.iter().find(|method| {
+        method.item.identity.name.0 == b"<clinit>" && method.item.identity.descriptor.0 == b"()V"
+    }) && method_unclaimed(plan, &clinit.item.identity)
+    {
+        edits.push(Edit::Hide {
+            target: Declaration::Method {
+                id: clinit.item.identity.clone(),
+                index: clinit.item.index,
+            },
+            rendering: HiddenRendering::Omitted,
+            origins: vec![method_signature_origin(&clinit.item.identity)],
+        });
+    }
+    let primary = fields
+        .first()
+        .map(|field| Declaration::Field {
+            id: field.item.identity.clone(),
+            index: field.item.index,
+        })
+        .unwrap_or_else(|| Declaration::Class(definition.clone()));
+    commit_first_pass(
+        plan,
+        FirstPassBoundary::StaticInitializer,
+        definition,
+        member_slots_plan(
+            ProjectionKind::StaticInitializer,
+            primary,
+            RelatedUses::NoAffectedUses,
+            effects,
+            edits,
+            false,
+        ),
+    )
+}
+
+fn commit_instance_array_initializer(
+    plan: &mut ClassModificationPlan,
+    definition: &PhysicalDefinitionId,
+    fields: &[ClassSourceField],
+    methods: &[ClassSourceMethod],
+    declarations_before: &[Option<String>],
+    staged_methods: &[(u64, String)],
+) -> bool {
+    let mut edits = Vec::new();
+    let mut effects = Vec::new();
+    for (index, field) in fields.iter().enumerate() {
+        if declarations_before.get(index) == Some(&field.declaration) {
+            continue;
+        }
+        edits.push(Edit::Write {
+            slot: Slot::FieldDeclaration {
+                id: field.item.identity.clone(),
+                index: field.item.index,
+            },
+            payload: (),
+            compose: field_declaration_written(plan, &field.item.identity)
+                .then_some(CompositionContract::FieldInitializerAppend),
+            origins: vec![field_anchor(&field.item.identity, field.item.index)],
+        });
+        let order = u32::try_from(effects.len()).unwrap_or(u32::MAX);
+        effects.push(EffectRequirement {
+            kind: EffectKind::ClinitWriteOrder,
+            order,
+            anchor: Some(class_source::MemberFamilyPhysicalAnchor::Field {
+                field: field.item.identity.clone(),
+                index: field.item.index,
+            }),
+            description: "instance array field initializer".to_owned(),
+        });
+    }
+    for (offset, (member_index, _)) in staged_methods.iter().enumerate() {
+        let Some(method) = methods
+            .iter()
+            .find(|method| method.item.index == *member_index)
+        else {
+            continue;
+        };
+        edits.push(Edit::Write {
+            slot: Slot::MethodBody {
+                id: method.item.identity.clone(),
+                index: method.item.index,
+            },
+            payload: (),
+            compose: None,
+            origins: vec![method_signature_origin(&method.item.identity)],
+        });
+        effects.push(EffectRequirement {
+            kind: EffectKind::ConstructorDelegation,
+            order: u32::try_from(offset).unwrap_or(u32::MAX),
+            anchor: Some(class_source::MemberFamilyPhysicalAnchor::MethodSignature {
+                method: method.item.identity.clone(),
+            }),
+            description: "instance array constructor delegation".to_owned(),
+        });
+    }
+    if edits.is_empty() {
+        return true;
+    }
+    let primary = match &edits[0] {
+        Edit::Write { slot, .. } => slot.owner_declaration(),
+        Edit::Hide { target, .. } => target.clone(),
+        Edit::Marker { .. } => Declaration::Class(definition.clone()),
+    };
+    commit_first_pass(
+        plan,
+        FirstPassBoundary::InstanceArrayInitializer,
+        definition,
+        member_slots_plan(
+            ProjectionKind::InstanceArrayInitializer,
+            primary,
+            RelatedUses::NoAffectedUses,
+            effects,
+            edits,
+            false,
+        ),
+    )
+}
+
+fn commit_enum_constants(
+    plan: &mut ClassModificationPlan,
+    definition: &PhysicalDefinitionId,
+    fields: &[ClassSourceField],
+    methods: &[ClassSourceMethod],
+    projection: &class_source::ClassSourceEnumProjectionTexts,
+) -> bool {
+    let mut edits = Vec::new();
+    let mut hidden_fields = projection.constant_field_indices.clone();
+    hidden_fields.push(projection.backing_field_index);
+    for index in hidden_fields {
+        let Some(field) = fields.iter().find(|field| field.item.index == index) else {
+            continue;
+        };
+        if !field_unclaimed(plan, &field.item.identity) {
+            continue;
+        }
+        edits.push(Edit::Hide {
+            target: Declaration::Field {
+                id: field.item.identity.clone(),
+                index: field.item.index,
+            },
+            rendering: HiddenRendering::Omitted,
+            origins: vec![field_anchor(&field.item.identity, field.item.index)],
+        });
+    }
+    for index in &projection.implicit_method_indices {
+        if projection
+            .constructor_texts
+            .iter()
+            .any(|constructor| constructor.member == *index)
+        {
+            continue;
+        }
+        let Some(method) = methods.iter().find(|method| method.item.index == *index) else {
+            continue;
+        };
+        if !method_unclaimed(plan, &method.item.identity) {
+            continue;
+        }
+        edits.push(Edit::Hide {
+            target: Declaration::Method {
+                id: method.item.identity.clone(),
+                index: method.item.index,
+            },
+            rendering: HiddenRendering::Omitted,
+            origins: vec![method_signature_origin(&method.item.identity)],
+        });
+    }
+    for constructor in &projection.constructor_texts {
+        let Some(method) = methods
+            .iter()
+            .find(|method| method.item.index == constructor.member)
+        else {
+            continue;
+        };
+        if !method_unclaimed(plan, &method.item.identity) {
+            continue;
+        }
+        edits.push(Edit::Write {
+            slot: Slot::MethodBody {
+                id: method.item.identity.clone(),
+                index: method.item.index,
+            },
+            payload: (),
+            compose: None,
+            origins: vec![method_signature_origin(&method.item.identity)],
+        });
+    }
+    if edits.is_empty() {
+        return true;
+    }
+    let primary = match &edits[0] {
+        Edit::Hide { target, .. } => target.clone(),
+        Edit::Write { slot, .. } => slot.owner_declaration(),
+        Edit::Marker { .. } => Declaration::Class(definition.clone()),
+    };
+    commit_first_pass(
+        plan,
+        FirstPassBoundary::EnumConstants,
+        definition,
+        member_slots_plan(
+            ProjectionKind::EnumConstants,
+            primary,
+            RelatedUses::NoAffectedUses,
+            Vec::new(),
+            edits,
+            false,
+        ),
+    )
+}
+
+fn commit_assert_statements(
+    plan: &mut ClassModificationPlan,
+    definition: &PhysicalDefinitionId,
+    fields: &[ClassSourceField],
+    methods: &[ClassSourceMethod],
+    texts_before: &[String],
+    field_uses: &[jarde_java::report::ClassSourceEnumSwitchFieldUse],
+    omitted_methods: &[u64],
+    field_index: u64,
+) -> bool {
+    let Some(field) = fields.iter().find(|field| field.item.index == field_index) else {
+        return false;
+    };
+    let field_origin = field_anchor(&field.item.identity, field.item.index);
+    let mut edits = vec![Edit::Hide {
+        target: Declaration::Field {
+            id: field.item.identity.clone(),
+            index: field.item.index,
+        },
+        rendering: HiddenRendering::Omitted,
+        origins: vec![field_origin.clone(), class_definition_origin(definition)],
+    }];
+    let mut sites = Vec::new();
+    let mut effects = Vec::new();
+    let mut order = 0u32;
+    for (index, method) in methods.iter().enumerate() {
+        let changed = texts_before
+            .get(index)
+            .is_some_and(|text| text != &method.text);
+        let omitted = omitted_methods.contains(&method.item.index);
+        if !changed && !omitted {
+            continue;
+        }
+        let mut origins = vec![
+            method_signature_origin(&method.item.identity),
+            field_origin.clone(),
+        ];
+        for site in field_uses {
+            if site.member.as_ref() != Some(&method.item.identity) {
+                continue;
+            }
+            sites.push(UseSite::MethodPoint {
+                caller: method.item.identity.clone(),
+                bci: site.bci,
+                disposition: UseDisposition::Rewritten,
+            });
+            origins.push(method_bci_origin(&method.item.identity, site.bci));
+            effects.push(EffectRequirement {
+                kind: if site.write {
+                    EffectKind::ClinitWriteOrder
+                } else {
+                    EffectKind::GuardCheckOrder
+                },
+                order,
+                anchor: Some(class_source::MemberFamilyPhysicalAnchor::MethodPoint {
+                    method: method.item.identity.clone(),
+                    bci: site.bci,
+                }),
+                description: "assert switch-field use".to_owned(),
+            });
+            order = order.saturating_add(1);
+        }
+        if omitted {
+            edits.push(Edit::Hide {
+                target: Declaration::Method {
+                    id: method.item.identity.clone(),
+                    index: method.item.index,
+                },
+                rendering: HiddenRendering::Omitted,
+                origins,
+            });
+        } else {
+            edits.push(Edit::Write {
+                slot: Slot::MethodBody {
+                    id: method.item.identity.clone(),
+                    index: method.item.index,
+                },
+                payload: (),
+                compose: None,
+                origins,
+            });
+        }
+    }
+    commit_first_pass(
+        plan,
+        FirstPassBoundary::AssertStatement,
+        definition,
+        member_slots_plan(
+            ProjectionKind::AssertStatement,
+            Declaration::Field {
+                id: field.item.identity.clone(),
+                index: field.item.index,
+            },
+            RelatedUses::Closed {
+                scope: UseScope::CurrentClass(definition.clone()),
+                sites,
+            },
+            effects,
+            edits,
+            true,
+        ),
+    )
+}
+
+fn commit_declared_generic_types(
+    plan: &mut ClassModificationPlan,
+    definition: &PhysicalDefinitionId,
+    declaration: &ClassSourceDeclaration,
+    before: &ClassSourceDeclaration,
+    methods: &[ClassSourceMethod],
+    fields: &[ClassSourceField],
+    undo: &DeclaredInstallUndo,
+) -> bool {
+    let mut edits = Vec::new();
+    if declaration.declaration != before.declaration
+        || declaration.generic_refusal != before.generic_refusal
+        || declaration.generic_type_parameters != before.generic_type_parameters
+    {
+        edits.push(Edit::Write {
+            slot: Slot::ClassHeader(definition.clone()),
+            payload: (),
+            compose: None,
+            origins: vec![class_definition_origin(definition)],
+        });
+    }
+    for (index, previous) in &undo.methods {
+        let method = &methods[*index];
+        let origins = vec![method_signature_origin(&method.item.identity)];
+        if method.declaration != previous.declaration
+            && !method_declaration_written(plan, &method.item.identity)
+        {
+            edits.push(Edit::Write {
+                slot: Slot::MethodDeclaration {
+                    id: method.item.identity.clone(),
+                    index: method.item.index,
+                },
+                payload: (),
+                compose: None,
+                origins: origins.clone(),
+            });
+        }
+        if method.text != previous.text {
+            edits.push(Edit::Write {
+                slot: Slot::MethodBody {
+                    id: method.item.identity.clone(),
+                    index: method.item.index,
+                },
+                payload: (),
+                compose: method_body_written(plan, &method.item.identity)
+                    .then_some(CompositionContract::DeclaredBodyOverDeclaration),
+                origins,
+            });
+        }
+    }
+    for (index, previous) in &undo.fields {
+        let field = &fields[*index];
+        if field.declaration == previous.declaration
+            && field.markers == previous.markers
+            && field.generic_signature_projected == previous.generic_signature_projected
+        {
+            continue;
+        }
+        if field_declaration_written(plan, &field.item.identity) {
+            continue;
+        }
+        edits.push(Edit::Write {
+            slot: Slot::FieldDeclaration {
+                id: field.item.identity.clone(),
+                index: field.item.index,
+            },
+            payload: (),
+            compose: None,
+            origins: vec![field_anchor(&field.item.identity, field.item.index)],
+        });
+    }
+    if edits.is_empty() {
+        return true;
+    }
+    commit_first_pass(
+        plan,
+        FirstPassBoundary::DeclaredGenericTypes,
+        definition,
+        member_slots_plan(
+            ProjectionKind::DeclaredGenericTypes,
+            Declaration::Class(definition.clone()),
+            RelatedUses::NoAffectedUses,
+            Vec::new(),
+            edits,
+            false,
+        ),
+    )
+}
+
+fn commit_package_info(
+    plan: &mut ClassModificationPlan,
+    definition: &PhysicalDefinitionId,
+    base: &str,
+    replacement: Option<&str>,
+    marker: Option<&str>,
+) -> bool {
+    let revision = plan.bind_text(base);
+    let splice = if let Some(replacement) = replacement {
+        Splice {
+            old: 0..base.len(),
+            replacement: replacement.to_owned(),
+            derived: Vec::new(),
+        }
+    } else {
+        Splice {
+            old: 0..0,
+            replacement: marker.unwrap_or("").to_owned(),
+            derived: Vec::new(),
+        }
+    };
+    let mut edits = vec![Edit::Write {
+        slot: Slot::UnitForm(definition.clone()),
+        payload: (),
+        compose: None,
+        origins: vec![class_definition_origin(definition)],
+    }];
+    if let Some(marker) = marker {
+        edits.push(Edit::Marker {
+            line: marker.to_owned(),
+            origins: vec![class_definition_origin(definition)],
+        });
+    }
+    commit_first_pass(
+        plan,
+        FirstPassBoundary::PackageInfo,
+        definition,
+        CandidatePlan {
+            channel: ProjectionKind::PackageInfo,
+            primary: Declaration::Class(definition.clone()),
+            uses: RelatedUses::NoAffectedUses,
+            effects: Vec::new(),
+            dependencies: Vec::new(),
+            edits,
+            placement: Placement::Splices {
+                base: revision,
+                edits: vec![splice],
+                derived: Vec::new(),
+            },
+            require_closed_uses: false,
+        },
+    )
 }
 
 /// One class's proved javac assert pattern: the synthetic switch field this projection hides.
@@ -11566,6 +13459,7 @@ fn project_declared_method_bodies(
         Vec<String>,
         Vec<class_source::ClassSourceBodySegment>,
     )>,
+    undo: &mut DeclaredInstallUndo,
     budget: &mut Budget,
 ) -> Result<()> {
     use jarde_java::report::DeclaredGenericMemberTypes as Member;
@@ -11960,11 +13854,14 @@ fn project_declared_method_bodies(
     staged_emissions.reserve(staged.len());
     for (index, (state, _ast, body, segments, _, text)) in staged {
         let member = methods[index].item.index;
+        undo.methods
+            .push((index, projection_overlay(&methods[index])));
         methods[index].install_generic_call_projection_state(state);
         staged_texts.push((member, text));
         staged_emissions.push((member, body, Vec::new(), segments));
     }
     for (index, field) in staged_fields {
+        undo.fields.push((index, fields[index].clone()));
         fields[index] = field;
     }
     if let Some((header, _, _)) = header_candidate {
@@ -12753,6 +14650,8 @@ fn project_generic_call_components(
     bytes: &[u8],
     pool: &[CpEntryFacts],
     use_facts: class_source::SameClassUseFacts<'_>,
+    definition: &PhysicalDefinitionId,
+    plan: &mut ClassModificationPlan,
     budget: &mut Budget,
 ) -> Result<()> {
     if inputs.is_empty() {
@@ -14063,6 +15962,97 @@ fn project_generic_call_components(
                     {
                         reject_generic_call_component!();
                         break;
+                    }
+                }
+            }
+            if group_closed {
+                let changed = staged
+                    .iter()
+                    .filter(|(index, state)| {
+                        let method = &methods[**index];
+                        method.declaration != state.declaration
+                            || method.text != state.text
+                            || method.markers != state.markers
+                            || method.generic_signature_projected
+                                != state.generic_signature_projected
+                            || method.generic_signature_refused != state.generic_signature_refused
+                            || method.same_class_generic_body_proof
+                                != state.same_class_generic_body_proof
+                    })
+                    .map(|(index, _)| *index)
+                    .collect::<Vec<_>>();
+                if !changed.is_empty() {
+                    let mut edits = Vec::new();
+                    let mut sites = Vec::new();
+                    for invoke in invokes {
+                        if invoke.owner.as_slice() != class_internal {
+                            continue;
+                        }
+                        let targets_component = component.members.iter().any(|index| {
+                            method_headers[*index].name.raw().0 == invoke.name
+                                && method_headers[*index].descriptor.raw().0 == invoke.descriptor
+                        });
+                        if !targets_component {
+                            continue;
+                        }
+                        sites.push(UseSite::MethodPoint {
+                            caller: invoke.physical_caller.clone(),
+                            bci: invoke.bci,
+                            disposition: UseDisposition::Rewritten,
+                        });
+                    }
+                    for index in &changed {
+                        let method = &methods[*index];
+                        let mut origins = vec![method_signature_origin(&method.item.identity)];
+                        for site in &sites {
+                            if let UseSite::MethodPoint { caller, bci, .. } = site
+                                && caller == &method.item.identity
+                            {
+                                origins.push(method_bci_origin(caller, *bci));
+                            }
+                        }
+                        edits.push(Edit::Write {
+                            slot: Slot::MethodDeclaration {
+                                id: method.item.identity.clone(),
+                                index: method.item.index,
+                            },
+                            payload: (),
+                            compose: None,
+                            origins: origins.clone(),
+                        });
+                        edits.push(Edit::Write {
+                            slot: Slot::MethodBody {
+                                id: method.item.identity.clone(),
+                                index: method.item.index,
+                            },
+                            payload: (),
+                            compose: None,
+                            origins,
+                        });
+                    }
+                    let primary_index = changed[0];
+                    let primary_method = &methods[primary_index];
+                    let candidate = member_slots_plan(
+                        ProjectionKind::GenericCallComponent,
+                        Declaration::Method {
+                            id: primary_method.item.identity.clone(),
+                            index: primary_method.item.index,
+                        },
+                        RelatedUses::Closed {
+                            scope: UseScope::CurrentClass(definition.clone()),
+                            sites,
+                        },
+                        Vec::new(),
+                        edits,
+                        true,
+                    );
+                    if !commit_first_pass(
+                        plan,
+                        FirstPassBoundary::GenericCallComponent,
+                        definition,
+                        candidate,
+                    ) {
+                        group_closed = false;
                     }
                 }
             }
@@ -15715,6 +17705,7 @@ enum ArrayBootstrapArgument {
 }
 
 fn project_class_source_integer_constant_names(
+    plan: &mut ClassModificationPlan,
     report: &mut ClassSourceReport,
     asts: &[(
         PhysicalMethodId,
@@ -15798,13 +17789,74 @@ fn project_class_source_integer_constant_names(
     else {
         return Ok(());
     };
+    let mut edits = Vec::new();
+    let mut dependencies = Vec::new();
+    let mut seen_fields = Vec::new();
+    for projection in &derived {
+        for anchor in &projection.anchors {
+            if let class_source::MemberFamilyPhysicalAnchor::Field { field, index } = anchor
+                && !seen_fields.iter().any(|seen| seen == field)
+            {
+                seen_fields.push(field.clone());
+                dependencies.push(Dependency::SourceDeclarationVisible(Declaration::Field {
+                    id: field.clone(),
+                    index: *index,
+                }));
+            }
+        }
+    }
+    for staged in &projected {
+        let Some(method) = report
+            .methods
+            .iter()
+            .find(|method| method.item.index == staged.index)
+        else {
+            continue;
+        };
+        if declaration_hidden(plan, &method.item.identity) {
+            continue;
+        }
+        edits.push(Edit::Write {
+            slot: Slot::MethodBody {
+                id: method.item.identity.clone(),
+                index: method.item.index,
+            },
+            payload: (),
+            compose: method_body_written(plan, &method.item.identity)
+                .then_some(CompositionContract::FoldRespellEmission),
+            origins: derived_origin_seeds(&staged.derived),
+        });
+    }
+    if edits.is_empty() {
+        return Ok(());
+    }
+    let primary = match &edits[0] {
+        Edit::Write { slot, .. } => slot.owner_declaration(),
+        Edit::Hide { target, .. } => target.clone(),
+        Edit::Marker { .. } => Declaration::Class(report.class.clone()),
+    };
+    let Ok(committed) = commit_assembled(
+        plan,
+        ProjectionKind::IntegerConstantNames,
+        primary,
+        RelatedUses::NoAffectedUses,
+        dependencies,
+        edits,
+        &report.text,
+        text,
+        derived,
+    ) else {
+        return Ok(());
+    };
     for (method, staged) in report.methods.iter_mut().zip(staged_method_texts) {
         if let Some(text) = staged {
             method.text = text;
         }
     }
-    report.text = text;
-    report.integer_constant_projections = derived;
+    report.text = committed
+        .new_text
+        .expect("an assembly placement produces text");
+    report.integer_constant_projections = committed.placed_derived;
     Ok(())
 }
 
@@ -16536,6 +18588,7 @@ fn project_direct_override_annotations(
     content: &[ArtifactSnapshot],
     environment: &ResolutionEnvironment,
     report: &mut ClassSourceReport,
+    plan: &mut ClassModificationPlan,
     budget: &mut Budget,
 ) -> Result<()> {
     let Some(declaration) = &report.declaration else {
@@ -16707,10 +18760,68 @@ fn project_direct_override_annotations(
             .saturating_mul("    @Override\n".len() as u64),
     )?;
     staged.sort_by_key(|(offset, _)| *offset);
-    for (offset, _) in staged.iter().rev() {
-        report.text.insert_str(*offset, "    @Override\n");
+    let mut splices = Vec::new();
+    let mut edits = Vec::new();
+    let mut proofs = Vec::new();
+    for (offset, proof) in staged {
+        let Some(method) = report
+            .methods
+            .iter()
+            .find(|method| method.item.identity == proof.child)
+        else {
+            continue;
+        };
+        if declaration_hidden(plan, &proof.child) {
+            continue;
+        }
+        splices.push(Splice {
+            old: offset..offset,
+            replacement: "    @Override\n".to_owned(),
+            derived: Vec::new(),
+        });
+        edits.push(Edit::Write {
+            slot: Slot::MethodDeclaration {
+                id: proof.child.clone(),
+                index: method.item.index,
+            },
+            payload: (),
+            compose: Some(CompositionContract::OverrideAnnotationPrepend),
+            origins: vec![method_signature_origin(&proof.child)],
+        });
+        proofs.push(proof);
     }
-    report.direct_override_proofs = staged.into_iter().map(|(_, proof)| proof).collect();
+    if edits.is_empty() {
+        return Ok(());
+    }
+    let base = plan.ensure_text_bound(&report.text);
+    let primary = match &edits[0] {
+        Edit::Write { slot, .. } => slot.owner_declaration(),
+        Edit::Hide { target, .. } => target.clone(),
+        Edit::Marker { .. } => Declaration::Class(report.class.clone()),
+    };
+    let Ok(committed) = commit_post(
+        plan,
+        CandidatePlan {
+            channel: ProjectionKind::DirectOverride,
+            primary,
+            uses: RelatedUses::NoAffectedUses,
+            effects: Vec::new(),
+            dependencies: Vec::new(),
+            edits,
+            placement: Placement::Splices {
+                base,
+                edits: splices,
+                derived: Vec::new(),
+            },
+            require_closed_uses: false,
+        },
+    ) else {
+        return Ok(());
+    };
+    report.text = committed
+        .new_text
+        .expect("a splice placement produces text");
+    report.direct_override_proofs = proofs;
     Ok(())
 }
 
@@ -31853,6 +33964,7 @@ fn rerun_pool_spelled_structural_reads(
     evidence: &RecoveryEvidenceRequest,
     report: &mut class_source::ClassSourceReport,
     nested_members: &[String],
+    plan: &mut ClassModificationPlan,
     budget: &mut Budget,
 ) -> Result<()> {
     // The screen is textual and conservative: it only names members for a rerun, and the rerun's
@@ -31950,7 +34062,57 @@ fn rerun_pool_spelled_structural_reads(
         let rerun_record = previous.with_rerun_body(Box::new(rerun_report), analysis);
         // The assembled text carries the member's own text verbatim, so the refusal replaces the
         // recovery at exactly one place — the member this rerun ran for.
-        report.text = report.text.replacen(&previous_text, &rerun_record.text, 1);
+        if report.text.match_indices(&previous_text).count() != 1 {
+            continue;
+        }
+        let Some(offset) = report.text.find(&previous_text) else {
+            continue;
+        };
+        if declaration_hidden(plan, &identity) {
+            continue;
+        }
+        let base = plan.ensure_text_bound(&report.text);
+        let method_index = report.methods[index].item.index;
+        let Ok(committed) = commit_post(
+            plan,
+            CandidatePlan {
+                channel: ProjectionKind::PoolSpelledFallback,
+                primary: Declaration::Method {
+                    id: identity.clone(),
+                    index: method_index,
+                },
+                uses: RelatedUses::NoAffectedUses,
+                effects: Vec::new(),
+                dependencies: Vec::new(),
+                edits: vec![Edit::Write {
+                    slot: Slot::MethodBody {
+                        id: identity,
+                        index: method_index,
+                    },
+                    payload: (),
+                    compose: method_body_written(plan, &report.methods[index].item.identity)
+                        .then_some(CompositionContract::BaselineFallbackSelection),
+                    origins: vec![method_signature_origin(
+                        &report.methods[index].item.identity,
+                    )],
+                }],
+                placement: Placement::Splices {
+                    base,
+                    edits: vec![Splice {
+                        old: offset..offset + previous_text.len(),
+                        replacement: rerun_record.text.clone(),
+                        derived: Vec::new(),
+                    }],
+                    derived: Vec::new(),
+                },
+                require_closed_uses: false,
+            },
+        ) else {
+            continue;
+        };
+        report.text = committed
+            .new_text
+            .expect("a splice placement produces text");
         report.methods[index] = rerun_record;
     }
     Ok(())
@@ -35352,7 +37514,13 @@ mod integer_constant_name_tests {
         second.text.insert_str(at, "        // competing body\n");
         let before = serde_json::to_value(&report).unwrap();
         let mut budget = task_budget(&[]).unwrap();
-        project_class_source_integer_constant_names(&mut report, &asts, &mut budget).unwrap();
+        project_class_source_integer_constant_names(
+            &mut ClassModificationPlan::new(),
+            &mut report,
+            &asts,
+            &mut budget,
+        )
+        .unwrap();
         assert!(
             budget.usage().output_bytes > 0,
             "first member was really emitted"
@@ -35370,11 +37538,18 @@ mod integer_constant_name_tests {
         let before = serde_json::to_value(&original).unwrap();
         let mut control = original.clone();
         let (mut wide, charges) = counted_budget(usize::MAX);
-        project_class_source_integer_constant_names(&mut control, &asts, &mut wide).unwrap();
+        project_class_source_integer_constant_names(
+            &mut ClassModificationPlan::new(),
+            &mut control,
+            &asts,
+            &mut wide,
+        )
+        .unwrap();
         assert_eq!(control.integer_constant_projections.len(), 2);
         assert!(control.text.contains("new int[]{VALUE}"));
         let completed = serde_json::to_value(&control).unwrap();
         project_class_source_integer_constant_names(
+            &mut ClassModificationPlan::new(),
             &mut control,
             &asts,
             &mut task_budget(&[]).unwrap(),
@@ -35389,8 +37564,13 @@ mod integer_constant_name_tests {
         limits.output_bytes = wide.usage().output_bytes - 1;
         let mut limited = Budget::new(limits);
         let mut report = original.clone();
-        let error = project_class_source_integer_constant_names(&mut report, &asts, &mut limited)
-            .unwrap_err();
+        let error = project_class_source_integer_constant_names(
+            &mut ClassModificationPlan::new(),
+            &mut report,
+            &asts,
+            &mut limited,
+        )
+        .unwrap_err();
         assert!(matches!(
             error,
             Error::BudgetExceeded {
@@ -35404,8 +37584,13 @@ mod integer_constant_name_tests {
         assert!(count > 3);
         let (mut cancelled, observer) = counted_budget(count - 1);
         let mut report = original;
-        let error = project_class_source_integer_constant_names(&mut report, &asts, &mut cancelled)
-            .unwrap_err();
+        let error = project_class_source_integer_constant_names(
+            &mut ClassModificationPlan::new(),
+            &mut report,
+            &asts,
+            &mut cancelled,
+        )
+        .unwrap_err();
         assert!(matches!(error, Error::Cancelled { .. }));
         assert_eq!(
             cancelled.usage().output_bytes,
@@ -36130,7 +38315,13 @@ mod integer_constant_name_tests {
         // and produce the known valid name projection.
         let mut control = baseline.clone();
         let asts = [(identity.clone(), ast.clone(), None, None)];
-        project_class_source_integer_constant_names(&mut control, &asts, &mut budget).unwrap();
+        project_class_source_integer_constant_names(
+            &mut ClassModificationPlan::new(),
+            &mut control,
+            &asts,
+            &mut budget,
+        )
+        .unwrap();
         assert!(control.text.contains("new int[]{VALUE}"));
         assert_eq!(control.integer_constant_projections.len(), 1);
 
@@ -36146,7 +38337,13 @@ mod integer_constant_name_tests {
         let before_text = baseline.text.clone();
         let before_method_text = baseline.methods[method_index].text.clone();
         let before_projections = baseline.integer_constant_projections.clone();
-        project_class_source_integer_constant_names(&mut baseline, &asts, &mut budget).unwrap();
+        project_class_source_integer_constant_names(
+            &mut ClassModificationPlan::new(),
+            &mut baseline,
+            &asts,
+            &mut budget,
+        )
+        .unwrap();
         assert_eq!(baseline.text, before_text);
         assert_eq!(baseline.methods[method_index].text, before_method_text);
         assert_eq!(baseline.integer_constant_projections, before_projections);
@@ -39524,6 +41721,7 @@ mod demand_result_tests {
             &evidence,
             &mut control_report,
             &nested_members,
+            &mut ClassModificationPlan::new(),
             &mut control_budget,
         )
         .unwrap();
@@ -39548,6 +41746,7 @@ mod demand_result_tests {
             &evidence,
             &mut stopped_report,
             &nested_members,
+            &mut ClassModificationPlan::new(),
             &mut stopped_budget,
         );
         result.unwrap();
@@ -39576,6 +41775,7 @@ mod demand_result_tests {
             &evidence,
             &mut output_report,
             &nested_members,
+            &mut ClassModificationPlan::new(),
             &mut output_budget,
         )
         .unwrap();
@@ -41244,7 +43444,7 @@ mod assert_group_source_policy_tests {
         .unwrap() else {
             panic!("fixed class binds uniquely")
         };
-        let (mut report, _, asts, _, nesting, _) = engine
+        let (mut report, _, asts, _, nesting, _, _) = engine
             .prepare_physical_class_source(
                 std::slice::from_ref(&snapshot),
                 &request,
@@ -43726,5 +45926,658 @@ mod owner_census_policy_tests {
             failures.is_empty(),
             "owner scan stop relay failures: {failures:?}"
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod class_source_plan_tests {
+    use super::{
+        CandidatePlan, ClassModificationPlan, ClassSourceReport, Declaration, Edit, Engine,
+        FirstPassBoundary, PhysicalDefinitionId, Placement, ProjectionKind, RelatedUses,
+    };
+    use crate::{
+        ArtifactInput, ClassNameQuery, ClassRef, ClassSourceRequest, EnvironmentPolicy,
+        EnvironmentRequest, LayoutMode, LoaderId, OperationOutcome, PhysicalScope, RuntimeProfile,
+        SourceTarget,
+    };
+    use jarde_java::class_source_plan::Receipt;
+    use jarde_reader::model::MemberKey;
+    use rawzip::{CompressionMethod, ZipArchiveWriter, path::EntryPath};
+    use std::cell::RefCell;
+    use std::fs;
+    use std::io::{Cursor, Write};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    thread_local! {
+        static DEPTH: RefCell<usize> = const { RefCell::new(0) };
+        static OBSERVED: RefCell<Vec<Receipt>> = const { RefCell::new(Vec::new()) };
+        static INJECT: RefCell<Option<FirstPassBoundary>> = const { RefCell::new(None) };
+        static POST_INJECT: RefCell<Option<ProjectionKind>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) struct Observation {
+        _private: (),
+    }
+
+    impl Observation {
+        pub(crate) fn enter() -> Self {
+            DEPTH.with(|depth| {
+                let mut depth = depth.borrow_mut();
+                if *depth == 0 {
+                    OBSERVED.with(|observed| observed.borrow_mut().clear());
+                }
+                *depth += 1;
+            });
+            Self { _private: () }
+        }
+    }
+
+    impl Drop for Observation {
+        fn drop(&mut self) {
+            DEPTH.with(|depth| {
+                let mut depth = depth.borrow_mut();
+                *depth = depth.saturating_sub(1);
+            });
+        }
+    }
+
+    pub(crate) fn record(plan: ClassModificationPlan) {
+        DEPTH.with(|depth| {
+            if *depth.borrow() == 1 {
+                OBSERVED.with(|observed| *observed.borrow_mut() = plan.committed().to_vec());
+            }
+        });
+    }
+
+    pub(crate) fn before_boundary(
+        boundary: FirstPassBoundary,
+        definition: &PhysicalDefinitionId,
+        plan: &mut ClassModificationPlan,
+        candidate: &CandidatePlan<()>,
+    ) {
+        let armed = INJECT.with(|slot| {
+            let armed = slot.borrow().as_ref() == Some(&boundary);
+            if armed {
+                *slot.borrow_mut() = None;
+            }
+            armed
+        });
+        if !armed {
+            return;
+        }
+        let Some(edit) = candidate
+            .edits
+            .iter()
+            .find(|edit| matches!(edit, Edit::Hide { .. } | Edit::Write { .. }))
+        else {
+            return;
+        };
+        let edit = edit.clone();
+        let primary = match &edit {
+            Edit::Hide { target, .. } => target.clone(),
+            Edit::Write { slot, .. } => slot.owner_declaration(),
+            Edit::Marker { .. } => Declaration::Class(definition.clone()),
+        };
+        let _ = plan.commit(CandidatePlan {
+            channel: ProjectionKind::MemberFamily,
+            primary,
+            uses: RelatedUses::NoAffectedUses,
+            effects: Vec::new(),
+            dependencies: Vec::new(),
+            edits: vec![edit],
+            placement: Placement::MemberSlots,
+            require_closed_uses: false,
+        });
+    }
+
+    /// Pre-claims the post-assembly candidate's target as hidden, so the real commit is refused
+    /// without installing its text. A composing write does not get past a hide.
+    pub(crate) fn before_post_assembly(
+        channel: ProjectionKind,
+        plan: &mut ClassModificationPlan,
+        candidate: &CandidatePlan<()>,
+    ) {
+        let armed = POST_INJECT.with(|slot| {
+            let armed = slot.borrow().as_ref() == Some(&channel);
+            if armed {
+                *slot.borrow_mut() = None;
+            }
+            armed
+        });
+        if !armed {
+            return;
+        }
+        let Some(target) = candidate.edits.iter().find_map(|edit| match edit {
+            Edit::Hide { target, .. } => Some(target.clone()),
+            Edit::Write { slot, .. } => Some(slot.owner_declaration()),
+            Edit::Marker { .. } => None,
+        }) else {
+            return;
+        };
+        let _ = plan.commit(CandidatePlan::<()> {
+            channel: ProjectionKind::MemberFamily,
+            primary: target.clone(),
+            uses: RelatedUses::NoAffectedUses,
+            effects: Vec::new(),
+            dependencies: Vec::new(),
+            edits: vec![Edit::Hide {
+                target,
+                rendering: jarde_java::class_source_plan::HiddenRendering::Omitted,
+                origins: Vec::new(),
+            }],
+            placement: Placement::MemberSlots,
+            require_closed_uses: false,
+        });
+    }
+
+    fn arm(boundary: FirstPassBoundary) {
+        INJECT.with(|slot| *slot.borrow_mut() = Some(boundary));
+    }
+
+    fn arm_post(channel: ProjectionKind) {
+        POST_INJECT.with(|slot| *slot.borrow_mut() = Some(channel));
+    }
+
+    fn disarm() {
+        INJECT.with(|slot| *slot.borrow_mut() = None);
+        POST_INJECT.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    fn observed() -> Vec<Receipt> {
+        OBSERVED.with(|observed| observed.borrow().clone())
+    }
+
+    struct Disarm;
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            disarm();
+        }
+    }
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn compiled(name: &str, text: &str) -> Vec<u8> {
+        compiled_classes(name, text)
+            .into_iter()
+            .find(|(class_name, _)| class_name == &format!("{name}.class"))
+            .map(|(_, bytes)| bytes)
+            .unwrap()
+    }
+
+    fn compiled_classes(name: &str, text: &str) -> Vec<(String, Vec<u8>)> {
+        let dir = std::env::temp_dir().join(format!(
+            "jarde-plan-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let java = dir.join(format!("{name}.java"));
+        fs::write(&java, text).unwrap();
+        let result = Command::new("javac")
+            .args(["--release", "8", "-g", "-parameters", "-d"])
+            .arg(&dir)
+            .arg(&java)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let mut classes = Vec::new();
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let file_name = entry.file_name().into_string().unwrap();
+            if file_name.ends_with(".class") {
+                classes.push((file_name, fs::read(entry.path()).unwrap()));
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+        classes
+    }
+
+    fn source(bytes: &[u8], name: &str) -> (ClassSourceReport, Vec<Receipt>) {
+        let mut budget = crate::task_budget(&[]).unwrap();
+        let engine = Engine::new();
+        let snapshot = engine
+            .open(ArtifactInput::bytes(bytes.to_vec()), &mut budget)
+            .unwrap();
+        let request = EnvironmentRequest {
+            snapshot: snapshot.id().clone(),
+            scope: PhysicalScope::SnapshotAll,
+            policy: EnvironmentPolicy::SingleClass,
+            profile: RuntimeProfile {
+                java_release: 8,
+                multi_release: jarde_reader::view::MultiReleasePolicy::Disabled,
+                layout: LayoutMode::Generic,
+            },
+            loader: LoaderId("app".to_owned()),
+        };
+        let _resolved = request.build(std::slice::from_ref(&snapshot)).unwrap();
+        let OperationOutcome::Performed(report) = engine
+            .class_source(
+                std::slice::from_ref(&snapshot),
+                &ClassSourceRequest {
+                    source_target: SourceTarget::JAVA_8,
+                    class: ClassRef::Name {
+                        class: ClassNameQuery::internal(name),
+                    },
+                    environment: request,
+                },
+                &mut budget,
+            )
+            .unwrap()
+        else {
+            panic!("class must be unique");
+        };
+        let _ = budget;
+        (report, observed())
+    }
+
+    fn source_jar(classes: &[(String, Vec<u8>)], name: &str) -> (ClassSourceReport, Vec<Receipt>) {
+        let mut output = Cursor::new(Vec::new());
+        let mut zip = ZipArchiveWriter::new(&mut output);
+        for (class_name, bytes) in classes {
+            let (mut entry, config) = zip
+                .new_file(EntryPath::verbatim(class_name.clone().into_bytes()))
+                .compression_method(CompressionMethod::new(0))
+                .start()
+                .unwrap();
+            let mut writer = config.wrap(&mut entry);
+            writer.write_all(bytes).unwrap();
+            let (_, descriptor) = writer.finish().unwrap();
+            entry.finish(descriptor).unwrap();
+        }
+        zip.finish().unwrap();
+        let mut budget = crate::task_budget(&[]).unwrap();
+        let engine = Engine::new();
+        let snapshot = engine
+            .open(ArtifactInput::bytes(output.into_inner()), &mut budget)
+            .unwrap();
+        let request = EnvironmentRequest {
+            snapshot: snapshot.id().clone(),
+            scope: PhysicalScope::SnapshotAll,
+            policy: EnvironmentPolicy::PlainJar,
+            profile: RuntimeProfile {
+                java_release: 8,
+                multi_release: jarde_reader::view::MultiReleasePolicy::Disabled,
+                layout: LayoutMode::Generic,
+            },
+            loader: LoaderId("app".to_owned()),
+        };
+        let _resolved = request.build(std::slice::from_ref(&snapshot)).unwrap();
+        let OperationOutcome::Performed(report) = engine
+            .class_source(
+                std::slice::from_ref(&snapshot),
+                &ClassSourceRequest {
+                    source_target: SourceTarget::JAVA_8,
+                    class: ClassRef::Name {
+                        class: ClassNameQuery::internal(name),
+                    },
+                    environment: request,
+                },
+                &mut budget,
+            )
+            .unwrap()
+        else {
+            panic!("class must be unique");
+        };
+        let _ = budget;
+        (report, observed())
+    }
+
+    fn channel<'a>(receipts: &'a [Receipt], kind: ProjectionKind) -> Vec<&'a Receipt> {
+        receipts
+            .iter()
+            .filter(|receipt| receipt.channel == kind)
+            .collect()
+    }
+
+    #[test]
+    fn array_helper_receipt_names_the_helper_its_callers_and_their_sites() {
+        let _guard = Disarm;
+        let bytes = compiled(
+            "PlanArray",
+            "import java.util.function.IntFunction; class PlanArray { static IntFunction<int[]> factory(){ return int[]::new; } }",
+        );
+        let (report, receipts) = source(&bytes, "PlanArray");
+        let helpers = channel(&receipts, ProjectionKind::ArrayConstructorHelper);
+        assert_eq!(
+            helpers.len(),
+            1,
+            "text:\n{}\nreceipts: {receipts:?}",
+            report.text
+        );
+        let receipt = helpers[0];
+        assert!(
+            matches!(receipt.primary, Declaration::Method { .. }),
+            "{receipt:?}"
+        );
+        assert!(receipt.hidden_targets.iter().any(|(target, rendering)| {
+            matches!(
+                (target, rendering),
+                (
+                    Declaration::Method { .. },
+                    jarde_java::class_source_plan::HiddenRendering::Omitted
+                )
+            )
+        }));
+        assert!(receipt.written_slots.iter().any(|slot| {
+            matches!(slot, jarde_java::class_source_plan::Slot::MethodBody { .. })
+        }));
+        assert!(!receipt.origins.is_empty());
+        match &receipt.uses {
+            RelatedUses::Closed { sites, .. } => assert!(!sites.is_empty(), "{receipt:?}"),
+            other => panic!("array helper uses are not closed: {other:?}"),
+        }
+        assert!(report.text.contains("array-constructor site(s)"));
+        assert!(report.text.contains("int[]::new"));
+    }
+
+    #[test]
+    fn assert_receipt_names_the_switch_field_its_guards_and_effects() {
+        let _guard = Disarm;
+        let bytes = compiled(
+            "PlanAssert",
+            "class PlanAssert { static void check(boolean ok){ assert ok; } }",
+        );
+        let (report, receipts) = source(&bytes, "PlanAssert");
+        let asserts = channel(&receipts, ProjectionKind::AssertStatement);
+        assert_eq!(
+            asserts.len(),
+            1,
+            "text:\n{}\nreceipts: {receipts:?}",
+            report.text
+        );
+        let receipt = asserts[0];
+        match &receipt.primary {
+            Declaration::Field { id, .. } => match &id.member {
+                MemberKey::Field { name, .. } => {
+                    assert_eq!(name.0.as_slice(), b"$assertionsDisabled")
+                }
+                other => panic!("assert primary is not a field: {other:?}"),
+            },
+            other => panic!("assert primary is not the switch field: {other:?}"),
+        }
+        assert!(receipt.hidden_targets.iter().any(|(target, _)| matches!(
+            target,
+            Declaration::Field { id, .. }
+                if matches!(
+                    &id.member,
+                    MemberKey::Field { name, .. } if name.0.as_slice() == b"$assertionsDisabled"
+                )
+        )));
+        assert!(receipt.written_slots.iter().any(|slot| {
+            matches!(slot, jarde_java::class_source_plan::Slot::MethodBody { .. })
+        }));
+        assert!(receipt.effects.iter().any(|effect| {
+            matches!(
+                effect.kind,
+                jarde_java::class_source_plan::EffectKind::GuardCheckOrder
+                    | jarde_java::class_source_plan::EffectKind::ClinitWriteOrder
+            )
+        }));
+        match &receipt.uses {
+            RelatedUses::Closed { sites, .. } => assert!(!sites.is_empty(), "{receipt:?}"),
+            other => panic!("assert uses are not closed: {other:?}"),
+        }
+        assert!(!report.text.contains("$assertionsDisabled"));
+        assert!(report.text.contains("assert ok;"));
+    }
+
+    #[test]
+    fn injected_conflict_refuses_one_group_and_keeps_the_earlier_group() {
+        let _guard = Disarm;
+        let bytes = compiled(
+            "PlanBoth",
+            "import java.util.function.IntFunction; class PlanBoth { static int value; static { value = 1; } static IntFunction<int[]> factory(){ return int[]::new; } }",
+        );
+        let (baseline, baseline_receipts) = source(&bytes, "PlanBoth");
+        let baseline_static = channel(&baseline_receipts, ProjectionKind::StaticInitializer);
+        let baseline_array = channel(&baseline_receipts, ProjectionKind::ArrayConstructorHelper);
+        assert_eq!(
+            baseline_static.len(),
+            1,
+            "static group missing:\n{}\n{baseline_receipts:?}",
+            baseline.text
+        );
+        assert_eq!(
+            baseline_array.len(),
+            1,
+            "array group missing:\n{}\n{baseline_receipts:?}",
+            baseline.text
+        );
+        assert!(baseline.text.contains("array-constructor site(s)"));
+
+        arm(FirstPassBoundary::ArrayConstructorHelper);
+        let (refused, refused_receipts) = source(&bytes, "PlanBoth");
+        assert!(
+            channel(&refused_receipts, ProjectionKind::ArrayConstructorHelper).is_empty(),
+            "refused array receipts: {refused_receipts:?}\n{}",
+            refused.text
+        );
+        assert!(!refused.text.contains("array-constructor site(s)"));
+        assert!(refused.text.contains("lambda$"));
+        let kept = channel(&refused_receipts, ProjectionKind::StaticInitializer);
+        assert_eq!(kept.len(), 1, "{refused_receipts:?}");
+        assert_eq!(kept[0].written_slots, baseline_static[0].written_slots);
+        assert_eq!(kept[0].hidden_targets, baseline_static[0].hidden_targets);
+        assert_eq!(kept[0].origins, baseline_static[0].origins);
+        assert_eq!(
+            refused
+                .fields
+                .iter()
+                .map(|field| field.declaration.clone())
+                .collect::<Vec<_>>(),
+            baseline
+                .fields
+                .iter()
+                .map(|field| field.declaration.clone())
+                .collect::<Vec<_>>()
+        );
+
+        let assert_classes = compiled_classes(
+            "PlanSwitchAssert",
+            "enum PlanColor { RED } class PlanSwitchAssert { static int pick(PlanColor color){ switch(color){ case RED: return 1; default: return 0; } } static void check(boolean ok){ assert ok; } }",
+        );
+        let (both, both_receipts) = source_jar(&assert_classes, "PlanSwitchAssert");
+        let earlier = channel(&both_receipts, ProjectionKind::EnumSwitch);
+        let asserted = channel(&both_receipts, ProjectionKind::AssertStatement);
+        assert_eq!(
+            earlier.len(),
+            1,
+            "enum switch missing:\n{}\n{both_receipts:?}",
+            both.text
+        );
+        assert_eq!(
+            asserted.len(),
+            1,
+            "assert missing:\n{}\n{both_receipts:?}",
+            both.text
+        );
+        arm(FirstPassBoundary::AssertStatement);
+        let (kept_switch, kept_receipts) = source_jar(&assert_classes, "PlanSwitchAssert");
+        assert!(channel(&kept_receipts, ProjectionKind::AssertStatement).is_empty());
+        assert!(kept_switch.text.contains("$assertionsDisabled"));
+        assert!(!kept_switch.text.contains("assert ok;"));
+        let switch_receipt = channel(&kept_receipts, ProjectionKind::EnumSwitch);
+        assert_eq!(switch_receipt.len(), 1, "{kept_receipts:?}");
+        assert_eq!(switch_receipt[0].written_slots, earlier[0].written_slots);
+        assert_eq!(switch_receipt[0].hidden_targets, earlier[0].hidden_targets);
+        assert_eq!(switch_receipt[0].origins, earlier[0].origins);
+        assert_eq!(switch_receipt[0].markers, earlier[0].markers);
+        let pick = |report: &ClassSourceReport| {
+            report
+                .methods
+                .iter()
+                .find(|method| method.item.name.raw().0 == b"pick")
+                .map(|method| method.text.clone())
+        };
+        assert_eq!(pick(&kept_switch), pick(&both));
+    }
+
+    fn double_brace_expressions(report: &ClassSourceReport) -> Vec<String> {
+        let crate::ClassSourceAnonymousInterfaceProjection::Projected { derived } =
+            &report.anonymous_interface_projection
+        else {
+            panic!(
+                "double-brace projection missing:\n{}\n{:?}",
+                report.text, report.anonymous_interface_projection
+            );
+        };
+        derived
+            .iter()
+            .map(|projection| {
+                let slice = report
+                    .text
+                    .get(projection.start..projection.end)
+                    .unwrap_or("");
+                assert_eq!(
+                    projection.kind,
+                    crate::class_source::MemberFamilyDerivedKind::NestedAnonymousExpression,
+                    "{projection:?}\n{}",
+                    report.text
+                );
+                assert!(
+                    slice.starts_with("new java.util.ArrayList"),
+                    "derived {projection:?} slices {slice:?}\n{}",
+                    report.text
+                );
+                slice.to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn double_brace_receipts_name_the_allocation_and_slice_the_expression() {
+        let _guard = Disarm;
+        let dbs = source_jar(
+            &[
+                (
+                    "DBS.class".to_owned(),
+                    include_bytes!(
+                        "../tests/fixtures/proved-java-structure/double-brace-allocation-site/v8/controls/single-site/DBS.class"
+                    )
+                    .to_vec(),
+                ),
+                (
+                    "DBS$1.class".to_owned(),
+                    include_bytes!(
+                        "../tests/fixtures/proved-java-structure/double-brace-allocation-site/v8/controls/single-site/DBS$1.class"
+                    )
+                    .to_vec(),
+                ),
+            ],
+            "DBS",
+        );
+        let expressions = double_brace_expressions(&dbs.0);
+        assert_eq!(expressions.len(), 1, "{expressions:?}\n{}", dbs.0.text);
+        let braces = channel(&dbs.1, ProjectionKind::DoubleBrace);
+        assert_eq!(braces.len(), 1, "{:?}\n{}", dbs.1, dbs.0.text);
+        assert!(matches!(braces[0].primary, Declaration::Method { .. }));
+        assert!(braces[0].written_slots.iter().any(|slot| {
+            matches!(slot, jarde_java::class_source_plan::Slot::MethodBody { .. })
+        }));
+        assert!(braces[0].hidden_targets.iter().any(|(target, rendering)| {
+            matches!(
+                (target, rendering),
+                (
+                    Declaration::Child(_),
+                    jarde_java::class_source_plan::HiddenRendering::Omitted
+                )
+            )
+        }));
+
+        let db = source_jar(
+            &[
+                (
+                    "DB.class".to_owned(),
+                    include_bytes!(
+                        "../tests/fixtures/proved-java-structure/double-brace-capture/v8/DB.class"
+                    )
+                    .to_vec(),
+                ),
+                (
+                    "DB$1.class".to_owned(),
+                    include_bytes!(
+                        "../tests/fixtures/proved-java-structure/double-brace-capture/v8/DB$1.class"
+                    )
+                    .to_vec(),
+                ),
+                (
+                    "DB$2.class".to_owned(),
+                    include_bytes!(
+                        "../tests/fixtures/proved-java-structure/double-brace-capture/v8/DB$2.class"
+                    )
+                    .to_vec(),
+                ),
+            ],
+            "DB",
+        );
+        let expressions = double_brace_expressions(&db.0);
+        assert_eq!(
+            expressions.len(),
+            2,
+            "two allocations, got {expressions:?}\n{}",
+            db.0.text
+        );
+        assert_eq!(
+            channel(&db.1, ProjectionKind::DoubleBrace).len(),
+            2,
+            "{:?}\n{}",
+            db.1,
+            db.0.text
+        );
+    }
+
+    #[test]
+    fn injected_post_assembly_conflict_refuses_the_later_channel() {
+        let _guard = Disarm;
+        let classes = compiled_classes(
+            "PlanOverride",
+            "class PlanParent { void run() {} } class PlanOverride extends PlanParent { void run() {} static void check(boolean ok) { assert ok; } }",
+        );
+        let (baseline, baseline_receipts) = source_jar(&classes, "PlanOverride");
+        let baseline_assert = channel(&baseline_receipts, ProjectionKind::AssertStatement);
+        let baseline_override = channel(&baseline_receipts, ProjectionKind::DirectOverride);
+        assert_eq!(
+            baseline_assert.len(),
+            1,
+            "assert missing:\n{}\n{baseline_receipts:?}",
+            baseline.text
+        );
+        assert_eq!(
+            baseline_override.len(),
+            1,
+            "override missing:\n{}\n{baseline_receipts:?}",
+            baseline.text
+        );
+        assert!(baseline.text.contains("@Override"));
+        assert!(baseline.text.contains("assert ok;"));
+
+        arm_post(ProjectionKind::DirectOverride);
+        let (refused, refused_receipts) = source_jar(&classes, "PlanOverride");
+        assert!(
+            channel(&refused_receipts, ProjectionKind::DirectOverride).is_empty(),
+            "{refused_receipts:?}\n{}",
+            refused.text
+        );
+        assert!(!refused.text.contains("@Override"), "{}", refused.text);
+        assert!(refused.text.contains("assert ok;"), "{}", refused.text);
+        let kept = channel(&refused_receipts, ProjectionKind::AssertStatement);
+        assert_eq!(kept.len(), 1, "{refused_receipts:?}");
+        assert_eq!(kept[0].written_slots, baseline_assert[0].written_slots);
+        assert_eq!(kept[0].hidden_targets, baseline_assert[0].hidden_targets);
+        assert_eq!(kept[0].origins, baseline_assert[0].origins);
+        assert_eq!(kept[0].markers, baseline_assert[0].markers);
+        let check = |report: &ClassSourceReport| {
+            report
+                .methods
+                .iter()
+                .find(|method| method.item.name.raw().0 == b"check")
+                .map(|method| method.text.clone())
+        };
+        assert_eq!(check(&refused), check(&baseline));
     }
 }
