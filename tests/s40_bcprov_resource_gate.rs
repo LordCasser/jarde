@@ -198,8 +198,23 @@ fn holdout_tail8(universe: &[(&'static str, &'static str)]) -> BTreeSet<&'static
 /// performs. The S4 account gate (A4.1, `jre_region_summary_account_mismatch`) later added its
 /// own per-method proof pass on top: +8,104 AnalysisSteps over the 59-class development
 /// partition (~+0.16%), holdout billed the same way, every other dimension byte-identical.
-const DEVELOPMENT_TOTAL_ANALYSIS_STEPS: u64 = 4_980_175;
-const DEVELOPMENT_TOTAL_IR_ITEMS: u64 = 4_965_539;
+///
+/// The S4-5.6 refresh accounts two later flips, measured the same controlled way:
+///
+/// * `2c29160e` (S4-5.2, loop-break-body published-account composition):
+///   `org/bouncycastle/math/ec/WNafUtil` +66 AnalysisSteps (+0 IrItems), from
+///   `summaries_of`/`composed_account` on candidate routes;
+/// * `20ae9897` (S4-5.4, unified trial rollback + acceptance-domain predicate replacement):
+///   6 development classes +1,190 AnalysisSteps and +106 IrItems — `PKIXNameConstraintValidator`
+///   +630 steps / +88 IrItems, `LongArray` +356 / +0, `ASN1ObjectIdentifier` +160 / +4,
+///   `ASN1TaggedObject` +20 / +2, `ASN1Sequence` +12 / +6, `ECFieldElement` +12 / +6 — from
+///   `contains_guard_or_nested_try` + `summaries_of` acceptance accounting and clean rollback
+///   of previously visited-polluted continuation trials. All 44 other development classes, all
+///   8 holdout classes, and all 15 other billing dimensions (`output_bytes`, `ir_edges`,
+///   `method_bodies`, …) are byte-identical (`0` delta), and `s38_bcprov_family_probe` across
+///   all 59 classes / 610 methods is byte-identical.
+const DEVELOPMENT_TOTAL_ANALYSIS_STEPS: u64 = 4_981_431;
+const DEVELOPMENT_TOTAL_IR_ITEMS: u64 = 4_965_645;
 const HOLDOUT_TOTAL_ANALYSIS_STEPS: u64 = 388_268;
 const HOLDOUT_TOTAL_IR_ITEMS: u64 = 68_942;
 

@@ -36,7 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jarde_jvm::method_ir::{CanonicalBlockId, CanonicalCfg, CanonicalEdgeKind};
 use jarde_reader::budget::{Budget, CountedBudgetDimension};
-use petgraph::algo::{dominators, tarjan_scc};
+use petgraph::algo::{dominators, kosaraju_scc};
 use petgraph::graph::DiGraph;
 use petgraph::visit::EdgeRef;
 
@@ -345,7 +345,9 @@ impl NormalFlowView {
     /// question and not a back-edge one.
     pub fn irreducible_blocks(&self, catch_joins: &BTreeSet<(usize, usize)>) -> Vec<usize> {
         let mut blocks = BTreeSet::new();
-        for component in tarjan_scc(&self.graph) {
+        // Use iterative `kosaraju_scc` per `openspec/dependencies.md` (recursive `tarjan_scc`
+        // overflows a 2 MiB stack on large flat CFGs such as 2048 sequential diamonds).
+        for component in kosaraju_scc(&self.graph) {
             let nodes: BTreeSet<usize> = component.iter().map(|node| node.index()).collect();
             let cyclic = component.len() > 1
                 || self
@@ -764,7 +766,9 @@ fn natural_loops(
 
 /// Blocks lying on cycles of the projection.
 fn cyclic_nodes(graph: &DiGraph<usize, ()>) -> BTreeSet<usize> {
-    tarjan_scc(graph)
+    // Use iterative `kosaraju_scc` per `openspec/dependencies.md` to avoid recursive stack
+    // overflow on large flat CFGs.
+    kosaraju_scc(graph)
         .into_iter()
         .filter(|component| {
             component.len() > 1 || {

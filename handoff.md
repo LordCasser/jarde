@@ -1,3 +1,21 @@
+# 2026-11-23 S4-5.6 与整个 S4（5.1–5.6）阶段门收口（5.6 已勾选，转入 S5-6.1）
+
+S4（区域归属与出口组合，5.1–5.6）已全部完成并通过阶段门，详细对照见 `openspec/changes/restructure-demand-driven-recovery/verification-s4.md`：
+
+1. **默认 2 MiB 栈可报告停止**：
+   - `crates/jarde-java/src/region.rs` 经 `#[inline(never)]` 阶段/臂拆分将 ARM64 debug 递归单层栈帧从 67.1 KiB 压缩至 7.2–13.1 KiB（`MAX_REGION_DEPTH = 32` 保持不变，零语义与计费变更）。
+   - `crates/jarde-java/src/normal_flow.rs` 依 `openspec/dependencies.md` 将 `irreducible_blocks` 与 `cyclic_nodes` 两处递归 `tarjan_scc` 改为迭代 `kosaraju_scc`，根除 2048 顺序浅菱形（6,144+ 块）在 2 MiB 栈上的递归栈溢出。
+   - 新增 `tests/s46_default_stack_stop.rs`（4/4 通过，显式 2 MiB 线程栈）：40/64/128 深嵌套 `if/else` 报告 `jre_recursion_bound`、40 层 `try/catch` 诚实 `Fallback`/`jre_region_uncovered_blocks`、256/1024/2048 顺序浅菱形全部 `Structured`/`Complete`（如实记录 15.76×/62.86× 二次方 `AnalysisSteps` 增长）、1-worker 首个交付方法钩子取消在 8.46 ms 内以 `BulkStopKind::Cancelled` 停止。
+2. **净收益与真实包对照（vs `b7154ca4`）**：
+   - Corretto 8 / OpenJDK 23 `--release 8`（`-g`/`-g:none`）32 组合矩阵 `16/32 → 28/32`（**+12 净收益，0 回归**）；8 项新封存独立保留集 `4/8 → 8/8`（**+4 净收益，0 回归**）；8 项 S0 预注册 R1/R2 保留集 `0/8 → 0/8`（诚实未迁移边界）。
+   - 真实包 `bcprov-jdk15on-152.jar`：`s38`（59 类 / 610 方法）与 `b7154ca4` 逐字节一致，`s39`/`s41` 全绿，全包 debug 默认 2 MiB 栈对账 **2,569 类 / 14,492 方法 / 3 skipped / 0 failures**（23.27 s）。
+3. **逻辑成本 vs 实际成本（S0 + E1/E6）**：
+   - `tests/s40_bcprov_resource_gate.rs` 刷新并完成逐提交/逐类 E1 归因（开发集 `4,981,431 AnalysisSteps` / `4,965,645 IrItems`，保留集 `388,268 / 68,942` 零变化，双跑剥离 elapsed 后逐字节一致）。
+   - 10 轮交替 `--release` 基准（`s38` 59 类 / `/usr/bin/time -l`）：实际墙钟中位 `1042.21 → 1041.09 ms`（**-0.11%**，PASS），峰值 RSS 中位 `53.91 → 54.12 MiB`（max `54.23 <= 65.70 MiB`，PASS）。
+4. **最终门收据**：`cargo fmt --check` clean，`cargo test --workspace --offline` **452 targets / 4,330 passed / 0 failed / 139 ignored**，`openspec validate restructure-demand-driven-recovery --strict` valid。
+
+**下一步**：进入 **S5（类级声明、使用与来源共同提交）** 任务 **6.1**（先启动独立架构子代理 `magpie/gpt-6.2-sol` 对齐有限修改计划与冲突检测架构设计）。
+
 # 2026-11-22 S4-5.3 收口：闭合普通 named catch 与循环组合 + A4.2 throw-site 保护归属对账（5.3 已勾选）
 
 任务 5.3 完成并通过全工作区门，转入 S4-5.4（收拢试探回退、按接受域替换固定形状判据、复用边索引）。架构方案由独立子代理 `magpie/gpt-6.2-sol` 达成一致后分两切片实施：

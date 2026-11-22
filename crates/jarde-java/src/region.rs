@@ -5882,6 +5882,82 @@ fn shared_join_body_supported(region: &Region, loop_allowed: bool) -> bool {
     }
 }
 
+/// Classification of one two-successor branch, finished before any arm walk.
+///
+/// The heavy join readings live in [`Walker::two_way_prepare`] and are popped before
+/// [`Walker::region_at`]. Only this value stays on the dispatcher frame during descent.
+enum RegionCall {
+    SharedFinally(Box<crate::guard::Plan>),
+    Loop(usize),
+    Structured(Box<Option<crate::guard::Verdict>>),
+    MonitorNested(Box<Option<crate::guard::Verdict>>),
+    Switch {
+        branch_bci: u32,
+        successors: Vec<CanonicalBlockId>,
+        cases: Vec<(i64, u32)>,
+        default_target: u32,
+        node: usize,
+    },
+    TwoWay {
+        successors: Vec<CanonicalBlockId>,
+        node: usize,
+    },
+}
+
+enum RegionStep {
+    Done(Run),
+    Try {
+        prefix: Vec<CanonicalBlockId>,
+        current: CanonicalBlockId,
+        node: usize,
+    },
+    Call {
+        prefix: Vec<CanonicalBlockId>,
+        current: CanonicalBlockId,
+        call: RegionCall,
+    },
+}
+
+enum TryEntry {
+    Done(Run),
+    Declined(Vec<CanonicalBlockId>),
+}
+
+enum TwoWayPlan {
+    /// An early, non-recursive reading already produced the run.
+    Done(Run),
+    /// The branch still needs one of the three mutually exclusive arm walks.
+    ///
+    /// Boxed so the dispatcher frame keeps a pointer, not the classification itself, while an
+    /// arm walk is on the stack.
+    Branch(Box<TwoWayFacts>),
+}
+
+/// The facts the arm walks need, and nothing the prepare frame computed only for itself.
+struct TwoWayFacts {
+    prefix: Vec<CanonicalBlockId>,
+    branch: CanonicalBlockId,
+    branch_bci: u32,
+    op: CompareOp,
+    node: usize,
+    fall_through: CanonicalBlockId,
+    taken: CanonicalBlockId,
+    then_node: Option<usize>,
+    else_node: Option<usize>,
+    join_node: Option<usize>,
+    shared_join: Option<usize>,
+    nested_side_exit: Option<NestedLoopSideExit>,
+    join: Option<CanonicalBlockId>,
+    one_armed: Option<usize>,
+    direct_continue: Option<(usize, usize, Vec<CanonicalBlockId>)>,
+    forward_then: bool,
+    forward_else: bool,
+    continue_ladder_elected: bool,
+    ladder_elected: bool,
+    fragmented_handler_join: Option<usize>,
+    compound: Option<CompoundProof>,
+}
+
 impl<'a> Walker<'a> {
     /// A trial's snapshot, **charged** for the state it copies.
     ///
@@ -6185,184 +6261,221 @@ impl<'a> Walker<'a> {
     ) -> Result<Run, StopReason> {
         let mut prefix: Vec<CanonicalBlockId> = Vec::new();
         let mut current = start.clone();
+        let mut resume: Option<usize> = None;
         loop {
-            let at = Some(current.bci());
-            poll(self.budget, at)?;
-            charge(self.budget, CountedBudgetDimension::AnalysisSteps, 1, at)?;
-            let Some(node) = self.view.index_of(&current) else {
-                // A block the view holds no node for is not a shape this walk can read, and the
-                // prefix it reached the block from stays a `Straight` region of its own: the blocks
-                // proved so far are statements, and the quote its own reason states is the one
-                // beside them.
-                let reason = FallbackReason::UncoveredBlocks {
-                    blocks: vec![current.bci()],
+            match self.region_scan(prefix, current, frame, resume.take())? {
+                RegionStep::Done(run) => return Ok(run),
+                RegionStep::Try {
+                    prefix: next_prefix,
+                    current: next_current,
+                    node,
+                } => match self.region_enter_try(next_prefix, &next_current, node, frame)? {
+                    TryEntry::Done(run) => return Ok(run),
+                    TryEntry::Declined(next_prefix) => {
+                        prefix = next_prefix;
+                        current = next_current;
+                        resume = Some(node);
+                    }
+                },
+                RegionStep::Call {
+                    prefix,
+                    current,
+                    call,
+                } => return self.region_dispatch(prefix, &current, frame, call),
+            }
+        }
+    }
+
+    /// One straight run of [`Self::region_at_inner`], returning before any recursive region.
+    ///
+    /// `resume` is the node whose `try` was already declined, so this iteration continues
+    /// at the loop-header check without polling or charging a second time.
+    #[inline(never)]
+    fn region_scan(
+        &mut self,
+        mut prefix: Vec<CanonicalBlockId>,
+        mut current: CanonicalBlockId,
+        frame: &Frame,
+        mut resume: Option<usize>,
+    ) -> Result<RegionStep, StopReason> {
+        loop {
+            let node = if let Some(node) = resume.take() {
+                node
+            } else {
+                let at = Some(current.bci());
+                poll(self.budget, at)?;
+                charge(self.budget, CountedBudgetDimension::AnalysisSteps, 1, at)?;
+                let Some(node) = self.view.index_of(&current) else {
+                    // A block the view holds no node for is not a shape this walk can read, and the
+                    // prefix it reached the block from stays a `Straight` region of its own: the blocks
+                    // proved so far are statements, and the quote its own reason states is the one
+                    // beside them.
+                    let reason = FallbackReason::UncoveredBlocks {
+                        blocks: vec![current.bci()],
+                    };
+                    return Ok(RegionStep::Done(gap(
+                        prefix,
+                        vec![current.clone()],
+                        reason,
+                        None,
+                    )));
                 };
-                return Ok(gap(prefix, vec![current.clone()], reason, None));
-            };
-            if frame.stops_at_switch_boundary(node) {
-                // A join no case entry names belongs to a switch only when that switch's
-                // fallthrough proof made this frame one of its arms.
-                if frame
-                    .switch_arm_scope()
-                    .is_some_and(|arm| arm.is_proved_arm_joining_at(node))
+                if frame.stops_at_switch_boundary(node) {
+                    // A join no case entry names belongs to a switch only when that switch's
+                    // fallthrough proof made this frame one of its arms.
+                    if frame
+                        .switch_arm_scope()
+                        .is_some_and(|arm| arm.is_proved_arm_joining_at(node))
+                    {
+                        let leaf = match prefix.last() {
+                            Some(source) => self.switch_break_transfer(source, &current, frame)?,
+                            None => None,
+                        };
+                        let Some(leaf) = leaf else {
+                            let switch_bci = frame.switch_branch_bci.unwrap_or(current.bci());
+                            self.unclosed_tail_at.get_or_insert(switch_bci);
+                            return Ok(RegionStep::Done(gap(
+                                prefix,
+                                Vec::new(),
+                                FallbackReason::SwitchShape {
+                                    block_bci: switch_bci,
+                                },
+                                Some(current),
+                            )));
+                        };
+                        let mut run = Vec::with_capacity(2);
+                        if !prefix.is_empty() {
+                            run.push(Region::Straight { blocks: prefix });
+                        }
+                        run.push(leaf);
+                        return Ok(RegionStep::Done((run, None)));
+                    }
+                    return Ok(RegionStep::Done(one(
+                        Region::Straight { blocks: prefix },
+                        None,
+                    )));
+                }
+                let successors_here = self.view.successors(node);
+                let current_loop = frame.loop_targets.last().map(|target| target.header);
+                let is_transfer_gateway = frame.loop_targets.iter().any(|target| {
+                    target.exits.contains(&node)
+                        && successors_here.len() == 1
+                        && frame
+                            .loop_targets
+                            .iter()
+                            .any(|destination| destination.break_target == Some(successors_here[0]))
+                });
+                let transfer = (!is_transfer_gateway)
+                    .then(|| {
+                        frame.loop_targets.iter().rev().find_map(|target| {
+                            if target.break_target == Some(node) {
+                                Some((target.header, false))
+                            } else if (current_loop != Some(target.header)
+                                || frame.switch_continue == Some(node)
+                                || self.fragmented.as_ref().is_some_and(|proof| {
+                                    frame.own_try.is_some()
+                                        && proof.loop_header == target.header
+                                        && self.view.index_of(&proof.update) == Some(node)
+                                })
+                                || target.retry_handler.as_ref().is_some_and(|proof| {
+                                    proof.allow_own_header_continue
+                                        && target.header == proof.header_node
+                                        && target.continue_target == proof.header_node
+                                        && node == proof.header_node
+                                        && self.view.id_of(node) == Some(&proof.header)
+                                        && prefix.last().and_then(|block| self.terminal_bci(block))
+                                            == Some(proof.continue_source_bci)
+                                }))
+                                && target.continue_target == node
+                            {
+                                Some((target.header, true))
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .flatten();
+                if let Some((target_header, is_continue)) = transfer
+                    && let Some(loop_header) = self.view.id_of(target_header).cloned()
+                    && let Some(source_bci) = prefix
+                        .last()
+                        .and_then(|block| self.terminal_bci(block))
+                        .or(frame.transfer_source_bci)
                 {
-                    let leaf = match prefix.last() {
-                        Some(source) => self.switch_break_transfer(source, &current, frame)?,
-                        None => None,
-                    };
-                    let Some(leaf) = leaf else {
-                        let switch_bci = frame.switch_branch_bci.unwrap_or(current.bci());
-                        self.unclosed_tail_at.get_or_insert(switch_bci);
-                        return Ok(gap(
-                            prefix,
-                            Vec::new(),
-                            FallbackReason::SwitchShape {
-                                block_bci: switch_bci,
-                            },
-                            Some(current),
-                        ));
-                    };
                     let mut run = Vec::with_capacity(2);
                     if !prefix.is_empty() {
                         run.push(Region::Straight { blocks: prefix });
                     }
-                    run.push(leaf);
-                    return Ok((run, None));
-                }
-                return Ok(one(Region::Straight { blocks: prefix }, None));
-            }
-            let successors_here = self.view.successors(node);
-            let current_loop = frame.loop_targets.last().map(|target| target.header);
-            let is_transfer_gateway = frame.loop_targets.iter().any(|target| {
-                target.exits.contains(&node)
-                    && successors_here.len() == 1
-                    && frame
-                        .loop_targets
-                        .iter()
-                        .any(|destination| destination.break_target == Some(successors_here[0]))
-            });
-            let transfer = (!is_transfer_gateway)
-                .then(|| {
-                    frame.loop_targets.iter().rev().find_map(|target| {
-                        if target.break_target == Some(node) {
-                            Some((target.header, false))
-                        } else if (current_loop != Some(target.header)
-                            || frame.switch_continue == Some(node)
-                            || self.fragmented.as_ref().is_some_and(|proof| {
-                                frame.own_try.is_some()
-                                    && proof.loop_header == target.header
-                                    && self.view.index_of(&proof.update) == Some(node)
-                            })
-                            || target.retry_handler.as_ref().is_some_and(|proof| {
-                                proof.allow_own_header_continue
-                                    && target.header == proof.header_node
-                                    && target.continue_target == proof.header_node
-                                    && node == proof.header_node
-                                    && self.view.id_of(node) == Some(&proof.header)
-                                    && prefix.last().and_then(|block| self.terminal_bci(block))
-                                        == Some(proof.continue_source_bci)
-                            }))
-                            && target.continue_target == node
-                        {
-                            Some((target.header, true))
-                        } else {
-                            None
+                    run.push(if is_continue {
+                        Region::LoopContinue {
+                            source_bci,
+                            loop_header,
                         }
-                    })
-                })
-                .flatten();
-            if let Some((target_header, is_continue)) = transfer
-                && let Some(loop_header) = self.view.id_of(target_header).cloned()
-                && let Some(source_bci) = prefix
-                    .last()
-                    .and_then(|block| self.terminal_bci(block))
-                    .or(frame.transfer_source_bci)
-            {
-                let mut run = Vec::with_capacity(2);
-                if !prefix.is_empty() {
-                    run.push(Region::Straight { blocks: prefix });
+                    } else {
+                        Region::LoopBreak {
+                            source_bci,
+                            loop_header,
+                        }
+                    });
+                    return Ok(RegionStep::Done((run, None)));
                 }
-                run.push(if is_continue {
-                    Region::LoopContinue {
-                        source_bci,
-                        loop_header,
-                    }
-                } else {
-                    Region::LoopBreak {
-                        source_bci,
-                        loop_header,
-                    }
-                });
-                return Ok((run, None));
-            }
-            if frame.stops_at(node) {
-                // The join of the enclosing structure, or the code after the enclosing loop: this
-                // region ends where its caller continues.
-                return Ok(one(Region::Straight { blocks: prefix }, None));
-            }
-            // A protected range the exception table states with a named `catch` type is the
-            // `try`/`catch` statement here, where the guarded rules of P3 2.4 say the region is not
-            // theirs. This is read **before** the block is marked visited: the statement's own range
-            // starts in this block, and the walk that recovers it starts there too
-            // ([`Self::try_region`]).
-            // A shared catch-all has to be selected before the ordinary named-catch reader:
-            // that reader owns only its named row and cannot account for the second protected
-            // range or either return copy. The private guard proof is complete before any child
-            // walk may mark a block visited. The resource guard's row set is asked here for the
-            // same reason and one more: its protected range begins where its own block does (the
-            // object's construction leads it), and the *loop* its body holds is a block of its
-            // own — the loop reader below would otherwise present the protected body as a loop of
-            // its own before the statement was claimed.
-            if frame.own_try != Some(node)
-                && frame.own_finally.is_none()
-                && (self.starts_catch(&current) || self.starts_resource_guard(&current))
-                && let Some(plan) = crate::guard::shared_finally_candidate(
-                    self.canonical,
-                    self.view,
-                    self.ssa,
-                    self.operations,
-                    self.pool,
-                    self.chains,
-                    self.handlers,
-                    self.profile,
-                    &current,
-                    self.budget,
-                )?
-            {
-                return self.shared_finally_region(prefix, &current, frame, plan);
-            }
-            if frame.own_try != Some(node)
-                && (frame.own_finally.is_none() || frame.nested_finally_row.is_some())
-                && self.starts_catch(&current)
-                && let Some((
-                    body,
-                    lead,
-                    catches,
-                    join,
-                    tails,
-                    exit_bci,
-                    transparent,
-                    retry,
-                    named_dispatch,
-                )) = self.try_region(&current, node, frame, &prefix)?
-            {
-                return self.named_try_region(
-                    prefix,
-                    &current,
-                    frame,
-                    (
-                        body,
-                        lead,
-                        catches,
-                        join,
-                        tails,
-                        exit_bci,
-                        transparent,
-                        retry,
-                        named_dispatch,
-                    ),
-                );
-            }
+                if frame.stops_at(node) {
+                    // The join of the enclosing structure, or the code after the enclosing loop: this
+                    // region ends where its caller continues.
+                    return Ok(RegionStep::Done(one(
+                        Region::Straight { blocks: prefix },
+                        None,
+                    )));
+                }
+                // A protected range the exception table states with a named `catch` type is the
+                // `try`/`catch` statement here, where the guarded rules of P3 2.4 say the region is not
+                // theirs. This is read **before** the block is marked visited: the statement's own range
+                // starts in this block, and the walk that recovers it starts there too
+                // ([`Self::try_region`]).
+                // A shared catch-all has to be selected before the ordinary named-catch reader:
+                // that reader owns only its named row and cannot account for the second protected
+                // range or either return copy. The private guard proof is complete before any child
+                // walk may mark a block visited. The resource guard's row set is asked here for the
+                // same reason and one more: its protected range begins where its own block does (the
+                // object's construction leads it), and the *loop* its body holds is a block of its
+                // own — the loop reader below would otherwise present the protected body as a loop of
+                // its own before the statement was claimed.
+                if frame.own_try != Some(node)
+                    && frame.own_finally.is_none()
+                    && (self.starts_catch(&current) || self.starts_resource_guard(&current))
+                    && let Some(plan) = crate::guard::shared_finally_candidate(
+                        self.canonical,
+                        self.view,
+                        self.ssa,
+                        self.operations,
+                        self.pool,
+                        self.chains,
+                        self.handlers,
+                        self.profile,
+                        &current,
+                        self.budget,
+                    )?
+                {
+                    return Ok(RegionStep::Call {
+                        prefix,
+                        current,
+                        call: RegionCall::SharedFinally(Box::new(plan)),
+                    });
+                }
+
+                if frame.own_try != Some(node)
+                    && (frame.own_finally.is_none() || frame.nested_finally_row.is_some())
+                    && self.starts_catch(&current)
+                {
+                    return Ok(RegionStep::Try {
+                        prefix,
+                        current,
+                        node,
+                    });
+                }
+                node
+            };
+
             // A loop this walk enters from outside is a region of its own, and it *starts* one: the
             // run that led here ends before the loop, because the loop's test is written inside the
             // statement that presents it. Re-entering a block that is not a loop header this subset
@@ -6380,9 +6493,16 @@ impl<'a> Walker<'a> {
                     .last()
                     .is_some_and(|target| target.header == node);
                 if prefix.is_empty() && !latch_edge_of_own_loop {
-                    return self.loop_region(&current, node, frame);
+                    return Ok(RegionStep::Call {
+                        prefix,
+                        current,
+                        call: RegionCall::Loop(node),
+                    });
                 }
-                return Ok(one(Region::Straight { blocks: prefix }, Some(current)));
+                return Ok(RegionStep::Done(one(
+                    Region::Straight { blocks: prefix },
+                    Some(current),
+                )));
             }
             let leaving = self.leaving_edge(&current);
             // Examine once, before ownership changes. A structured finally consumes the verdict
@@ -6455,12 +6575,18 @@ impl<'a> Walker<'a> {
                     | crate::guard::Shape::LocalNullConditionalFinally { .. }
                     | crate::guard::Shape::SegmentedNullLeadFinally { .. }))
             {
-                return self.structured_finally_region(&mut guard_verdict, prefix, &current, frame);
+                return Ok(RegionStep::Call {
+                    prefix,
+                    current,
+                    call: RegionCall::Structured(Box::new(guard_verdict)),
+                });
             }
             if matches!(guard_verdict.as_ref(), Some(crate::guard::Verdict::Claimed(plan))
                 if matches!(plan.shape(), crate::guard::Shape::MonitorBranches { .. }))
             {
-                return self.monitor_branches_region(&mut guard_verdict, prefix);
+                return Ok(RegionStep::Done(
+                    self.monitor_branches_region(&mut guard_verdict, prefix)?,
+                ));
             }
             // A monitor whose body holds a proved inner pair is a **structured** body: the walk
             // builds its region tree — the loop or branch around the inner block included — the
@@ -6470,7 +6596,11 @@ impl<'a> Walker<'a> {
             if matches!(guard_verdict.as_ref(), Some(crate::guard::Verdict::Claimed(plan))
                 if matches!(plan.shape(), crate::guard::Shape::Monitor { nested: Some(_), .. }))
             {
-                return self.monitor_nested_region(&mut guard_verdict, prefix, &current, frame);
+                return Ok(RegionStep::Call {
+                    prefix,
+                    current,
+                    call: RegionCall::MonitorNested(Box::new(guard_verdict)),
+                });
             }
             if !self.visited.insert(node) {
                 // The block is already part of the recovered structure: the walk has re-entered one
@@ -6479,7 +6609,12 @@ impl<'a> Walker<'a> {
                 let reason = FallbackReason::Loop {
                     block_bci: current.bci(),
                 };
-                return Ok(gap(prefix, vec![current.clone()], reason, None));
+                return Ok(RegionStep::Done(gap(
+                    prefix,
+                    vec![current.clone()],
+                    reason,
+                    None,
+                )));
             }
             if let Some(reason) = leaving {
                 // P3 2.4: the two edges this walk has always refused — an exception edge and a
@@ -6494,7 +6629,7 @@ impl<'a> Walker<'a> {
                                 }
                             }
                             let join = plan.join().cloned();
-                            return Ok(one(
+                            return Ok(RegionStep::Done(one(
                                 Region::Guard {
                                     prefix,
                                     plan,
@@ -6502,7 +6637,7 @@ impl<'a> Walker<'a> {
                                     finally_body: None,
                                 },
                                 join,
-                            ));
+                            )));
                         }
                         crate::guard::Verdict::Refused { pass, refusal, at } => {
                             let reason = FallbackReason::Guard {
@@ -6511,7 +6646,7 @@ impl<'a> Walker<'a> {
                                 at,
                                 message: refusal.message().to_string(),
                             };
-                            return Ok(gap(prefix, vec![current], reason, None));
+                            return Ok(RegionStep::Done(gap(prefix, vec![current], reason, None)));
                         }
                         crate::guard::Verdict::NotGuarded => {}
                     }
@@ -6558,7 +6693,7 @@ impl<'a> Walker<'a> {
                             !self.edges_accounted_by_catches(&current, frame)
                         }))
                 {
-                    return Ok(gap(prefix, vec![current], reason, None));
+                    return Ok(RegionStep::Done(gap(prefix, vec![current], reason, None)));
                 }
             }
             // The successors this frame allows: the ones inside its scope, plus the one node it
@@ -6609,7 +6744,7 @@ impl<'a> Walker<'a> {
                     let reason = FallbackReason::LoopLeavesEarly {
                         block_bci: current.bci(),
                     };
-                    return Ok(gap(prefix, vec![current], reason, None));
+                    return Ok(RegionStep::Done(gap(prefix, vec![current], reason, None)));
                 }
             }
             // A block whose terminal instruction the decode states as a `switch` is one, however
@@ -6622,24 +6757,27 @@ impl<'a> Walker<'a> {
                     self.operations.get(branch_bci).and_then(Operation::switch)
             {
                 let cases = cases.to_vec();
-                let branch = current.clone();
-                return self.switch_region(
-                    &prefix,
-                    &branch,
-                    branch_bci,
-                    &successors,
-                    &cases,
-                    default,
-                    node,
-                    frame,
-                );
+                return Ok(RegionStep::Call {
+                    prefix,
+                    current,
+                    call: RegionCall::Switch {
+                        branch_bci,
+                        successors,
+                        cases,
+                        default_target: default,
+                        node,
+                    },
+                });
             }
             match successors.len() {
                 0 => {
                     // The run ends here: the AST builder writes the terminal statement of this
                     // block, and whether it is a `return` or a throw site is its question.
                     prefix.push(current);
-                    return Ok(one(Region::Straight { blocks: prefix }, None));
+                    return Ok(RegionStep::Done(one(
+                        Region::Straight { blocks: prefix },
+                        None,
+                    )));
                 }
                 1 => {
                     prefix.push(current.clone());
@@ -6647,7 +6785,11 @@ impl<'a> Walker<'a> {
                     current = next;
                 }
                 2 => {
-                    return self.two_way_region(prefix, &current, &successors, node, frame);
+                    return Ok(RegionStep::Call {
+                        prefix,
+                        current,
+                        call: RegionCall::TwoWay { successors, node },
+                    });
                 }
                 count => {
                     let branch = current.clone();
@@ -6657,7 +6799,7 @@ impl<'a> Walker<'a> {
                             let reason = FallbackReason::MissingEvidence {
                                 block_bci: branch.bci(),
                             };
-                            return Ok(gap(prefix, vec![branch], reason, None));
+                            return Ok(RegionStep::Done(gap(prefix, vec![branch], reason, None)));
                         }
                     };
                     let Some((cases, default)) =
@@ -6669,22 +6811,112 @@ impl<'a> Walker<'a> {
                             block_bci: branch.bci(),
                             successors: count,
                         };
-                        return Ok(gap(prefix, vec![branch], reason, None));
+                        return Ok(RegionStep::Done(gap(prefix, vec![branch], reason, None)));
                     };
                     let cases = cases.to_vec();
-                    return self.switch_region(
-                        &prefix,
-                        &branch,
-                        branch_bci,
-                        &successors,
-                        &cases,
-                        default,
-                        node,
-                        frame,
-                    );
+                    return Ok(RegionStep::Call {
+                        prefix,
+                        current,
+                        call: RegionCall::Switch {
+                            branch_bci,
+                            successors,
+                            cases,
+                            default_target: default,
+                            node,
+                        },
+                    });
                 }
             }
         }
+    }
+
+    #[inline(never)]
+    fn region_enter_try(
+        &mut self,
+        prefix: Vec<CanonicalBlockId>,
+        current: &CanonicalBlockId,
+        node: usize,
+        frame: &Frame,
+    ) -> Result<TryEntry, StopReason> {
+        let Some(owned) = self.try_region(current, node, frame, &prefix)? else {
+            return Ok(TryEntry::Declined(prefix));
+        };
+        self.named_try_region(prefix, current, frame, owned)
+            .map(TryEntry::Done)
+    }
+
+    #[inline(never)]
+    fn region_dispatch(
+        &mut self,
+        prefix: Vec<CanonicalBlockId>,
+        current: &CanonicalBlockId,
+        frame: &Frame,
+        call: RegionCall,
+    ) -> Result<Run, StopReason> {
+        match call {
+            RegionCall::SharedFinally(plan) => {
+                self.enter_shared_finally(prefix, current, frame, plan)
+            }
+            RegionCall::Loop(node) => self.loop_region(current, node, frame),
+            RegionCall::Structured(verdict) => {
+                self.enter_structured_finally(prefix, current, frame, verdict)
+            }
+            RegionCall::MonitorNested(verdict) => {
+                self.enter_monitor_nested(prefix, current, frame, verdict)
+            }
+            RegionCall::Switch {
+                branch_bci,
+                successors,
+                cases,
+                default_target,
+                node,
+            } => self.switch_region(
+                &prefix,
+                current,
+                branch_bci,
+                &successors,
+                &cases,
+                default_target,
+                node,
+                frame,
+            ),
+            RegionCall::TwoWay { successors, node } => {
+                self.two_way_region(prefix, current, &successors, node, frame)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn enter_shared_finally(
+        &mut self,
+        prefix: Vec<CanonicalBlockId>,
+        current: &CanonicalBlockId,
+        frame: &Frame,
+        plan: Box<crate::guard::Plan>,
+    ) -> Result<Run, StopReason> {
+        self.shared_finally_region(prefix, current, frame, *plan)
+    }
+
+    #[inline(never)]
+    fn enter_structured_finally(
+        &mut self,
+        prefix: Vec<CanonicalBlockId>,
+        current: &CanonicalBlockId,
+        frame: &Frame,
+        mut verdict: Box<Option<crate::guard::Verdict>>,
+    ) -> Result<Run, StopReason> {
+        self.structured_finally_region(&mut *verdict, prefix, current, frame)
+    }
+
+    #[inline(never)]
+    fn enter_monitor_nested(
+        &mut self,
+        prefix: Vec<CanonicalBlockId>,
+        current: &CanonicalBlockId,
+        frame: &Frame,
+        mut verdict: Box<Option<crate::guard::Verdict>>,
+    ) -> Result<Run, StopReason> {
+        self.monitor_nested_region(&mut *verdict, prefix, current, frame)
     }
 
     /// One `region_at_inner` dispatch arm — the two-successor branch — in a frame of its
@@ -6706,6 +6938,25 @@ impl<'a> Walker<'a> {
         node: usize,
         frame: &Frame,
     ) -> Result<Run, StopReason> {
+        match self.two_way_prepare(prefix, current, successors, node, frame)? {
+            TwoWayPlan::Done(run) => Ok(run),
+            TwoWayPlan::Branch(facts) => self.two_way_dispatch(facts, frame),
+        }
+    }
+
+    /// Join readings and non-recursive refusals for [`Self::two_way_region`].
+    ///
+    /// Returned before any arm calls [`Self::region_at`], so this frame is not on the
+    /// stack while the walk descends.
+    #[inline(never)]
+    fn two_way_prepare(
+        &mut self,
+        prefix: Vec<CanonicalBlockId>,
+        current: &CanonicalBlockId,
+        successors: &[CanonicalBlockId],
+        node: usize,
+        frame: &Frame,
+    ) -> Result<TwoWayPlan, StopReason> {
         let branch = current.clone();
         let branch_bci = match self.terminal_bci(&branch) {
             Some(bci) => bci,
@@ -6713,7 +6964,7 @@ impl<'a> Walker<'a> {
                 let reason = FallbackReason::MissingEvidence {
                     block_bci: branch.bci(),
                 };
-                return Ok(gap(prefix, vec![branch], reason, None));
+                return Ok(TwoWayPlan::Done(gap(prefix, vec![branch], reason, None)));
             }
         };
         let Some((op, target)) = self
@@ -6725,25 +6976,25 @@ impl<'a> Walker<'a> {
                 block_bci: branch.bci(),
                 branch_bci,
             };
-            return Ok(gap(prefix, vec![branch], reason, None));
+            return Ok(TwoWayPlan::Done(gap(prefix, vec![branch], reason, None)));
         };
         let Some((fall_through, taken)) = self.split_arms(&successors, target) else {
             let reason = FallbackReason::UnrenderableOperand { bci: branch_bci };
-            return Ok(gap(prefix, vec![branch], reason, None));
+            return Ok(TwoWayPlan::Done(gap(prefix, vec![branch], reason, None)));
         };
         if let Some(region) = self.shared_tail_early_return(&prefix, &branch, branch_bci, frame)? {
             let next = frame
                 .shared_tail
                 .and_then(|tail| self.view.id_of(tail).cloned());
-            return Ok(one(region, next));
+            return Ok(TwoWayPlan::Done(one(region, next)));
         }
         if let Some((regions, next)) =
             self.short_circuit_value(&prefix, &branch, branch_bci, frame)?
         {
-            return Ok((regions, next));
+            return Ok(TwoWayPlan::Done((regions, next)));
         }
         if let Some(region) = self.two_exit_return(&prefix, &branch, branch_bci, frame)? {
-            return Ok(one(region, None));
+            return Ok(TwoWayPlan::Done(one(region, None)));
         }
         let post_join = self
             .view
@@ -7100,9 +7351,8 @@ impl<'a> Walker<'a> {
             .last()
             .and_then(|target| target.break_body.as_ref())
             .is_some_and(|proof| proof.branch == node);
-        if !proved_break_body_root
-            && let Some(candidate_join) = join_node
-            && let Some(proof) = self.compound_statement_condition(
+        let compound = if !proved_break_body_root && let Some(candidate_join) = join_node {
+            self.compound_statement_condition(
                 &branch,
                 branch_bci,
                 op,
@@ -7110,12 +7360,10 @@ impl<'a> Walker<'a> {
                 frame,
                 candidate_join,
             )?
-            && let Some(region) =
-                self.compound_statement_region(&proof, &prefix, branch_bci, frame)?
-        {
-            let next = proof.join.clone();
-            return Ok(one(region, Some(next)));
-        }
+        } else {
+            None
+        };
+
         let one_armed = match join_node {
             Some(join_node) if (then_node == Some(join_node)) != (else_node == Some(join_node)) => {
                 Some(join_node)
@@ -7134,187 +7382,361 @@ impl<'a> Walker<'a> {
         let join = one_armed
             .or(join_node)
             .and_then(|join| self.view.id_of(join).cloned());
-        if let Some(join_node) = one_armed {
-            let walk = if then_node == Some(join_node) {
-                &taken
-            } else {
-                &fall_through
-            };
-            // The condition's arity is read *before* the arm is walked, so a branch the
-            // builder would refuse claims no block on the way to being refused: an arm
-            // walked and then dropped would leave the blocks it claimed out of the
-            // uncovered-blocks statement as well as out of the text.
-            if let Err(reason) = self.branch_arity_proved(&branch, branch_bci, op) {
-                let next = self.unclaimed_join(join.as_ref());
-                return Ok(gap(prefix, vec![branch], reason, next));
-            }
-            let mut arm_frame = frame.arm(Some(join_node), Some(branch_bci));
-            if shared_join.is_some() && frame.shared_tail.is_none() {
-                arm_frame.shared_tail = Some(join_node);
-            }
-            let arm_trial = TrialState::of(self);
-            let certified_break_body_arm = frame.loop_targets.last().and_then(|target| {
-                let proof = target.break_body.as_ref()?;
-                let walk_node = self.view.index_of(walk)?;
-                (proof.header == target.header
-                    && proof.exit == target.break_target.unwrap_or(usize::MAX)
-                    && (proof.branch == node || proof.owners.contains(&node))
-                    && proof.owners.contains(&walk_node))
-                .then_some(proof)
-            });
-            let arm_walk = if let Some(proof) = certified_break_body_arm {
-                poll(self.budget, Some(branch.bci()))?;
-                charge(
-                    self.budget,
-                    CountedBudgetDimension::AnalysisSteps,
-                    u64::try_from(proof.owners.len().saturating_add(1)).unwrap_or(u64::MAX),
-                    Some(branch.bci()),
-                )?;
-                self.loop_body_sequence(walk, &arm_frame, &proof.owners)
-            } else {
-                self.region_at(walk, &arm_frame)
-            };
-            let (mut arm_run, arm_next) = match arm_walk {
-                Ok(result) => result,
-                Err(stop) => {
-                    // A stop mid-arm is atomic in both scopes: the nested side-exit arm
-                    // displaced the wider trial's own facts and puts the whole shape scope
-                    // back, and the plain arm's speculative claims and refusal marker must
-                    // not outlive the stop either — the proof that re-walks this arm starts
-                    // from the claim set it began with.
-                    if nested_side_exit.is_some() {
-                        self.restore_shape_claims(&arm_trial);
-                    } else {
-                        self.restore_claims_and_tail(&arm_trial);
-                    }
-                    return Err(stop);
+
+        Ok(TwoWayPlan::Branch(Box::new(TwoWayFacts {
+            prefix,
+            branch,
+            branch_bci,
+            op,
+            node,
+            fall_through,
+            taken,
+            then_node,
+            else_node,
+            join_node,
+            shared_join,
+            nested_side_exit,
+            join,
+            one_armed,
+            direct_continue: direct_continue_join,
+            forward_then,
+            forward_else,
+            continue_ladder_elected,
+            ladder_elected,
+            fragmented_handler_join,
+            compound,
+        })))
+    }
+    /// Picks the one arm reading [`Self::two_way_prepare`] classified.
+    ///
+    /// Compound descent runs here, after prepare has returned, and each arm is its own
+    /// frame so the other readings are not live while [`Self::region_at`] descends.
+    #[inline(never)]
+    fn two_way_dispatch(
+        &mut self,
+        facts: Box<TwoWayFacts>,
+        frame: &Frame,
+    ) -> Result<Run, StopReason> {
+        if let Some(run) = self.two_way_compound(&facts, frame)? {
+            return Ok(run);
+        }
+        if let Some(join_node) = facts.one_armed {
+            return self.two_way_one_armed(facts, join_node, frame);
+        }
+        if facts.direct_continue.is_some() {
+            return self.two_way_direct_continue(facts, frame);
+        }
+        if (facts.join_node.is_some()
+            && facts.then_node == facts.join_node
+            && facts.else_node == facts.join_node)
+            || (facts.forward_then && facts.forward_else)
+        {
+            return self.two_way_empty_arms(facts);
+        }
+        self.two_way_two_armed(facts, frame)
+    }
+
+    /// Compound-condition descent, in its own frame so the `Region` it builds is popped
+    /// before an arm walk.
+    #[inline(never)]
+    fn two_way_compound(
+        &mut self,
+        facts: &TwoWayFacts,
+        frame: &Frame,
+    ) -> Result<Option<Run>, StopReason> {
+        let Some(proof) = facts.compound.as_ref() else {
+            return Ok(None);
+        };
+        let Some(region) =
+            self.compound_statement_region(proof, &facts.prefix, facts.branch_bci, frame)?
+        else {
+            return Ok(None);
+        };
+        let next = proof.join.clone();
+        Ok(Some(one(region, Some(next))))
+    }
+
+    /// Both successors are the join: the branch states no arm.
+    #[inline(never)]
+    fn two_way_empty_arms(&mut self, facts: Box<TwoWayFacts>) -> Result<Run, StopReason> {
+        let TwoWayFacts {
+            prefix,
+            branch,
+            join,
+            ..
+        } = *facts;
+        let reason = FallbackReason::ArmsDoNotMeet {
+            block_bci: branch.bci(),
+        };
+        let next = self.unclaimed_join(join.as_ref());
+        Ok(gap(prefix, vec![branch], reason, next))
+    }
+
+    /// The one-armed `if`: one successor is the join, so only the other arm is walked.
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the one-armed walk's locals stay out of the prepare frame"
+    )]
+    fn two_way_one_armed(
+        &mut self,
+        facts: Box<TwoWayFacts>,
+        join_node: usize,
+        frame: &Frame,
+    ) -> Result<Run, StopReason> {
+        let TwoWayFacts {
+            prefix,
+            branch,
+            branch_bci,
+            op,
+            node,
+            fall_through,
+            taken,
+            then_node,
+            shared_join,
+            nested_side_exit,
+            join,
+            ..
+        } = *facts;
+
+        let walk = if then_node == Some(join_node) {
+            &taken
+        } else {
+            &fall_through
+        };
+        // The condition's arity is read *before* the arm is walked, so a branch the
+        // builder would refuse claims no block on the way to being refused: an arm
+        // walked and then dropped would leave the blocks it claimed out of the
+        // uncovered-blocks statement as well as out of the text.
+        if let Err(reason) = self.branch_arity_proved(&branch, branch_bci, op) {
+            let next = self.unclaimed_join(join.as_ref());
+            return Ok(gap(prefix, vec![branch], reason, next));
+        }
+        let mut arm_frame = frame.arm(Some(join_node), Some(branch_bci));
+        if shared_join.is_some() && frame.shared_tail.is_none() {
+            arm_frame.shared_tail = Some(join_node);
+        }
+        let arm_trial = TrialState::of(self);
+        let certified_break_body_arm = frame.loop_targets.last().and_then(|target| {
+            let proof = target.break_body.as_ref()?;
+            let walk_node = self.view.index_of(walk)?;
+            (proof.header == target.header
+                && proof.exit == target.break_target.unwrap_or(usize::MAX)
+                && (proof.branch == node || proof.owners.contains(&node))
+                && proof.owners.contains(&walk_node))
+            .then_some(proof)
+        });
+        let arm_walk = if let Some(proof) = certified_break_body_arm {
+            poll(self.budget, Some(branch.bci()))?;
+            charge(
+                self.budget,
+                CountedBudgetDimension::AnalysisSteps,
+                u64::try_from(proof.owners.len().saturating_add(1)).unwrap_or(u64::MAX),
+                Some(branch.bci()),
+            )?;
+            self.loop_body_sequence(walk, &arm_frame, &proof.owners)
+        } else {
+            self.region_at(walk, &arm_frame)
+        };
+        let (arm_run, arm_next) = match arm_walk {
+            Ok(result) => result,
+            Err(stop) => {
+                // A stop mid-arm is atomic in both scopes: the nested side-exit arm
+                // displaced the wider trial's own facts and puts the whole shape scope
+                // back, and the plain arm's speculative claims and refusal marker must
+                // not outlive the stop either — the proof that re-walks this arm starts
+                // from the claim set it began with.
+                if nested_side_exit.is_some() {
+                    self.restore_shape_claims(&arm_trial);
+                } else {
+                    self.restore_claims_and_tail(&arm_trial);
                 }
-            };
-            if let Some(next) = arm_next.as_ref()
-                && self.view.index_of(next) != Some(join_node)
-            {
-                let mut continued = if nested_side_exit.is_some() {
-                    match self.continue_prefixed_loop_arm(
+                return Err(stop);
+            }
+        };
+        self.two_way_one_armed_finish(
+            prefix,
+            branch,
+            branch_bci,
+            then_node,
+            join_node,
+            join,
+            nested_side_exit,
+            frame,
+            walk,
+            arm_frame,
+            arm_trial,
+            arm_run,
+            arm_next,
+        )
+    }
+
+    /// Join construction for [`Self::two_way_one_armed`], after the arm walk has returned.
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "post-walk locals are a frame of their own, popped before the next descent"
+    )]
+    fn two_way_one_armed_finish(
+        &mut self,
+        prefix: Vec<CanonicalBlockId>,
+        branch: CanonicalBlockId,
+        branch_bci: u32,
+        then_node: Option<usize>,
+        join_node: usize,
+        join: Option<CanonicalBlockId>,
+        nested_side_exit: Option<NestedLoopSideExit>,
+        frame: &Frame,
+        walk: &CanonicalBlockId,
+        arm_frame: Frame,
+        arm_trial: TrialState,
+        mut arm_run: Vec<Region>,
+        arm_next: Option<CanonicalBlockId>,
+    ) -> Result<Run, StopReason> {
+        if let Some(next) = arm_next.as_ref()
+            && self.view.index_of(next) != Some(join_node)
+        {
+            let mut continued = if nested_side_exit.is_some() {
+                match self.continue_prefixed_loop_arm(
+                    &mut arm_run,
+                    next,
+                    walk,
+                    &branch,
+                    &arm_frame,
+                    &arm_trial.visited(),
+                    nested_side_exit.as_ref(),
+                ) {
+                    Ok(value) => value,
+                    Err(stop) => {
+                        self.restore_shape_claims(&arm_trial);
+                        return Err(stop);
+                    }
+                }
+            } else {
+                let mut continued =
+                    self.continue_early_return_arm(&mut arm_run, next, &arm_frame, frame)?;
+                if !continued {
+                    continued = self.continue_prefixed_loop_arm(
                         &mut arm_run,
                         next,
                         walk,
                         &branch,
                         &arm_frame,
                         &arm_trial.visited(),
-                        nested_side_exit.as_ref(),
-                    ) {
-                        Ok(value) => value,
-                        Err(stop) => {
-                            self.restore_shape_claims(&arm_trial);
-                            return Err(stop);
-                        }
-                    }
-                } else {
-                    let mut continued =
-                        self.continue_early_return_arm(&mut arm_run, next, &arm_frame, frame)?;
-                    if !continued {
-                        continued = self.continue_prefixed_loop_arm(
-                            &mut arm_run,
-                            next,
-                            walk,
-                            &branch,
-                            &arm_frame,
-                            &arm_trial.visited(),
-                            None,
-                        )?;
-                    }
-                    continued
-                };
-                if !continued && nested_side_exit.is_some() {
-                    self.restore_shape_claims(&arm_trial);
-                    let reason = FallbackReason::ArmsDoNotMeet {
-                        block_bci: branch.bci(),
-                    };
-                    return Ok(gap(prefix, vec![branch], reason, None));
-                }
-                if !continued {
-                    let empty_case_entries = BTreeSet::new();
-                    let case_entries = arm_frame
-                        .case_entries
-                        .as_ref()
-                        .unwrap_or(&empty_case_entries);
-                    continued = self.continue_switch_arm(
-                        &mut arm_run,
-                        next,
-                        walk,
-                        &arm_frame,
-                        case_entries,
-                        true,
+                        None,
                     )?;
                 }
-                if !continued {
-                    self.unclosed_tail_at.get_or_insert(branch.bci());
-                    let reason = FallbackReason::ArmsDoNotMeet {
-                        block_bci: branch.bci(),
-                    };
-                    return Ok(gap(prefix, vec![branch], reason, None));
+                continued
+            };
+            if !continued && nested_side_exit.is_some() {
+                self.restore_shape_claims(&arm_trial);
+                let reason = FallbackReason::ArmsDoNotMeet {
+                    block_bci: branch.bci(),
+                };
+                return Ok(gap(prefix, vec![branch], reason, None));
+            }
+            if !continued {
+                let empty_case_entries = BTreeSet::new();
+                let case_entries = arm_frame
+                    .case_entries
+                    .as_ref()
+                    .unwrap_or(&empty_case_entries);
+                continued = self.continue_switch_arm(
+                    &mut arm_run,
+                    next,
+                    walk,
+                    &arm_frame,
+                    case_entries,
+                    true,
+                )?;
+            }
+            if !continued {
+                self.unclosed_tail_at.get_or_insert(branch.bci());
+                let reason = FallbackReason::ArmsDoNotMeet {
+                    block_bci: branch.bci(),
+                };
+                return Ok(gap(prefix, vec![branch], reason, None));
+            }
+        }
+        let arm = sequence_region(arm_run);
+        // A one-armed `if` normally has an empty arm because that edge is the
+        // branch's join. Inside a loop, the join can instead be the exact exit of
+        // an enclosing loop. In that case an empty arm drops a real exit edge and
+        // can turn a terminating loop into an infinite one; retain the transfer as
+        // the existing `LoopBreak` leaf.
+        let switch_join_arm = if frame
+            .switch_arm_scope()
+            .is_some_and(|arm| arm.is_proved_arm_joining_at(join_node))
+        {
+            match self.switch_break_branch(&branch, branch_bci, join_node, frame)? {
+                Some(leaf) => Some(leaf),
+                None => {
+                    let switch_bci = frame.switch_branch_bci.unwrap_or(branch_bci);
+                    self.unclosed_tail_at.get_or_insert(switch_bci);
+                    return Ok(gap(
+                        prefix,
+                        vec![branch.clone()],
+                        FallbackReason::SwitchShape {
+                            block_bci: switch_bci,
+                        },
+                        join.clone(),
+                    ));
                 }
             }
-            let arm = sequence_region(arm_run);
-            // A one-armed `if` normally has an empty arm because that edge is the
-            // branch's join. Inside a loop, the join can instead be the exact exit of
-            // an enclosing loop. In that case an empty arm drops a real exit edge and
-            // can turn a terminating loop into an infinite one; retain the transfer as
-            // the existing `LoopBreak` leaf.
-            let switch_join_arm = if frame
-                .switch_arm_scope()
-                .is_some_and(|arm| arm.is_proved_arm_joining_at(join_node))
-            {
-                match self.switch_break_branch(&branch, branch_bci, join_node, frame)? {
-                    Some(leaf) => Some(leaf),
-                    None => {
-                        let switch_bci = frame.switch_branch_bci.unwrap_or(branch_bci);
-                        self.unclosed_tail_at.get_or_insert(switch_bci);
-                        return Ok(gap(
-                            prefix,
-                            vec![branch.clone()],
-                            FallbackReason::SwitchShape {
-                                block_bci: switch_bci,
-                            },
-                            join.clone(),
-                        ));
-                    }
-                }
-            } else {
-                None
-            };
-            let join_arm = switch_join_arm.unwrap_or_else(|| {
-                frame
-                    .loop_targets
-                    .iter()
-                    .rev()
-                    .find(|target| target.break_target == Some(join_node))
-                    .and_then(|target| {
-                        self.view.id_of(target.header).cloned().map(|loop_header| {
-                            Region::LoopBreak {
-                                source_bci: branch_bci,
-                                loop_header,
-                            }
+        } else {
+            None
+        };
+        let join_arm = switch_join_arm.unwrap_or_else(|| {
+            frame
+                .loop_targets
+                .iter()
+                .rev()
+                .find(|target| target.break_target == Some(join_node))
+                .and_then(|target| {
+                    self.view
+                        .id_of(target.header)
+                        .cloned()
+                        .map(|loop_header| Region::LoopBreak {
+                            source_bci: branch_bci,
+                            loop_header,
                         })
-                    })
-                    .unwrap_or(Region::Straight { blocks: Vec::new() })
-            });
-            let empty = Box::new(join_arm);
-            let (then_arm, else_arm) = if then_node == Some(join_node) {
-                (empty, Box::new(arm))
-            } else {
-                (Box::new(arm), empty)
-            };
-            let run = vec![Region::If {
-                prefix,
-                branch,
-                branch_bci,
-                then_arm,
-                else_arm,
-                join: join.clone(),
-            }];
-            return Ok((run, join));
-        }
+                })
+                .unwrap_or(Region::Straight { blocks: Vec::new() })
+        });
+        let empty = Box::new(join_arm);
+        let (then_arm, else_arm) = if then_node == Some(join_node) {
+            (empty, Box::new(arm))
+        } else {
+            (Box::new(arm), empty)
+        };
+        let run = vec![Region::If {
+            prefix,
+            branch,
+            branch_bci,
+            then_arm,
+            else_arm,
+            join: join.clone(),
+        }];
+        return Ok((run, join));
+    }
+
+    /// A direct `continue` edge paired with one straight sibling arm.
+    #[inline(never)]
+    fn two_way_direct_continue(
+        &mut self,
+        facts: Box<TwoWayFacts>,
+        frame: &Frame,
+    ) -> Result<Run, StopReason> {
+        let TwoWayFacts {
+            prefix,
+            branch,
+            branch_bci,
+            op,
+            then_node,
+            else_node,
+            direct_continue: direct_continue_join,
+            ..
+        } = *facts;
         if let Some((boundary, continue_arm, expected_chain)) = direct_continue_join.as_ref() {
             let refusal_bci = branch.bci();
             let Some(boundary_id) = self.view.id_of(*boundary).cloned() else {
@@ -7387,20 +7809,34 @@ impl<'a> Walker<'a> {
                 Some(boundary_id),
             ));
         }
-        // Two successors that are both the join state no arm at all: nothing in the
-        // graph says which of them an arm would be, so the branch keeps its refusal
-        // rather than becoming an `if` with two empty arms. The same holds when both
-        // successors are a forward join: the graph states a convergence, but not which
-        // of the two arms arrives empty, so neither is written.
-        if (join_node.is_some() && then_node == join_node && else_node == join_node)
-            || (forward_then && forward_else)
-        {
-            let reason = FallbackReason::ArmsDoNotMeet {
-                block_bci: branch.bci(),
-            };
-            let next = self.unclaimed_join(join.as_ref());
-            return Ok(gap(prefix, vec![branch], reason, next));
-        }
+        unreachable!("direct continue is dispatched only with its proof")
+    }
+
+    /// Both arms of a two-way branch. The walks return before join construction.
+    #[inline(never)]
+    fn two_way_two_armed(
+        &mut self,
+        facts: Box<TwoWayFacts>,
+        frame: &Frame,
+    ) -> Result<Run, StopReason> {
+        let TwoWayFacts {
+            prefix,
+            branch,
+            branch_bci,
+            op,
+            node,
+            fall_through,
+            taken,
+            then_node,
+            else_node,
+            join_node,
+            shared_join,
+            join,
+            continue_ladder_elected,
+            ladder_elected,
+            fragmented_handler_join,
+            ..
+        } = *facts;
         let mut arm_frame = frame.arm(join_node, Some(branch_bci));
         if let Some(tail) = shared_join
             .or_else(|| continue_ladder_elected.then_some(join_node).flatten())
@@ -7433,20 +7869,73 @@ impl<'a> Walker<'a> {
         // an arm that stops puts its claims and refusal marker back before the stop escapes,
         // and a refused meeting publishes the gap with only the claims restored — the
         // unclosed-tail evidence a published gap names stays.
-        let (mut then_run, mut then_next) = match self.region_at(&fall_through, &then_frame) {
+        let (then_run, then_next) = match self.region_at(&fall_through, &then_frame) {
             Ok(result) => result,
             Err(stop) => {
                 self.restore_claims_and_tail(&arms_trial);
                 return Err(stop);
             }
         };
-        let (mut else_run, mut else_next) = match self.region_at(&taken, &else_frame) {
+        let (else_run, else_next) = match self.region_at(&taken, &else_frame) {
             Ok(result) => result,
             Err(stop) => {
                 self.restore_claims_and_tail(&arms_trial);
                 return Err(stop);
             }
         };
+        self.two_way_two_armed_finish(
+            prefix,
+            branch,
+            branch_bci,
+            op,
+            node,
+            then_node,
+            else_node,
+            join_node,
+            join,
+            ladder_elected,
+            fragmented_handler_join,
+            frame,
+            arm_frame,
+            then_frame,
+            else_frame,
+            arms_trial,
+            then_run,
+            then_next,
+            else_run,
+            else_next,
+        )
+    }
+
+    /// Join construction for [`Self::two_way_two_armed`], after both arm walks have returned.
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "post-walk locals are a frame of their own, popped before the next descent"
+    )]
+    fn two_way_two_armed_finish(
+        &mut self,
+        prefix: Vec<CanonicalBlockId>,
+        branch: CanonicalBlockId,
+        branch_bci: u32,
+        op: CompareOp,
+        node: usize,
+        then_node: Option<usize>,
+        else_node: Option<usize>,
+        join_node: Option<usize>,
+        join: Option<CanonicalBlockId>,
+        ladder_elected: bool,
+        fragmented_handler_join: Option<usize>,
+        frame: &Frame,
+        arm_frame: Frame,
+        then_frame: Frame,
+        else_frame: Frame,
+        arms_trial: TrialState,
+        mut then_run: Vec<Region>,
+        mut then_next: Option<CanonicalBlockId>,
+        mut else_run: Vec<Region>,
+        mut else_next: Option<CanonicalBlockId>,
+    ) -> Result<Run, StopReason> {
         // Test5's non-returning arm reaches an ordinary do-while header
         // after its list-allocation block. The generic arm walk stops at
         // that header, so finish this certified arm within the bounded
@@ -11288,7 +11777,20 @@ impl<'a> Walker<'a> {
         frame: &Frame,
         entry_prefix: &[CanonicalBlockId],
     ) -> Result<Option<OwnedTry>, StopReason> {
-        let Some(shape) = crate::guard::catches(
+        let Some(shape) = self.try_shape(start, frame)? else {
+            return Ok(None);
+        };
+        self.try_region_body(start, node, frame, entry_prefix, shape)
+    }
+
+    /// The catch shape [`Self::try_region`] reads before it walks anything.
+    #[inline(never)]
+    fn try_shape(
+        &mut self,
+        start: &CanonicalBlockId,
+        frame: &Frame,
+    ) -> Result<Option<crate::guard::Catches>, StopReason> {
+        crate::guard::catches(
             self.canonical,
             self.view,
             self.ssa,
@@ -11299,10 +11801,98 @@ impl<'a> Walker<'a> {
             self.profile,
             start,
             self.budget,
-        )?
-        else {
-            return Ok(None);
+        )
+    }
+
+    /// The loop frame a retry proof walks its protected body in.
+    #[inline(never)]
+    fn try_retry_frame(&self, frame: &Frame, proof: &RetryLoopFacts) -> Frame {
+        let mut loop_frame = frame.loop_body(
+            &proof.owners,
+            proof.exit_node,
+            proof.header_node,
+            proof.header_node,
+            Some(proof.exit_node),
+            Some(proof.exit_node),
+            BTreeSet::new(),
+            &proof.transfer_sources,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
+        loop_frame.allow_own_loop_entry = true;
+        if proof.handler_branch.is_some()
+            && let Some(target) = loop_frame.loop_targets.last_mut()
+        {
+            target.retry_handler = Some(RetryHandlerContinuation {
+                protected: proof.header.clone(),
+                lead: proof.lead,
+                protected_end: proof.protected_end,
+                row_ordinal: proof.row_ordinal,
+                handler: proof.handler.clone(),
+                header: proof.header.clone(),
+                header_node: proof.header_node,
+                continue_source_bci: proof.continue_source_bci,
+                allow_own_header_continue: proof.handler_branch.is_some(),
+            });
+        }
+        loop_frame
+    }
+
+    #[inline(never)]
+    fn try_region_body(
+        &mut self,
+        start: &CanonicalBlockId,
+        node: usize,
+        frame: &Frame,
+        entry_prefix: &[CanonicalBlockId],
+        shape: crate::guard::Catches,
+    ) -> Result<Option<OwnedTry>, StopReason> {
+        let shape = Box::new(shape);
+        let (trial, retry, walk_frame) = self.try_walk_setup(start, frame, entry_prefix, &shape)?;
+        self.try_region_walk(start, node, shape, trial, retry, walk_frame)
+    }
+
+    /// The protected walk, entered only after setup has returned its frame.
+    #[inline(never)]
+    fn try_region_walk(
+        &mut self,
+        start: &CanonicalBlockId,
+        node: usize,
+        shape: Box<crate::guard::Catches>,
+        mut trial: Option<TrialState>,
+        retry: Option<RetryLoopFacts>,
+        walk_frame: Frame,
+    ) -> Result<Option<OwnedTry>, StopReason> {
+        let level = match self.try_level_walk(start, node, &walk_frame, &shape, retry.as_ref()) {
+            Ok(level) => level,
+            Err(stop) => {
+                self.restore_try_trial(trial.take(), retry.as_ref());
+                return Err(stop);
+            }
         };
+        let (body, catches, join, tails, exit_bci, named_dispatch) = *level;
+        self.try_region_finish(
+            trial,
+            *shape,
+            retry,
+            body,
+            catches,
+            join,
+            tails,
+            exit_bci,
+            named_dispatch,
+        )
+    }
+
+    /// Retry proof, trial and walk frame for [`Self::try_region_body`], popped before the walk.
+    #[inline(never)]
+    fn try_walk_setup(
+        &mut self,
+        start: &CanonicalBlockId,
+        frame: &Frame,
+        entry_prefix: &[CanonicalBlockId],
+        shape: &crate::guard::Catches,
+    ) -> Result<(Option<TrialState>, Option<RetryLoopFacts>, Frame), StopReason> {
         let retry_entry = entry_prefix.is_empty();
         let prefixed_retry_shape = shape.lead.0 == start.bci()
             && shape.lead.1 > shape.lead.0
@@ -11341,7 +11931,7 @@ impl<'a> Walker<'a> {
         // consumed: it paid for and owns the whole walker state. The legacy Loop2 proof keeps
         // its historical visited-and-refusal checkpoint and cost; a transparent try's shape
         // check speculates claims only.
-        let mut trial = if retry
+        let trial = if retry
             .as_ref()
             .is_some_and(|proof| !proof.entry_prefix.is_empty())
         {
@@ -11351,46 +11941,50 @@ impl<'a> Walker<'a> {
         } else {
             None
         };
-        let retry_frame = retry.as_ref().map(|proof| {
-            let mut loop_frame = frame.loop_body(
-                &proof.owners,
-                proof.exit_node,
-                proof.header_node,
-                proof.header_node,
-                Some(proof.exit_node),
-                Some(proof.exit_node),
-                BTreeSet::new(),
-                &proof.transfer_sources,
-                &BTreeSet::new(),
-                &BTreeSet::new(),
-            );
-            loop_frame.allow_own_loop_entry = true;
-            if proof.handler_branch.is_some()
-                && let Some(target) = loop_frame.loop_targets.last_mut()
-            {
-                target.retry_handler = Some(RetryHandlerContinuation {
-                    protected: proof.header.clone(),
-                    lead: proof.lead,
-                    protected_end: proof.protected_end,
-                    row_ordinal: proof.row_ordinal,
-                    handler: proof.handler.clone(),
-                    header: proof.header.clone(),
-                    header_node: proof.header_node,
-                    continue_source_bci: proof.continue_source_bci,
-                    allow_own_header_continue: proof.handler_branch.is_some(),
-                });
-            }
-            loop_frame
-        });
-        let walk_frame = retry_frame.as_ref().unwrap_or(frame);
-        let (body, catches, join, tails, exit_bci, named_dispatch) =
-            match self.try_level(start, node, walk_frame, &shape, retry.as_ref()) {
-                Ok(level) => level,
-                Err(stop) => {
-                    self.restore_try_trial(trial.take(), retry.as_ref());
-                    return Err(stop);
-                }
-            };
+        let retry_frame = retry
+            .as_ref()
+            .map(|proof| self.try_retry_frame(frame, proof));
+        let walk_frame = retry_frame.unwrap_or_else(|| frame.clone());
+        Ok((trial, retry, walk_frame))
+    }
+    /// [`Self::try_level`] in a frame that does not hold the retry setup.
+    #[inline(never)]
+    fn try_level_walk(
+        &mut self,
+        start: &CanonicalBlockId,
+        node: usize,
+        frame: &Frame,
+        shape: &crate::guard::Catches,
+        retry: Option<&RetryLoopFacts>,
+    ) -> Result<
+        Box<(
+            Region,
+            Vec<CatchClause>,
+            Option<CanonicalBlockId>,
+            Vec<Region>,
+            Option<u32>,
+            Option<(u32, u32)>,
+        )>,
+        StopReason,
+    > {
+        self.try_level(start, node, frame, shape, retry)
+            .map(Box::new)
+    }
+
+    /// The checks [`Self::try_region_body`] runs after [`Self::try_level`] has returned.
+    #[inline(never)]
+    fn try_region_finish(
+        &mut self,
+        mut trial: Option<TrialState>,
+        shape: crate::guard::Catches,
+        retry: Option<RetryLoopFacts>,
+        body: Region,
+        catches: Vec<CatchClause>,
+        join: Option<CanonicalBlockId>,
+        tails: Vec<Region>,
+        exit_bci: Option<u32>,
+        named_dispatch: Option<(u32, u32)>,
+    ) -> Result<Option<OwnedTry>, StopReason> {
         if let Some(proof) = &retry {
             let complete = match if tails.is_empty() {
                 let checkpoint = trial.as_ref().expect("retry checkpoint").visited();
@@ -12019,6 +12613,7 @@ impl<'a> Walker<'a> {
     /// inner `try` it is the inner statement's join — the code the outer statement runs on
     /// completion, because its body *is* that inner statement — read through the transfer blocks
     /// `javac` may leave between the two ([`Self::after_join`]).
+    #[inline(never)]
     fn try_level(
         &mut self,
         start: &CanonicalBlockId,
@@ -12051,150 +12646,19 @@ impl<'a> Walker<'a> {
         let certified = self.fragmented.as_ref().is_some_and(|proof| {
             start.bci() == proof.outer_start || start.bci() == proof.inner_start
         });
-        let (body, boundary, body_closed) = match &shape.inner {
-            Some(inner) => {
-                let outer_frame = if self.fragmented.as_ref().is_some_and(|proof| {
-                    start.bci() == proof.outer_start && proof.outer_start == proof.inner_start
-                }) {
-                    frame.protected(
-                        shape.join.as_ref().and_then(|id| self.view.index_of(id)),
-                        node,
-                    )
-                } else {
-                    frame.clone()
-                };
-                let (body, catches, join, inner_tails, _, inner_dispatch) =
-                    self.try_level(start, node, &outer_frame, inner, None)?;
-                let body_closed = inner_dispatch.is_some();
-                let inner_region = Region::Try {
-                    prefix: Vec::new(),
-                    lead: inner.lead,
-                    body: Box::new(body),
-                    catches,
-                    transparent: inner.transparent.clone(),
-                    named_dispatch: inner_dispatch,
-                    normal_exit_bci: self.fragmented.as_ref().and_then(|proof| {
-                        (start.bci() == proof.inner_start).then_some(proof.inner_exit_bci)
-                    }),
-                };
-                tails.extend(inner_tails);
-                if certified
-                    && shape.join != join
-                    && let Some(tail_start) = join
-                {
-                    let boundary_node = shape.join.as_ref().and_then(|id| self.view.index_of(id));
-                    let (tail, _) =
-                        self.region_at(&tail_start, &frame.protected(boundary_node, node))?;
-                    (
-                        Region::Sequence {
-                            regions: vec![inner_region, sequence_region(tail)],
-                        },
-                        shape.join.clone(),
-                        body_closed,
-                    )
-                } else {
-                    let boundary = join.as_ref().map(|join| self.after_join(join));
-                    (inner_region, boundary, body_closed)
-                }
-            }
-            None => {
-                let boundary = shape.join.clone();
-                let boundary_node = boundary
-                    .as_ref()
-                    .and_then(|block| self.view.index_of(block));
-                let mut protected_frame = frame.protected(boundary_node, node);
-                if let Some(proof) = &shape.transparent {
-                    protected_frame.own_finally = Some((
-                        (proof.rows[0], proof.range),
-                        Some((proof.rows[1], proof.range)),
-                    ));
-                }
-                let composed_guards = !certified
-                    && retry.is_none()
-                    && self.fragmented.is_none()
-                    && shape.transparent.is_none()
-                    && frame.own_finally.is_none()
-                    && frame.segmented_finally_rows.is_none()
-                    && frame.multi_return_finally_rows.is_none()
-                    && !frame.void_loop_finally
-                    && !frame.lock_guard_finally
-                    && frame.nested_finally_row.is_none()
-                    && self.own_monitor.is_none();
-                // A protected body that starts at the loop header is the same domain with an
-                // empty prefix. Walking it first without the named rows would drop `own_try`
-                // and quote the throwing blocks, so the trial runs before that walk and
-                // restores completely when it refuses.
-                let zero_prefix = composed_guards
-                    && self.view.is_loop_header(node)
-                    && start.bci() >= shape.lead.1
-                    && start.bci() < shape.protected_end
-                    && !self.visited.contains(&node);
-                let mut composed_prefix_loop = false;
-                let (mut body, mut body_next) = if zero_prefix {
-                    match self.try_composed_protected_loop(&[], start, shape, &protected_frame)? {
-                        Some((candidate_body, bridge_run, bridge_bci)) => {
-                            tails.extend(bridge_run);
-                            exit_bci = bridge_bci;
-                            composed_prefix_loop = true;
-                            (candidate_body, None)
-                        }
-                        None => self.region_at(start, &protected_frame)?,
-                    }
-                } else {
-                    self.region_at(start, &protected_frame)?
-                };
-                if composed_guards
-                    && !composed_prefix_loop
-                    && let [
-                        Region::Straight {
-                            blocks: prefix_blocks,
-                        },
-                    ] = body.as_slice()
-                    && !prefix_blocks.is_empty()
-                    && let Some(loop_header) = body_next.as_ref()
-                    && loop_header.bci() >= shape.lead.1
-                    && loop_header.bci() < shape.protected_end
-                    && let Some(loop_node) = self.view.index_of(loop_header)
-                    && self.view.is_loop_header(loop_node)
-                    && !self.visited.contains(&loop_node)
-                    && let Some((candidate_body, bridge_run, bridge_bci)) = self
-                        .try_composed_protected_loop(
-                            prefix_blocks,
-                            loop_header,
-                            shape,
-                            &protected_frame,
-                        )?
-                {
-                    body = candidate_body;
-                    body_next = None;
-                    tails.extend(bridge_run);
-                    exit_bci = bridge_bci;
-                    composed_prefix_loop = true;
-                }
-                if !composed_prefix_loop
-                    && let Some(bridge) = body_next.as_ref()
-                    && self.certified_try_exit(bridge, &body, shape, &protected_frame, None)?
-                {
-                    let (bridge_run, _) = self.region_at(bridge, &protected_frame)?;
-                    body.extend(bridge_run);
-                    exit_bci = Some(bridge.bci());
-                    body_next = None;
-                }
-                let body = if certified || retry.is_some() || composed_prefix_loop {
-                    sequence_region(body)
-                } else {
-                    let (body, body_tails) = split(body);
-                    tails.extend(body_tails);
-                    body
-                };
-                // The protected walk closed exactly when its continuation is the statement's own
-                // boundary — or was consumed by the certified bridge above. A `body_next` that is
-                // neither is a run the statement never closed (the uncovered-blocks sweep quotes
-                // it later), so the statement is not the closed range the admitted dispatch is
-                // about.
-                let body_closed = body_next.is_none() || body_next == boundary;
-                (body, boundary, body_closed)
-            }
+        let (body, boundary, body_closed) = if let Some(inner) = &shape.inner {
+            self.try_level_inner(start, node, frame, shape, inner, certified, &mut tails)?
+        } else {
+            self.try_level_flat(
+                start,
+                node,
+                frame,
+                shape,
+                retry,
+                certified,
+                &mut tails,
+                &mut exit_bci,
+            )?
         };
         let boundary_node = boundary
             .as_ref()
@@ -12205,120 +12669,26 @@ impl<'a> Walker<'a> {
                 .and_then(|proof| self.view.index_of(&proof.header))
                 .or_else(|| retry_handler.as_ref().map(|proof| proof.header_node))
                 .or(boundary_node);
-            let (mut handler, handler_next) =
-                self.region_at(&site.handler, &frame.arm(handler_boundary, None))?;
-            let continuation = retry
-                .map(|proof| (&proof.handler, &proof.header, proof.continue_source_bci))
-                .or_else(|| {
-                    retry_handler
-                        .as_ref()
-                        .map(|proof| (&proof.handler, &proof.header, proof.continue_source_bci))
-                });
-            let proved_normal_join = retry.and_then(|proof| match &proof.handler_branch {
-                Some(RetryHandlerBranchFacts::RetryOrNormal { normal_join, .. }) => {
-                    Some(normal_join)
-                }
-                _ => None,
-            });
-            if let Some((handler_id, retry_header, source_bci)) = continuation {
-                if &site.handler != handler_id
-                    || handler_next.as_ref().is_some_and(|next| {
-                        next != retry_header && Some(next) != proved_normal_join
-                    })
-                {
-                    return Ok((
-                        sequence_region(Vec::new()),
-                        Vec::new(),
-                        None,
-                        Vec::new(),
-                        None,
-                        None,
-                    ));
-                }
-                let handler_blocks: Vec<_> =
-                    handler.iter().flat_map(Region::blocks).cloned().collect();
-                charge(
-                    self.budget,
-                    CountedBudgetDimension::AnalysisSteps,
-                    u64::try_from(handler_blocks.len()).unwrap_or(u64::MAX),
-                    Some(handler_id.bci()),
-                )?;
-                for block in &handler_blocks {
-                    poll(self.budget, Some(block.bci()))?;
-                }
-                if let Some(proof) = retry.filter(|proof| proof.handler_branch.is_some()) {
-                    let [region] = handler.as_slice() else {
-                        return Ok((
-                            sequence_region(Vec::new()),
-                            Vec::new(),
-                            None,
-                            Vec::new(),
-                            None,
-                            None,
-                        ));
-                    };
-                    let branch = proof.handler_branch.as_ref().expect("branch retry proof");
-                    let expected_next = match branch {
-                        RetryHandlerBranchFacts::ThrowOrRetry { .. } => None,
-                        RetryHandlerBranchFacts::RetryOrNormal { normal_join, .. } => {
-                            Some(normal_join)
-                        }
-                    };
-                    if handler_next.as_ref() != expected_next
-                        || !retry_handler_branch_region_complete(
-                            region,
-                            handler_id,
-                            branch,
-                            source_bci,
-                            retry_header,
-                            self.ssa,
-                            self.operations,
-                            self.budget,
-                        )?
-                    {
-                        return Ok((
-                            sequence_region(Vec::new()),
-                            Vec::new(),
-                            None,
-                            Vec::new(),
-                            None,
-                            None,
-                        ));
-                    }
-                } else {
-                    if handler_blocks.iter().cloned().collect::<BTreeSet<_>>()
-                        != BTreeSet::from([handler_id.clone()])
-                    {
-                        return Ok((
-                            sequence_region(Vec::new()),
-                            Vec::new(),
-                            None,
-                            Vec::new(),
-                            None,
-                            None,
-                        ));
-                    }
-                    // Legacy one-block handlers continue to append their one proved continue.
-                    handler.push(Region::LoopContinue {
-                        source_bci,
-                        loop_header: retry_header.clone(),
-                    });
-                }
-            }
-            let handler = if certified || retry.is_some() || retry_handler.is_some() {
-                sequence_region(handler)
-            } else {
-                let (handler, handler_tails) = split(handler);
-                tails.extend(handler_tails);
-                handler
+            let Some(clause) = self.try_level_handler(
+                site,
+                frame,
+                handler_boundary,
+                retry,
+                retry_handler.as_ref(),
+                certified,
+                &mut tails,
+            )?
+            else {
+                return Ok((
+                    sequence_region(Vec::new()),
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                ));
             };
-            catches.push(CatchClause {
-                types: site.types.clone(),
-                handler: site.handler.clone(),
-                parameter: site.parameter,
-                rows: site.rows.clone(),
-                body: Box::new(handler),
-            });
+            catches.push(clause);
         }
         let named_dispatch =
             Self::named_try_dispatch(shape, certified, body_closed, &body, &catches, &tails);
@@ -12330,6 +12700,270 @@ impl<'a> Walker<'a> {
             exit_bci,
             named_dispatch,
         ))
+    }
+
+    /// One catch handler of [`Self::try_level`], walked after the protected body has returned.
+    ///
+    /// `Ok(None)` is the historical refusal: an empty body and no catches, decided by the caller.
+    #[inline(never)]
+    fn try_level_handler(
+        &mut self,
+        site: &crate::guard::CatchSite,
+        frame: &Frame,
+        handler_boundary: Option<usize>,
+        retry: Option<&RetryLoopFacts>,
+        retry_handler: Option<&RetryHandlerContinuation>,
+        certified: bool,
+        tails: &mut Vec<Region>,
+    ) -> Result<Option<CatchClause>, StopReason> {
+        let (mut handler, handler_next) =
+            self.region_at(&site.handler, &frame.arm(handler_boundary, None))?;
+        let continuation = retry
+            .map(|proof| (&proof.handler, &proof.header, proof.continue_source_bci))
+            .or_else(|| {
+                retry_handler
+                    .as_ref()
+                    .map(|proof| (&proof.handler, &proof.header, proof.continue_source_bci))
+            });
+        let proved_normal_join = retry.and_then(|proof| match &proof.handler_branch {
+            Some(RetryHandlerBranchFacts::RetryOrNormal { normal_join, .. }) => Some(normal_join),
+            _ => None,
+        });
+        if let Some((handler_id, retry_header, source_bci)) = continuation {
+            if &site.handler != handler_id
+                || handler_next
+                    .as_ref()
+                    .is_some_and(|next| next != retry_header && Some(next) != proved_normal_join)
+            {
+                return Ok(None);
+            }
+            let handler_blocks: Vec<_> = handler.iter().flat_map(Region::blocks).cloned().collect();
+            charge(
+                self.budget,
+                CountedBudgetDimension::AnalysisSteps,
+                u64::try_from(handler_blocks.len()).unwrap_or(u64::MAX),
+                Some(handler_id.bci()),
+            )?;
+            for block in &handler_blocks {
+                poll(self.budget, Some(block.bci()))?;
+            }
+            if let Some(proof) = retry.filter(|proof| proof.handler_branch.is_some()) {
+                let [region] = handler.as_slice() else {
+                    return Ok(None);
+                };
+                let branch = proof.handler_branch.as_ref().expect("branch retry proof");
+                let expected_next = match branch {
+                    RetryHandlerBranchFacts::ThrowOrRetry { .. } => None,
+                    RetryHandlerBranchFacts::RetryOrNormal { normal_join, .. } => Some(normal_join),
+                };
+                if handler_next.as_ref() != expected_next
+                    || !retry_handler_branch_region_complete(
+                        region,
+                        handler_id,
+                        branch,
+                        source_bci,
+                        retry_header,
+                        self.ssa,
+                        self.operations,
+                        self.budget,
+                    )?
+                {
+                    return Ok(None);
+                }
+            } else {
+                if handler_blocks.iter().cloned().collect::<BTreeSet<_>>()
+                    != BTreeSet::from([handler_id.clone()])
+                {
+                    return Ok(None);
+                }
+                // Legacy one-block handlers continue to append their one proved continue.
+                handler.push(Region::LoopContinue {
+                    source_bci,
+                    loop_header: retry_header.clone(),
+                });
+            }
+        }
+        let handler = if certified || retry.is_some() || retry_handler.is_some() {
+            sequence_region(handler)
+        } else {
+            let (handler, handler_tails) = split(handler);
+            tails.extend(handler_tails);
+            handler
+        };
+        let clause = CatchClause {
+            types: site.types.clone(),
+            handler: site.handler.clone(),
+            parameter: site.parameter,
+            rows: site.rows.clone(),
+            body: Box::new(handler),
+        };
+
+        Ok(Some(clause))
+    }
+
+    /// Nested `try` arm of [`Self::try_level`].
+    ///
+    /// Its own frame, so the nested walk and the tail walk after it are not the flat arm's
+    /// locals as well.
+    #[inline(never)]
+    fn try_level_inner(
+        &mut self,
+        start: &CanonicalBlockId,
+        node: usize,
+        frame: &Frame,
+        shape: &crate::guard::Catches,
+        inner: &crate::guard::Catches,
+        certified: bool,
+        tails: &mut Vec<Region>,
+    ) -> Result<(Region, Option<CanonicalBlockId>, bool), StopReason> {
+        let outer_frame = if self.fragmented.as_ref().is_some_and(|proof| {
+            start.bci() == proof.outer_start && proof.outer_start == proof.inner_start
+        }) {
+            frame.protected(
+                shape.join.as_ref().and_then(|id| self.view.index_of(id)),
+                node,
+            )
+        } else {
+            frame.clone()
+        };
+        let (body, catches, join, inner_tails, _, inner_dispatch) =
+            self.try_level(start, node, &outer_frame, inner, None)?;
+        let body_closed = inner_dispatch.is_some();
+        let inner_region = Region::Try {
+            prefix: Vec::new(),
+            lead: inner.lead,
+            body: Box::new(body),
+            catches,
+            transparent: inner.transparent.clone(),
+            named_dispatch: inner_dispatch,
+            normal_exit_bci: self.fragmented.as_ref().and_then(|proof| {
+                (start.bci() == proof.inner_start).then_some(proof.inner_exit_bci)
+            }),
+        };
+        tails.extend(inner_tails);
+        if certified
+            && shape.join != join
+            && let Some(tail_start) = join
+        {
+            let boundary_node = shape.join.as_ref().and_then(|id| self.view.index_of(id));
+            let (tail, _) = self.region_at(&tail_start, &frame.protected(boundary_node, node))?;
+            Ok((
+                Region::Sequence {
+                    regions: vec![inner_region, sequence_region(tail)],
+                },
+                shape.join.clone(),
+                body_closed,
+            ))
+        } else {
+            let boundary = join.as_ref().map(|join| self.after_join(join));
+            Ok((inner_region, boundary, body_closed))
+        }
+    }
+
+    /// Flat protected arm of [`Self::try_level`].
+    #[inline(never)]
+    fn try_level_flat(
+        &mut self,
+        start: &CanonicalBlockId,
+        node: usize,
+        frame: &Frame,
+        shape: &crate::guard::Catches,
+        retry: Option<&RetryLoopFacts>,
+        certified: bool,
+        tails: &mut Vec<Region>,
+        exit_bci: &mut Option<u32>,
+    ) -> Result<(Region, Option<CanonicalBlockId>, bool), StopReason> {
+        let boundary = shape.join.clone();
+        let boundary_node = boundary
+            .as_ref()
+            .and_then(|block| self.view.index_of(block));
+        let mut protected_frame = frame.protected(boundary_node, node);
+        if let Some(proof) = &shape.transparent {
+            protected_frame.own_finally = Some((
+                (proof.rows[0], proof.range),
+                Some((proof.rows[1], proof.range)),
+            ));
+        }
+        let composed_guards = !certified
+            && retry.is_none()
+            && self.fragmented.is_none()
+            && shape.transparent.is_none()
+            && frame.own_finally.is_none()
+            && frame.segmented_finally_rows.is_none()
+            && frame.multi_return_finally_rows.is_none()
+            && !frame.void_loop_finally
+            && !frame.lock_guard_finally
+            && frame.nested_finally_row.is_none()
+            && self.own_monitor.is_none();
+        // A protected body that starts at the loop header is the same domain with an
+        // empty prefix. Walking it first without the named rows would drop `own_try`
+        // and quote the throwing blocks, so the trial runs before that walk and
+        // restores completely when it refuses.
+        let zero_prefix = composed_guards
+            && self.view.is_loop_header(node)
+            && start.bci() >= shape.lead.1
+            && start.bci() < shape.protected_end
+            && !self.visited.contains(&node);
+        let mut composed_prefix_loop = false;
+        let (mut body, mut body_next) = if zero_prefix {
+            match self.try_composed_protected_loop(&[], start, shape, &protected_frame)? {
+                Some((candidate_body, bridge_run, bridge_bci)) => {
+                    tails.extend(bridge_run);
+                    *exit_bci = bridge_bci;
+                    composed_prefix_loop = true;
+                    (candidate_body, None)
+                }
+                None => self.region_at(start, &protected_frame)?,
+            }
+        } else {
+            self.region_at(start, &protected_frame)?
+        };
+        if composed_guards
+            && !composed_prefix_loop
+            && let [
+                Region::Straight {
+                    blocks: prefix_blocks,
+                },
+            ] = body.as_slice()
+            && !prefix_blocks.is_empty()
+            && let Some(loop_header) = body_next.as_ref()
+            && loop_header.bci() >= shape.lead.1
+            && loop_header.bci() < shape.protected_end
+            && let Some(loop_node) = self.view.index_of(loop_header)
+            && self.view.is_loop_header(loop_node)
+            && !self.visited.contains(&loop_node)
+            && let Some((candidate_body, bridge_run, bridge_bci)) = self
+                .try_composed_protected_loop(prefix_blocks, loop_header, shape, &protected_frame)?
+        {
+            body = candidate_body;
+            body_next = None;
+            tails.extend(bridge_run);
+            *exit_bci = bridge_bci;
+            composed_prefix_loop = true;
+        }
+        if !composed_prefix_loop
+            && let Some(bridge) = body_next.as_ref()
+            && self.certified_try_exit(bridge, &body, shape, &protected_frame, None)?
+        {
+            let (bridge_run, _) = self.region_at(bridge, &protected_frame)?;
+            body.extend(bridge_run);
+            *exit_bci = Some(bridge.bci());
+            body_next = None;
+        }
+        let body = if certified || retry.is_some() || composed_prefix_loop {
+            sequence_region(body)
+        } else {
+            let (body, body_tails) = split(body);
+            tails.extend(body_tails);
+            body
+        };
+        // The protected walk closed exactly when its continuation is the statement's own
+        // boundary — or was consumed by the certified bridge above. A `body_next` that is
+        // neither is a run the statement never closed (the uncovered-blocks sweep quotes
+        // it later), so the statement is not the closed range the admitted dispatch is
+        // about.
+        let body_closed = body_next.is_none() || body_next == boundary;
+        Ok((body, boundary, body_closed))
     }
 
     /// The physical protected range a closed ordinary named `try` admits for the summary's
