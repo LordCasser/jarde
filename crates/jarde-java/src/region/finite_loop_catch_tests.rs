@@ -817,6 +817,7 @@ fn retry_proof_for_test(
     let sites = crate::init::Sites::empty();
     let mut walker = Walker {
         canonical,
+        edge_index: CanonicalEdgeIndex::from_canonical(canonical),
         view,
         ssa,
         operations,

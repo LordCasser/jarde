@@ -111,9 +111,9 @@ impl RegionTransferKind {
 impl Region {
     /// The proved structure transfer this region is, when it is one.
     ///
-    /// It never looks inside a [`Region::Sequence`]: the region asked about is a run's own tail, and
-    /// whether a *nested* run is closed by a break is [`Region::ends_in_loop_break`]'s separate
-    /// question.
+    /// It never looks inside a [`Region::Sequence`]: the region asked about is a run's own tail,
+    /// and whether a nested run is closed by a break is the account's own question — the subtree's
+    /// collected transfers.
     pub(crate) fn transfer_leaf(&self) -> Option<RegionTransfer> {
         let transfer = |source_bci, kind| Some(RegionTransfer { source_bci, kind });
         match self {
@@ -147,17 +147,6 @@ impl Region {
                 },
             ),
             _ => None,
-        }
-    }
-
-    /// Whether this subtree is closed by a break out of its loop: the region itself, or a
-    /// [`Region::Sequence`] whose last child is one. An arm that ends this way never arrives at the
-    /// join, so only its sibling's tail block is a predecessor of the continuation.
-    pub(crate) fn ends_in_loop_break(&self) -> bool {
-        match self {
-            Self::LoopBreak { .. } => true,
-            Self::Sequence { regions } => matches!(regions.last(), Some(Self::LoopBreak { .. })),
-            _ => false,
         }
     }
 

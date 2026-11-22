@@ -72,6 +72,7 @@ fn test_walker<'a>(
         .collect();
     Walker {
         canonical,
+        edge_index: CanonicalEdgeIndex::from_canonical(canonical),
         view,
         ssa,
         operations,
@@ -1914,4 +1915,274 @@ fn retry_owner_edge_closure_rejects_each_unowned_edge_class() {
             .is_none()
         );
     });
+}
+
+/// A protected loop with no straight prefix — a protected range that begins at the loop header —
+/// recovered from freshly compiled bytecode, and certified through the shared summary account.
+///
+/// The exit-bridge certificate used to read the body through a fixed `[Straight, Loop]`/`[Loop]`
+/// slice shape; it now reads the composed account the body itself states. This hit test certifies
+/// the real body through that account with the physical range-end `goto` as the bridge origin,
+/// and refuses the same shape when the body claims one block twice, claims a block outside the
+/// certificate's owner set, or quotes any of its own blocks — each an ordinary refusal that
+/// changes nothing.
+#[test]
+fn certified_try_exit_admits_the_protected_loop_through_the_summary_account() {
+    let source = r#"
+public class ZeroPrefixProtectedLoop {
+    public static int test(int n) {
+        int acc = 0;
+        try {
+            for (int i = 0; i < n; i++) {
+                acc += 10 / (i == 1 ? 0 : 1);
+                if (i == 3) {
+                    break;
+                }
+            }
+        } catch (ArithmeticException e) {
+            acc += 100;
+        }
+        return acc;
+    }
+}
+"#;
+    let directory = std::env::temp_dir().join(format!(
+        "jarde-zero-prefix-loop-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("ZeroPrefixProtectedLoop.java"), source).unwrap();
+    let compiled = std::process::Command::new("javac")
+        .args(["--release", "8", "-g:none", "-Xlint:-options"])
+        .arg(directory.join("ZeroPrefixProtectedLoop.java"))
+        .current_dir(&directory)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let bytes = std::fs::read(directory.join("ZeroPrefixProtectedLoop.class")).unwrap();
+    let _ = std::fs::remove_dir_all(&directory);
+    let analysis = analyzed_method(&bytes, b"test", b"(I)I");
+    let ir = analysis.ir();
+    let canonical = ir.canonical().unwrap();
+    let code = ir.code().unwrap();
+    let ssa = ir.ssa().unwrap();
+    let operations = Operations::of(code, ir.constant_pool());
+    let view = NormalFlowView::build(canonical, &mut Budget::new(limits())).unwrap();
+    let mut recovery_budget = Budget::new(limits());
+    let recovered = recover(
+        canonical,
+        &view,
+        ssa,
+        &operations,
+        ir.constant_pool(),
+        &crate::concat::Plan::empty(),
+        &crate::init::Sites::empty(),
+        code,
+        Some(false),
+        false,
+        &crate::pass::JAVA_8,
+        &mut recovery_budget,
+    )
+    .unwrap();
+    assert!(recovered.is_structured(), "{:?}", recovered.fallbacks());
+    let Region::Try { body, .. } = recovered
+        .regions
+        .iter()
+        .find(|region| matches!(region, Region::Try { .. }))
+        .expect("the protected loop is one try statement")
+    else {
+        unreachable!("matched above")
+    };
+    // The protected body composes the loop — directly or behind its straight lead — and the
+    // recovered tree spells it as one composed region, a spelling the fixed slice predicate
+    // could not even state.
+    let body_regions: Vec<Region> = match body.as_ref() {
+        Region::Sequence { regions } => regions.clone(),
+        one => vec![one.clone()],
+    };
+    assert!(
+        body_regions
+            .last()
+            .is_some_and(|region| region.loop_leaf().is_some()),
+        "the protected body composes the loop: {body:?}"
+    );
+    let owner_blocks: Vec<CanonicalBlockId> = body.blocks().into_iter().cloned().collect();
+
+    let start = canonical
+        .blocks()
+        .iter()
+        .find(|block| {
+            block.id().bci() <= code.exception_handlers[0].start_bci
+                && code.exception_handlers[0].start_bci < block.end_bci()
+        })
+        .unwrap()
+        .id()
+        .clone();
+    let mut shape_budget = Budget::new(limits());
+    let shape = crate::guard::catches(
+        canonical,
+        &view,
+        ssa,
+        &operations,
+        &code.exception_handlers,
+        None,
+        None,
+        &crate::pass::JAVA_8,
+        &start,
+        &mut shape_budget,
+    )
+    .expect("the catch shape is bounded")
+    .expect("the real handler is one named catch");
+    let bridge = canonical
+        .blocks()
+        .iter()
+        .find(|block| block.id().bci() == shape.protected_end)
+        .expect("the physical range-end goto exists")
+        .id()
+        .clone();
+    let boundary = shape.join.as_ref().and_then(|join| view.index_of(join));
+    let start_node = view
+        .index_of(&start)
+        .expect("the protected start is projected");
+    let mut frame = Frame::default().protected(boundary, start_node);
+    frame.named_catch_rows = Some(
+        named_catch_rows_for_shape(
+            canonical,
+            &code.exception_handlers,
+            &shape,
+            &mut Budget::new(limits()),
+        )
+        .expect("the real catch rows bind within budget")
+        .expect("the real row belongs to the protected range"),
+    );
+    let chains = crate::concat::Plan::empty();
+    let sites = crate::init::Sites::empty();
+
+    // The hit: the body's own composed account is the certificate's owner claim, and the
+    // physical range-end `goto` is admitted as the statement's exit bridge.
+    let mut bridge_budget = Budget::new(limits());
+    let mut bridge_walker = test_walker(
+        canonical,
+        &view,
+        ssa,
+        &operations,
+        ir.constant_pool(),
+        code,
+        &chains,
+        &sites,
+        &mut bridge_budget,
+    );
+    for block in &owner_blocks {
+        bridge_walker
+            .visited
+            .insert(view.index_of(block).expect("body block is projected"));
+    }
+    assert_eq!(
+        bridge.bci(),
+        shape.protected_end,
+        "the bridge origin is the physical range-end goto"
+    );
+    assert!(
+        bridge_walker
+            .certified_try_exit(&bridge, &body_regions, &shape, &frame, Some(&owner_blocks),)
+            .expect("the real range-end bridge is checked"),
+        "the protected loop body is certified through its own composed account"
+    );
+    assert!(
+        bridge_walker
+            .certified_try_exit(
+                &bridge,
+                std::slice::from_ref(body.as_ref()),
+                &shape,
+                &frame,
+                Some(&owner_blocks),
+            )
+            .expect("the composed-region spelling is checked"),
+        "the same body certifies as one composed region, not only as the fixed slice"
+    );
+
+    // Refusal 1: a body claiming one physical block twice has no account at all.
+    let repeated = owner_blocks[0].clone();
+    let duplicated = Region::Sequence {
+        regions: vec![
+            body.as_ref().clone(),
+            Region::Straight {
+                blocks: vec![repeated],
+            },
+        ],
+    };
+    assert!(
+        !bridge_walker
+            .certified_try_exit(
+                &bridge,
+                std::slice::from_ref(&duplicated),
+                &shape,
+                &frame,
+                Some(&owner_blocks),
+            )
+            .expect("a duplicate-owning body is an ordinary refusal"),
+        "a body that claims one block twice is refused"
+    );
+    assert_eq!(bridge_walker.visited.len(), owner_blocks.len());
+
+    // Refusal 2: a body claiming a block outside the certificate's owner set.
+    let handler_block = shape.sites[0].handler.clone();
+    let overreaching = Region::Sequence {
+        regions: vec![
+            body.as_ref().clone(),
+            Region::Straight {
+                blocks: vec![handler_block],
+            },
+        ],
+    };
+    assert!(
+        !bridge_walker
+            .certified_try_exit(
+                &bridge,
+                std::slice::from_ref(&overreaching),
+                &shape,
+                &frame,
+                Some(&owner_blocks),
+            )
+            .expect("an overreaching body is an ordinary refusal"),
+        "a body whose account exceeds the owner claim is refused"
+    );
+
+    // Refusal 3: a quoted body states no account of its own.
+    let quoted = Region::Sequence {
+        regions: vec![
+            Region::Fallback {
+                blocks: vec![start.clone()],
+                reason: FallbackReason::UncoveredBlocks {
+                    blocks: vec![start.bci()],
+                },
+            },
+            body.as_ref().clone(),
+        ],
+    };
+    assert!(
+        !bridge_walker
+            .certified_try_exit(
+                &bridge,
+                std::slice::from_ref(&quoted),
+                &shape,
+                &frame,
+                Some(&owner_blocks),
+            )
+            .expect("a quoted body is an ordinary refusal"),
+        "a quoted body is refused instead of certified"
+    );
+    assert_eq!(
+        bridge_walker.visited.len(),
+        owner_blocks.len(),
+        "the refusals leave the walker's claims with the caller"
+    );
 }

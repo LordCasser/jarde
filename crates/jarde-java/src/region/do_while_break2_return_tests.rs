@@ -20,6 +20,7 @@ fn do2_test_walker<'a>(
 ) -> Walker<'a> {
     Walker {
         canonical,
+        edge_index: CanonicalEdgeIndex::from_canonical(canonical),
         view,
         ssa,
         operations,

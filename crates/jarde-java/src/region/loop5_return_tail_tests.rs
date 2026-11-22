@@ -97,6 +97,7 @@ fn run_loop5_return_tail_certificate(
     let start_node = view.index_of(start).expect("try entry is mapped");
     let mut walker = Walker {
         canonical,
+        edge_index: CanonicalEdgeIndex::from_canonical(canonical),
         view,
         ssa,
         operations,
@@ -207,6 +208,7 @@ fn run_loop5_try_level(
     let node = view.index_of(start).expect("Loop5 try entry is mapped");
     let mut walker = Walker {
         canonical,
+        edge_index: CanonicalEdgeIndex::from_canonical(canonical),
         view,
         ssa,
         operations,
@@ -277,6 +279,7 @@ fn loop5_named_break_body_proof_binds_one_row_and_rejects_scope_drift() {
                 let mut budget = ample_budget();
                 let walker = Walker {
                     canonical,
+                    edge_index: CanonicalEdgeIndex::from_canonical(canonical),
                     view,
                     ssa,
                     operations,
@@ -306,6 +309,7 @@ fn loop5_named_break_body_proof_binds_one_row_and_rejects_scope_drift() {
             let sites = crate::init::Sites::empty();
             let mut walker = Walker {
                 canonical,
+                edge_index: CanonicalEdgeIndex::from_canonical(canonical),
                 view,
                 ssa,
                 operations,
@@ -562,6 +566,7 @@ fn loop5_named_break_body_proof_binds_one_row_and_rejects_scope_drift() {
             let mut row_budget = ample_budget();
             let mut row_walker = Walker {
                 canonical,
+                edge_index: CanonicalEdgeIndex::from_canonical(canonical),
                 view,
                 ssa,
                 operations,

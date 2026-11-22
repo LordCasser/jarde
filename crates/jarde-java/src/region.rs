@@ -56,7 +56,8 @@ use crate::normal_flow::NormalFlowView;
 use crate::stop::{StopReason, charge, poll};
 
 use self::composition::{
-    RegionExceptionClause, SwitchArm, is_gateway_break_pair, run_single_block, run_transfer,
+    RegionExceptionClause, RegionTransferKind, SwitchArm, is_gateway_break_pair, run_single_block,
+    run_transfer,
 };
 
 /// The composition facts a loop/branch decision reads (A4.1): the one owner of *how a subtree
@@ -1315,20 +1316,6 @@ fn protected_prefix_loop_shape(body: &[Region]) -> bool {
     // The loop may be stated directly or behind the single-child `Sequence` a loop-only body is
     // kept in: [`Region::loop_leaf`] is the one reading of that fact.
     loop_region.loop_leaf().is_some()
-}
-
-/// A protected loop, with or without the straight prefix that precedes it.
-///
-/// [`protected_prefix_loop_shape`] stays the prefix-only predicate [`ordinary_try_list_scope`]
-/// uses. The exit bridge admits either spelling: the prefix is optional, the loop is not.
-fn protected_loop_body_shape(body: &[Region]) -> bool {
-    match body {
-        [Region::Straight { blocks }, loop_region] => {
-            !blocks.is_empty() && loop_region.loop_leaf().is_some()
-        }
-        [loop_region] => loop_region.loop_leaf().is_some(),
-        _ => false,
-    }
 }
 
 fn contains_guard_or_nested_try(region: &Region, budget: &mut Budget) -> Result<bool, StopReason> {
@@ -2642,20 +2629,15 @@ fn proved_entry_split_loop(
     }
     let exit = outside[0].unwrap();
 
+    let edge_index = CanonicalEdgeIndex::from_canonical(canonical);
     let edge_count = |from: &CanonicalBlockId, to: &CanonicalBlockId| {
-        canonical
-            .edges()
+        edge_index
+            .outgoing(from)
             .iter()
-            .filter(|edge| edge.from() == from && edge.to() == to)
+            .filter(|edge| edge.to() == to)
             .count()
     };
-    let outdegree = |from: &CanonicalBlockId| {
-        canonical
-            .edges()
-            .iter()
-            .filter(|edge| edge.from() == from)
-            .count()
-    };
+    let outdegree = |from: &CanonicalBlockId| edge_index.outgoing(from).len();
     if outdegree(exit) != 0 {
         return Ok(None);
     }
@@ -3242,17 +3224,10 @@ pub(crate) fn recover(
         u64::try_from(canonical.edges().len()).unwrap_or(u64::MAX),
         None,
     )?;
-    let excluded_edge_nodes: BTreeSet<_> = canonical
-        .edges()
-        .iter()
-        .filter(|edge| {
-            matches!(
-                edge.kind(),
-                CanonicalEdgeKind::Exception { .. } | CanonicalEdgeKind::Call { .. }
-            )
-        })
-        .flat_map(|edge| [edge.from().clone(), edge.to().clone()])
-        .collect();
+    // The same charged pass that names exception and call endpoints also records each row's
+    // incoming index. One append per published edge; the charge above is that pass's price.
+    let (edge_index, excluded_edge_nodes) =
+        CanonicalEdgeIndex::from_edges_with_excluded(canonical.edges());
     let irreducible = view.irreducible_blocks(&catch_joins);
     let entry_split = if irreducible.is_empty() {
         None
@@ -3349,6 +3324,7 @@ pub(crate) fn recover(
     // the walk was going to say about it (see the end of this function).
     let mut walker = Walker {
         canonical,
+        edge_index,
         view,
         ssa,
         operations,
@@ -3574,6 +3550,7 @@ pub(crate) fn recover(
         &summaries,
         &walker.visited,
         canonical,
+        &walker.edge_index,
         ssa,
         walker.budget,
     )?;
@@ -3725,6 +3702,7 @@ pub(crate) fn quoted_control_flow_exit(
     if !reached_from_presented {
         return Ok(None);
     }
+    let edge_index = CanonicalEdgeIndex::from_canonical(canonical);
     for block in &quoted {
         poll(budget, Some(block.bci()))?;
         let Some(at) = ssa
@@ -3743,10 +3721,10 @@ pub(crate) fn quoted_control_flow_exit(
                 // stays inside its own quote (a refused loop's own latch) is internal to the
                 // system the quote names — neither is an edge that leaves what the
                 // presentation states.
-                let destinations: Vec<_> = canonical
-                    .edges()
+                let destinations: Vec<_> = edge_index
+                    .outgoing(block)
                     .iter()
-                    .filter(|edge| edge.from() == block && edge.kind() == CanonicalEdgeKind::Normal)
+                    .filter(|edge| edge.kind() == CanonicalEdgeKind::Normal)
                     .map(|edge| edge.to())
                     .collect();
                 if destinations.len() == 1 && !owned.contains(destinations[0]) {
@@ -5264,8 +5242,90 @@ impl Frame {
     }
 }
 
+/// Outgoing and incoming rows of one published canonical edge table.
+///
+/// [`jarde_jvm::canonical`] publishes `edges` sorted by `(from, kind, to)`, so one block's
+/// outgoing rows are a contiguous slice. Incoming rows are not contiguous; this map records each
+/// row's index in that same publication order, filled by one append per edge. Both answers are the
+/// table's own rows — kind, multiplicity, handler ordinal, and the full [`CanonicalBlockId`] —
+/// not a second graph.
+pub(crate) struct CanonicalEdgeIndex<'a> {
+    edges: &'a [CanonicalEdge],
+    /// Keys borrow the published edge rows. Building the index does not clone a block id or its
+    /// `jsr` path.
+    incoming: BTreeMap<&'a CanonicalBlockId, Vec<usize>>,
+}
+
+impl<'a> CanonicalEdgeIndex<'a> {
+    pub(crate) fn from_canonical(canonical: &'a CanonicalCfg) -> Self {
+        Self::from_edges(canonical.edges())
+    }
+
+    pub(crate) fn from_edges(edges: &'a [CanonicalEdge]) -> Self {
+        let (index, _) = Self::from_edges_with_excluded(edges);
+        index
+    }
+
+    /// One pass over the published table: the incoming index, and the endpoints of exception and
+    /// subroutine-call edges. `recover` already charges that pass; this does not charge again.
+    pub(crate) fn from_edges_with_excluded(
+        edges: &'a [CanonicalEdge],
+    ) -> (Self, BTreeSet<CanonicalBlockId>) {
+        let mut incoming: BTreeMap<&CanonicalBlockId, Vec<usize>> = BTreeMap::new();
+        let mut excluded = BTreeSet::new();
+        for (index, edge) in edges.iter().enumerate() {
+            incoming.entry(edge.to()).or_default().push(index);
+            if matches!(
+                edge.kind(),
+                CanonicalEdgeKind::Exception { .. } | CanonicalEdgeKind::Call { .. }
+            ) {
+                excluded.insert(edge.from().clone());
+                excluded.insert(edge.to().clone());
+            }
+        }
+        (Self { edges, incoming }, excluded)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.edges.len()
+    }
+
+    /// The edges one block leaves by, as one contiguous slice of the canonical table.
+    pub(crate) fn outgoing(&self, block: &CanonicalBlockId) -> &'a [CanonicalEdge] {
+        let start = self.edges.partition_point(|edge| edge.from() < block);
+        let end = self.edges.partition_point(|edge| edge.from() <= block);
+        &self.edges[start..end]
+    }
+
+    /// Every edge that enters `block`, in published row order.
+    pub(crate) fn incoming<'b>(
+        &'b self,
+        block: &CanonicalBlockId,
+    ) -> impl Iterator<Item = &'a CanonicalEdge> + 'b {
+        let edges = self.edges;
+        self.incoming
+            .get(block)
+            .into_iter()
+            .flatten()
+            .map(move |&index| &edges[index])
+    }
+
+    pub(crate) fn has_exception_edge(
+        &self,
+        from: &CanonicalBlockId,
+        to: &CanonicalBlockId,
+        handler_ordinal: u32,
+    ) -> bool {
+        self.outgoing(from).iter().any(|edge| {
+            edge.to() == to && edge.kind() == (CanonicalEdgeKind::Exception { handler_ordinal })
+        })
+    }
+}
+
 struct Walker<'a> {
     canonical: &'a CanonicalCfg,
+    edge_index: CanonicalEdgeIndex<'a>,
     view: &'a NormalFlowView,
     ssa: &'a SsaTable,
     operations: &'a Operations,
@@ -5517,13 +5577,24 @@ struct RetryLoopFacts {
     transfer_sources: BTreeSet<usize>,
 }
 
+/// One arm's stated join handover: the blocks that hand control normally to the arms' joint,
+/// and whether any of them leaves operand values there — the fact that separates the
+/// statement-composition domain from the value-lowering domain the builder spells.
+struct ArmJoinHandover {
+    sources: Vec<CanonicalBlockId>,
+    carries_operands: bool,
+}
+
 fn retry_handler_branch_region_complete(
     region: &Region,
     handler: &CanonicalBlockId,
     proof: &RetryHandlerBranchFacts,
     continue_source_bci: u32,
     header: &CanonicalBlockId,
-) -> bool {
+    ssa: &SsaTable,
+    operations: &Operations,
+    budget: &mut Budget,
+) -> Result<bool, StopReason> {
     let Region::If {
         prefix,
         branch,
@@ -5533,10 +5604,10 @@ fn retry_handler_branch_region_complete(
         join,
     } = region
     else {
-        return false;
+        return Ok(false);
     };
     if !prefix.is_empty() || branch != handler {
-        return false;
+        return Ok(false);
     }
     let is_retry_arm = |arm: &Region, retry_block: &CanonicalBlockId| match arm {
         Region::Sequence { regions } => matches!(
@@ -5560,11 +5631,13 @@ fn retry_handler_branch_region_complete(
             retry_block,
         } => {
             if *branch_bci != *proved_bci || join.is_some() {
-                return false;
+                return Ok(false);
             }
             let is_throw_arm = |arm: &Region| matches!(arm, Region::Straight { blocks } if blocks == std::slice::from_ref(throw_block));
-            (is_throw_arm(then_arm) && is_retry_arm(else_arm, retry_block))
-                || (is_retry_arm(then_arm, retry_block) && is_throw_arm(else_arm))
+            Ok(
+                (is_throw_arm(then_arm) && is_retry_arm(else_arm, retry_block))
+                    || (is_retry_arm(then_arm, retry_block) && is_throw_arm(else_arm)),
+            )
         }
         RetryHandlerBranchFacts::RetryOrNormal {
             branch_bci: proved_bci,
@@ -5574,51 +5647,38 @@ fn retry_handler_branch_region_complete(
             normal_owners,
         } => {
             if *branch_bci != *proved_bci || join.as_ref() != Some(normal_join) {
-                return false;
+                return Ok(false);
             }
             let retry_then = is_retry_arm(then_arm, retry_block);
             let retry_else = is_retry_arm(else_arm, retry_block);
             if retry_then == retry_else {
-                return false;
+                return Ok(false);
             }
             let normal = if retry_then {
                 else_arm.as_ref()
             } else {
                 then_arm.as_ref()
             };
-            if !normal_completion_region(normal, header) {
-                return false;
-            }
-            let blocks = normal.blocks();
-            let block_ids: Vec<_> = blocks.into_iter().cloned().collect();
-            let block_set: BTreeSet<_> = block_ids.iter().cloned().collect();
-            block_ids.len() == block_set.len()
-                && block_set == *normal_owners
+            // The closed normal region, stated by its own account: no quote, guard or nested
+            // try of its own; its composed ownership is exactly the proved owner set, held once
+            // each and naming the entry; nothing in it leaves the method; every transfer it
+            // states breaks the active retry loop; and every stated exit is the normal join.
+            let summary = summary::RegionSummary::derive(normal, ssa, operations, budget)?;
+            let owned_set: BTreeSet<&CanonicalBlockId> = summary.owned.iter().collect();
+            let closed = normal.fallbacks().is_empty()
+                && !contains_guard_or_nested_try(normal, budget)?
+                && owned_set.len() == summary.owned.len()
+                && owned_set.iter().all(|block| normal_owners.contains(*block))
+                && owned_set.len() == normal_owners.len()
                 && normal_owners.contains(normal_entry)
+                && summary.terminals.is_empty()
+                && summary.transfers.iter().all(|transfer| {
+                    matches!(&transfer.kind, RegionTransferKind::Break { loop_header }
+                        if loop_header == header)
+                })
+                && summary.exits.iter().all(|exit| exit == normal_join);
+            Ok(closed)
         }
-    }
-}
-
-fn normal_completion_region(region: &Region, loop_header: &CanonicalBlockId) -> bool {
-    match region {
-        Region::Straight { .. } => true,
-        Region::Sequence { regions } => regions
-            .iter()
-            .all(|region| normal_completion_region(region, loop_header)),
-        Region::If {
-            then_arm, else_arm, ..
-        }
-        | Region::CompoundIf {
-            then_arm, else_arm, ..
-        } => {
-            normal_completion_region(then_arm, loop_header)
-                && normal_completion_region(else_arm, loop_header)
-        }
-        Region::LoopBreak {
-            loop_header: target,
-            ..
-        } => target == loop_header,
-        _ => false,
     }
 }
 
@@ -5822,7 +5882,7 @@ fn shared_join_body_supported(region: &Region, loop_allowed: bool) -> bool {
     }
 }
 
-impl Walker<'_> {
+impl<'a> Walker<'a> {
     /// A trial's snapshot, **charged** for the state it copies.
     ///
     /// The three loop-body candidates read their checkpoint before the body walk and bill the
@@ -5939,6 +5999,73 @@ impl Walker<'_> {
     /// block.
     fn restore_claims(&mut self, state: &TrialState) {
         self.visited = state.visited.clone();
+    }
+
+    /// Run one speculative continuation walk atomically.
+    ///
+    /// A continuation helper claims blocks only to find out whether the continuation closes; a
+    /// walk that refuses — or stops — must leave the caller's claims exactly as it found them,
+    /// including the refusal marker: the caller's snapshot decides a refused candidate's fate,
+    /// so facts the candidate only borrowed cannot outlive it. `f` receives the trial's
+    /// starting point for exactly that comparison; returning `Some` commits the claims, and
+    /// `None` or `Err` puts them and the marker back before the result returns.
+    fn with_continuation_trial<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self, &TrialState) -> Result<Option<T>, StopReason>,
+    ) -> Result<Option<T>, StopReason> {
+        let trial = TrialState::of(self);
+        match f(self, &trial) {
+            Ok(Some(value)) => Ok(Some(value)),
+            Ok(None) => {
+                self.restore_claims_and_tail(&trial);
+                Ok(None)
+            }
+            Err(stop) => {
+                self.restore_claims_and_tail(&trial);
+                Err(stop)
+            }
+        }
+    }
+
+    /// Whether one continuation claimed exactly the participants the run attaches: the
+    /// participants are distinct resolved claims, and every node the walk claimed since
+    /// `visited_before` is one of them — the shared continuation-acceptance account. A refused
+    /// continuation keeps none of its claims, so a mismatch here leaves the caller exactly what
+    /// it started with.
+    fn continuation_claims_are_participants(
+        &self,
+        participants: &[CanonicalBlockId],
+        visited_before: &BTreeSet<usize>,
+    ) -> bool {
+        let newly_visited: BTreeSet<_> = self
+            .visited
+            .difference(visited_before)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let claimed: Vec<_> = participants
+            .iter()
+            .filter_map(|block| self.view.index_of(block))
+            .collect();
+        continuation_claims_are_exact(&claimed, &newly_visited)
+    }
+
+    /// Put a `try_region` candidate's trial back by the scope the candidate opened.
+    ///
+    /// A prefixed retry paid for and owns the whole walker state while its wider proof reads
+    /// child regions past its entry prefix; the legacy Loop2 retry keeps its historical
+    /// visited-and-refusal checkpoint; and a transparent try's shape check speculates claims
+    /// only — no path through it records a refusal marker of its own.
+    fn restore_try_trial(&mut self, trial: Option<TrialState>, retry: Option<&RetryLoopFacts>) {
+        let Some(state) = trial else {
+            return;
+        };
+        if retry.is_some_and(|proof| !proof.entry_prefix.is_empty()) {
+            self.restore_trial_state(&state);
+        } else if retry.is_some() {
+            self.restore_claims_and_tail(&state);
+        } else {
+            self.restore_claims(&state);
+        }
     }
 
     /// Terminal bodies proved for this exact natural-loop header and its certified named rows.
@@ -7050,13 +7177,15 @@ impl Walker<'_> {
             let (mut arm_run, arm_next) = match arm_walk {
                 Ok(result) => result,
                 Err(stop) => {
-                    // Only the nested side-exit arm is an atomic trial: its claims must not outlive a
-                    // refusal or a stop, because the wider proof that will re-walk this arm starts
-                    // from the claim set the arm found. The plain arm keeps its claims on the way
-                    // out — the refusal it produces names them, and the caller's own rollback is the
-                    // one that decides their fate.
+                    // A stop mid-arm is atomic in both scopes: the nested side-exit arm
+                    // displaced the wider trial's own facts and puts the whole shape scope
+                    // back, and the plain arm's speculative claims and refusal marker must
+                    // not outlive the stop either — the proof that re-walks this arm starts
+                    // from the claim set it began with.
                     if nested_side_exit.is_some() {
                         self.restore_shape_claims(&arm_trial);
+                    } else {
+                        self.restore_claims_and_tail(&arm_trial);
                     }
                     return Err(stop);
                 }
@@ -7279,7 +7408,7 @@ impl Walker<'_> {
         {
             arm_frame.shared_tail = Some(tail);
         }
-        let before_arms = self.visited.clone();
+        let arms_trial = TrialState::of(self);
         let mut then_frame = arm_frame.clone();
         let mut else_frame = arm_frame.clone();
         let direct_arm = frame.boundary.is_none() && frame.if_arm.is_none();
@@ -7300,20 +7429,58 @@ impl Walker<'_> {
                 else_frame.if_arm = Some((node, entry, outer));
             }
         }
-        let (mut then_run, mut then_next) = self.region_at(&fall_through, &then_frame)?;
-        let (mut else_run, mut else_next) = self.region_at(&taken, &else_frame)?;
+        // Both arms, their certified continuations, and the post-walk probes are one trial:
+        // an arm that stops puts its claims and refusal marker back before the stop escapes,
+        // and a refused meeting publishes the gap with only the claims restored — the
+        // unclosed-tail evidence a published gap names stays.
+        let (mut then_run, mut then_next) = match self.region_at(&fall_through, &then_frame) {
+            Ok(result) => result,
+            Err(stop) => {
+                self.restore_claims_and_tail(&arms_trial);
+                return Err(stop);
+            }
+        };
+        let (mut else_run, mut else_next) = match self.region_at(&taken, &else_frame) {
+            Ok(result) => result,
+            Err(stop) => {
+                self.restore_claims_and_tail(&arms_trial);
+                return Err(stop);
+            }
+        };
         // Test5's non-returning arm reaches an ordinary do-while header
         // after its list-allocation block. The generic arm walk stops at
         // that header, so finish this certified arm within the bounded
         // two-segment finally scope before comparing the arms.
         if frame.multi_return_finally_rows.is_some() {
-            self.continue_multi_return_loop_arm(&mut then_run, &mut then_next, &then_frame)?;
-            self.continue_multi_return_loop_arm(&mut else_run, &mut else_next, &else_frame)?;
+            if let Err(stop) =
+                self.continue_multi_return_loop_arm(&mut then_run, &mut then_next, &then_frame)
+            {
+                self.restore_claims_and_tail(&arms_trial);
+                return Err(stop);
+            }
+            if let Err(stop) =
+                self.continue_multi_return_loop_arm(&mut else_run, &mut else_next, &else_frame)
+            {
+                self.restore_claims_and_tail(&arms_trial);
+                return Err(stop);
+            }
         }
         let then_loop =
-            self.continue_effectful_loop_arm(&mut then_run, &mut then_next, &then_frame)?;
+            match self.continue_effectful_loop_arm(&mut then_run, &mut then_next, &then_frame) {
+                Ok(looped) => looped,
+                Err(stop) => {
+                    self.restore_claims_and_tail(&arms_trial);
+                    return Err(stop);
+                }
+            };
         let else_loop = if then_loop {
-            self.continue_effectful_loop_arm(&mut else_run, &mut else_next, &else_frame)?
+            match self.continue_effectful_loop_arm(&mut else_run, &mut else_next, &else_frame) {
+                Ok(looped) => looped,
+                Err(stop) => {
+                    self.restore_claims_and_tail(&arms_trial);
+                    return Err(stop);
+                }
+            }
         } else {
             false
         };
@@ -7512,23 +7679,36 @@ impl Walker<'_> {
         // of its visited nodes can become a published owner.
         let then_at_join = continuing_join_elected && then_next.as_ref() == join.as_ref();
         let then_continued = then_at_join
-            || self.continue_inner_join_arm(&mut then_run, then_next.as_ref(), &arm_frame)?;
+            || match self.continue_inner_join_arm(&mut then_run, then_next.as_ref(), &arm_frame) {
+                Ok(continued) => continued,
+                Err(stop) => {
+                    self.restore_claims_and_tail(&arms_trial);
+                    return Err(stop);
+                }
+            };
         let else_at_join = continuing_join_elected && else_next.as_ref() == join.as_ref();
         let else_continued = if then_continued {
             else_at_join
-                || self.continue_inner_join_arm(&mut else_run, else_next.as_ref(), &arm_frame)?
+                || match self.continue_inner_join_arm(&mut else_run, else_next.as_ref(), &arm_frame)
+                {
+                    Ok(continued) => continued,
+                    Err(stop) => {
+                        self.restore_claims_and_tail(&arms_trial);
+                        return Err(stop);
+                    }
+                }
         } else {
             false
         };
         if !then_loop || !else_loop || !then_continued || !else_continued {
             let entered: Vec<_> = self
                 .visited
-                .difference(&before_arms)
+                .difference(arms_trial.visited())
                 .filter_map(|node| self.view.id_of(*node).cloned())
                 .chain(then_next)
                 .chain(else_next)
                 .collect();
-            self.visited = before_arms;
+            self.restore_claims(&arms_trial);
             let reason = FallbackReason::ArmsDoNotMeet {
                 block_bci: branch.bci(),
             };
@@ -8058,28 +8238,31 @@ impl Walker<'_> {
             Some(next.bci()),
         )?;
         let incoming = self
-            .canonical
-            .edges()
-            .iter()
-            .filter(|edge| edge.to() == next)
+            .incoming(next)
             .map(|edge| (edge.kind(), edge.from().clone()))
             .collect::<Vec<_>>();
         if !exact_normal_predecessors(&incoming, &[then_end.clone(), else_end.clone()]) {
             return Ok(false);
         }
-        let before = self.visited.clone();
-        let (tail, tail_next) = self.region_at(next, frame)?;
-        let newly_visited = self
-            .visited
-            .difference(&before)
-            .filter_map(|node| self.view.id_of(*node).cloned())
-            .collect::<BTreeSet<_>>();
-        if tail_next.is_some()
-            || !matches!(tail.as_slice(), [Region::Straight { blocks }] if blocks == &[next.clone()])
-            || !continuation_claims_are_exact(&[next.clone()], &newly_visited)
-        {
-            return Ok(false);
-        }
+        let tail = match self.with_continuation_trial(|walker, trial| {
+            let (tail, tail_next) = walker.region_at(next, frame)?;
+            let newly_visited = walker
+                .visited
+                .difference(trial.visited())
+                .filter_map(|node| walker.view.id_of(*node).cloned())
+                .collect::<BTreeSet<_>>();
+            if tail_next.is_some()
+                || !matches!(tail.as_slice(), [Region::Straight { blocks }] if blocks == &[next.clone()])
+                || !continuation_claims_are_exact(&[next.clone()], &newly_visited)
+            {
+                return Ok(None);
+            }
+            Ok(Some(tail))
+        }) {
+            Ok(Some(tail)) => tail,
+            Ok(None) => return Ok(false),
+            Err(stop) => return Err(stop),
+        };
         run.extend(tail);
         Ok(true)
     }
@@ -8229,20 +8412,19 @@ impl Walker<'_> {
         )?;
         let mut incoming_sources = BTreeSet::new();
         let mut arm_source = false;
-        for edge in self.canonical.edges() {
+        for edge in self.incoming(next) {
             poll(self.budget, Some(edge.from().bci()))?;
-            if edge.to() == next {
-                if edge.kind() != CanonicalEdgeKind::Normal
-                    || !owners.contains(edge.from())
-                    || !incoming_sources.insert(edge.from().clone())
-                {
-                    return Ok(false);
-                }
-                arm_source |= compound_arm_owners.contains(edge.from());
-            }
-            if edge.from() == next {
+            if edge.kind() != CanonicalEdgeKind::Normal
+                || !owners.contains(edge.from())
+                || !incoming_sources.insert(edge.from().clone())
+            {
                 return Ok(false);
             }
+            arm_source |= compound_arm_owners.contains(edge.from());
+        }
+        for edge in self.outgoing(next) {
+            poll(self.budget, Some(edge.from().bci()))?;
+            return Ok(false);
         }
         if incoming_sources.is_empty() || !arm_source {
             return Ok(false);
@@ -8553,28 +8735,33 @@ impl Walker<'_> {
                 .unwrap_or(u64::MAX),
             Some(header.bci()),
         )?;
-        for edge in self.canonical.edges() {
-            poll(self.budget, Some(header.bci()))?;
-            let from = owners.contains(edge.from());
-            let to = owners.contains(edge.to());
-            if !from && !to {
-                continue;
+        for owner in &owners {
+            for edge in self.outgoing(owner) {
+                poll(self.budget, Some(header.bci()))?;
+                if edge.kind() != CanonicalEdgeKind::Normal {
+                    return Ok(None);
+                }
+                if !owners.contains(edge.to()) {
+                    if edge.to() != join
+                        || ![parent_id.clone(), gateway_id.clone()].contains(edge.from())
+                        || !exits.insert(edge.from().clone())
+                    {
+                        return Ok(None);
+                    }
+                }
             }
-            if edge.kind() != CanonicalEdgeKind::Normal {
-                return Ok(None);
-            }
-            if !from {
+            for edge in self.incoming(owner) {
+                if owners.contains(edge.from()) {
+                    continue;
+                }
+                poll(self.budget, Some(header.bci()))?;
+                if edge.kind() != CanonicalEdgeKind::Normal {
+                    return Ok(None);
+                }
                 if edge.from() != entry_source || edge.to() != header {
                     return Ok(None);
                 }
                 entries += 1;
-            } else if !to {
-                if edge.to() != join
-                    || ![parent_id.clone(), gateway_id.clone()].contains(edge.from())
-                    || !exits.insert(edge.from().clone())
-                {
-                    return Ok(None);
-                }
             }
         }
         let expected_sources = BTreeSet::from([parent_id, gateway_id]);
@@ -8746,25 +8933,30 @@ impl Walker<'_> {
         )?;
         let mut entry_count = 0;
         let mut exit_source = None;
-        for edge in self.canonical.edges() {
-            poll(self.budget, Some(header.bci()))?;
-            let from_loop = owners.contains(edge.from());
-            let to_loop = owners.contains(edge.to());
-            if !from_loop && !to_loop {
-                continue;
+        for owner in &owners {
+            for edge in self.outgoing(owner) {
+                poll(self.budget, Some(header.bci()))?;
+                if edge.kind() != CanonicalEdgeKind::Normal {
+                    return Ok(None);
+                }
+                if !owners.contains(edge.to()) {
+                    if edge.to() != join || exit_source.replace(edge.from().clone()).is_some() {
+                        return Ok(None);
+                    }
+                }
             }
-            if edge.kind() != CanonicalEdgeKind::Normal {
-                return Ok(None);
-            }
-            if !from_loop {
+            for edge in self.incoming(owner) {
+                if owners.contains(edge.from()) {
+                    continue;
+                }
+                poll(self.budget, Some(header.bci()))?;
+                if edge.kind() != CanonicalEdgeKind::Normal {
+                    return Ok(None);
+                }
                 if edge.from() != entry_source || edge.to() != header {
                     return Ok(None);
                 }
                 entry_count += 1;
-            } else if !to_loop {
-                if edge.to() != join || exit_source.replace(edge.from().clone()).is_some() {
-                    return Ok(None);
-                }
             }
         }
         if entry_count != 1 {
@@ -8948,13 +9140,21 @@ impl Walker<'_> {
                 u64::try_from(self.visited.len()).unwrap_or(u64::MAX),
                 Some(child_header_id.bci()),
             )?;
-            let newly_visited = self
-                .visited
-                .difference(visited_before)
-                .copied()
-                .collect::<BTreeSet<_>>();
+            // The whole route the trial walked is the proof's own owner set: the entry prefix,
+            // the child regions and the gateway, claimed once each and nothing else.
+            let mut participants = prefix.to_vec();
+            participants.extend(
+                child_run
+                    .iter()
+                    .flat_map(|region| region.blocks().into_iter().cloned().collect::<Vec<_>>()),
+            );
+            participants.extend(
+                gateway_run
+                    .iter()
+                    .flat_map(|region| region.blocks().into_iter().cloned().collect::<Vec<_>>()),
+            );
             poll(self.budget, Some(child_header_id.bci()))?;
-            if newly_visited != proof.owners {
+            if !self.continuation_claims_are_participants(&participants, visited_before) {
                 return Ok(None);
             }
             Ok(Some((child_run, gateway_run)))
@@ -9034,19 +9234,7 @@ impl Walker<'_> {
             }
             let mut participants = prefix.clone();
             participants.extend(loop_region.blocks().into_iter().cloned());
-            let participant_nodes = participants
-                .iter()
-                .filter_map(|block| self.view.index_of(block))
-                .collect::<Vec<_>>();
-            let participant_set = participant_nodes.iter().copied().collect::<BTreeSet<_>>();
-            let newly_visited = self
-                .visited
-                .difference(visited_before)
-                .copied()
-                .collect::<BTreeSet<_>>();
-            if participant_nodes.len() != participant_set.len()
-                || !continuation_claims_are_exact(&participant_nodes, &newly_visited)
-            {
+            if !self.continuation_claims_are_participants(&participants, visited_before) {
                 return Ok(None);
             }
             Ok(Some(loop_run))
@@ -9166,81 +9354,73 @@ impl Walker<'_> {
                 proof,
             );
         }
-        let (loop_run, loop_next) = self.region_at(next, frame)?;
-        let [loop_region @ Region::Loop { .. }] = loop_run.as_slice() else {
-            return Ok(false);
-        };
-        // The loop's own stated exit is where this arm's walk resumes, and this helper continues
-        // the arm at it — an endless body states no exit, so there is nothing to continue at.
-        let Some(exit) = loop_region.loop_exit() else {
-            return Ok(false);
-        };
-        if loop_next.as_ref() != Some(exit) {
-            return Ok(false);
-        }
-        let Some(exit_source) = self.loop_arm_join_source(
-            loop_region,
-            branch,
-            prefix.last().expect("nonempty straight prefix"),
-            exit,
-            frame,
-        )?
-        else {
-            return Ok(false);
-        };
-        let mut tail = Vec::new();
-        let mut participants = prefix.clone();
-        participants.extend(loop_region.blocks().into_iter().cloned());
-        if exit != &boundary {
-            let before_tail = self.visited.clone();
-            let (tail_run, tail_next) = self.region_at(exit, frame)?;
-            let [
-                Region::Straight {
-                    blocks: tail_blocks,
-                },
-            ] = tail_run.as_slice()
-            else {
-                return Ok(false);
+        // The child walk and its optional straight exit tail are speculative: a refusal or a
+        // stop must leave the caller's claim set — and the refusal marker — exactly as it was.
+        let (loop_run, tail) = match self.with_continuation_trial(|walker, _trial| {
+            let (loop_run, loop_next) = walker.region_at(next, frame)?;
+            let [loop_region @ Region::Loop { .. }] = loop_run.as_slice() else {
+                return Ok(None);
             };
-            if tail_blocks.is_empty()
-                || tail_next.is_some()
-                || !self.closed_straight_chain(
-                    tail_blocks,
-                    &exit_source,
-                    &boundary,
-                    branch,
-                    frame,
-                )?
-            {
-                return Ok(false);
+            // The loop's own stated exit is where this arm's walk resumes, and this helper
+            // continues the arm at it — an endless body states no exit, so there is nothing to
+            // continue at.
+            let Some(exit) = loop_region.loop_exit() else {
+                return Ok(None);
+            };
+            if loop_next.as_ref() != Some(exit) {
+                return Ok(None);
             }
-            let newly_visited = self
-                .visited
-                .difference(&before_tail)
-                .copied()
-                .collect::<BTreeSet<_>>();
-            let tail_nodes = tail_blocks
-                .iter()
-                .filter_map(|block| self.view.index_of(block))
-                .collect::<Vec<_>>();
-            if !continuation_claims_are_exact(&tail_nodes, &newly_visited) {
-                return Ok(false);
+            let Some(exit_source) = walker.loop_arm_join_source(
+                loop_region,
+                branch,
+                prefix.last().expect("nonempty straight prefix"),
+                exit,
+                frame,
+            )?
+            else {
+                return Ok(None);
+            };
+            let mut tail = Vec::new();
+            let mut participants = prefix.clone();
+            participants.extend(loop_region.blocks().into_iter().cloned());
+            if exit != &boundary {
+                let before_tail = walker.visited.clone();
+                let (tail_run, tail_next) = walker.region_at(exit, frame)?;
+                let [
+                    Region::Straight {
+                        blocks: tail_blocks,
+                    },
+                ] = tail_run.as_slice()
+                else {
+                    return Ok(None);
+                };
+                if tail_blocks.is_empty()
+                    || tail_next.is_some()
+                    || !walker.closed_straight_chain(
+                        tail_blocks,
+                        &exit_source,
+                        &boundary,
+                        branch,
+                        frame,
+                    )?
+                {
+                    return Ok(None);
+                }
+                if !walker.continuation_claims_are_participants(tail_blocks, &before_tail) {
+                    return Ok(None);
+                }
+                participants.extend(tail_blocks.iter().cloned());
+                tail = tail_run;
             }
-            participants.extend(tail_blocks.iter().cloned());
-            tail = tail_run;
-        }
-        let newly_visited = self
-            .visited
-            .difference(visited_before)
-            .copied()
-            .collect::<BTreeSet<_>>();
-        let participant_nodes = participants
-            .iter()
-            .filter_map(|block| self.view.index_of(block))
-            .collect::<Vec<_>>();
-        if !continuation_claims_are_exact(&participant_nodes, &newly_visited) {
-            return Ok(false);
-        }
+            if !walker.continuation_claims_are_participants(&participants, visited_before) {
+                return Ok(None);
+            }
+            Ok(Some((loop_run, tail)))
+        }) {
+            Ok(Some(regions)) => regions,
+            Ok(None) => return Ok(false),
+            Err(stop) => return Err(stop),
+        };
         run.extend(loop_run);
         run.extend(tail);
         Ok(true)
@@ -9260,16 +9440,14 @@ impl Walker<'_> {
         let Some(first) = blocks.first() else {
             return Ok(false);
         };
-        let edges = self
-            .canonical
-            .edges()
-            .iter()
-            .map(|edge| (edge.kind(), edge.from().clone(), edge.to().clone()));
+        let owners: BTreeSet<_> = blocks.iter().cloned().collect();
+        let edges = self.incident_rows(&owners);
         if !exact_straight_chain_edges(
             blocks,
             entry_source,
             exit_target,
             edges,
+            self.canonical.edges().len(),
             self.budget,
             Some(first.bci()),
         )? {
@@ -9362,53 +9540,160 @@ impl Walker<'_> {
                 at: Some(header.bci()),
             });
         }
-        self.depth += 1;
-        let certified = self.effectful_dual_exit_loop(header, header_node, &loop_of, frame);
-        self.depth -= 1;
-        let Some((loop_run, loop_next)) = certified? else {
-            return Ok(false);
+        // The certified loop, its internal join, and the tail it leaves behind are one
+        // speculative trial: refusing any of them must leave the caller's claims and refusal
+        // marker untouched, and the run is extended only on a commit.
+        let (regions, continuation) = match self.with_continuation_trial(|walker, _trial| {
+            walker.depth += 1;
+            let certified = walker.effectful_dual_exit_loop(header, header_node, &loop_of, frame);
+            walker.depth -= 1;
+            let Some((mut regions, loop_next)) = certified? else {
+                return Ok(None);
+            };
+            let [
+                Region::Loop {
+                    form: LoopForm::Endless,
+                    exit: Some(join),
+                    ..
+                },
+            ] = regions.as_slice()
+            else {
+                return Ok(None);
+            };
+            if loop_next.as_ref() != Some(join) {
+                return Ok(None);
+            }
+            if outer_boundary.is_some() && walker.view.index_of(join) == Some(boundary) {
+                let join = join.clone();
+                return Ok(Some((regions, Some(join))));
+            }
+            let (tail, tail_next) = walker.region_at(join, frame)?;
+            let [
+                Region::Straight {
+                    blocks: tail_blocks,
+                },
+            ] = tail.as_slice()
+            else {
+                return Ok(None);
+            };
+            let Some(join_node) = walker.view.index_of(join) else {
+                return Ok(None);
+            };
+            if tail_blocks != &[join.clone()]
+                || tail_next.is_some()
+                || walker.view.successors(join_node) != [boundary]
+            {
+                return Ok(None);
+            }
+            regions.extend(tail);
+            Ok(Some((regions, walker.view.id_of(boundary).cloned())))
+        }) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return Ok(false),
+            Err(stop) => return Err(stop),
         };
-        let [
-            Region::Loop {
-                form: LoopForm::Endless,
-                exit: Some(join),
-                ..
-            },
-        ] = loop_run.as_slice()
-        else {
-            return Ok(false);
-        };
-        if loop_next.as_ref() != Some(join) {
-            return Ok(false);
-        }
-        if outer_boundary.is_some() && self.view.index_of(join) == Some(boundary) {
-            let join = join.clone();
-            run.extend(loop_run);
-            *next = Some(join);
-            return Ok(true);
-        }
-        let (tail, tail_next) = self.region_at(join, frame)?;
-        let [
-            Region::Straight {
-                blocks: tail_blocks,
-            },
-        ] = tail.as_slice()
-        else {
-            return Ok(false);
-        };
-        let Some(join_node) = self.view.index_of(join) else {
-            return Ok(false);
-        };
-        if tail_blocks != &[join.clone()]
-            || tail_next.is_some()
-            || self.view.successors(join_node) != [boundary]
-        {
-            return Ok(false);
-        }
-        run.extend(loop_run);
-        run.extend(tail);
-        *next = self.view.id_of(boundary).cloned();
+        run.extend(regions);
+        *next = continuation;
         Ok(true)
+    }
+
+    /// The physical blocks inside one `if` arm that hand control normally to the arms' join.
+    ///
+    /// This is the uniform per-arm exit-source contract the inner-join continuation reads in
+    /// place of an arm-pair shape matrix: each closed arm contributes exactly the join
+    /// predecessors its own tree and the canonical edges state, so any arm pair whose arms both
+    /// state one is admitted — the `(Straight, Straight)`, `(LoopBreak, Straight)` and
+    /// `(Sequence, Straight)` cases the matrix enumerated among them, and the nested-`if`,
+    /// terminal-return and non-effectful sequence pairs it refused. `None` refuses the arm: a
+    /// quoted or guarded arm, a loop arm whose exit is not the join, or an arm whose leaving
+    /// edges the tree cannot account for.
+    fn arm_join_sources(
+        &mut self,
+        arm: &Region,
+        branch: &CanonicalBlockId,
+        join: &CanonicalBlockId,
+        frame: &Frame,
+    ) -> Result<Option<ArmJoinHandover>, StopReason> {
+        // A quoted or guarded arm states no join handover of its own.
+        if !arm.fallbacks().is_empty() || contains_guard_or_nested_try(arm, self.budget)? {
+            return Ok(None);
+        }
+        // A closed loop arm leaves by its one proved exit edge, checked against the natural
+        // loop's complete owner set.
+        if matches!(arm, Region::Loop { .. }) {
+            let source = self.loop_arm_join_source(arm, branch, branch, join, frame)?;
+            return Ok(source.map(|source| {
+                let carries_operands =
+                    self.join_handover_carries_operands(std::slice::from_ref(&source));
+                ArmJoinHandover {
+                    carries_operands,
+                    sources: vec![source],
+                }
+            }));
+        }
+        // The effectful dual-exit loop keeps its exact SSA/effect proof, ahead of the general
+        // edge reading below.
+        if let Some(sources) = self.two_level_loop_join_sources(arm, branch, join)? {
+            let carries_operands = self.join_handover_carries_operands(&sources);
+            return Ok(Some(ArmJoinHandover {
+                carries_operands,
+                sources,
+            }));
+        }
+        // The arm's own blocks, held once each.
+        let owned: Vec<CanonicalBlockId> = arm.blocks().into_iter().cloned().collect();
+        let owned_set: BTreeSet<&CanonicalBlockId> = owned.iter().collect();
+        if owned_set.len() != owned.len() {
+            return Ok(None);
+        }
+        let summary = summary::RegionSummary::derive(arm, self.ssa, self.operations, self.budget)?;
+        let transfer_sources: BTreeSet<u32> = summary
+            .transfers
+            .iter()
+            .map(|transfer| transfer.source_bci)
+            .collect();
+        let mut sources = Vec::new();
+        for block in &owned {
+            for edge in self.outgoing(block) {
+                poll(self.budget, Some(block.bci()))?;
+                if edge.kind() != CanonicalEdgeKind::Normal || owned_set.contains(edge.to()) {
+                    continue;
+                }
+                if edge.to() == join {
+                    if sources.last() != Some(block) {
+                        sources.push(block.clone());
+                    }
+                } else {
+                    // A leaving edge to any other block is the goto of a proved structure
+                    // transfer, which names exactly this block's terminal instruction;
+                    // anything else is an external exit the arm does not account for.
+                    if !self
+                        .terminal_bci(block)
+                        .is_some_and(|bci| transfer_sources.contains(&bci))
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let carries_operands = self.join_handover_carries_operands(&sources);
+        Ok(Some(ArmJoinHandover {
+            carries_operands,
+            sources,
+        }))
+    }
+
+    /// Whether the blocks handing control to the arms' joint leave operand values for it: the
+    /// SSA exit state names operand-stack slots, so the join consumes values the arms produced.
+    fn join_handover_carries_operands(&self, sources: &[CanonicalBlockId]) -> bool {
+        sources.iter().any(|source| {
+            self.ssa.block(source).is_some_and(|names| {
+                names
+                    .exit()
+                    .iter()
+                    .any(|(slot, _)| matches!(slot, Slot::Stack(_)))
+            })
+        })
     }
 
     /// Continue one nested `If`'s unclaimed forward join inside its enclosing arm. The only
@@ -9458,61 +9743,29 @@ impl Walker<'_> {
         if inner_join != next || next.path() != branch.path() || next.bci() <= branch.bci() {
             return Ok(false);
         }
-        let straight_end = |arm: &Region| match arm {
-            Region::Straight { blocks } => blocks.last().cloned(),
-            _ => None,
-        };
-        // An arm that ends in a proved loop transfer never enters the join: its own edge left
-        // for the target loop's break destination, so only the sibling arm's tail block is a
-        // predecessor of the continuation.
-        let ends_in_loop_break = Region::ends_in_loop_break;
-        let sources = match (then_arm.as_ref(), else_arm.as_ref()) {
-            (Region::Straight { .. }, Region::Straight { .. }) => {
-                vec![straight_end(then_arm), straight_end(else_arm)]
-            }
-            (Region::LoopBreak { .. }, Region::Straight { .. }) => vec![straight_end(else_arm)],
-            (Region::Straight { .. }, Region::LoopBreak { .. }) => vec![straight_end(then_arm)],
-            (arm, Region::Straight { .. }) if ends_in_loop_break(arm) => {
-                vec![straight_end(else_arm)]
-            }
-            (Region::Straight { .. }, arm) if ends_in_loop_break(arm) => {
-                vec![straight_end(then_arm)]
-            }
-            (Region::Loop { .. }, Region::Straight { .. }) => vec![
-                self.loop_arm_join_source(then_arm, branch, branch, next, frame)?,
-                straight_end(else_arm),
-            ],
-            (Region::Straight { .. }, Region::Loop { .. }) => vec![
-                straight_end(then_arm),
-                self.loop_arm_join_source(else_arm, branch, branch, next, frame)?,
-            ],
-            (Region::Sequence { .. }, Region::Straight { .. }) => {
-                let Some(sources) = self.two_level_loop_join_sources(then_arm, branch, next)?
-                else {
-                    return Ok(false);
-                };
-                sources
-                    .into_iter()
-                    .map(Some)
-                    .chain([straight_end(else_arm)])
-                    .collect()
-            }
-            (Region::Straight { .. }, Region::Sequence { .. }) => {
-                let Some(sources) = self.two_level_loop_join_sources(else_arm, branch, next)?
-                else {
-                    return Ok(false);
-                };
-                sources
-                    .into_iter()
-                    .map(Some)
-                    .chain([straight_end(then_arm)])
-                    .collect()
-            }
-            _ => return Ok(false),
-        };
-        let Some(sources) = sources.into_iter().collect::<Option<Vec<_>>>() else {
+        // Each arm states its own join handover; the arm-pair matrix this replaced enumerated
+        // the per-arm contract's special cases.
+        let Some(then_handover) = self.arm_join_sources(then_arm, branch, next, frame)? else {
             return Ok(false);
         };
+        let Some(else_handover) = self.arm_join_sources(else_arm, branch, next, frame)? else {
+            return Ok(false);
+        };
+        let mut sources = then_handover.sources;
+        sources.extend(else_handover.sources);
+        if sources.is_empty() {
+            return Ok(false);
+        }
+        // An operand-carrying handover — the arms leave values for the join — is the value
+        // domain the builder lowers in exactly one form: two straight leaves, one predecessor
+        // each. Every other carrying shape stays with the value-graph refusals.
+        if (then_handover.carries_operands || else_handover.carries_operands)
+            && (sources.len() != 2
+                || !matches!(then_arm.as_ref(), Region::Straight { .. })
+                || !matches!(else_arm.as_ref(), Region::Straight { .. }))
+        {
+            return Ok(false);
+        }
         let Some(next_node) = self.view.index_of(next) else {
             return Ok(false);
         };
@@ -9525,104 +9778,112 @@ impl Walker<'_> {
         {
             return Ok(false);
         }
-        let already_visited = self.visited.clone();
-        let (tail, tail_next) = self.region_at(next, frame)?;
-        let blocks = match tail.as_slice() {
-            [Region::Straight { blocks }] if tail_next.is_none() => blocks,
-            [
-                Region::Straight { blocks },
-                Region::LoopBreak {
-                    source_bci,
-                    loop_header,
-                },
-            ] if tail_next.is_none() => {
-                let Some(target) = frame.loop_targets.last() else {
-                    return Ok(false);
-                };
-                let Some(target_header) = self.view.id_of(target.header) else {
-                    return Ok(false);
-                };
-                if target.break_target != Some(boundary)
-                    || loop_header != target_header
-                    || blocks.last().and_then(|block| self.terminal_bci(block)) != Some(*source_bci)
-                {
-                    return Ok(false);
+        // Walking the join is the trial: its claims and refusal marker are put back unless the
+        // exact closed tail commits.
+        let tail = match self.with_continuation_trial(|walker, trial| {
+            let (tail, tail_next) = walker.region_at(next, frame)?;
+            let blocks = match tail.as_slice() {
+                [Region::Straight { blocks }] if tail_next.is_none() => blocks,
+                [
+                    Region::Straight { blocks },
+                    Region::LoopBreak {
+                        source_bci,
+                        loop_header,
+                    },
+                ] if tail_next.is_none() => {
+                    let Some(target) = frame.loop_targets.last() else {
+                        return Ok(None);
+                    };
+                    let Some(target_header) = walker.view.id_of(target.header) else {
+                        return Ok(None);
+                    };
+                    if target.break_target != Some(boundary)
+                        || loop_header != target_header
+                        || blocks.last().and_then(|block| walker.terminal_bci(block))
+                            != Some(*source_bci)
+                    {
+                        return Ok(None);
+                    }
+                    blocks
                 }
-                blocks
-            }
-            _ => return Ok(false),
-        };
-        if blocks.first() != Some(next) {
-            return Ok(false);
-        }
-        let newly_visited: BTreeSet<_> = self
-            .visited
-            .difference(&already_visited)
-            .filter_map(|node| self.view.id_of(*node).cloned())
-            .collect();
-        if !continuation_claims_are_exact(blocks, &newly_visited) {
-            return Ok(false);
-        }
-        let owned: BTreeSet<_> = blocks.iter().cloned().collect();
-        let Some(boundary_id) = self.view.id_of(boundary) else {
-            return Ok(false);
-        };
-        if blocks.iter().any(|block| {
-            block.path() != branch.path()
-                || block.bci() >= boundary_id.bci()
-                || self.view.index_of(block).is_none_or(|node| {
-                    frame
-                        .scope
-                        .as_ref()
-                        .is_some_and(|scope| !scope.contains(&node))
-                })
-        }) {
-            return Ok(false);
-        }
-        charge(
-            self.budget,
-            CountedBudgetDimension::AnalysisSteps,
-            u64::try_from(self.canonical.edges().len().saturating_add(blocks.len()))
-                .unwrap_or(u64::MAX),
-            Some(next.bci()),
-        )?;
-        let mut incoming: BTreeMap<CanonicalBlockId, Vec<(CanonicalEdgeKind, CanonicalBlockId)>> =
-            BTreeMap::new();
-        let mut outgoing: BTreeMap<CanonicalBlockId, Vec<(CanonicalEdgeKind, CanonicalBlockId)>> =
-            BTreeMap::new();
-        for edge in self.canonical.edges() {
-            if owned.contains(edge.to()) {
-                incoming
-                    .entry(edge.to().clone())
-                    .or_default()
-                    .push((edge.kind(), edge.from().clone()));
-            }
-            if owned.contains(edge.from()) {
-                outgoing
-                    .entry(edge.from().clone())
-                    .or_default()
-                    .push((edge.kind(), edge.to().clone()));
-            }
-        }
-        for (index, block) in blocks.iter().enumerate() {
-            poll(self.budget, Some(block.bci()))?;
-            let expected_in: Vec<_> = if index == 0 {
-                sources.clone()
-            } else {
-                vec![blocks[index - 1].clone()]
+                _ => return Ok(None),
             };
-            let expected_out = blocks.get(index + 1).unwrap_or(boundary_id);
-            let actual_in = incoming.get(block).map(Vec::as_slice).unwrap_or(&[]);
-            let actual_out = outgoing.get(block).map(Vec::as_slice).unwrap_or(&[]);
-            if !exact_normal_predecessors(actual_in, &expected_in)
-                || actual_out.len() != 1
-                || actual_out[0].0 != CanonicalEdgeKind::Normal
-                || &actual_out[0].1 != expected_out
-                || self.view.successor_ids(block) != [expected_out.clone()]
-            {
-                return Ok(false);
+            if blocks.first() != Some(next) {
+                return Ok(None);
             }
-        }
+            if !walker.continuation_claims_are_participants(blocks, trial.visited()) {
+                return Ok(None);
+            }
+            let owned: BTreeSet<_> = blocks.iter().cloned().collect();
+            let Some(boundary_id) = walker.view.id_of(boundary) else {
+                return Ok(None);
+            };
+            if blocks.iter().any(|block| {
+                block.path() != branch.path()
+                    || block.bci() >= boundary_id.bci()
+                    || walker.view.index_of(block).is_none_or(|node| {
+                        frame
+                            .scope
+                            .as_ref()
+                            .is_some_and(|scope| !scope.contains(&node))
+                    })
+            }) {
+                return Ok(None);
+            }
+            charge(
+                walker.budget,
+                CountedBudgetDimension::AnalysisSteps,
+                u64::try_from(walker.canonical.edges().len().saturating_add(blocks.len()))
+                    .unwrap_or(u64::MAX),
+                Some(next.bci()),
+            )?;
+            let mut incoming: BTreeMap<
+                CanonicalBlockId,
+                Vec<(CanonicalEdgeKind, CanonicalBlockId)>,
+            > = BTreeMap::new();
+            let mut outgoing: BTreeMap<
+                CanonicalBlockId,
+                Vec<(CanonicalEdgeKind, CanonicalBlockId)>,
+            > = BTreeMap::new();
+            for block in &owned {
+                for edge in walker.outgoing(block) {
+                    outgoing
+                        .entry(edge.from().clone())
+                        .or_default()
+                        .push((edge.kind(), edge.to().clone()));
+                }
+                for edge in walker.incoming(block) {
+                    incoming
+                        .entry(edge.to().clone())
+                        .or_default()
+                        .push((edge.kind(), edge.from().clone()));
+                }
+            }
+            for (index, block) in blocks.iter().enumerate() {
+                poll(walker.budget, Some(block.bci()))?;
+                let expected_in: Vec<_> = if index == 0 {
+                    sources.clone()
+                } else {
+                    vec![blocks[index - 1].clone()]
+                };
+                let expected_out = blocks.get(index + 1).unwrap_or(boundary_id);
+                let actual_in = incoming.get(block).map(Vec::as_slice).unwrap_or(&[]);
+                let actual_out = outgoing.get(block).map(Vec::as_slice).unwrap_or(&[]);
+                if !exact_normal_predecessors(actual_in, &expected_in)
+                    || actual_out.len() != 1
+                    || actual_out[0].0 != CanonicalEdgeKind::Normal
+                    || &actual_out[0].1 != expected_out
+                    || walker.view.successor_ids(block) != [expected_out.clone()]
+                {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(tail))
+        }) {
+            Ok(Some(tail)) => tail,
+            Ok(None) => return Ok(false),
+            Err(stop) => return Err(stop),
+        };
         run.extend(tail);
         Ok(true)
     }
@@ -10015,25 +10276,25 @@ impl Walker<'_> {
         let mut throw_sites = 0usize;
         let mut expected_exception_edges = 0usize;
         let mut closed_header_edges = true;
-        for edge in self.canonical.edges() {
+        for edge in self.outgoing(start) {
             poll(self.budget, Some(edge.from().bci()))?;
-            if edge.from() == start {
-                match edge.kind() {
-                    CanonicalEdgeKind::Normal if edge.to() == &normal_join => {}
-                    CanonicalEdgeKind::Exception { handler_ordinal }
-                        if handler_ordinal == row.ordinal && edge.to() == &handler =>
-                    {
-                        expected_exception_edges += 1;
-                    }
-                    _ => closed_header_edges = false,
+            match edge.kind() {
+                CanonicalEdgeKind::Normal if edge.to() == &normal_join => {}
+                CanonicalEdgeKind::Exception { handler_ordinal }
+                    if handler_ordinal == row.ordinal && edge.to() == &handler =>
+                {
+                    expected_exception_edges += 1;
                 }
+                _ => closed_header_edges = false,
             }
-            if edge.to() == &handler
-                && !(edge.from() == start
-                    && edge.kind()
-                        == (CanonicalEdgeKind::Exception {
-                            handler_ordinal: row.ordinal,
-                        }))
+        }
+        for edge in self.incoming(&handler) {
+            poll(self.budget, Some(edge.from().bci()))?;
+            if !(edge.from() == start
+                && edge.kind()
+                    == (CanonicalEdgeKind::Exception {
+                        handler_ordinal: row.ordinal,
+                    }))
             {
                 return Ok(None);
             }
@@ -10752,7 +11013,19 @@ impl Walker<'_> {
             let mut incoming = BTreeMap::<CanonicalBlockId, usize>::new();
             let mut incoming_header = 0usize;
             let mut outgoing = BTreeMap::<CanonicalBlockId, usize>::new();
-            for edge in self.canonical.edges() {
+            let mut closure_edges = Vec::new();
+            for block in [handler_id, &throw_block, &retry_block] {
+                closure_edges.extend(self.outgoing(block));
+            }
+            for block in [start, handler_id, &throw_block, &retry_block] {
+                for edge in self.incoming(block) {
+                    if [handler_id, &throw_block, &retry_block].contains(&edge.from()) {
+                        continue;
+                    }
+                    closure_edges.push(edge);
+                }
+            }
+            for edge in closure_edges {
                 poll(self.budget, Some(edge.from().bci()))?;
                 let from_owned = [handler_id, &throw_block, &retry_block].contains(&edge.from());
                 let to_owned = [&throw_block, &retry_block].contains(&edge.to());
@@ -10847,11 +11120,8 @@ impl Walker<'_> {
         )?;
         let mut expected_exception = 0usize;
         let mut closed_exception_rows = true;
-        for edge in self.canonical.edges() {
+        for edge in self.outgoing(start) {
             poll(self.budget, Some(edge.from().bci()))?;
-            if edge.from() != start {
-                continue;
-            }
             match edge.kind() {
                 CanonicalEdgeKind::Normal if edge.to() == &exit => {}
                 CanonicalEdgeKind::Exception { handler_ordinal }
@@ -10965,7 +11235,10 @@ impl Walker<'_> {
                     branch,
                     proof.continue_source_bci,
                     &proof.header,
-                )
+                    self.ssa,
+                    self.operations,
+                    self.budget,
+                )?
         } else {
             let Some(handler_expected) = proof
                 .handler_owners
@@ -11064,17 +11337,17 @@ impl Walker<'_> {
         } else {
             None
         };
-        let previous =
-            (shape.transparent.is_some() || retry.is_some()).then(|| self.visited.clone());
-        let previous_unclosed_tail = retry.as_ref().map(|_| self.unclosed_tail_at);
         // The prefixed proof claims several child regions after its entry prefix was already
-        // consumed. Preserve every mutable walker field if that new, wider proof later stops.
-        // The legacy Loop2 proof keeps its historical visited/tail checkpoint and cost.
-        let mut prefixed_retry_trial = if retry
+        // consumed: it paid for and owns the whole walker state. The legacy Loop2 proof keeps
+        // its historical visited-and-refusal checkpoint and cost; a transparent try's shape
+        // check speculates claims only.
+        let mut trial = if retry
             .as_ref()
             .is_some_and(|proof| !proof.entry_prefix.is_empty())
         {
             Some(self.charged_trial_state(Some(start.bci()))?)
+        } else if retry.is_some() || shape.transparent.is_some() {
+            Some(TrialState::of(self))
         } else {
             None
         };
@@ -11114,45 +11387,25 @@ impl Walker<'_> {
             match self.try_level(start, node, walk_frame, &shape, retry.as_ref()) {
                 Ok(level) => level,
                 Err(stop) => {
-                    if let Some(state) = prefixed_retry_trial.take() {
-                        self.restore_trial_state(&state);
-                    } else {
-                        if let Some(previous) = previous.clone() {
-                            self.visited = previous;
-                        }
-                        if let Some(previous) = previous_unclosed_tail {
-                            self.unclosed_tail_at = previous;
-                        }
-                    }
+                    self.restore_try_trial(trial.take(), retry.as_ref());
                     return Err(stop);
                 }
             };
         if let Some(proof) = &retry {
-            let checkpoint = previous.as_ref().expect("retry checkpoint");
             let complete = match if tails.is_empty() {
+                let checkpoint = trial.as_ref().expect("retry checkpoint").visited();
                 self.retry_owned_regions_complete(proof, &body, &catches, checkpoint)
             } else {
                 Ok(false)
             } {
                 Ok(complete) => complete,
                 Err(stop) => {
-                    if let Some(state) = prefixed_retry_trial.take() {
-                        self.restore_trial_state(&state);
-                    } else {
-                        self.visited = checkpoint.clone();
-                        self.unclosed_tail_at =
-                            previous_unclosed_tail.expect("retry tail checkpoint");
-                    }
+                    self.restore_try_trial(trial.take(), Some(proof));
                     return Err(stop);
                 }
             };
             if !complete {
-                if let Some(state) = prefixed_retry_trial.take() {
-                    self.restore_trial_state(&state);
-                } else {
-                    self.visited = checkpoint.clone();
-                    self.unclosed_tail_at = previous_unclosed_tail.expect("retry tail checkpoint");
-                }
+                self.restore_try_trial(trial.take(), Some(proof));
                 return Ok(None);
             }
         }
@@ -11167,11 +11420,11 @@ impl Walker<'_> {
                     .flat_map(|clause| clause.body.blocks())
                     .any(|block| block == &proof.block)
             {
-                self.visited = previous.expect("transparent try checkpoint");
+                self.restore_try_trial(trial.take(), retry.as_ref());
                 return Ok(None);
             }
             let Some(index) = self.view.index_of(&proof.block) else {
-                self.visited = previous.expect("transparent try checkpoint");
+                self.restore_try_trial(trial.take(), retry.as_ref());
                 return Ok(None);
             };
             self.visited.insert(index);
@@ -11211,11 +11464,8 @@ impl Walker<'_> {
             Some(block.bci()),
         )?;
         let mut accounted = false;
-        for edge in self.canonical.edges() {
+        for edge in self.outgoing(block) {
             poll(self.budget, Some(block.bci()))?;
-            if edge.from() != block {
-                continue;
-            }
             match edge.kind() {
                 CanonicalEdgeKind::Exception { handler_ordinal } => {
                     charge(
@@ -11282,47 +11532,46 @@ impl Walker<'_> {
                 return Ok(false);
             }
         }
-        for edge in self.canonical.edges() {
-            poll(self.budget, Some(edge.from().bci()))?;
-            if !owners.contains(&self.view.index_of(edge.from()).unwrap_or(usize::MAX)) {
-                continue;
-            }
-            match edge.kind() {
-                CanonicalEdgeKind::Exception { handler_ordinal } => {
-                    charge(
-                        self.budget,
-                        CountedBudgetDimension::AnalysisSteps,
-                        u64::try_from(self.canonical.throw_sites().len()).unwrap_or(u64::MAX),
-                        Some(edge.from().bci()),
-                    )?;
-                    if !self.exception_edge_takeable(edge.from(), handler_ordinal) {
-                        continue;
+        for block in blocks {
+            for edge in self.outgoing(block) {
+                poll(self.budget, Some(edge.from().bci()))?;
+                match edge.kind() {
+                    CanonicalEdgeKind::Exception { handler_ordinal } => {
+                        charge(
+                            self.budget,
+                            CountedBudgetDimension::AnalysisSteps,
+                            u64::try_from(self.canonical.throw_sites().len()).unwrap_or(u64::MAX),
+                            Some(edge.from().bci()),
+                        )?;
+                        if !self.exception_edge_takeable(edge.from(), handler_ordinal) {
+                            continue;
+                        }
+                        if !rows.contains(&handler_ordinal) {
+                            return Ok(false);
+                        }
+                        charge(
+                            self.budget,
+                            CountedBudgetDimension::AnalysisSteps,
+                            u64::try_from(
+                                self.handlers
+                                    .len()
+                                    .saturating_add(self.canonical.blocks().len()),
+                            )
+                            .unwrap_or(u64::MAX),
+                            Some(edge.from().bci()),
+                        )?;
+                        if !self.exception_edge_accounted(
+                            edge.from(),
+                            edge.to(),
+                            handler_ordinal,
+                            frame,
+                        ) {
+                            return Ok(false);
+                        }
                     }
-                    if !rows.contains(&handler_ordinal) {
-                        return Ok(false);
-                    }
-                    charge(
-                        self.budget,
-                        CountedBudgetDimension::AnalysisSteps,
-                        u64::try_from(
-                            self.handlers
-                                .len()
-                                .saturating_add(self.canonical.blocks().len()),
-                        )
-                        .unwrap_or(u64::MAX),
-                        Some(edge.from().bci()),
-                    )?;
-                    if !self.exception_edge_accounted(
-                        edge.from(),
-                        edge.to(),
-                        handler_ordinal,
-                        frame,
-                    ) {
-                        return Ok(false);
-                    }
+                    CanonicalEdgeKind::Call { .. } => return Ok(false),
+                    CanonicalEdgeKind::Normal | CanonicalEdgeKind::Return { .. } => {}
                 }
-                CanonicalEdgeKind::Call { .. } => return Ok(false),
-                CanonicalEdgeKind::Normal | CanonicalEdgeKind::Return { .. } => {}
             }
         }
         Ok(!rows.is_empty())
@@ -12022,7 +12271,10 @@ impl Walker<'_> {
                             branch,
                             source_bci,
                             retry_header,
-                        )
+                            self.ssa,
+                            self.operations,
+                            self.budget,
+                        )?
                     {
                         return Ok((
                             sequence_region(Vec::new()),
@@ -12179,19 +12431,20 @@ impl Walker<'_> {
         let [canonical_row] = self.canonical.handler_rows() else {
             return Ok(false);
         };
+        // The composed owner account: {prefix} ∪ {loop blocks} ∪ {tail}, each held once — the
+        // exact physical identity the visited delta and the range, row and edge proofs below
+        // read against. The composed set equals the expected union only when the owners name
+        // every one of those blocks, name nothing else, and claim none of them twice.
+        let mut expected_owners: BTreeSet<&CanonicalBlockId> = prefix.iter().collect();
+        expected_owners.extend(loop_blocks.iter());
+        expected_owners.insert(tail);
+        let prefix_set: BTreeSet<&CanonicalBlockId> = prefix.iter().collect();
         if shape.inner.is_some()
             || shape.transparent.is_some()
             || shape.join.is_some()
             || prefix.is_empty()
             || loop_blocks.is_empty()
-            || owners.len()
-                != prefix
-                    .len()
-                    .saturating_add(loop_blocks.len())
-                    .saturating_add(1)
-            || owners.get(..prefix.len()) != Some(prefix)
-            || owners.get(prefix.len()..prefix.len() + loop_blocks.len()) != Some(loop_blocks)
-            || owners.last() != Some(tail)
+            || owners.iter().collect::<BTreeSet<_>>() != expected_owners
             || self.view.id_of(try_node).map(CanonicalBlockId::bci) != Some(shape.lead.0)
             || shape.lead.1 >= shape.protected_end
             || self.method_synchronized != Some(false)
@@ -12296,7 +12549,7 @@ impl Walker<'_> {
         let mut owner_nodes = BTreeSet::new();
         let mut prefix_nodes = BTreeSet::new();
         let mut unique_owners = BTreeSet::new();
-        for (index, owner) in owners.iter().enumerate() {
+        for owner in owners.iter() {
             poll(self.budget, Some(owner.bci()))?;
             if !unique_owners.insert(owner.clone()) {
                 return Ok(false);
@@ -12304,7 +12557,7 @@ impl Walker<'_> {
             let Some(node) = self.view.index_of(owner) else {
                 return Ok(false);
             };
-            let is_prefix = index < prefix.len();
+            let is_prefix = prefix_set.contains(owner);
             if saved_visited.contains(&node) != is_prefix
                 || !self.visited.contains(&node)
                 || !owner_nodes.insert(node)
@@ -12438,18 +12691,19 @@ impl Walker<'_> {
             return Ok(false);
         }
         let entry = prefix.first().expect("nonempty prefix was checked");
-        for edge in self.canonical.edges() {
-            poll(self.budget, Some(edge.from().bci()))?;
-            let from = unique_owners.contains(edge.from());
-            let to = unique_owners.contains(edge.to());
-            if edge.kind() == CanonicalEdgeKind::Normal
-                && ((from && !to) || (!from && to && edge.to() != entry))
+        let owner_edges = self.incident_rows(&unique_owners);
+        for (kind, from_id, to_id) in &owner_edges {
+            poll(self.budget, Some(from_id.bci()))?;
+            let from = unique_owners.contains(from_id);
+            let to = unique_owners.contains(to_id);
+            if *kind == CanonicalEdgeKind::Normal
+                && ((from && !to) || (!from && to && to_id != entry))
             {
                 return Ok(false);
             }
             if (from || to)
                 && matches!(
-                    edge.kind(),
+                    *kind,
                     CanonicalEdgeKind::Call { .. } | CanonicalEdgeKind::Return { .. }
                 )
             {
@@ -12492,9 +12746,37 @@ impl Walker<'_> {
             .unwrap_or(u64::MAX),
             Some(bridge.bci()),
         )?;
-        if !matches!(body, [Region::Switch { .. }])
-            && (candidate_owner_blocks.is_none() || !protected_loop_body_shape(body))
-        {
+        // The exit bridge belongs after the statement in two admitted domains: the whole
+        // protected switch, and the protected loop whose composed account is exactly the owner
+        // claim — a fully presented body holding no nested exception region of its own,
+        // disjoint candidates covering precisely those blocks, and a proved loop among them.
+        let owner_body = match candidate_owner_blocks {
+            Some(owner_blocks) if body.iter().all(Region::is_structured) => {
+                let mut guarded_or_nested_try = false;
+                for region in body {
+                    guarded_or_nested_try |= contains_guard_or_nested_try(region, self.budget)?;
+                }
+                let summaries =
+                    summary::summaries_of(body, self.ssa, self.operations, self.budget)?;
+                let Some(account) = summary::composed_account(&summaries) else {
+                    // A body claiming one block twice is no candidate account at all.
+                    return Ok(false);
+                };
+                !guarded_or_nested_try
+                    && account == owner_blocks.iter().collect::<BTreeSet<_>>()
+                    && body.iter().any(|region| {
+                        // The proved loop the certificate is about, stated directly or behind
+                        // the composition the body itself spells.
+                        region.loop_leaf().is_some()
+                            || region
+                                .composed_children()
+                                .iter()
+                                .any(|child| child.loop_leaf().is_some())
+                    })
+            }
+            _ => false,
+        };
+        if !matches!(body, [Region::Switch { .. }]) && !owner_body {
             return Ok(false);
         }
         let Some(join) = &shape.join else {
@@ -12973,6 +13255,18 @@ impl Walker<'_> {
         Ok(Some(body))
     }
 
+    /// Hold one monitor body for exactly the duration of `f`: the walk inside sees it as the
+    /// walker's own, and every exit — a committed body, a refusal, or a stop — puts the
+    /// enclosing body back before the result returns. A nested body's walk mutates the walker
+    /// in ways no single restore covers, so the boundary is the swap itself, not a fact a
+    /// selected failure path has to remember to put back.
+    fn with_monitor<T>(&mut self, monitor: MonitorBody, f: impl FnOnce(&mut Self) -> T) -> T {
+        let enclosing_monitor = self.own_monitor.replace(monitor);
+        let result = f(self);
+        self.own_monitor = enclosing_monitor;
+        result
+    }
+
     /// The structured body of a claimed monitor plan that holds a nested pair: the region tree
     /// the outer body becomes. The walk is bounded to the blocks the outer body's instructions
     /// occupy and the normal flow reaches, exactly the way a proved `finally` body's is; the
@@ -13045,19 +13339,19 @@ impl Walker<'_> {
         frame.boundary = None;
         frame.own_try = None;
         frame.own_finally = None;
-        let enclosing_monitor = self.own_monitor.replace(MonitorBody {
-            owned: plan.owned().to_vec(),
-        });
-        let walked = self.monitor_body_walk(&start, &frame, &expected);
+        let walked = self.with_monitor(
+            MonitorBody {
+                owned: plan.owned().to_vec(),
+            },
+            |walker| walker.monitor_body_walk(&start, &frame, &expected),
+        );
         let (regions, next) = match walked {
             Ok(Some(result)) => result,
             Ok(None) => {
-                self.own_monitor = enclosing_monitor;
                 self.restore_claims(&previous);
                 return Ok(None);
             }
             Err(stop) => {
-                self.own_monitor = enclosing_monitor;
                 self.restore_claims(&previous);
                 return Err(stop);
             }
@@ -13086,11 +13380,9 @@ impl Walker<'_> {
                 .collect::<BTreeSet<_>>()
                 != expected
         {
-            self.own_monitor = enclosing_monitor;
             self.restore_claims(&previous);
             return Ok(None);
         }
-        self.own_monitor = enclosing_monitor;
         Ok(Some(body))
     }
 
@@ -14556,30 +14848,53 @@ impl Walker<'_> {
         accounted
     }
 
+    /// The edges one block leaves by, as one contiguous slice of the canonical table.
+    ///
+    /// The table is published sorted by `from`, then kind, then `to`
+    /// (`jarde_jvm::canonical`'s `fuse`/publication step). [`CanonicalEdgeIndex::outgoing`] is that
+    /// slice; [`CanonicalEdgeIndex::incoming`] is the one map built beside it. This is a pure read
+    /// — it charges nothing and polls nothing — so a caller that already paid for the scan it
+    /// replaces keeps its own price. The slice is the published table, not a borrow of `self`, so
+    /// a caller can charge or poll while it reads the rows.
+    fn outgoing(&self, block: &CanonicalBlockId) -> &'a [CanonicalEdge] {
+        self.edge_index.outgoing(block)
+    }
+
+    /// Every edge that enters `block`, in published row order. A pure read, like [`Self::outgoing`].
+    /// The index offsets are collected before the iterator is returned, so the caller can charge
+    /// or poll while it reads the rows.
+    fn incoming(&self, block: &CanonicalBlockId) -> impl Iterator<Item = &'a CanonicalEdge> {
+        self.edge_index
+            .incoming(block)
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    /// Incident rows of `owners`, each once: outgoing covers an internal edge, and incoming is
+    /// restricted to predecessors outside the set so a row with both ends inside is not repeated.
+    fn incident_rows(
+        &self,
+        owners: &BTreeSet<CanonicalBlockId>,
+    ) -> Vec<(CanonicalEdgeKind, CanonicalBlockId, CanonicalBlockId)> {
+        let mut rows = Vec::new();
+        for owner in owners {
+            for edge in self.outgoing(owner) {
+                rows.push((edge.kind(), edge.from().clone(), edge.to().clone()));
+            }
+            for edge in self.incoming(owner) {
+                if !owners.contains(edge.from()) {
+                    rows.push((edge.kind(), edge.from().clone(), edge.to().clone()));
+                }
+            }
+        }
+        rows
+    }
+
     /// Whether a block leaves through an edge the projection does not carry.
     ///
     /// Every edge the graph states is read as the graph states it; whether the block can *take* one
     /// is [`Self::leaves_only_through_dead_edges`]'s question, asked where a quote is decided. The
     /// two are separate on purpose: this edge is what sends a block to the guarded rules of P3 2.4
-    /// The edges one block leaves by, as one contiguous slice of the canonical table.
-    ///
-    /// The table is published sorted by `from`, then kind, then `to`
-    /// (`jarde_jvm::canonical`'s `fuse`/publication step), so every block's outgoing edges sit next
-    /// to each other and the two binary searches below read them without walking the rest of the
-    /// method. That ordering **is** the index: building a second `from -> Vec<edge>` map here would
-    /// be a second copy of the same fact, and the two could disagree.
-    ///
-    /// This is a pure read — it charges nothing and polls nothing — so a caller that already paid
-    /// for the scan it replaces keeps its own price. It is for the sites that need *only* this
-    /// block's edges; a site whose reading depends on the order the whole table is enumerated in
-    /// must keep saying so explicitly.
-    fn outgoing(&self, block: &CanonicalBlockId) -> &[CanonicalEdge] {
-        let edges = self.canonical.edges();
-        let start = edges.partition_point(|edge| edge.from() < block);
-        let end = edges.partition_point(|edge| edge.from() <= block);
-        &edges[start..end]
-    }
-
     /// ([`crate::guard::examine`]), and a rule that refuses the block refuses it whatever an
     /// instruction of it may raise.
     fn leaving_edge(&self, block: &CanonicalBlockId) -> Option<FallbackReason> {
@@ -16291,18 +16606,18 @@ impl Walker<'_> {
         }
         // No exceptional, subroutine or other edge may enter or leave the closure.
         for block in std::iter::once(outer).chain(participants.iter()) {
-            if self.canonical.edges().iter().any(|edge| {
-                if edge.from() != block && edge.to() != block {
-                    return false;
+            let unexpected = |edge: &CanonicalEdge| match edge.kind() {
+                CanonicalEdgeKind::Normal => false,
+                CanonicalEdgeKind::Return { .. } => {
+                    edge.from() != block || !returns.contains(block)
                 }
-                match edge.kind() {
-                    CanonicalEdgeKind::Normal => false,
-                    CanonicalEdgeKind::Return { .. } => {
-                        edge.from() != block || !returns.contains(block)
-                    }
-                    _ => true,
-                }
-            }) {
+                _ => true,
+            };
+            if self.outgoing(block).iter().any(unexpected)
+                || self
+                    .incoming(block)
+                    .any(|edge| edge.from() != block && unexpected(edge))
+            {
                 return Ok(None);
             }
         }
@@ -16666,10 +16981,13 @@ impl Walker<'_> {
             if expected.len() != 1
                 || !same_nodes(&self.view.predecessors(node), &expected)
                 || self.view.successor_ids(gateway) != [successor.clone()]
-                || self.canonical.edges().iter().any(|edge| {
-                    (edge.from() == gateway || edge.to() == gateway)
-                        && edge.kind() != CanonicalEdgeKind::Normal
-                })
+                || self
+                    .outgoing(gateway)
+                    .iter()
+                    .any(|edge| edge.kind() != CanonicalEdgeKind::Normal)
+                || self
+                    .incoming(gateway)
+                    .any(|edge| edge.from() != gateway && edge.kind() != CanonicalEdgeKind::Normal)
             {
                 return Ok(None);
             }
@@ -16901,26 +17219,27 @@ impl Walker<'_> {
             // continuation composes into one statement sequence at one lexical path. A
             // continuation that does not close rolls the whole claim back, which is the decline
             // this shape has always taken; a stop (budget, cancellation, recursion bound) stops
-            // the run as any other.
-            let checkpoint = self.visited.clone();
-            let mut tail = Vec::new();
-            let mut continuation = Some(consumer.clone());
-            let tail_next = loop {
-                let Some(start) = continuation.clone() else {
-                    break None;
-                };
-                match self.region_at(&start, frame) {
-                    Ok((run, next)) => {
-                        tail.extend(run);
-                        continuation = next;
-                    }
-                    Err(stop) => return Err(stop),
+            // the run as any other — leaving nothing of the tail it had begun to claim.
+            let tail = match self.with_continuation_trial(|walker, _trial| {
+                let mut tail = Vec::new();
+                let mut continuation = Some(consumer.clone());
+                loop {
+                    let Some(start) = continuation.clone() else {
+                        break;
+                    };
+                    let (run, next) = walker.region_at(&start, frame)?;
+                    tail.extend(run);
+                    continuation = next;
                 }
+                if tail.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(tail))
+            }) {
+                Ok(Some(tail)) => tail,
+                Ok(None) => return Ok(None),
+                Err(stop) => return Err(stop),
             };
-            if tail.is_empty() {
-                self.visited = checkpoint;
-                return Ok(None);
-            }
             for node in participants {
                 self.visited.insert(node);
             }
@@ -16937,7 +17256,7 @@ impl Walker<'_> {
                 reason,
                 tail,
             });
-            return Ok(Some((run, tail_next)));
+            return Ok(Some((run, None)));
         }
         for node in participants {
             self.visited.insert(node);
@@ -17529,20 +17848,35 @@ impl Walker<'_> {
                 route_destinations.insert(owner_id.clone());
             }
         }
-        for edge in self.canonical.edges() {
+        let route_owners: BTreeSet<_> = expected_outgoing.keys().cloned().collect();
+        let mut route_edges = Vec::new();
+        for owner in &route_owners {
+            for edge in self.outgoing(owner) {
+                route_edges.push((edge.kind(), edge.from().clone(), edge.to().clone()));
+            }
+        }
+        for destination in &route_destinations {
+            for edge in self.incoming(destination) {
+                if route_owners.contains(edge.from()) {
+                    continue;
+                }
+                route_edges.push((edge.kind(), edge.from().clone(), edge.to().clone()));
+            }
+        }
+        for (kind, from, to) in route_edges {
             poll(self.budget, Some(at))?;
-            let from_owned = expected_outgoing.contains_key(edge.from());
-            let enters_route = route_destinations.contains(edge.to());
+            let from_owned = expected_outgoing.contains_key(&from);
+            let enters_route = route_destinations.contains(&to);
             if from_owned {
-                if edge.kind() != CanonicalEdgeKind::Normal
+                if kind != CanonicalEdgeKind::Normal
                     || !expected_outgoing
-                        .get_mut(edge.from())
-                        .is_some_and(|expected| expected.remove(edge.to()))
+                        .get_mut(&from)
+                        .is_some_and(|expected| expected.remove(&to))
                 {
                     return Ok(false);
                 }
             }
-            if enters_route && (edge.kind() != CanonicalEdgeKind::Normal || !from_owned) {
+            if enters_route && (kind != CanonicalEdgeKind::Normal || !from_owned) {
                 return Ok(false);
             }
         }
@@ -17923,11 +18257,9 @@ impl Walker<'_> {
             Some(at),
         )?;
         let mut actual = BTreeSet::new();
-        for edge in self.canonical.edges() {
+        for edge in self.outgoing(&source_id) {
             poll(self.budget, Some(at))?;
-            if edge.from() == &source_id
-                && (edge.kind() != CanonicalEdgeKind::Normal || !actual.insert(edge.to().clone()))
-            {
+            if edge.kind() != CanonicalEdgeKind::Normal || !actual.insert(edge.to().clone()) {
                 return Ok(None);
             }
         }
@@ -18064,16 +18396,14 @@ impl Walker<'_> {
         if chain.is_empty() {
             return Ok(None);
         }
-        let edges = self
-            .canonical
-            .edges()
-            .iter()
-            .map(|edge| (edge.kind(), edge.from().clone(), edge.to().clone()));
+        let owners: BTreeSet<_> = chain.iter().cloned().collect();
+        let edges = self.incident_rows(&owners);
         if !exact_straight_chain_edges(
             &chain,
             &branch_id,
             &boundary_id,
             edges,
+            self.canonical.edges().len(),
             self.budget,
             Some(at),
         )? {
@@ -19009,14 +19339,14 @@ impl Walker<'_> {
         // escape as they did in the JVM.
         let mut protected_exception = false;
         let mut throw_sites = 0usize;
-        for edge in self.canonical.edges() {
+        for edge in self.outgoing(&handler) {
             poll(self.budget, Some(edge.from().bci()))?;
-            if edge.from() == &handler && edge.kind() != CanonicalEdgeKind::Normal {
+            if edge.kind() != CanonicalEdgeKind::Normal {
                 return Ok(None);
             }
-            if edge.from() != &protected {
-                continue;
-            }
+        }
+        for edge in self.outgoing(&protected) {
+            poll(self.budget, Some(edge.from().bci()))?;
             match edge.kind() {
                 CanonicalEdgeKind::Normal if edge.to() == &normal_join => {}
                 CanonicalEdgeKind::Exception { handler_ordinal }
@@ -19105,11 +19435,12 @@ impl Walker<'_> {
         let prefix_nodes = BTreeSet::from([outer_header_node]);
         let mut prefix_incoming_ok = true;
         let mut external_entries = 0usize;
-        for edge in self.canonical.edges() {
+        let Some(outer_header_id) = self.view.id_of(outer_header_node) else {
+            return Ok(None);
+        };
+        for edge in self.incoming(outer_header_id) {
             poll(self.budget, Some(edge.from().bci()))?;
-            if self.view.index_of(edge.to()) == Some(outer_header_node)
-                && !outer_nodes.contains(&self.view.index_of(edge.from()).unwrap_or(usize::MAX))
-            {
+            if !outer_nodes.contains(&self.view.index_of(edge.from()).unwrap_or(usize::MAX)) {
                 if edge.kind() != CanonicalEdgeKind::Normal
                     || !self
                         .visited
@@ -20387,17 +20718,18 @@ impl Walker<'_> {
         )?;
         let mut outgoing = 0usize;
         let mut return_outgoing = 0usize;
-        for edge in self.canonical.edges() {
+        for edge in self.outgoing(latch_id) {
             poll(self.budget, Some(latch_bci))?;
-            if return_id.is_some_and(|return_id| edge.from() == return_id) {
-                return_outgoing += 1;
-            }
-            if edge.from() != latch_id {
-                continue;
-            }
             outgoing += 1;
             if edge.kind() != CanonicalEdgeKind::Normal || edge.to() != header_id {
                 return Ok(None);
+            }
+        }
+        if let Some(return_id) = return_id {
+            for edge in self.outgoing(return_id) {
+                poll(self.budget, Some(latch_bci))?;
+                let _ = edge;
+                return_outgoing += 1;
             }
         }
         if outgoing != 1 || return_outgoing != 0 {
@@ -23186,14 +23518,13 @@ impl Walker<'_> {
         )?;
         let mut incoming = Vec::new();
         let mut outgoing = Vec::new();
-        for edge in self.canonical.edges() {
+        for edge in self.incoming(id) {
             poll(self.budget, Some(edge.from().bci()))?;
-            if edge.to() == id {
-                incoming.push((edge.kind(), edge.from().clone()));
-            }
-            if edge.from() == id {
-                outgoing.push((edge.kind(), edge.to().clone()));
-            }
+            incoming.push((edge.kind(), edge.from().clone()));
+        }
+        for edge in self.outgoing(id) {
+            poll(self.budget, Some(edge.from().bci()))?;
+            outgoing.push((edge.kind(), edge.to().clone()));
         }
         if !exact_normal_predecessors(&incoming, &[source_id.clone()])
             || outgoing != [(CanonicalEdgeKind::Normal, exit.clone())]
@@ -23392,22 +23723,29 @@ impl Walker<'_> {
         }
         let mut incoming = Vec::new();
         let mut outgoing = Vec::new();
-        let mut source_edges = Vec::new();
-        let mut latch_edges = Vec::new();
-        for edge in self.canonical.edges() {
+        let source_edges: Vec<_> = self
+            .outgoing(&source_id)
+            .iter()
+            .map(|edge| (edge.kind(), edge.to().clone()))
+            .collect();
+        let latch_edges: Vec<_> = self
+            .outgoing(latch_id)
+            .iter()
+            .map(|edge| (edge.kind(), edge.to().clone()))
+            .collect();
+        for edge in self.outgoing(&source_id) {
             poll(self.budget, Some(edge.from().bci()))?;
-            if edge.from() == &source_id {
-                source_edges.push((edge.kind(), edge.to().clone()));
-            }
-            if edge.from() == latch_id {
-                latch_edges.push((edge.kind(), edge.to().clone()));
-            }
-            if edge.to() == &prefix_id {
-                incoming.push((edge.kind(), edge.from().clone()));
-            }
-            if edge.from() == &prefix_id {
-                outgoing.push((edge.kind(), edge.to().clone()));
-            }
+        }
+        for edge in self.outgoing(latch_id) {
+            poll(self.budget, Some(edge.from().bci()))?;
+        }
+        for edge in self.incoming(&prefix_id) {
+            poll(self.budget, Some(edge.from().bci()))?;
+            incoming.push((edge.kind(), edge.from().clone()));
+        }
+        for edge in self.outgoing(&prefix_id) {
+            poll(self.budget, Some(edge.from().bci()))?;
+            outgoing.push((edge.kind(), edge.to().clone()));
         }
         if incoming != [(CanonicalEdgeKind::Normal, source_id.clone())]
             || outgoing != [(CanonicalEdgeKind::Normal, exit_id)]
@@ -23488,10 +23826,7 @@ impl Walker<'_> {
         }
         // The transfer block belongs to this branch alone: its one normal predecessor is `source`.
         let incoming: Vec<_> = self
-            .canonical
-            .edges()
-            .iter()
-            .filter(|edge| edge.to() == bridge_id)
+            .incoming(bridge_id)
             .map(|edge| (edge.kind(), edge.from().clone()))
             .collect();
         if !exact_normal_predecessors(&incoming, &[source_id.clone()]) {
@@ -23524,10 +23859,8 @@ impl Walker<'_> {
             return false;
         };
         let outgoing: Vec<_> = self
-            .canonical
-            .edges()
+            .outgoing(id)
             .iter()
-            .filter(|edge| edge.from() == id)
             .map(|edge| (edge.kind(), edge.to().clone()))
             .collect();
         outgoing == [(CanonicalEdgeKind::Normal, exit.clone())]
@@ -23695,11 +24028,8 @@ impl Walker<'_> {
             u64::try_from(work).unwrap_or(u64::MAX),
             Some(owner.bci()),
         )?;
-        for edge in self.canonical.edges() {
+        for edge in self.outgoing(owner) {
             poll(self.budget, Some(owner.bci()))?;
-            if edge.from() != owner {
-                continue;
-            }
             match edge.kind() {
                 CanonicalEdgeKind::Normal => {}
                 CanonicalEdgeKind::Call { .. } | CanonicalEdgeKind::Return { .. } => {
@@ -23887,19 +24217,16 @@ impl Walker<'_> {
             }
         }
         let mut edge_sources = BTreeSet::new();
-        for edge in self.canonical.edges() {
-            poll(self.budget, Some(edge.from().bci()))?;
-            let touches = physical.contains(edge.from()) || physical.contains(edge.to());
-            if !touches {
-                continue;
-            }
-            match edge.kind() {
+        let physical_edges = self.incident_rows(&physical);
+        for (kind, from_id, to_id) in &physical_edges {
+            poll(self.budget, Some(from_id.bci()))?;
+            match *kind {
                 CanonicalEdgeKind::Normal => {}
                 CanonicalEdgeKind::Call { .. } | CanonicalEdgeKind::Return { .. } => {
                     return Ok(false);
                 }
                 CanonicalEdgeKind::Exception { handler_ordinal } => {
-                    if !physical.contains(edge.from()) || !rows.contains(&handler_ordinal) {
+                    if !physical.contains(from_id) || !rows.contains(&handler_ordinal) {
                         return Ok(false);
                     }
                     let Some(canonical_handler) = self
@@ -23911,16 +24238,15 @@ impl Walker<'_> {
                     else {
                         return Ok(false);
                     };
-                    if edge.to() != canonical_handler
-                        || !self.exception_edge_takeable(edge.from(), handler_ordinal)
+                    if to_id != canonical_handler
+                        || !self.exception_edge_takeable(from_id, handler_ordinal)
                     {
                         return Ok(false);
                     }
                     let mut matched = false;
                     for site in self.canonical.throw_sites() {
                         poll(self.budget, Some(site.bci()))?;
-                        if site.block() == edge.from() && site.handlers().contains(&handler_ordinal)
-                        {
+                        if site.block() == from_id && site.handlers().contains(&handler_ordinal) {
                             if site.bci() < range_start || site.bci() >= range_end {
                                 return Ok(false);
                             }
@@ -23928,13 +24254,8 @@ impl Walker<'_> {
                         }
                     }
                     if !matched
-                        || !self.exception_edge_accounted(
-                            edge.from(),
-                            edge.to(),
-                            handler_ordinal,
-                            frame,
-                        )
-                        || !edge_sources.insert((handler_ordinal, edge.from().clone()))
+                        || !self.exception_edge_accounted(from_id, to_id, handler_ordinal, frame)
+                        || !edge_sources.insert((handler_ordinal, from_id.clone()))
                     {
                         return Ok(false);
                     }
@@ -24152,14 +24473,12 @@ impl Walker<'_> {
             }
             let successors = self.view.successors(branch);
             let mut branch_edges = Vec::new();
-            for edge in self.canonical.edges() {
+            for edge in self.outgoing(branch_id) {
                 poll(self.budget, Some(branch_bci))?;
-                if edge.from() == branch_id {
-                    if matches!(edge.kind(), CanonicalEdgeKind::Exception { .. }) {
-                        continue;
-                    }
-                    branch_edges.push((edge.kind(), edge.to().clone()));
+                if matches!(edge.kind(), CanonicalEdgeKind::Exception { .. }) {
+                    continue;
                 }
+                branch_edges.push((edge.kind(), edge.to().clone()));
             }
             let mut expected_branch_edges = successors
                 .iter()
@@ -24732,16 +25051,14 @@ impl Walker<'_> {
         if mixed_prefix_path {
             return Ok(None);
         }
-        let prefix_edges = self
-            .canonical
-            .edges()
-            .iter()
-            .map(|edge| (edge.kind(), edge.from().clone(), edge.to().clone()));
+        let prefix_owners: BTreeSet<_> = prefix.iter().cloned().collect();
+        let prefix_edges = self.incident_rows(&prefix_owners);
         if !exact_straight_chain_edges(
             &prefix,
             &branch_id,
             &child_header_id,
             prefix_edges,
+            self.canonical.edges().len(),
             self.budget,
             Some(prefix[0].bci()),
         )? {
@@ -24962,10 +25279,8 @@ impl Walker<'_> {
             return false;
         };
         let outgoing: Vec<_> = self
-            .canonical
-            .edges()
+            .outgoing(id)
             .iter()
-            .filter(|edge| edge.from() == id)
             .map(|edge| (edge.kind(), edge.to().clone()))
             .collect();
         outgoing == [(CanonicalEdgeKind::Normal, target_id)]
@@ -25196,19 +25511,10 @@ impl Walker<'_> {
                     Some(id.bci()),
                 )?;
                 let incoming: Vec<_> = self
-                    .canonical
-                    .edges()
-                    .iter()
-                    .filter(|edge| edge.to() == id)
+                    .incoming(id)
                     .map(|edge| (edge.kind(), edge.from().clone()))
                     .collect();
-                let outgoing: Vec<_> = self
-                    .canonical
-                    .edges()
-                    .iter()
-                    .filter(|edge| edge.from() == id)
-                    .map(|edge| edge.kind())
-                    .collect();
+                let outgoing: Vec<_> = self.outgoing(id).iter().map(|edge| edge.kind()).collect();
                 if !exact_normal_predecessors(&incoming, &[source_id.clone()])
                     || !outgoing.is_empty()
                 {
@@ -26417,63 +26723,74 @@ impl Walker<'_> {
             u64::try_from(self.canonical.edges().len()).unwrap_or(u64::MAX),
             Some(next.bci()),
         )?;
-        if self.canonical.edges().iter().any(|edge| {
-            edge.to() == next
-                && (edge.kind() != CanonicalEdgeKind::Normal || !first_owned.contains(edge.from()))
+        if self.incoming(next).any(|edge| {
+            edge.kind() != CanonicalEdgeKind::Normal || !first_owned.contains(edge.from())
         }) {
             return Ok(false);
         }
 
         if !allow_straight_tail {
-            // Preserve the existing hash-dispatch → final-dispatch continuation as-is.
-            let before = self.visited.clone();
-            let (tail, tail_next) = self.region_at(next, frame)?;
-            let [Region::Switch { .. }] = tail.as_slice() else {
-                return Ok(false);
-            };
-            if tail_next.is_some() || !tail[0].is_structured() {
-                return Ok(false);
-            }
-            let tail_owned: BTreeSet<_> = tail[0].blocks().into_iter().cloned().collect();
-            let newly_visited: BTreeSet<_> = self
-                .visited
-                .difference(&before)
-                .filter_map(|node| self.view.id_of(*node).cloned())
-                .collect();
-            if tail_owned != newly_visited
-                || tail_owned.is_empty()
-                || !tail_owned.is_disjoint(&first_owned)
-                || tail_owned.iter().any(|block| {
-                    block.path() != start.path()
-                        || self.excluded_edge_nodes.contains(block)
-                        || self.view.index_of(block).is_none_or(|node| {
-                            !self.view.dominates(start_node, node)
-                                || case_entries.contains(&node)
-                                || frame.stops_at(node)
-                                || self.view.is_loop_header(node)
-                        })
-                })
-            {
-                return Ok(false);
-            }
-            poll(self.budget, Some(next.bci()))?;
-            charge(
-                self.budget,
-                CountedBudgetDimension::AnalysisSteps,
-                u64::try_from(self.canonical.edges().len()).unwrap_or(u64::MAX),
-                Some(next.bci()),
-            )?;
-            if self.canonical.edges().iter().any(|edge| {
-                (tail_owned.contains(edge.to())
-                    && (edge.kind() != CanonicalEdgeKind::Normal
-                        || !(first_owned.contains(edge.from())
-                            || tail_owned.contains(edge.from()))))
-                    || (tail_owned.contains(edge.from())
-                        && edge.kind() == CanonicalEdgeKind::Normal
-                        && !tail_owned.contains(edge.to()))
+            // Preserve the existing hash-dispatch → final-dispatch continuation as-is. The
+            // child switch's walk is a trial: its claims and refusal marker go back unless the
+            // closed switch commits.
+            let tail = match self.with_continuation_trial(|walker, trial| {
+                let (tail, tail_next) = walker.region_at(next, frame)?;
+                let [Region::Switch { .. }] = tail.as_slice() else {
+                    return Ok(None);
+                };
+                if tail_next.is_some() || !tail[0].is_structured() {
+                    return Ok(None);
+                }
+                let tail_owned: BTreeSet<_> = tail[0].blocks().into_iter().cloned().collect();
+                let newly_visited: BTreeSet<_> = walker
+                    .visited
+                    .difference(trial.visited())
+                    .filter_map(|node| walker.view.id_of(*node).cloned())
+                    .collect();
+                if tail_owned != newly_visited
+                    || tail_owned.is_empty()
+                    || !tail_owned.is_disjoint(&first_owned)
+                    || tail_owned.iter().any(|block| {
+                        block.path() != start.path()
+                            || walker.excluded_edge_nodes.contains(block)
+                            || walker.view.index_of(block).is_none_or(|node| {
+                                !walker.view.dominates(start_node, node)
+                                    || case_entries.contains(&node)
+                                    || frame.stops_at(node)
+                                    || walker.view.is_loop_header(node)
+                            })
+                    })
+                {
+                    return Ok(None);
+                }
+                poll(walker.budget, Some(next.bci()))?;
+                charge(
+                    walker.budget,
+                    CountedBudgetDimension::AnalysisSteps,
+                    u64::try_from(walker.canonical.edges().len()).unwrap_or(u64::MAX),
+                    Some(next.bci()),
+                )?;
+                let leaves_tail = tail_owned.iter().any(|block| {
+                    walker.outgoing(block).iter().any(|edge| {
+                        edge.kind() == CanonicalEdgeKind::Normal && !tail_owned.contains(edge.to())
+                    })
+                });
+                let enters_tail = tail_owned.iter().any(|block| {
+                    walker.incoming(block).any(|edge| {
+                        edge.kind() != CanonicalEdgeKind::Normal
+                            || !(first_owned.contains(edge.from())
+                                || tail_owned.contains(edge.from()))
+                    })
+                });
+                if leaves_tail || enters_tail {
+                    return Ok(None);
+                }
+                Ok(Some(tail))
             }) {
-                return Ok(false);
-            }
+                Ok(Some(tail)) => tail,
+                Ok(None) => return Ok(false),
+                Err(stop) => return Err(stop),
+            };
             run.extend(tail);
             return Ok(true);
         }
@@ -26564,33 +26881,54 @@ impl Walker<'_> {
         let mut incoming_counts = vec![0usize; tail_blocks.len()];
         let mut outgoing_counts = vec![0usize; tail_blocks.len()];
         let mut first_sources = BTreeSet::new();
-        for edge in self.canonical.edges() {
-            poll(self.budget, Some(next.bci()))?;
-            let from = tail_positions.get(edge.from()).copied();
-            let to = tail_positions.get(edge.to()).copied();
-            if from.is_none() && to.is_none() {
-                continue;
+        for block in &tail_blocks {
+            for edge in self.outgoing(block) {
+                poll(self.budget, Some(next.bci()))?;
+                if edge.kind() != CanonicalEdgeKind::Normal {
+                    return Ok(false);
+                }
+                let from = tail_positions.get(edge.from()).copied();
+                let to = tail_positions.get(edge.to()).copied();
+                if let Some(index) = to {
+                    let valid_source = if index == 0 {
+                        first_owned.contains(edge.from())
+                            && first_sources.insert(edge.from().clone())
+                    } else {
+                        from == Some(index - 1)
+                    };
+                    if !valid_source {
+                        return Ok(false);
+                    }
+                    incoming_counts[index] += 1;
+                }
+                if let Some(index) = from {
+                    let expected = tail_blocks.get(index + 1).unwrap_or(&boundary);
+                    if edge.to() != expected {
+                        return Ok(false);
+                    }
+                    outgoing_counts[index] += 1;
+                }
             }
-            if edge.kind() != CanonicalEdgeKind::Normal {
-                return Ok(false);
-            }
-            if let Some(index) = to {
+            for edge in self.incoming(block) {
+                if tail_positions.contains_key(edge.from()) {
+                    continue;
+                }
+                poll(self.budget, Some(next.bci()))?;
+                if edge.kind() != CanonicalEdgeKind::Normal {
+                    return Ok(false);
+                }
+                let Some(index) = tail_positions.get(edge.to()).copied() else {
+                    continue;
+                };
                 let valid_source = if index == 0 {
                     first_owned.contains(edge.from()) && first_sources.insert(edge.from().clone())
                 } else {
-                    from == Some(index - 1)
+                    false
                 };
                 if !valid_source {
                     return Ok(false);
                 }
                 incoming_counts[index] += 1;
-            }
-            if let Some(index) = from {
-                let expected = tail_blocks.get(index + 1).unwrap_or(&boundary);
-                if edge.to() != expected {
-                    return Ok(false);
-                }
-                outgoing_counts[index] += 1;
             }
         }
         if first_sources.is_empty()
@@ -26602,29 +26940,30 @@ impl Walker<'_> {
 
         // Only after the canonical proof succeeds do we let the ordinary region walk claim the
         // route. Its physical owners must equal the proof, and the boundary stays outside it.
-        let before = self.visited.clone();
-        let (tail, tail_next) = match self.region_at(next, frame) {
-            Ok(result) => result,
-            Err(reason) => {
-                self.visited = before;
-                return Err(reason);
+        // The walk is a trial: its claims and refusal marker go back unless the exact route
+        // commits.
+        let tail = match self.with_continuation_trial(|walker, trial| {
+            let (tail, tail_next) = walker.region_at(next, frame)?;
+            let expected: BTreeSet<_> = tail_blocks.iter().cloned().collect();
+            let owned: BTreeSet<_> = tail.iter().flat_map(Region::blocks).cloned().collect();
+            let newly_visited: BTreeSet<_> = walker
+                .visited
+                .difference(trial.visited())
+                .filter_map(|node| walker.view.id_of(*node).cloned())
+                .collect();
+            if tail_next.is_some()
+                || !matches!(tail.as_slice(), [Region::Straight { blocks }] if blocks == &tail_blocks)
+                || owned != expected
+                || newly_visited != expected
+            {
+                return Ok(None);
             }
+            Ok(Some(tail))
+        }) {
+            Ok(Some(tail)) => tail,
+            Ok(None) => return Ok(false),
+            Err(stop) => return Err(stop),
         };
-        let expected: BTreeSet<_> = tail_blocks.iter().cloned().collect();
-        let owned: BTreeSet<_> = tail.iter().flat_map(Region::blocks).cloned().collect();
-        let newly_visited: BTreeSet<_> = self
-            .visited
-            .difference(&before)
-            .filter_map(|node| self.view.id_of(*node).cloned())
-            .collect();
-        if tail_next.is_some()
-            || !matches!(tail.as_slice(), [Region::Straight { blocks }] if blocks == &tail_blocks)
-            || owned != expected
-            || newly_visited != expected
-        {
-            self.visited = before;
-            return Ok(false);
-        }
         run.extend(tail);
         Ok(true)
     }
@@ -27634,19 +27973,19 @@ fn exact_straight_chain_edges<T, I>(
     entry_source: &T,
     exit_target: &T,
     edges: I,
+    charged_edges: usize,
     budget: &mut Budget,
     at: Option<u32>,
 ) -> Result<bool, StopReason>
 where
     T: Ord + Clone,
     I: IntoIterator<Item = (CanonicalEdgeKind, T, T)>,
-    I::IntoIter: ExactSizeIterator,
 {
     if blocks.is_empty() {
         return Ok(false);
     }
     let edges = edges.into_iter();
-    let edge_count = edges.len();
+    let edge_count = charged_edges;
     charge(
         budget,
         CountedBudgetDimension::AnalysisSteps,
@@ -27767,20 +28106,30 @@ mod tests {
             (CanonicalEdgeKind::Normal, 40, 41),
         ];
         assert!(
-            exact_straight_chain_edges(&chain, &1, &4, valid, &mut test_budget(), Some(2),)
-                .unwrap()
+            exact_straight_chain_edges(
+                &chain,
+                &1,
+                &4,
+                valid.clone(),
+                valid.len(),
+                &mut test_budget(),
+                Some(2),
+            )
+            .unwrap()
         );
 
+        let short = vec![
+            (CanonicalEdgeKind::Normal, 1, 2),
+            (CanonicalEdgeKind::Normal, 2, 3),
+            (CanonicalEdgeKind::Normal, 3, 4),
+        ];
         assert!(matches!(
             exact_straight_chain_edges(
                 &chain,
                 &1,
                 &4,
-                vec![
-                    (CanonicalEdgeKind::Normal, 1, 2),
-                    (CanonicalEdgeKind::Normal, 2, 3),
-                    (CanonicalEdgeKind::Normal, 3, 4)
-                ],
+                short.clone(),
+                short.len(),
                 &mut Budget::new(Limits {
                     analysis_steps: 0,
                     elapsed_millis: u64::MAX,
@@ -27812,20 +28161,31 @@ mod tests {
                 (CanonicalEdgeKind::Normal, 3, 4),
             ],
         ] {
+            let charged = edges.len();
             assert!(
-                !exact_straight_chain_edges(&chain, &1, &4, edges, &mut test_budget(), Some(2),)
-                    .unwrap()
+                !exact_straight_chain_edges(
+                    &chain,
+                    &1,
+                    &4,
+                    edges,
+                    charged,
+                    &mut test_budget(),
+                    Some(2),
+                )
+                .unwrap()
             );
         }
+        let repeated = vec![
+            (CanonicalEdgeKind::Normal, 1, 2),
+            (CanonicalEdgeKind::Normal, 2, 4),
+        ];
         assert!(
             !exact_straight_chain_edges(
                 &[2_u32, 2],
                 &1,
                 &4,
-                vec![
-                    (CanonicalEdgeKind::Normal, 1, 2),
-                    (CanonicalEdgeKind::Normal, 2, 4),
-                ],
+                repeated.clone(),
+                repeated.len(),
                 &mut test_budget(),
                 Some(2),
             )
@@ -28235,6 +28595,7 @@ mod tests {
                 };
                 let mut warm_walker = Walker {
                     canonical,
+                    edge_index: CanonicalEdgeIndex::from_canonical(canonical),
                     view,
                     ssa,
                     operations,
@@ -28275,6 +28636,7 @@ mod tests {
                 });
                 let mut reject_walker = Walker {
                     canonical,
+                    edge_index: CanonicalEdgeIndex::from_canonical(canonical),
                     view,
                     ssa,
                     operations,
@@ -28318,6 +28680,7 @@ mod tests {
                 });
                 let mut stop_walker = Walker {
                     canonical,
+                    edge_index: CanonicalEdgeIndex::from_canonical(canonical),
                     view,
                     ssa,
                     operations,
@@ -28412,6 +28775,7 @@ mod tests {
                 let mut late_run = prior_arm_run.clone();
                 let mut late_walker = Walker {
                     canonical,
+                    edge_index: CanonicalEdgeIndex::from_canonical(canonical),
                     view,
                     ssa,
                     operations,
@@ -28499,6 +28863,7 @@ mod tests {
                 let mut cancel_run = prior_arm_run.clone();
                 let mut cancel_walker = Walker {
                     canonical,
+                    edge_index: CanonicalEdgeIndex::from_canonical(canonical),
                     view,
                     ssa,
                     operations,
@@ -28595,6 +28960,182 @@ mod tests {
                 }
                 assert_eq!(owners.len(), 16);
                 assert!(owners.values().all(|count| *count == 1));
+            },
+        );
+    }
+
+    #[test]
+    fn cf12_switch_child_walk_refusal_leaves_no_partial_claims() {
+        const CLASS: &[u8] = include_bytes!(
+            "../../../tests/fixtures/recovered-inputs/evidence/java-syntax-2026-10-11/cf12-upstream-remaining-root-v1/full-replay-root-v1/TestSwitchWithFallThroughCase2.test/original/classes/jadx/tests/integration/switches/TestSwitchWithFallThroughCase2$TestCls.class"
+        );
+        with_real_conditional_switch(
+            CLASS,
+            "test",
+            "(IZZ)Ljava/lang/String;",
+            11,
+            175,
+            &[
+                0, 8, 36, 63, 67, 71, 96, 121, 125, 150, 153, 175, 197, 201, 205, 227,
+            ],
+            &[
+                (0, 8),
+                (0, 197),
+                (8, 36),
+                (8, 121),
+                (8, 150),
+                (8, 153),
+                (36, 63),
+                (36, 121),
+                (63, 67),
+                (63, 121),
+                (67, 71),
+                (67, 96),
+                (71, 175),
+                (96, 175),
+                (121, 125),
+                (121, 175),
+                (125, 175),
+                (150, 175),
+                (153, 175),
+                (175, 197),
+                (197, 201),
+                (197, 227),
+                (201, 205),
+                (201, 227),
+                (205, 227),
+            ],
+            &[36, 121, 150, 153],
+            |input| {
+                let canonical = input.canonical;
+                let ssa = input.ssa;
+                let code = input.code;
+                let pool = input.pool;
+                let operations = input.operations;
+                let view = input.view;
+                let chains = crate::concat::Plan::empty();
+                let sites = crate::init::Sites::empty();
+                let switch_start = canonical
+                    .blocks()
+                    .iter()
+                    .map(|block| block.id())
+                    .find(|id| id.bci() == 8)
+                    .expect("switch dispatch block exists")
+                    .clone();
+                let boundary_node = canonical
+                    .blocks()
+                    .iter()
+                    .map(|block| block.id())
+                    .find(|id| id.bci() == 197)
+                    .and_then(|id| view.index_of(id))
+                    .expect("the outer if boundary is in the view");
+                let outer_frame = Frame {
+                    boundary: Some(boundary_node),
+                    transfer_source_bci: Some(5),
+                    ..Frame::default()
+                };
+                let mut warm_budget = Budget::new(jarde_reader::budget::Limits {
+                    analysis_steps: 1 << 20,
+                    elapsed_millis: u64::MAX,
+                    ..Default::default()
+                });
+                let mut warm_walker = Walker {
+                    canonical,
+                    edge_index: CanonicalEdgeIndex::from_canonical(canonical),
+                    view,
+                    ssa,
+                    operations,
+                    pool,
+                    chains: &chains,
+                    sites: &sites,
+                    code,
+                    method_synchronized: Some(false),
+                    has_reachable_explicit_monitor: false,
+                    return_is_boolean: false,
+                    handlers: &code.exception_handlers,
+                    profile: &crate::pass::JAVA_8,
+                    budget: &mut warm_budget,
+                    catch_joins: BTreeSet::new(),
+                    loop_catch_terminal_owners: Vec::new(),
+                    fragmented: None,
+                    excluded_edge_nodes: BTreeSet::new(),
+                    visited: BTreeSet::new(),
+                    unclosed_tail_at: None,
+                    own_monitor: None,
+                    depth: 0,
+                };
+                let (mut arm_run, next) = warm_walker
+                    .region_at(&switch_start, &outer_frame)
+                    .expect("real switch arm walk reaches its proved join");
+                let next = next.expect("switch arm returns the join as its continuation");
+                assert_eq!(next.bci(), 175);
+                assert!(
+                    matches!(arm_run.as_slice(), [Region::Switch { join: Some(join), .. }] if join == &next),
+                    "the walked arm is the switch the continuation joins"
+                );
+                let prior_owners = warm_walker.visited.clone();
+                drop(warm_walker);
+
+                // The hash-dispatch continuation wants a child switch at the join; the real
+                // child of this switch's join is the outer if's straight join block. The child
+                // walk claims that block as its dispatch, then refuses — and the refusal must
+                // leave the caller's claims, marker, and run exactly as they were.
+                let mut refuse_budget = Budget::new(jarde_reader::budget::Limits {
+                    analysis_steps: 1 << 20,
+                    elapsed_millis: u64::MAX,
+                    ..Default::default()
+                });
+                let mut refuse_walker = Walker {
+                    canonical,
+                    edge_index: CanonicalEdgeIndex::from_canonical(canonical),
+                    view,
+                    ssa,
+                    operations,
+                    pool,
+                    chains: &chains,
+                    sites: &sites,
+                    code,
+                    method_synchronized: Some(false),
+                    has_reachable_explicit_monitor: false,
+                    return_is_boolean: false,
+                    handlers: &code.exception_handlers,
+                    profile: &crate::pass::JAVA_8,
+                    budget: &mut refuse_budget,
+                    catch_joins: BTreeSet::new(),
+                    loop_catch_terminal_owners: Vec::new(),
+                    fragmented: None,
+                    excluded_edge_nodes: BTreeSet::new(),
+                    visited: prior_owners.clone(),
+                    unclosed_tail_at: Some(175),
+                    own_monitor: None,
+                    depth: 0,
+                };
+                let before_run = arm_run.clone();
+                let before_catches = refuse_walker.catch_joins.clone();
+                assert!(
+                    !refuse_walker
+                        .continue_switch_arm(
+                            &mut arm_run,
+                            &next,
+                            &switch_start,
+                            &outer_frame,
+                            &BTreeSet::new(),
+                            false,
+                        )
+                        .expect("the straight child of the join is an ordinary shape refusal"),
+                    "no child switch exists at this join"
+                );
+                assert_eq!(
+                    refuse_walker.visited, prior_owners,
+                    "the refused child walk leaves no partial claim"
+                );
+                assert_eq!(
+                    refuse_walker.unclosed_tail_at,
+                    Some(175),
+                    "the caller's refusal marker survives the refused child walk"
+                );
+                assert_eq!(refuse_walker.catch_joins, before_catches);
+                assert_eq!(arm_run, before_run, "the caller's run stays untouched");
             },
         );
     }
@@ -28788,6 +29329,7 @@ mod tests {
         });
         let mut walker = Walker {
             canonical,
+            edge_index: CanonicalEdgeIndex::from_canonical(canonical),
             view: &view,
             ssa,
             operations: &operations,
@@ -29026,6 +29568,7 @@ mod tests {
             ($budget:ident) => {
                 Walker {
                     canonical,
+                    edge_index: CanonicalEdgeIndex::from_canonical(canonical),
                     view: &view,
                     ssa,
                     operations: &operations,
@@ -30319,6 +30862,7 @@ mod tests {
                     ($budget:ident) => {
                         Walker {
                             canonical: input.canonical,
+                            edge_index: CanonicalEdgeIndex::from_canonical(input.canonical),
                             view: input.view,
                             ssa: input.ssa,
                             operations: input.operations,
@@ -32210,6 +32754,7 @@ mod tests {
             });
             let mut walker = Walker {
                 canonical,
+                edge_index: CanonicalEdgeIndex::from_canonical(canonical),
                 view: &view,
                 ssa,
                 operations: &operations,
@@ -32509,6 +33054,7 @@ mod tests {
         });
         let mut walker = Walker {
             canonical,
+            edge_index: CanonicalEdgeIndex::from_canonical(canonical),
             view: &view,
             ssa,
             operations: &operations,
@@ -32717,6 +33263,7 @@ mod tests {
         });
         let mut walker = Walker {
             canonical,
+            edge_index: CanonicalEdgeIndex::from_canonical(canonical),
             view: &view,
             ssa,
             operations: &operations,
@@ -33360,6 +33907,7 @@ mod tests {
             });
             let mut stopped = Walker {
                 canonical,
+                edge_index: CanonicalEdgeIndex::from_canonical(canonical),
                 view: &view,
                 ssa,
                 operations: &operations,
@@ -33789,6 +34337,7 @@ mod tests {
         ) -> Walker<'a> {
             Walker {
                 canonical,
+                edge_index: CanonicalEdgeIndex::from_canonical(canonical),
                 view,
                 ssa,
                 operations,
@@ -34428,6 +34977,7 @@ mod tests {
         ) -> Walker<'a> {
             Walker {
                 canonical,
+                edge_index: CanonicalEdgeIndex::from_canonical(canonical),
                 view,
                 ssa,
                 operations,
@@ -35248,6 +35798,7 @@ mod tests {
         let initial_excluded = BTreeSet::from([last.clone()]);
         let mut walker = Walker {
             canonical,
+            edge_index: CanonicalEdgeIndex::from_canonical(canonical),
             view: &view,
             ssa,
             operations: &operations,
@@ -35334,6 +35885,729 @@ mod tests {
         );
         assert_eq!(walker.depth, 3, "the recursion depth is restored");
     }
+
+    /// Load one frozen fixture method's same-run shapes: the canonical graph, its normal-flow
+    /// view, the SSA and decoded facts a direct walker call reads.
+    fn with_method_shapes<R>(
+        class: &[u8],
+        method: &[u8],
+        descriptor: &[u8],
+        f: impl FnOnce(
+            &CanonicalCfg,
+            &NormalFlowView,
+            &SsaTable,
+            &Operations,
+            &MethodCodeFacts,
+            &[CpEntryFacts],
+        ) -> R,
+    ) -> R {
+        use jarde_jvm::engine::analyze_method_ir;
+        use jarde_jvm::environment::ResolutionEnvironment;
+        use jarde_jvm::ir::{AnalysisStage, MethodAnalysisRequest};
+        use jarde_reader::artifact::{ArtifactInput, ArtifactSnapshot};
+        use jarde_reader::budget::Limits;
+        use jarde_reader::model::{
+            ClassBytesId, Digest, JvmBytes, PhysicalClassLocation, PhysicalDefinitionId,
+            PhysicalMethodId, PhysicalVariant,
+        };
+        use jarde_reader::view::{
+            DelegationPolicy, LayoutMode, LoadDomain, LoadRoot, LoaderId, ModuleMode,
+            MultiReleasePolicy, PhysicalScope, PhysicalView, RuntimeProfile, RuntimeUncertainty,
+            RuntimeView,
+        };
+
+        let mut budget = Budget::new(Limits {
+            input_bytes: 1 << 20,
+            archive_entries: 100,
+            entry_bytes: 1 << 20,
+            read_bytes: 1 << 20,
+            class_bytes: 1 << 20,
+            attribute_bytes: 1 << 20,
+            code_bytes: 1 << 20,
+            result_items: 1 << 20,
+            output_bytes: 1 << 20,
+            class_headers: 100,
+            method_bodies: 100,
+            ir_items: 1 << 20,
+            ir_edges: 1 << 20,
+            analysis_steps: 1 << 20,
+            normalization_clones: 1 << 20,
+            nested_depth: 32,
+            dependency_depth: 32,
+            elapsed_millis: u64::MAX,
+        });
+        let snapshot = ArtifactSnapshot::open(ArtifactInput::bytes(class.to_vec()), &mut budget)
+            .expect("the frozen fixture class opens");
+        let definition = PhysicalDefinitionId {
+            location: PhysicalClassLocation::StandaloneRoot {
+                snapshot: snapshot.id().clone(),
+            },
+            class_bytes: ClassBytesId {
+                digest: Digest(blake3::hash(class).to_hex().to_string()),
+                length: u64::try_from(class.len()).expect("fixture length fits"),
+            },
+            variant: PhysicalVariant::Base,
+        };
+        let domain = LoadDomain {
+            loader: LoaderId("app".to_owned()),
+            parent_loader: None,
+            delegation: DelegationPolicy::ParentFirst,
+            roots: vec![LoadRoot::StandaloneClass {
+                snapshot: snapshot.id().clone(),
+            }],
+            module_mode: ModuleMode::ClassPath,
+            external_override: RuntimeUncertainty::None,
+            runtime_transformation: RuntimeUncertainty::None,
+        };
+        let analysis = analyze_method_ir(
+            &[snapshot.clone()],
+            &MethodAnalysisRequest {
+                environment: ResolutionEnvironment {
+                    runtime: RuntimeView {
+                        physical: PhysicalView {
+                            snapshot: snapshot.id().clone(),
+                            scope: PhysicalScope::SnapshotAll,
+                        },
+                        profile: RuntimeProfile {
+                            java_release: 8,
+                            multi_release: MultiReleasePolicy::Disabled,
+                            layout: LayoutMode::Generic,
+                        },
+                        load_domain: domain.clone(),
+                    },
+                    domains: vec![domain],
+                    providers: Vec::new(),
+                },
+                method: PhysicalMethodId {
+                    owner: definition,
+                    name: JvmBytes(method.to_vec()),
+                    descriptor: JvmBytes(descriptor.to_vec()),
+                },
+                stages: AnalysisStage::ALL.to_vec(),
+            },
+            &mut budget,
+        )
+        .expect("the frozen fixture method analyzes");
+        let ir = analysis.ir();
+        let canonical = ir.canonical().expect("canonical CFG exists");
+        let ssa = ir.ssa().expect("SSA exists");
+        let code = ir.code().expect("decoded facts exist");
+        let operations = Operations::of(code, ir.constant_pool());
+        let view = NormalFlowView::build(canonical, &mut budget).expect("normal-flow view exists");
+        f(canonical, &view, ssa, &operations, code, ir.constant_pool())
+    }
+
+    macro_rules! trial_walker {
+        ($budget:ident, $chains:expr, $sites:expr, $canonical:expr, $view:expr, $ssa:expr, $operations:expr, $pool:expr, $code:expr) => {
+            Walker {
+                canonical: $canonical,
+                edge_index: CanonicalEdgeIndex::from_canonical($canonical),
+                view: $view,
+                ssa: $ssa,
+                operations: $operations,
+                pool: $pool,
+                chains: $chains,
+                sites: $sites,
+                code: $code,
+                method_synchronized: Some(false),
+                has_reachable_explicit_monitor: false,
+                return_is_boolean: false,
+                handlers: &$code.exception_handlers,
+                profile: &crate::pass::JAVA_8,
+                budget: &mut $budget,
+                catch_joins: BTreeSet::new(),
+                loop_catch_terminal_owners: Vec::new(),
+                fragmented: None,
+                excluded_edge_nodes: BTreeSet::new(),
+                visited: BTreeSet::new(),
+                unclosed_tail_at: None,
+                own_monitor: None,
+                depth: 0,
+            }
+        };
+    }
+
+    /// The walker test budgets: ample everywhere, so only `analysis_steps` ever refuses.
+    fn trial_limits() -> jarde_reader::budget::Limits {
+        jarde_reader::budget::Limits {
+            input_bytes: 1 << 20,
+            archive_entries: 100,
+            entry_bytes: 1 << 20,
+            read_bytes: 1 << 20,
+            class_bytes: 1 << 20,
+            attribute_bytes: 1 << 20,
+            code_bytes: 1 << 20,
+            result_items: 1 << 20,
+            output_bytes: 1 << 20,
+            class_headers: 100,
+            method_bodies: 100,
+            ir_items: 1 << 20,
+            ir_edges: 1 << 20,
+            analysis_steps: 1 << 20,
+            normalization_clones: 1 << 20,
+            nested_depth: 32,
+            dependency_depth: 32,
+            elapsed_millis: u64::MAX,
+        }
+    }
+
+    const BRANCH_READS: &[u8] = include_bytes!(
+        "../../../tests/fixtures/recover-short-circuit-local-branch-reads/v8/BranchReads.class"
+    );
+
+    #[test]
+    fn consumer_tail_late_stop_restores_the_trial_starting_point() {
+        with_method_shapes(
+            BRANCH_READS,
+            b"ifStatement",
+            b"(I)I",
+            |canonical, view, ssa, operations, code, pool| {
+                let chains = crate::concat::Plan::empty();
+                let sites = crate::init::Sites::empty();
+                let start = canonical
+                    .blocks()
+                    .iter()
+                    .map(|block| block.id())
+                    .find(|id| id.bci() == 0)
+                    .expect("the short-circuit test block exists")
+                    .clone();
+                let start_node = view
+                    .index_of(&start)
+                    .expect("the test block is in the view");
+                let successors = view.successor_ids(&start);
+
+                // The committed shape: the consumer block stores the value and branches again, so
+                // the continuation composes from that very block inside the tail trial.
+                let mut full_budget = Budget::new(trial_limits());
+                let (run, next) = {
+                    let mut walker = trial_walker!(
+                        full_budget,
+                        &chains,
+                        &sites,
+                        canonical,
+                        view,
+                        ssa,
+                        operations,
+                        pool,
+                        code
+                    );
+                    walker.visited.insert(start_node);
+                    walker
+                        .two_way_region(
+                            Vec::new(),
+                            &start,
+                            &successors,
+                            start_node,
+                            &Frame::default(),
+                        )
+                        .expect("the consumer-tail shape commits")
+                };
+                assert!(next.is_none());
+                let [Region::ShortCircuitValue { tail, consumer, .. }] = run.as_slice() else {
+                    panic!("the short-circuit value composes its continuation: {run:?}");
+                };
+                assert_eq!(
+                    consumer.bci(),
+                    16,
+                    "the consumer stores the value and branches"
+                );
+                assert!(
+                    !tail.is_empty(),
+                    "the walked continuation is the region's tail"
+                );
+                let full_steps = full_budget.usage().analysis_steps;
+                assert!(full_steps > 1);
+
+                // A stop one step short lands inside the tail trial's continuation walk: the
+                // consumer block was already claimed, and the stop must leave exactly the caller's
+                // claim set and refusal marker behind, with the trial's cost kept.
+                let mut stopped = false;
+                for reduction in 1..=64u64 {
+                    let Some(limit) = full_steps.checked_sub(reduction) else {
+                        break;
+                    };
+                    let mut late_budget = Budget::new(jarde_reader::budget::Limits {
+                        analysis_steps: limit,
+                        ..trial_limits()
+                    });
+                    let outcome = {
+                        let mut walker = trial_walker!(
+                            late_budget,
+                            &chains,
+                            &sites,
+                            canonical,
+                            view,
+                            ssa,
+                            operations,
+                            pool,
+                            code
+                        );
+                        walker.visited.insert(start_node);
+                        walker.unclosed_tail_at = Some(start.bci());
+                        let before_visited = walker.visited.clone();
+                        let before_tail = walker.unclosed_tail_at;
+                        match walker.two_way_region(
+                            Vec::new(),
+                            &start,
+                            &successors,
+                            start_node,
+                            &Frame::default(),
+                        ) {
+                            Ok(_) => continue,
+                            Err(stop) => {
+                                assert_eq!(
+                                    walker.visited, before_visited,
+                                    "the stopped tail leaves the caller's claims alone"
+                                );
+                                assert_eq!(
+                                    walker.unclosed_tail_at, before_tail,
+                                    "the stopped tail leaves the caller's refusal marker alone"
+                                );
+                                stop
+                            }
+                        }
+                    };
+                    let StopReason::Budget { consumed, at, .. } = outcome else {
+                        panic!("a finite analysis budget stops on it: {outcome:?}");
+                    };
+                    // Charges at BCI 21 and later only happen inside the continuation walk, past
+                    // the consumer block's own claim.
+                    let Some(at) = at else {
+                        continue;
+                    };
+                    if at < 21 {
+                        continue;
+                    }
+                    assert_eq!(consumed, limit, "the stop reports the consumed steps");
+                    assert_eq!(
+                        late_budget.usage().analysis_steps,
+                        limit,
+                        "the thrown-away trial keeps its cost"
+                    );
+                    stopped = true;
+                    break;
+                }
+                assert!(stopped, "the continuation stops late on this fixture");
+            },
+        );
+    }
+
+    fn with_canonical_cfg(
+        bytes: &[u8],
+        name: &[u8],
+        descriptor: &[u8],
+        check: impl FnOnce(&CanonicalCfg),
+    ) {
+        use jarde_jvm::engine::analyze_method_ir;
+        use jarde_jvm::environment::ResolutionEnvironment;
+        use jarde_jvm::ir::{AnalysisStage, MethodAnalysisRequest};
+        use jarde_reader::artifact::{ArtifactInput, ArtifactSnapshot};
+        use jarde_reader::budget::Limits;
+        use jarde_reader::model::{
+            ClassBytesId, Digest, JvmBytes, PhysicalClassLocation, PhysicalDefinitionId,
+            PhysicalMethodId, PhysicalVariant,
+        };
+        use jarde_reader::view::{
+            DelegationPolicy, LayoutMode, LoadDomain, LoadRoot, LoaderId, ModuleMode,
+            MultiReleasePolicy, PhysicalScope, PhysicalView, RuntimeProfile, RuntimeUncertainty,
+            RuntimeView,
+        };
+
+        let mut budget = Budget::new(Limits {
+            input_bytes: 1 << 20,
+            archive_entries: 100,
+            entry_bytes: 1 << 20,
+            read_bytes: 1 << 20,
+            class_bytes: 1 << 20,
+            attribute_bytes: 1 << 20,
+            code_bytes: 1 << 20,
+            result_items: 1 << 20,
+            output_bytes: 1 << 20,
+            class_headers: 100,
+            method_bodies: 100,
+            ir_items: 1 << 20,
+            ir_edges: 1 << 20,
+            analysis_steps: 1 << 20,
+            normalization_clones: 1 << 20,
+            nested_depth: 32,
+            dependency_depth: 8,
+            elapsed_millis: u64::MAX,
+        });
+        let snapshot = ArtifactSnapshot::open(ArtifactInput::bytes(bytes.to_vec()), &mut budget)
+            .expect("fixture opens");
+        let definition = PhysicalDefinitionId {
+            location: PhysicalClassLocation::StandaloneRoot {
+                snapshot: snapshot.id().clone(),
+            },
+            class_bytes: ClassBytesId {
+                digest: Digest(blake3::hash(bytes).to_hex().to_string()),
+                length: u64::try_from(bytes.len()).expect("fixture size fits"),
+            },
+            variant: PhysicalVariant::Base,
+        };
+        let domain = LoadDomain {
+            loader: LoaderId("app".to_owned()),
+            parent_loader: None,
+            delegation: DelegationPolicy::ParentFirst,
+            roots: vec![LoadRoot::StandaloneClass {
+                snapshot: snapshot.id().clone(),
+            }],
+            module_mode: ModuleMode::ClassPath,
+            external_override: RuntimeUncertainty::None,
+            runtime_transformation: RuntimeUncertainty::None,
+        };
+        let analysis = analyze_method_ir(
+            &[snapshot.clone()],
+            &MethodAnalysisRequest {
+                environment: ResolutionEnvironment {
+                    runtime: RuntimeView {
+                        physical: PhysicalView {
+                            snapshot: snapshot.id().clone(),
+                            scope: PhysicalScope::SnapshotAll,
+                        },
+                        profile: RuntimeProfile {
+                            java_release: 8,
+                            multi_release: MultiReleasePolicy::Disabled,
+                            layout: LayoutMode::Generic,
+                        },
+                        load_domain: domain.clone(),
+                    },
+                    domains: vec![domain],
+                    providers: Vec::new(),
+                },
+                method: PhysicalMethodId {
+                    owner: definition,
+                    name: JvmBytes(name.to_vec()),
+                    descriptor: JvmBytes(descriptor.to_vec()),
+                },
+                stages: AnalysisStage::ALL.to_vec(),
+            },
+            &mut budget,
+        )
+        .expect("fixture method analyzes");
+        let canonical = analysis.ir().canonical().expect("canonical CFG");
+        check(canonical);
+    }
+
+    fn assert_edge_index_matches_table(canonical: &CanonicalCfg) {
+        let budget = Budget::new(jarde_reader::budget::Limits {
+            analysis_steps: 1 << 20,
+            elapsed_millis: u64::MAX,
+            ..Default::default()
+        });
+        let charged = budget.usage().analysis_steps;
+        let index = CanonicalEdgeIndex::from_canonical(canonical);
+        let edges = canonical.edges();
+        assert_eq!(index.len(), edges.len());
+        let mut blocks = BTreeSet::new();
+        for edge in edges {
+            blocks.insert(edge.from().clone());
+            blocks.insert(edge.to().clone());
+        }
+        for block in &blocks {
+            let outgoing = index.outgoing(block);
+            let naive_out: Vec<_> = edges.iter().filter(|edge| edge.from() == block).collect();
+            assert_eq!(outgoing.iter().collect::<Vec<_>>(), naive_out);
+            let incoming: Vec<_> = index.incoming(block).collect();
+            let naive_in: Vec<_> = edges.iter().filter(|edge| edge.to() == block).collect();
+            assert_eq!(incoming, naive_in);
+        }
+        for edge in edges {
+            if let CanonicalEdgeKind::Exception { handler_ordinal } = edge.kind() {
+                assert!(index.has_exception_edge(edge.from(), edge.to(), handler_ordinal));
+                assert!(!index.has_exception_edge(
+                    edge.from(),
+                    edge.to(),
+                    handler_ordinal.wrapping_add(1)
+                ));
+            }
+        }
+        let mut owners = BTreeSet::new();
+        if let Some(internal) = edges.iter().find(|edge| edge.from() != edge.to()) {
+            owners.insert(internal.from().clone());
+            owners.insert(internal.to().clone());
+        }
+        let mut indexed = Vec::new();
+        for block in &owners {
+            for edge in index.outgoing(block) {
+                indexed.push((edge.kind(), edge.from().clone(), edge.to().clone()));
+            }
+            for edge in index.incoming(block) {
+                if !owners.contains(edge.from()) {
+                    indexed.push((edge.kind(), edge.from().clone(), edge.to().clone()));
+                }
+            }
+        }
+        let mut linear: Vec<_> = edges
+            .iter()
+            .filter(|edge| owners.contains(edge.from()) || owners.contains(edge.to()))
+            .map(|edge| (edge.kind(), edge.from().clone(), edge.to().clone()))
+            .collect();
+        indexed.sort();
+        linear.sort();
+        assert_eq!(indexed, linear);
+        assert!(
+            owners.len() < 2
+                || edges.iter().any(|edge| {
+                    owners.contains(edge.from())
+                        && owners.contains(edge.to())
+                        && edge.from() != edge.to()
+                }),
+            "the incident set includes an internal edge when the sample has one"
+        );
+        assert_eq!(
+            budget.usage().analysis_steps,
+            charged,
+            "building and reading the index charges no analysis steps"
+        );
+    }
+
+    #[test]
+    fn canonical_edge_index_matches_linear_scan_for_all_edge_kinds_and_clone_paths() {
+        const JSR: &[u8] = include_bytes!("../../../fuzz/corpus/method_analysis/jsr-ret.class");
+        const OVERLAP: &[u8] =
+            include_bytes!("../../../fuzz/corpus/method_analysis/exception-overlap.class");
+        let mut kinds = BTreeSet::new();
+        let kind_tag = |kind: CanonicalEdgeKind| match kind {
+            CanonicalEdgeKind::Normal => 0,
+            CanonicalEdgeKind::Exception { .. } => 1,
+            CanonicalEdgeKind::Call { .. } => 2,
+            CanonicalEdgeKind::Return { .. } => 3,
+        };
+        let mut saw_distinct_clone_paths = false;
+        let mut handler_ordinals = BTreeSet::new();
+        with_canonical_cfg(JSR, b"finallyPath", b"(I)I", |canonical| {
+            assert_edge_index_matches_table(canonical);
+            let mut by_bci: BTreeMap<u32, BTreeSet<Vec<u32>>> = BTreeMap::new();
+            for edge in canonical.edges() {
+                kinds.insert(kind_tag(edge.kind()));
+                by_bci
+                    .entry(edge.from().bci())
+                    .or_default()
+                    .insert(edge.from().path().to_vec());
+                by_bci
+                    .entry(edge.to().bci())
+                    .or_default()
+                    .insert(edge.to().path().to_vec());
+            }
+            saw_distinct_clone_paths |= by_bci.values().any(|paths| paths.len() > 1);
+        });
+        with_canonical_cfg(OVERLAP, b"guarded", b"(I)I", |canonical| {
+            assert_edge_index_matches_table(canonical);
+            for edge in canonical.edges() {
+                kinds.insert(kind_tag(edge.kind()));
+                if let CanonicalEdgeKind::Exception { handler_ordinal } = edge.kind() {
+                    handler_ordinals.insert(handler_ordinal);
+                }
+            }
+        });
+        assert_eq!(
+            kinds.len(),
+            4,
+            "Normal, Exception, Call, and Return are all indexed"
+        );
+        assert!(
+            saw_distinct_clone_paths,
+            "the same physical BCI is indexed on distinct jsr paths"
+        );
+        assert!(
+            handler_ordinals.len() > 1,
+            "multiple exception-handler rows stay distinct"
+        );
+    }
+
+    #[test]
+    fn canonical_edge_index_reads_block_degree_not_the_whole_table() {
+        const NESTED: &[u8] = include_bytes!(
+            "../../../tests/fixtures/recover-proved-loop-break-branch-bodies/original/debug/classes/jadx/tests/integration/loops/TestBreakInLoop4$TestCls.class"
+        );
+        with_canonical_cfg(NESTED, b"test", b"(C)D", |canonical| {
+            assert_edge_index_matches_table(canonical);
+            let index = CanonicalEdgeIndex::from_canonical(canonical);
+            let edges = canonical.edges();
+            let mut blocks = BTreeSet::new();
+            for block in canonical.blocks() {
+                blocks.insert(block.id().clone());
+            }
+            assert!(
+                blocks.len() > 4,
+                "the nested fixture has more than one block"
+            );
+            assert!(
+                edges.len() > blocks.len(),
+                "the nested fixture is not a single edge"
+            );
+            let mut visited = 0usize;
+            for block in &blocks {
+                visited = visited.saturating_add(index.outgoing(block).len());
+                visited = visited.saturating_add(index.incoming(block).count());
+            }
+            let naive = blocks.len().saturating_mul(edges.len());
+            assert!(
+                visited < naive,
+                "index row visits {visited} must be below the full-table product {naive}"
+            );
+            let budget = Budget::new(jarde_reader::budget::Limits {
+                analysis_steps: 1 << 20,
+                elapsed_millis: u64::MAX,
+                ..Default::default()
+            });
+            let before = budget.usage().analysis_steps;
+            let _ = CanonicalEdgeIndex::from_canonical(canonical);
+            assert_eq!(budget.usage().analysis_steps, before);
+        });
+    }
+
+    const HOISTED_BOOLEAN: &[u8] =
+        include_bytes!("../../../tests/fixtures/p3-hoisted-boolean/v8/HoistedBoolean.class");
+
+    #[test]
+    fn two_way_second_arm_stop_restores_the_first_arms_claims() {
+        with_method_shapes(
+            HOISTED_BOOLEAN,
+            b"copied",
+            b"(ZI)I",
+            |canonical, view, ssa, operations, code, pool| {
+                let chains = crate::concat::Plan::empty();
+                let sites = crate::init::Sites::empty();
+                let start = canonical
+                    .blocks()
+                    .iter()
+                    .map(|block| block.id())
+                    .find(|id| id.bci() == 0)
+                    .expect("the two-arm branch block exists")
+                    .clone();
+                let start_node = view
+                    .index_of(&start)
+                    .expect("the branch block is in the view");
+                let successors = view.successor_ids(&start);
+                assert_eq!(successors.len(), 2, "the branch has two arms");
+
+                // The committed shape: both arms walk and claim their one straight block, and the
+                // branch publishes the if they meet at.
+                let mut full_budget = Budget::new(trial_limits());
+                let (run, join) = {
+                    let mut walker = trial_walker!(
+                        full_budget,
+                        &chains,
+                        &sites,
+                        canonical,
+                        view,
+                        ssa,
+                        operations,
+                        pool,
+                        code
+                    );
+                    walker.visited.insert(start_node);
+                    walker
+                        .two_way_region(
+                            Vec::new(),
+                            &start,
+                            &successors,
+                            start_node,
+                            &Frame::default(),
+                        )
+                        .expect("both arms commit")
+                };
+                assert_eq!(join.as_ref().map(CanonicalBlockId::bci), Some(13));
+                let [
+                    Region::If {
+                        then_arm, else_arm, ..
+                    },
+                ] = run.as_slice()
+                else {
+                    panic!("both arms publish one if: {run:?}");
+                };
+                assert_eq!(
+                    then_arm
+                        .blocks()
+                        .iter()
+                        .map(|block| block.bci())
+                        .collect::<Vec<_>>(),
+                    vec![6]
+                );
+                assert_eq!(
+                    else_arm
+                        .blocks()
+                        .iter()
+                        .map(|block| block.bci())
+                        .collect::<Vec<_>>(),
+                    vec![11]
+                );
+                let full_steps = full_budget.usage().analysis_steps;
+                assert!(full_steps > 1);
+
+                // A stop landing on the second arm's own instructions proves the first arm
+                // completed and its claims exist when the stop propagates: the trial must put
+                // them back, together with the marker and the caller's run, keeping its cost.
+                let mut stopped = false;
+                for reduction in 1..=64u64 {
+                    let Some(limit) = full_steps.checked_sub(reduction) else {
+                        break;
+                    };
+                    let mut late_budget = Budget::new(jarde_reader::budget::Limits {
+                        analysis_steps: limit,
+                        ..trial_limits()
+                    });
+                    let outcome = {
+                        let mut walker = trial_walker!(
+                            late_budget,
+                            &chains,
+                            &sites,
+                            canonical,
+                            view,
+                            ssa,
+                            operations,
+                            pool,
+                            code
+                        );
+                        walker.visited.insert(start_node);
+                        walker.unclosed_tail_at = Some(start.bci());
+                        let before_visited = walker.visited.clone();
+                        let before_tail = walker.unclosed_tail_at;
+                        match walker.two_way_region(
+                            Vec::new(),
+                            &start,
+                            &successors,
+                            start_node,
+                            &Frame::default(),
+                        ) {
+                            Ok(_) => continue,
+                            Err(stop) => {
+                                assert_eq!(
+                                    walker.visited, before_visited,
+                                    "the second arm's stop leaves the first arm's claims with the caller"
+                                );
+                                assert_eq!(
+                                    walker.unclosed_tail_at, before_tail,
+                                    "the second arm's stop leaves the caller's refusal marker alone"
+                                );
+                                stop
+                            }
+                        }
+                    };
+                    let StopReason::Budget { consumed, at, .. } = outcome else {
+                        panic!("a finite analysis budget stops on it: {outcome:?}");
+                    };
+                    let Some(at) = at else {
+                        continue;
+                    };
+                    if at != 11 && at != 12 {
+                        continue;
+                    }
+                    assert_eq!(consumed, limit, "the stop reports the consumed steps");
+                    assert_eq!(
+                        late_budget.usage().analysis_steps,
+                        limit,
+                        "the thrown-away trial keeps its cost"
+                    );
+                    stopped = true;
+                    break;
+                }
+                assert!(stopped, "the second arm stops late on this fixture");
+            },
+        );
+    }
 }
 
 #[cfg(test)]
@@ -35379,3 +36653,7 @@ mod summary_tests;
 #[cfg(test)]
 #[path = "region/summary_corpus_tests.rs"]
 mod summary_corpus_tests;
+
+#[cfg(test)]
+#[path = "region/inner_join_arm_tests.rs"]
+mod inner_join_arm_tests;

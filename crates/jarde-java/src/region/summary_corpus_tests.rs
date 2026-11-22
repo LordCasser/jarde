@@ -481,6 +481,7 @@ public class CatchProtectedLoop {
     });
     let mut gate_walker = super::Walker {
         canonical,
+        edge_index: super::CanonicalEdgeIndex::from_canonical(canonical),
         view: &view,
         ssa,
         operations: &operations,

@@ -319,6 +319,7 @@ fn test_walker<'a>(
         .collect();
     Walker {
         canonical,
+        edge_index: CanonicalEdgeIndex::from_canonical(canonical),
         view,
         ssa,
         operations,
@@ -746,6 +747,12 @@ fn retry_normal_inner_join_accepts_only_the_active_loop_break_tail() {
             let mut wrong_boundary_frame = normal_frame.clone();
             wrong_boundary_frame.boundary = Some(prefix_node);
             let before_boundary_len = wrong_boundary_run.len();
+            let before_boundary_run = wrong_boundary_run.clone();
+            let boundary_claims = walker.visited.clone();
+            assert_eq!(
+                walker.unclosed_tail_at, None,
+                "the fresh refusal marker is unset before the trial"
+            );
             assert!(
                 !walker
                     .continue_inner_join_arm(
@@ -756,11 +763,24 @@ fn retry_normal_inner_join_accepts_only_the_active_loop_break_tail() {
                     .expect("wrong-boundary refusal is bounded")
             );
             assert_eq!(wrong_boundary_run.len(), before_boundary_len);
+            assert_eq!(
+                wrong_boundary_run, before_boundary_run,
+                "the refused continuation leaves the caller's run alone"
+            );
+            assert_eq!(
+                walker.visited, boundary_claims,
+                "the refused continuation leaves the walked claims with the caller"
+            );
+            assert_eq!(
+                walker.unclosed_tail_at, None,
+                "a fresh refusal marker survives the refused continuation"
+            );
 
             // Keep the real outer transfer to header 11, but put an unrelated nested target
             // last in the frame. The helper must reject that physical LoopBreak instead of
             // treating the old straight-only tail as a valid substitute.
             walker.visited = BTreeSet::from([prefix_node]);
+            walker.unclosed_tail_at = Some(prefix.bci());
             let (mut wrong_target_run, wrong_target_next) = walker
                 .region_at(normal_entry, &normal_frame)
                 .expect("the normal branch prefix remains readable");
@@ -778,6 +798,9 @@ fn retry_normal_inner_join_accepts_only_the_active_loop_break_tail() {
             fake_nested_target.retry_handler = None;
             wrong_target_frame.loop_targets.push(fake_nested_target);
             let before_target_len = wrong_target_run.len();
+            let before_target_run = wrong_target_run.clone();
+            let target_claims = walker.visited.clone();
+            let target_marker = walker.unclosed_tail_at;
             assert!(
                 !walker
                     .continue_inner_join_arm(
@@ -788,6 +811,18 @@ fn retry_normal_inner_join_accepts_only_the_active_loop_break_tail() {
                     .expect("wrong active target refusal is bounded")
             );
             assert_eq!(wrong_target_run.len(), before_target_len);
+            assert_eq!(
+                wrong_target_run, before_target_run,
+                "the refused continuation leaves the caller's run alone"
+            );
+            assert_eq!(
+                walker.visited, target_claims,
+                "the refused continuation leaves the walked claims with the caller"
+            );
+            assert_eq!(
+                walker.unclosed_tail_at, target_marker,
+                "a pre-existing refusal marker survives the refused continuation"
+            );
         },
     );
 }

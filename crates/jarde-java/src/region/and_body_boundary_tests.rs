@@ -192,6 +192,7 @@ fn with_loop_method<R>(
         .collect();
     let mut walker = Walker {
         canonical,
+        edge_index: CanonicalEdgeIndex::from_canonical(canonical),
         view: &view,
         ssa,
         operations: &operations,

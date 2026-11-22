@@ -185,6 +185,7 @@ macro_rules! walker {
     ($budget:ident, $canonical:ident, $view:ident, $ssa:ident, $code:ident, $pool:ident, $operations:ident, $chains:ident, $sites:ident, $synchronized:ident) => {
         Walker {
             canonical: $canonical,
+            edge_index: CanonicalEdgeIndex::from_canonical($canonical),
             view: $view,
             ssa: $ssa,
             operations: $operations,

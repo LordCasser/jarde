@@ -492,6 +492,7 @@ pub(crate) fn reconcile_account(
     summaries: &[RegionSummary],
     claimed: &BTreeSet<usize>,
     canonical: &CanonicalCfg,
+    edge_index: &super::CanonicalEdgeIndex<'_>,
     ssa: &SsaTable,
     budget: &mut Budget,
 ) -> Result<Vec<RegionSummaryMismatch>, StopReason> {
@@ -511,13 +512,13 @@ pub(crate) fn reconcile_account(
         budget,
         &mut mismatches,
     )?;
-    reconcile_exits(regions, canonical, summaries, &mut mismatches);
-    reconcile_transfers(regions, canonical, summaries, &mut mismatches);
-    reconcile_terminals(canonical, summaries, &mut mismatches);
+    reconcile_exits(regions, canonical, edge_index, summaries, &mut mismatches);
+    reconcile_transfers(regions, canonical, edge_index, summaries, &mut mismatches);
+    reconcile_terminals(edge_index, summaries, &mut mismatches);
     reconcile_stated_returns(summaries, regions, &mut mismatches);
     reconcile_exceptions(canonical, summaries, &mut mismatches);
     reconcile_exception_order(canonical, regions, &mut mismatches);
-    reconcile_named_try_dispatch(canonical, regions, budget, &mut mismatches)?;
+    reconcile_named_try_dispatch(canonical, edge_index, regions, budget, &mut mismatches)?;
     reconcile_boundary_edges(canonical, ssa, summaries, &mut mismatches);
     reconcile_effects(canonical, summaries, &mut mismatches);
     Ok(mismatches)
@@ -533,12 +534,33 @@ pub(crate) fn reconcile_method_summaries(
     operations: &Operations,
     budget: &mut Budget,
 ) -> Result<Vec<RegionSummaryMismatch>, StopReason> {
+    let edge_index = super::CanonicalEdgeIndex::from_canonical(canonical);
+    reconcile_method_summaries_with_index(
+        recovered,
+        canonical,
+        ssa,
+        operations,
+        &edge_index,
+        budget,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn reconcile_method_summaries_with_index(
+    recovered: &Recovered,
+    canonical: &CanonicalCfg,
+    ssa: &SsaTable,
+    operations: &Operations,
+    edge_index: &super::CanonicalEdgeIndex<'_>,
+    budget: &mut Budget,
+) -> Result<Vec<RegionSummaryMismatch>, StopReason> {
     let summaries = summaries_of(&recovered.regions, ssa, operations, budget)?;
     reconcile_account(
         &recovered.regions,
         &summaries,
         &recovered.claimed,
         canonical,
+        edge_index,
         ssa,
         budget,
     )
@@ -663,6 +685,7 @@ fn contains_fallback(region: &Region) -> bool {
 fn reconcile_exits(
     regions: &[Region],
     canonical: &CanonicalCfg,
+    edge_index: &super::CanonicalEdgeIndex<'_>,
     summaries: &[RegionSummary],
     mismatches: &mut Vec<RegionSummaryMismatch>,
 ) {
@@ -685,10 +708,8 @@ fn reconcile_exits(
             if partial {
                 continue;
             }
-            let reached = canonical.edges().iter().any(|edge| {
-                edge.kind() == CanonicalEdgeKind::Normal
-                    && edge.to() == exit
-                    && summary.owned.contains(edge.from())
+            let reached = edge_index.incoming(exit).any(|edge| {
+                edge.kind() == CanonicalEdgeKind::Normal && summary.owned.contains(edge.from())
             });
             if !reached {
                 mismatches.push(RegionSummaryMismatch::ExitUnreached { exit: exit.clone() });
@@ -700,6 +721,7 @@ fn reconcile_exits(
 fn reconcile_transfers(
     regions: &[Region],
     canonical: &CanonicalCfg,
+    edge_index: &super::CanonicalEdgeIndex<'_>,
     summaries: &[RegionSummary],
     mismatches: &mut Vec<RegionSummaryMismatch>,
 ) {
@@ -741,9 +763,10 @@ fn reconcile_transfers(
             let successors: BTreeSet<&CanonicalBlockId> = holders
                 .iter()
                 .flat_map(|source| {
-                    canonical.edges().iter().filter(move |edge| {
-                        edge.kind() == CanonicalEdgeKind::Normal && edge.from() == *source
-                    })
+                    edge_index
+                        .outgoing(source)
+                        .iter()
+                        .filter(|edge| edge.kind() == CanonicalEdgeKind::Normal)
                 })
                 .map(|edge| edge.to())
                 .collect();
@@ -784,9 +807,8 @@ fn reconcile_transfers(
                     }) = named_loop(loop_header)
                     {
                         let lands_with_the_exit = successors.contains(&exit)
-                            || canonical.edges().iter().any(|edge| {
+                            || edge_index.outgoing(exit).iter().any(|edge| {
                                 edge.kind() == CanonicalEdgeKind::Normal
-                                    && edge.from() == exit
                                     && successors.contains(edge.to())
                             });
                         if !lands_with_the_exit {
@@ -835,7 +857,7 @@ fn reconcile_transfers(
 }
 
 fn reconcile_terminals(
-    canonical: &CanonicalCfg,
+    edge_index: &super::CanonicalEdgeIndex<'_>,
     summaries: &[RegionSummary],
     mismatches: &mut Vec<RegionSummaryMismatch>,
 ) {
@@ -845,12 +867,10 @@ fn reconcile_terminals(
                 // A `return` leaves the method, so nothing may continue *normally* after it. The
                 // exception edges an earlier instruction of the same block takes are not a
                 // continuation: the block's own span is what those instructions protect.
-                RegionTerminalKind::Return | RegionTerminalKind::Throw => {
-                    canonical.edges().iter().any(|edge| {
-                        edge.from() == &terminal.block
-                            && !matches!(edge.kind(), CanonicalEdgeKind::Exception { .. })
-                    })
-                }
+                RegionTerminalKind::Return | RegionTerminalKind::Throw => edge_index
+                    .outgoing(&terminal.block)
+                    .iter()
+                    .any(|edge| !matches!(edge.kind(), CanonicalEdgeKind::Exception { .. })),
             };
             if contradicts {
                 mismatches.push(RegionSummaryMismatch::TerminalLeavesUnexpectedly {
@@ -1043,6 +1063,7 @@ fn collect_nested_exception_blocks(region: &Region, out: &mut BTreeSet<Canonical
 /// proofs, which read their certificates' own facts.
 fn reconcile_named_try_dispatch(
     canonical: &CanonicalCfg,
+    edge_index: &super::CanonicalEdgeIndex<'_>,
     regions: &[Region],
     budget: &mut Budget,
     mismatches: &mut Vec<RegionSummaryMismatch>,
@@ -1051,6 +1072,7 @@ fn reconcile_named_try_dispatch(
         region: &Region,
         has_enclosing_exception_region: bool,
         canonical: &CanonicalCfg,
+        edge_index: &super::CanonicalEdgeIndex<'_>,
         budget: &mut Budget,
         mismatches: &mut Vec<RegionSummaryMismatch>,
     ) -> Result<(), StopReason> {
@@ -1067,19 +1089,27 @@ fn reconcile_named_try_dispatch(
             let child_enclosing =
                 has_enclosing_exception_region || matches!(region, Region::Guard { .. });
             for child in region.composed_children() {
-                visit(child, child_enclosing, canonical, budget, mismatches)?;
+                visit(
+                    child,
+                    child_enclosing,
+                    canonical,
+                    edge_index,
+                    budget,
+                    mismatches,
+                )?;
             }
             return Ok(());
         };
         let Some((range_start, range_end)) = named_dispatch else {
             // The descent below is the same for an admitted and a non-admitted statement; only
             // the per-site proof between here and there is.
-            visit(body, true, canonical, budget, mismatches)?;
+            visit(body, true, canonical, edge_index, budget, mismatches)?;
             for clause in catches {
                 visit(
                     clause.body(),
                     has_enclosing_exception_region,
                     canonical,
+                    edge_index,
                     budget,
                     mismatches,
                 )?;
@@ -1147,17 +1177,8 @@ fn reconcile_named_try_dispatch(
             .unwrap_or(&[]);
 
         // C. The throw-site inventory: every throw the body lexically holds, and every throw
-        // outside it the range or the rows still reach.
-        let exception_edges: BTreeSet<(&CanonicalBlockId, &CanonicalBlockId, u32)> = canonical
-            .edges()
-            .iter()
-            .filter_map(|edge| match edge.kind() {
-                CanonicalEdgeKind::Exception { handler_ordinal } => {
-                    Some((edge.from(), edge.to(), handler_ordinal))
-                }
-                _ => None,
-            })
-            .collect();
+        // outside it the range or the rows still reach. Each clause row is the published
+        // exception edge from this block, not a second copy of the table.
         for site in canonical.throw_sites() {
             poll(budget, Some(site.bci()))?;
             let in_lexical_body = body_blocks.contains(site.block())
@@ -1189,7 +1210,8 @@ fn reconcile_named_try_dispatch(
                 // block to this clause's handler.
                 for clause in catches {
                     for ordinal in clause.rows() {
-                        if !exception_edges.contains(&(site.block(), clause.handler(), *ordinal)) {
+                        if !edge_index.has_exception_edge(site.block(), clause.handler(), *ordinal)
+                        {
                             protected = false;
                         }
                     }
@@ -1218,12 +1240,13 @@ fn reconcile_named_try_dispatch(
         // handler code outside that protection: it inherits the flag this statement entered
         // with, so a nested `try` there keeps the strict exact-dispatch reading unless an
         // outer exception region encloses the whole statement.
-        visit(body, true, canonical, budget, mismatches)?;
+        visit(body, true, canonical, edge_index, budget, mismatches)?;
         for clause in catches {
             visit(
                 clause.body(),
                 has_enclosing_exception_region,
                 canonical,
+                edge_index,
                 budget,
                 mismatches,
             )?;
@@ -1231,7 +1254,7 @@ fn reconcile_named_try_dispatch(
         Ok(())
     }
     for region in regions {
-        visit(region, false, canonical, budget, mismatches)?;
+        visit(region, false, canonical, edge_index, budget, mismatches)?;
     }
     Ok(())
 }
