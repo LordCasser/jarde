@@ -551,7 +551,14 @@ public class CatchProtectedLoop {
     let continue_target = header_node;
     eprintln!("continue_target(header fallback)={continue_target}");
 
-    let frame = super::Frame::default();
+    // The attach happens in the named context: the try's composed-prefix arm sets the rows
+    // before the loop walks, so the gate-level probe reads the same frame.
+    let try_node = header_node;
+    let frame = super::Frame {
+        own_try: Some(try_node),
+        named_catch_rows: Some(std::sync::Arc::new(std::collections::BTreeSet::from([0]))),
+        ..super::Frame::default()
+    };
     let routes = gate_walker
         .loop_break_body_candidate_routes(header_node, &blocks, &exits, Some(exit_node), &frame)
         .expect("candidate routes are bounded");

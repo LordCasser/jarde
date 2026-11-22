@@ -1,3 +1,18 @@
+# 2026-11-22 S4-5.3 收口：闭合普通 named catch 与循环组合 + A4.2 throw-site 保护归属对账（5.3 已勾选）
+
+任务 5.3 完成并通过全工作区门，转入 S4-5.4（收拢试探回退、按接受域替换固定形状判据、复用边索引）。架构方案由独立子代理 `magpie/gpt-6.2-sol` 达成一致后分两切片实施：
+
+1. **切片一（受保护循环组合与退出桥）**：回退前期 4 处误诊工作树改动；在 `region.rs` 统一前缀可选的 `try_composed_protected_loop` / `composed_protected_loop_attempt`（通过 `summaries_of` + `composed_account` 与 CFG/SSA 对账），放宽 `frame.boundary` 的命名行门并以 `named_range_exit_bridge` / `certified_try_exit` 验证范围终点 `goto` 桥，泛化同范围多行命名 `catch`（`named_catch_rows_for_shape`）。`tests/p3_named_catch_loop_morphs.rs` 全部 6 项转正通过（原 3 条 `#[ignore]` family-2 morph + 新增完成/捕获/`break` 三路径运行时 morph，均经 `javac`/`java` 实测等价）；`protected_prefix_loop_tests` 补充多行 catch 与外来入口/交叠保护/未决出口/重复归属负例。
+2. **切片二（A4.2 throw-site 保护归属与有序多 catch 行对账）**：`CatchSite`/`CatchClause` 携带异常表原始有序行号；`Region::Try` 仅在受保护体闭合（`body_closed`）、非 certified、无回退且无未决尾时写入 `named_dispatch: Some((start, end))`（修复首轮全库测试捕获的 `Cf10Nested::aroundLoop` 未闭合 `Try` 回归，并钉死于 `a42_an_unclosed_protected_walk_states_no_admitted_dispatch`）。`summary.rs` 新增 `reconcile_named_try_dispatch` 对账有序多 catch 行与全部 `CanonicalCfg::throw_sites()` 保护归属（`ExceptionClauseOrderMismatch`、`ExceptionRowsMismatch`、`ThrowSiteProtectionMismatch`）。
+
+**收口证据（最终工作树状态）**：
+- `cargo fmt --check`：clean
+- `cargo test --workspace --offline`：450 targets，4,315 passed / 0 failed / 139 ignored
+- `summary_tests`：23/23；`summary_corpus_tests` fixture 语料库 2,671 方法零失配；`p3_named_catch_loop_morphs` 6/6；`p3_crossing_array_read_values` 11/11
+- `bcprov-jdk15on-152.jar`（`--release --ignored`）：2,569 类 / 14,492 方法 / 3 skipped（既有递归深度门）/ 0 failures。（如实记录：debug 构建下 2 MiB 默认测试线程栈在 bcprov 深图上仍触发栈溢出，归 S4-5.6 默认栈可报告停止门处理。）
+
+**下一步**：进入 S4-5.4（先与 `magpie/gpt-6.2-sol` 对齐试探回退收拢、接受域替代固定形状判据与边索引复用设计，再按切片实施）。
+
 # 2026-11-19 S4-5.3 续项一：attach 门根因确定——路由二分裂不容纳 fall-through break 块（修复设计就绪）
 
 本轮按门级单元诊断方法（handoff 上上条的方法教训）完成 attach 门的定位。**根因确定，修复设计就绪，实施留待下一增量**（四改动均在 loop_break_body 域内，但须与 builder 的 break 拼写机制核对，本回合预算不安全）。任务 5.3 继续不勾选。

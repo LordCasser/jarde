@@ -16796,6 +16796,7 @@ mod generic_void_parameter_census_tests {
             normal_exit_bci: None,
             catches: Vec::new(),
             transparent: None,
+            named_dispatch: None,
         });
         assert!(
             crate::region::ordinary_try_list_scope(

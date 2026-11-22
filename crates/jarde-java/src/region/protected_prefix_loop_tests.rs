@@ -591,6 +591,7 @@ fn handled_keeps_its_prefix_loop_catch_bridge_and_join_owned_once() {
         catches: Vec::new(),
         normal_exit_bci: None,
         transparent: None,
+        named_dispatch: None,
     });
     assert!(
         candidate_region_blocks(&nested_try_child, &mut recovery_budget, false)
@@ -1038,7 +1039,7 @@ fn effect_suffix_inside_try_refuses_prefix_loop_and_restores_full_state() {
         &sites,
         &mut actual_budget,
     );
-    let (body, catches, join, _, _) = actual
+    let (body, catches, join, _, _, _) = actual
         .try_level(start, start_node, &root_frame, &shape, None)
         .expect("a complete candidate refusal returns the original Try body");
     assert_eq!(join, shape.join);
@@ -1270,6 +1271,311 @@ fn assert_retry_facts_refused(class: &[u8], outer_header_bci: u32) {
             .expect("the valid neighboring class is read within budget")
             .is_none()
     );
+}
+
+#[test]
+fn same_range_multi_catch_protected_loop_is_one_try() {
+    let source = r#"
+public class CatchProtectedMulti {
+    static int arithmetic(int value) { return 10 / value; }
+    static int state(int value) {
+        if (value == 0) throw new IllegalStateException("stop");
+        return value;
+    }
+    public static int test(int n) {
+        int acc = 0;
+        int i = 0;
+        try {
+            for (; i < n; i++) {
+                acc += arithmetic(i == 1 ? 0 : 1);
+                acc += state(i == 2 ? 0 : 1);
+                if (i == 4) break;
+            }
+        } catch (ArithmeticException e) {
+            acc += 100;
+        } catch (IllegalStateException e) {
+            acc += 200;
+        }
+        return acc * 10 + i;
+    }
+}
+"#;
+    let directory = std::env::temp_dir().join(format!(
+        "jarde-multi-region-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("CatchProtectedMulti.java"), source).unwrap();
+    let compiled = std::process::Command::new("javac")
+        .args(["--release", "8", "-g:none", "-Xlint:-options"])
+        .arg(directory.join("CatchProtectedMulti.java"))
+        .current_dir(&directory)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let bytes = std::fs::read(directory.join("CatchProtectedMulti.class")).unwrap();
+    let _ = std::fs::remove_dir_all(&directory);
+    let analysis = analyzed_method(&bytes, b"test", b"(I)I");
+    let ir = analysis.ir();
+    let canonical = ir.canonical().unwrap();
+    let code = ir.code().unwrap();
+    let ssa = ir.ssa().unwrap();
+    let operations = Operations::of(code, ir.constant_pool());
+    let mut flow_budget = Budget::new(limits());
+    let view = NormalFlowView::build(canonical, &mut flow_budget).unwrap();
+    let recovered = recover(
+        canonical,
+        &view,
+        ssa,
+        &operations,
+        ir.constant_pool(),
+        &crate::concat::Plan::empty(),
+        &crate::init::Sites::empty(),
+        code,
+        Some(false),
+        false,
+        &crate::pass::JAVA_8,
+        &mut Budget::new(limits()),
+    )
+    .unwrap();
+    assert!(recovered.is_structured(), "{:?}", recovered.fallbacks());
+    let Region::Try { catches, body, .. } = &recovered.regions[0] else {
+        panic!("top region is not a try");
+    };
+    assert_eq!(catches.len(), 2);
+    assert!(
+        body.loop_leaf().is_some()
+            || matches!(body.as_ref(), Region::Sequence { regions } if regions.iter().any(|region| region.loop_leaf().is_some()))
+    );
+    assert_eq!(code.exception_handlers.len(), 2);
+    assert_eq!(
+        code.exception_handlers[0].start_bci,
+        code.exception_handlers[1].start_bci
+    );
+    assert_eq!(
+        code.exception_handlers[0].end_bci,
+        code.exception_handlers[1].end_bci
+    );
+}
+
+/// The four refusals of the protected-loop admission, each on the real multi-catch class.
+///
+/// A foreign handler ordinal, a second row that overlaps the protected range, a loop whose
+/// stated exit is not the continuation the walk reached, and a body that claims one block
+/// twice all refuse. None of them is a stop, and the walker's trial state is unchanged.
+#[test]
+fn protected_loop_admission_refuses_the_four_classes() {
+    let source = r#"
+public class CatchProtectedMulti {
+    static int arithmetic(int value) { return 10 / value; }
+    static int state(int value) {
+        if (value == 0) throw new IllegalStateException("stop");
+        return value;
+    }
+    public static int test(int n) {
+        int acc = 0;
+        int i = 0;
+        try {
+            for (; i < n; i++) {
+                acc += arithmetic(i == 1 ? 0 : 1);
+                acc += state(i == 2 ? 0 : 1);
+                if (i == 4) break;
+            }
+        } catch (ArithmeticException e) {
+            acc += 100;
+        } catch (IllegalStateException e) {
+            acc += 200;
+        }
+        return acc * 10 + i;
+    }
+}
+"#;
+    let directory = std::env::temp_dir().join(format!(
+        "jarde-multi-refusal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("CatchProtectedMulti.java"), source).unwrap();
+    let compiled = std::process::Command::new("javac")
+        .args(["--release", "8", "-g:none", "-Xlint:-options"])
+        .arg(directory.join("CatchProtectedMulti.java"))
+        .current_dir(&directory)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let bytes = std::fs::read(directory.join("CatchProtectedMulti.class")).unwrap();
+    let _ = std::fs::remove_dir_all(&directory);
+    let analysis = analyzed_method(&bytes, b"test", b"(I)I");
+    let ir = analysis.ir();
+    let canonical = ir.canonical().unwrap();
+    let code = ir.code().unwrap();
+    let ssa = ir.ssa().unwrap();
+    let operations = Operations::of(code, ir.constant_pool());
+    let mut flow_budget = Budget::new(limits());
+    let view = NormalFlowView::build(canonical, &mut flow_budget).unwrap();
+    let start = canonical
+        .blocks()
+        .iter()
+        .find(|block| block.id().bci() == code.exception_handlers[0].start_bci)
+        .unwrap()
+        .id()
+        .clone();
+    let start_node = view.index_of(&start).unwrap();
+    let mut shape_budget = Budget::new(limits());
+    let shape = crate::guard::catches(
+        canonical,
+        &view,
+        ssa,
+        &operations,
+        &code.exception_handlers,
+        None,
+        None,
+        &crate::pass::JAVA_8,
+        &start,
+        &mut shape_budget,
+    )
+    .unwrap()
+    .unwrap();
+
+    let mut foreign = code.clone();
+    foreign.exception_handlers[1].ordinal = 7;
+    let chains = crate::concat::Plan::empty();
+    let sites = crate::init::Sites::empty();
+    let mut budget = Budget::new(limits());
+    let mut walker = test_walker(
+        canonical,
+        &view,
+        ssa,
+        &operations,
+        ir.constant_pool(),
+        &foreign,
+        &chains,
+        &sites,
+        &mut budget,
+    );
+    walker.handlers = &foreign.exception_handlers;
+    let (body, _, _, _, _, _) = walker
+        .try_level(&start, start_node, &Frame::default(), &shape, None)
+        .expect("a foreign handler ordinal is an ordinary refusal");
+    assert!(
+        body.fallbacks().iter().any(|reason| matches!(
+            reason,
+            FallbackReason::LoopShape { .. } | FallbackReason::ExceptionEdge { .. }
+        )),
+        "a handler ordinal the canonical row does not own refuses the loop: {:?}",
+        body.fallbacks()
+    );
+
+    let mut overlapping = code.clone();
+    let mut extra = overlapping.exception_handlers[0].clone();
+    extra.ordinal = 2;
+    extra.start_bci += 1;
+    overlapping.exception_handlers.push(extra);
+    overlapping.exception_handler_count =
+        u32::try_from(overlapping.exception_handlers.len()).unwrap();
+    let mut budget = Budget::new(limits());
+    let mut walker = test_walker(
+        canonical,
+        &view,
+        ssa,
+        &operations,
+        ir.constant_pool(),
+        &overlapping,
+        &chains,
+        &sites,
+        &mut budget,
+    );
+    walker.handlers = &overlapping.exception_handlers;
+    let (body, _, _, _, _, _) = walker
+        .try_level(&start, start_node, &Frame::default(), &shape, None)
+        .expect("an overlapping row is an ordinary refusal");
+    assert!(
+        body.fallbacks().iter().any(|reason| matches!(
+            reason,
+            FallbackReason::LoopShape { .. } | FallbackReason::ExceptionEdge { .. }
+        )),
+        "an overlapping row refuses the protected loop: {:?}",
+        body.fallbacks()
+    );
+
+    let bridge = canonical
+        .blocks()
+        .iter()
+        .find(|block| block.id().bci() == shape.protected_end)
+        .unwrap()
+        .id()
+        .clone();
+    let other_exit = canonical
+        .blocks()
+        .iter()
+        .rev()
+        .find(|block| block.id() != &bridge)
+        .unwrap()
+        .id()
+        .clone();
+    let loop_region = |exit: CanonicalBlockId| Region::Loop {
+        header: start.clone(),
+        tests: Vec::new(),
+        test_operator: None,
+        form: LoopForm::While,
+        for_header: None,
+        body: vec![Region::Straight {
+            blocks: vec![start.clone()],
+        }],
+        exit: Some(exit),
+        gateway_origins: Vec::new(),
+    };
+    let mut budget = Budget::new(limits());
+    let summaries = summary::summaries_of(
+        &[
+            Region::Straight {
+                blocks: vec![start.clone()],
+            },
+            Region::Straight {
+                blocks: vec![start.clone()],
+            },
+        ],
+        ssa,
+        &operations,
+        &mut budget,
+    )
+    .unwrap();
+    assert!(
+        summary::composed_account(&summaries).is_none(),
+        "one block claimed twice is the duplicate-ownership refusal"
+    );
+
+    let mut budget = Budget::new(limits());
+    let drifted =
+        summary::summaries_of(&[loop_region(other_exit)], ssa, &operations, &mut budget).unwrap();
+    let reached = summary::summaries_of(
+        &[loop_region(bridge.clone())],
+        ssa,
+        &operations,
+        &mut budget,
+    )
+    .unwrap();
+    assert_ne!(
+        drifted[0].exits, reached[0].exits,
+        "a loop exit that is not the reached continuation is unresolved"
+    );
+    assert_eq!(reached[0].exits, vec![bridge]);
 }
 
 #[test]

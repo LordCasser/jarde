@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use super::finite_loop_catch_tests::with_frozen_method_ir;
+use super::finite_loop_catch_tests::{try_with_frozen_method_ir, with_frozen_method_ir};
 use super::summary::{
     RegionSummary, RegionSummaryMismatch, RegionTerminalKind, RegionTransferKind,
     reconcile_method_summaries,
@@ -1361,6 +1361,572 @@ fn a42_clause_order_is_the_exception_table_order_and_reordering_is_refused() {
             );
         },
     );
+}
+
+/// The one `Region::Try` a tree holds, mutably, wherever the statement sits: a loop body, a
+/// clause body or an arm is a statement's home like the method's top level is. The mirror of
+/// [`find_region`] for the mutations below, which rewrite the statement's own fields.
+fn first_try_mut(region: &mut Region) -> Option<&mut Region> {
+    if matches!(region, Region::Try { .. }) {
+        return Some(region);
+    }
+    match region {
+        Region::Sequence { regions } | Region::Loop { body: regions, .. } => {
+            regions.iter_mut().find_map(first_try_mut)
+        }
+        Region::If {
+            then_arm, else_arm, ..
+        }
+        | Region::CompoundIf {
+            then_arm, else_arm, ..
+        } => first_try_mut(then_arm).or_else(|| first_try_mut(else_arm)),
+        Region::ShortCircuitValue { tail, .. } => tail.iter_mut().find_map(first_try_mut),
+        Region::Switch { groups, .. } | Region::StringSwitch { groups, .. } => groups
+            .iter_mut()
+            .find_map(|group| first_try_mut(group.arm.as_mut())),
+        Region::Try { body, catches, .. } => first_try_mut(body).or_else(|| {
+            catches
+                .iter_mut()
+                .find_map(|clause| first_try_mut(&mut clause.body))
+        }),
+        Region::Guard {
+            body, finally_body, ..
+        } => body
+            .as_mut()
+            .and_then(|body| first_try_mut(body.as_mut()))
+            .or_else(|| {
+                finally_body
+                    .as_mut()
+                    .and_then(|cleanup| first_try_mut(cleanup.as_mut()))
+            }),
+        Region::Straight { .. }
+        | Region::TwoExitReturn { .. }
+        | Region::SharedTailEarlyReturn { .. }
+        | Region::EntrySplitLoop { .. }
+        | Region::LoopBreak { .. }
+        | Region::LoopContinue { .. }
+        | Region::SwitchBreak { .. }
+        | Region::Fallback { .. } => None,
+    }
+}
+
+/// The admitted physical protected range of the tree's one `try`, as `(range_start, range_end)`.
+fn admitted_dispatch(recovered: &Recovered) -> (u32, u32) {
+    let Region::Try { named_dispatch, .. } = find_try(recovered) else {
+        unreachable!("find_try found a try");
+    };
+    named_dispatch.expect("the fixture admits the closed ordinary named dispatch")
+}
+
+/// A4.2 — both named-catch loop families admit the closed ordinary named dispatch, and the
+/// admitted dispatch reconciles cleanly.
+///
+/// `named_dispatch` is the summary proof's own handle: the physical protected range
+/// `(range_start, range_end)`, stated exactly when the statement is the one owner of its lexical
+/// body's protection — a closed range, no fragmented certificate, no transparent rethrow, every
+/// clause a named clause with its own rows, and no quoted gap in the body or the tails. Family 1
+/// (a `catch` inside a loop body) and family 2 (a loop inside the `catch`'s range) both hold the
+/// shape on both compiler targets, and the whole method — the admitted proof included —
+/// reconciles with no mismatch.
+#[test]
+fn a42_admitted_named_dispatch_covers_both_named_catch_loop_families() {
+    for bytes in [LOOP_TRY_JAVAC8, LOOP_TRY_JAVAC23] {
+        with_frozen_method_ir(
+            bytes,
+            b"plainFor",
+            b"([I)I",
+            |canonical, _view, ssa, operations, _code, recovered| {
+                // Family 1: the range begins where the statement's own pre-`try` instructions
+                // stop and covers the one row's protection to its exclusive end.
+                assert_eq!(admitted_dispatch(recovered), (10, 32));
+                let Region::Try { lead, .. } = find_try(recovered) else {
+                    unreachable!("find_try found a try");
+                };
+                assert_eq!((lead.0, lead.1), (10, 10));
+                assert_eq!(lead.1, admitted_dispatch(recovered).0);
+
+                let mut budget = ample();
+                let mismatches =
+                    reconcile_method_summaries(recovered, canonical, ssa, operations, &mut budget)
+                        .expect("the reconciliation completes within an ample budget");
+                assert!(
+                    mismatches.is_empty(),
+                    "the admitted dispatch matches the graph: {mismatches:?}"
+                );
+            },
+        );
+    }
+
+    // Family 2: the loop is inside the range, the statement's block fused with its start.
+    with_frozen_method_ir(
+        TRY_LOOP,
+        b"handled",
+        b"(Ljava/util/List;Ljava/util/List;)V",
+        |canonical, _view, ssa, operations, _code, recovered| {
+            assert_eq!(admitted_dispatch(recovered), (0, 47));
+            let Region::Try { lead, .. } = find_try(recovered) else {
+                unreachable!("find_try found a try");
+            };
+            assert_eq!((lead.0, lead.1), (0, 0));
+            assert_eq!(lead.1, admitted_dispatch(recovered).0);
+
+            let mut budget = ample();
+            let mismatches =
+                reconcile_method_summaries(recovered, canonical, ssa, operations, &mut budget)
+                    .expect("the reconciliation completes within an ample budget");
+            assert!(
+                mismatches.is_empty(),
+                "the admitted dispatch matches the graph: {mismatches:?}"
+            );
+        },
+    );
+}
+
+/// A4.2 — a widened `lead` that quotes a protected throw out of the body is refused.
+///
+/// The statement's own pre-`try` instructions run outside the protection, so the inventory
+/// excludes them by the lead range — and a throw the widened lead thereby removes from the
+/// lexical body is still inside the physical range the table protects. Protection without
+/// lexical membership is the mismatch the outward boundary shift states, whatever presentation
+/// claims the instruction first.
+#[test]
+fn a42_the_admitted_dispatch_refuses_a_lead_widened_across_a_protected_throw() {
+    for bytes in [LOOP_TRY_JAVAC8, LOOP_TRY_JAVAC23] {
+        with_frozen_method_ir(
+            bytes,
+            b"plainFor",
+            b"([I)I",
+            |canonical, _view, ssa, operations, _code, recovered| {
+                let mut budget = ample();
+                let mismatches =
+                    reconcile_method_summaries(recovered, canonical, ssa, operations, &mut budget)
+                        .expect("the reconciliation completes within an ample budget");
+                assert!(
+                    mismatches.is_empty(),
+                    "the unmutated family reconciles: {mismatches:?}"
+                );
+
+                let mut widened = recovered.clone();
+                let try_region = widened
+                    .regions
+                    .iter_mut()
+                    .find_map(first_try_mut)
+                    .expect("the family recovers one try");
+                let Region::Try {
+                    lead,
+                    body,
+                    named_dispatch,
+                    ..
+                } = try_region
+                else {
+                    unreachable!("found by the predicate above");
+                };
+                let (range_start, range_end) =
+                    named_dispatch.expect("the family admits the dispatch");
+                let site = canonical
+                    .throw_sites()
+                    .iter()
+                    .find(|site| {
+                        body.blocks().iter().any(|block| *block == site.block())
+                            && site.bci() >= lead.1
+                            && range_start <= site.bci()
+                            && site.bci() < range_end
+                    })
+                    .expect("the protected range holds throwing instructions");
+                // The mutation: the statement now claims every instruction up to the site's own
+                // as pre-`try` lead — the throw is quoted out of the body it still protects.
+                *lead = (lead.0, site.bci() + 1);
+
+                let mut budget = ample();
+                let mismatches =
+                    reconcile_method_summaries(&widened, canonical, ssa, operations, &mut budget)
+                        .expect("the reconciliation of the widened view completes");
+                let refused: Vec<u32> = mismatches
+                    .iter()
+                    .filter_map(|mismatch| match mismatch {
+                        RegionSummaryMismatch::ThrowSiteProtectionMismatch { bci, .. } => {
+                            Some(*bci)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    refused,
+                    vec![site.bci()],
+                    "the quoted throw is the one site named: {mismatches:?}"
+                );
+            },
+        );
+    }
+}
+
+/// A4.2 — a throwing block moved into the body from outside the protected range is refused.
+///
+/// The inward boundary shift: the body tree now lexically holds the handler's throw, but the
+/// table places that handler after the range it protects, so the site sits outside
+/// `[range_start, range_end)` and dispatches under no row at all. Lexical membership without the
+/// range's coverage is the same disagreement from the body's side.
+#[test]
+fn a42_the_admitted_dispatch_refuses_a_body_block_outside_the_protected_range() {
+    with_frozen_method_ir(
+        TRY_LOOP,
+        b"handled",
+        b"(Ljava/util/List;Ljava/util/List;)V",
+        |canonical, _view, ssa, operations, _code, recovered| {
+            let mut budget = ample();
+            let mismatches =
+                reconcile_method_summaries(recovered, canonical, ssa, operations, &mut budget)
+                    .expect("the reconciliation completes within an ample budget");
+            assert!(
+                mismatches.is_empty(),
+                "the unmutated family reconciles: {mismatches:?}"
+            );
+
+            let mut invaded = recovered.clone();
+            let try_region = invaded
+                .regions
+                .iter_mut()
+                .find_map(first_try_mut)
+                .expect("the family recovers one try");
+            let Region::Try { body, catches, .. } = try_region else {
+                unreachable!("found by the predicate above");
+            };
+            let handler_block = catches[0].handler().clone();
+            let handler_sites: Vec<u32> = canonical
+                .throw_sites()
+                .iter()
+                .filter(|site| site.block() == &handler_block)
+                .map(|site| site.bci())
+                .collect();
+            assert!(
+                !handler_sites.is_empty(),
+                "the handler body holds throwing instructions"
+            );
+            // The mutation: the clause's handler block is moved into the protected body, ahead
+            // of the range the walk recovered.
+            let inner = std::mem::replace(
+                body.as_mut(),
+                Region::Sequence {
+                    regions: Vec::new(),
+                },
+            );
+            *body = Box::new(Region::Sequence {
+                regions: vec![
+                    Region::Straight {
+                        blocks: vec![handler_block],
+                    },
+                    inner,
+                ],
+            });
+
+            let mut budget = ample();
+            let mismatches =
+                reconcile_method_summaries(&invaded, canonical, ssa, operations, &mut budget)
+                    .expect("the reconciliation of the invaded view completes");
+            let refused: Vec<u32> = mismatches
+                .iter()
+                .filter_map(|mismatch| match mismatch {
+                    RegionSummaryMismatch::ThrowSiteProtectionMismatch { bci, .. } => Some(*bci),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                refused, handler_sites,
+                "the moved-in handler's throws are the sites named: {mismatches:?}"
+            );
+        },
+    );
+}
+
+/// A4.2 — the exact ordered-row reading catches the interleaved multi-catch.
+///
+/// A table-only regrouping — `A` at rows 0 and 2 around `B` at row 1, the two `A` rows presented
+/// as one multi-catch clause — is one the per-handler min-ordinal reading accepts: the merged
+/// clause's smallest ordinal is 0 and the middle clause's is 1, and that sequence increases. What
+/// the min-ordinal reading cannot see is that the merged clause's rows are not consecutive in the
+/// table: the JVM hands the middle clause's exception between them, which is no clause list any
+/// writer states. The admitted dispatch reads the clauses' rows as one ordered sequence, and the
+/// interleave — the clause order it breaks, and the sites that no longer dispatch through exactly
+/// the stated rows — is refused.
+#[test]
+fn a42_the_ordered_row_check_refuses_the_interleaved_multi_catch() {
+    let bytes = three_catch_class_bytes();
+    with_frozen_method_ir(
+        &bytes,
+        b"test",
+        b"(I)I",
+        |canonical, _view, ssa, operations, _code, recovered| {
+            // The positive control: three clauses, one row each, in the table's own order, and
+            // the statement admits the dispatch.
+            let try_region = find_try(recovered);
+            let Region::Try { catches, .. } = try_region else {
+                unreachable!("find_try found a try");
+            };
+            assert_eq!(catches.len(), 3);
+            for (index, clause) in catches.iter().enumerate() {
+                assert_eq!(clause.rows(), &[index as u32]);
+                assert!(matches!(clause.types(), crate::guard::CatchTypes::Named(_)));
+            }
+            let mut budget = ample();
+            let mismatches =
+                reconcile_method_summaries(recovered, canonical, ssa, operations, &mut budget)
+                    .expect("the reconciliation completes within an ample budget");
+            assert!(
+                mismatches.is_empty(),
+                "the unmutated statement reconciles: {mismatches:?}"
+            );
+
+            // The mutation: rows 0 and 2 regrouped into one multi-catch clause, row 1 left
+            // between them in the table.
+            let mut interleaved = recovered.clone();
+            let try_region = interleaved
+                .regions
+                .iter_mut()
+                .find_map(first_try_mut)
+                .expect("the fixture recovers one try");
+            let Region::Try { catches, .. } = try_region else {
+                unreachable!("found by the predicate above");
+            };
+            let between_handler = catches[1].handler().clone();
+            let (outer, inner) = match (&catches[0].types, &catches[2].types) {
+                (
+                    crate::guard::CatchTypes::Named(outer),
+                    crate::guard::CatchTypes::Named(inner),
+                ) => (outer, inner),
+                _ => unreachable!("the fixture's clauses are single named types"),
+            };
+            let (outer_type, inner_type) = (outer[0], inner[0]);
+            catches[0].types = crate::guard::CatchTypes::Named(vec![outer_type, inner_type]);
+            catches[0].rows = vec![0, 2];
+            catches.remove(2);
+
+            // The per-handler min-ordinal reading stays silent on this tree — the fact that
+            // makes the ordered sequence the proof.
+            let first_ordinal = |handler| {
+                canonical
+                    .handler_rows()
+                    .iter()
+                    .filter(|row| row.handler() == Some(handler))
+                    .map(|row| row.ordinal())
+                    .min()
+            };
+            let mut previous = None;
+            for clause in catches.iter() {
+                let ordinal = first_ordinal(&clause.handler)
+                    .expect("the table resolves the clause's handler");
+                assert!(
+                    previous.is_none_or(|previous| ordinal > previous),
+                    "the min-ordinal reading accepts the interleaved clauses"
+                );
+                previous = Some(ordinal);
+            }
+
+            let mut budget = ample();
+            let mismatches =
+                reconcile_method_summaries(&interleaved, canonical, ssa, operations, &mut budget)
+                    .expect("the reconciliation of the interleaved view completes");
+            let refused: Vec<u32> = mismatches
+                .iter()
+                .filter_map(|mismatch| match mismatch {
+                    RegionSummaryMismatch::ExceptionClauseOrderMismatch { handler } => {
+                        Some(handler.bci())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                refused,
+                vec![between_handler.bci()],
+                "the clause the interleave splits around is the one named: {mismatches:?}"
+            );
+            assert!(
+                mismatches.iter().any(|mismatch| matches!(
+                    mismatch,
+                    RegionSummaryMismatch::ThrowSiteProtectionMismatch { .. }
+                )),
+                "the body's sites no longer dispatch through exactly the stated rows: {mismatches:?}"
+            );
+        },
+    );
+}
+
+/// The three-clause order fixture, compiled from source like the protected-loop pins do: three
+/// distinct handlers, one row each, in the table's own order.
+fn three_catch_class_bytes() -> Vec<u8> {
+    let source = r#"
+public class CatchOrderedTriples {
+    static int arithmetic(int value) { return 10 / value; }
+    public static int test(int n) {
+        int acc = 0;
+        try {
+            acc += arithmetic(n);
+        } catch (ArithmeticException e) {
+            acc = 1;
+        } catch (IllegalStateException e) {
+            acc = 2;
+        } catch (IllegalArgumentException e) {
+            acc = 3;
+        }
+        return acc;
+    }
+}
+"#;
+    let directory = std::env::temp_dir().join(format!(
+        "jarde-a42-order-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("CatchOrderedTriples.java"), source).unwrap();
+    let compiled = std::process::Command::new("javac")
+        .args(["--release", "8", "-g:none", "-Xlint:-options"])
+        .arg(directory.join("CatchOrderedTriples.java"))
+        .current_dir(&directory)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let bytes = std::fs::read(directory.join("CatchOrderedTriples.class")).unwrap();
+    let _ = std::fs::remove_dir_all(&directory);
+    bytes
+}
+
+/// A4.2 — an extra overlapping row is refused on an unnested statement.
+///
+/// Where no nested exception region stands between the statement and its throw sites, the
+/// admitted dispatch reads each site's handler list verbatim: the statement owns every row its
+/// sites dispatch through. Dropping one clause from the tree leaves the sites' table rows running
+/// past the clauses the tree states — a protection the statement does not hold. This is exactly
+/// the reading a nested site does not get: there the contiguous-subsequence tolerance applies,
+/// so the extra rows of the region that protects first are the statement's own fact.
+#[test]
+fn a42_the_admitted_dispatch_refuses_an_extra_overlapping_row_on_an_unnested_try() {
+    with_frozen_method_ir(
+        TWO_CLAUSES,
+        b"twoCatches",
+        b"(I)I",
+        |canonical, _view, ssa, operations, _code, recovered| {
+            let mut budget = ample();
+            let mismatches =
+                reconcile_method_summaries(recovered, canonical, ssa, operations, &mut budget)
+                    .expect("the reconciliation completes within an ample budget");
+            assert!(
+                mismatches.is_empty(),
+                "the unmutated statement reconciles: {mismatches:?}"
+            );
+
+            // The body's sites, whose dispatch the mutation leaves on the table unchanged.
+            let Region::Try { body, .. } = find_try(recovered) else {
+                unreachable!("find_try found a try");
+            };
+            let body_sites: Vec<u32> = canonical
+                .throw_sites()
+                .iter()
+                .filter(|site| body.blocks().iter().any(|block| *block == site.block()))
+                .map(|site| site.bci())
+                .collect();
+            assert!(
+                !body_sites.is_empty(),
+                "the protected body holds throwing instructions"
+            );
+
+            // The mutation: the tree states one clause where the table still dispatches both
+            // rows to the body's sites.
+            let mut narrowed = recovered.clone();
+            let try_region = narrowed
+                .regions
+                .iter_mut()
+                .find_map(first_try_mut)
+                .expect("the fixture recovers one try");
+            let Region::Try { catches, .. } = try_region else {
+                unreachable!("found by the predicate above");
+            };
+            assert_eq!(catches.len(), 2);
+            catches.remove(1);
+
+            let mut budget = ample();
+            let mismatches =
+                reconcile_method_summaries(&narrowed, canonical, ssa, operations, &mut budget)
+                    .expect("the reconciliation of the narrowed view completes");
+            let refused: Vec<u32> = mismatches
+                .iter()
+                .filter_map(|mismatch| match mismatch {
+                    RegionSummaryMismatch::ThrowSiteProtectionMismatch { bci, .. } => Some(*bci),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                refused, body_sites,
+                "every body site dispatches through the row the tree no longer states: {mismatches:?}"
+            );
+        },
+    );
+}
+
+/// A4.2 — an unclosed protected walk states no admitted dispatch.
+///
+/// `Cf10Nested.aroundLoop`'s outer statement wraps a prefix and a loop holding a nested try
+/// whose row overlaps the statement's own: the composed-loop proof refuses, and the protected
+/// walk stops with a continuation it never consumed (`body_next` is neither the certified
+/// bridge nor the statement's boundary). The body held no fallback when it stopped, so the
+/// admission once read that as the closed range and turned the sweep's quoted throws into
+/// protection mismatches — the statement the walk never closed is exactly what
+/// `named_try_dispatch`'s `body_closed` keeps out. The pin: the tree's one `Try` states `None`,
+/// and the reconciliation reports no `ThrowSiteProtectionMismatch`, so the presentation keeps
+/// its own crossing-local refusal.
+#[test]
+fn a42_an_unclosed_protected_walk_states_no_admitted_dispatch() {
+    let cf10_nested: &[u8] = include_bytes!(
+        "../../../../tests/fixtures/recovered-inputs/evidence/java-syntax-2026-10-01/cf10-crossing-array-read-patrol/crossing-array-read-values/fixture/Cf10Nested.class"
+    );
+    try_with_frozen_method_ir(
+        cf10_nested,
+        b"aroundLoop",
+        b"([I)I",
+        |canonical, _view, ssa, operations, _code, recovered| {
+            assert!(
+                !recovered.fallbacks().is_empty(),
+                "the fixture is the unclosed shape the uncovered sweep quotes"
+            );
+            fn try_dispatches(region: &Region, out: &mut Vec<Option<(u32, u32)>>) {
+                if let Region::Try { named_dispatch, .. } = region {
+                    out.push(*named_dispatch);
+                }
+                for child in region.composed_children() {
+                    try_dispatches(child, out);
+                }
+            }
+            let mut dispatches = Vec::new();
+            for region in &recovered.regions {
+                try_dispatches(region, &mut dispatches);
+            }
+            assert_eq!(
+                dispatches,
+                vec![None],
+                "the unclosed statement admits no dispatch: {dispatches:?}"
+            );
+
+            let mut budget = ample();
+            let mismatches =
+                reconcile_method_summaries(recovered, canonical, ssa, operations, &mut budget)
+                    .expect("the reconciliation completes within an ample budget");
+            assert!(
+                mismatches.iter().all(|mismatch| !matches!(
+                    mismatch,
+                    RegionSummaryMismatch::ThrowSiteProtectionMismatch { .. }
+                )),
+                "the quoted run is not held to the statement the walk never closed: {mismatches:?}"
+            );
+            Ok(())
+        },
+    )
+    .expect("the frozen unclosed method completes");
 }
 
 /// The same decoded body with a replaced exception table: the instruction stream and its operands

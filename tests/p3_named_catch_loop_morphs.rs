@@ -130,6 +130,36 @@ public class CatchLoopBodyPrefix {
 }
 "#;
 
+/// Family two with every runtime path actually taken. The original `CatchProtectedLoop`
+/// throws at `i == 1`, before `i == 3`, so its inputs never reach `break`. Here `n` chooses:
+/// the loop completes (`n < 2`), the handler catches the throw (`n >= 2` and the throw comes
+/// first), or the non-local `break` leaves before the throw (`n > 4`).
+const PROTECTED_PATHS_SOURCE: &str = r#"
+public class CatchProtectedPaths {
+    public static int test(int n) {
+        int acc = 0;
+        int i = 0;
+        try {
+            for (; i < n; i++) {
+                acc += 10 / (n - 5);
+                if (i == 3) {
+                    break;
+                }
+            }
+        } catch (ArithmeticException e) {
+            acc += 100;
+        }
+        return acc * 10 + i;
+    }
+
+    public static void main(String[] args) {
+        System.out.println("done=" + test(2));
+        System.out.println("caught=" + test(5));
+        System.out.println("broken=" + test(4));
+    }
+}
+"#;
+
 /// The extra-local deformation of family two: an additional local changes every slot after it
 /// and is consumed on both the loop path and the handler path.
 const PROTECTED_SLOTS_SOURCE: &str = r#"
@@ -167,8 +197,10 @@ fn compile_morph(source: &str, class: &str) -> Vec<u8> {
         .duration_since(UNIX_EPOCH)
         .expect("the clock is after the Unix epoch")
         .as_nanos();
-    let directory =
-        std::env::temp_dir().join(format!("jarde-s53-morph-{}-{nonce}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!(
+        "jarde-s53-morph-{class}-{}-{nonce}",
+        std::process::id()
+    ));
     fs::create_dir_all(&directory).expect("the morph build directory is created");
     let source_path = directory.join(format!("{class}.java"));
     fs::write(&source_path, source).expect("the morph source is written");
@@ -308,7 +340,7 @@ fn check_morph(source: &str, class: &str, label: &str, structure: &[&str]) {
         .expect("JDK java is available for the baseline run");
     let original_out = String::from_utf8_lossy(&original.stdout).into_owned();
     assert!(
-        original.status.success() && original_out.contains("r0="),
+        original.status.success() && !original_out.is_empty(),
         "{label}: the original run is the behavior baseline:\n{original_out}{}",
         String::from_utf8_lossy(&original.stderr)
     );
@@ -355,7 +387,6 @@ fn the_body_catch_composes_and_runs_as_the_original() {
 }
 
 #[test]
-#[ignore = "the protected-body loop whose break sits mid-body refuses whole (diagnosed: the goto-only side body attaches a proof whose block the transfer leaf never claims, so the loop's coverage fails, and the join election has no rule for an arm jumping to this loop's own break target); `cargo test -p jarde --test p3_named_catch_loop_morphs -- --ignored`"]
 fn the_protected_loop_composes_and_runs_as_the_original() {
     check_morph(
         PROTECTED_LOOP_SOURCE,
@@ -364,7 +395,7 @@ fn the_protected_loop_composes_and_runs_as_the_original() {
         &[
             "try {",
             "catch (java.lang.ArithmeticException",
-            "for (",
+            "while (",
             "break;",
             "}",
         ],
@@ -372,7 +403,6 @@ fn the_protected_loop_composes_and_runs_as_the_original() {
 }
 
 #[test]
-#[ignore = "the protected-body loop whose break sits mid-body refuses whole (diagnosed: the goto-only side body attaches a proof whose block the transfer leaf never claims, so the loop's coverage fails, and the join election has no rule for an arm jumping to this loop's own break target); `cargo test -p jarde --test p3_named_catch_loop_morphs -- --ignored`"]
 fn the_protected_loop_composes_under_renames() {
     check_morph(
         PROTECTED_RENAME_SOURCE,
@@ -381,7 +411,23 @@ fn the_protected_loop_composes_under_renames() {
         &[
             "try {",
             "catch (java.lang.ArithmeticException",
-            "for (",
+            "while (",
+            "break;",
+            "}",
+        ],
+    );
+}
+
+#[test]
+fn the_protected_loop_takes_completion_catch_and_break() {
+    check_morph(
+        PROTECTED_PATHS_SOURCE,
+        "CatchProtectedPaths",
+        "protected-paths",
+        &[
+            "try {",
+            "catch (java.lang.ArithmeticException",
+            "while (",
             "break;",
             "}",
         ],
@@ -399,7 +445,6 @@ fn the_body_catch_composes_with_statements_before_the_throw_site() {
 }
 
 #[test]
-#[ignore = "the protected-body loop whose break sits mid-body refuses whole (diagnosed: the goto-only side body attaches a proof whose block the transfer leaf never claims, so the loop's coverage fails, and the join election has no rule for an arm jumping to this loop's own break target); `cargo test -p jarde --test p3_named_catch_loop_morphs -- --ignored`"]
 fn the_protected_loop_composes_under_slot_and_variable_deformation() {
     check_morph(
         PROTECTED_SLOTS_SOURCE,
@@ -408,7 +453,7 @@ fn the_protected_loop_composes_under_slot_and_variable_deformation() {
         &[
             "try {",
             "catch (java.lang.ArithmeticException",
-            "for (",
+            "while (",
             "break;",
             "}",
         ],

@@ -842,6 +842,14 @@ pub enum Region {
         catches: Vec<CatchClause>,
         /// Effect-free physical rethrow owned by this ordinary try, when proved.
         transparent: Option<crate::guard::TransparentHandler>,
+        /// The admitted physical protected range `(range_start, range_end)` of a **closed
+        /// ordinary named** `try`: the protected walk closed at the statement's own boundary,
+        /// no transparent rethrow, no fragmented split-range certificate, every clause a named
+        /// clause with its own rows, and no quoted gap in the protected body or the statement's
+        /// tails. This is the one dispatch whose rows the summary may hold against the lexical
+        /// body alone (A4.2); every other `Try` states `None` and keeps the weaker row
+        /// agreement of [`Region::exception_clauses`].
+        named_dispatch: Option<(u32, u32)>,
     },
 }
 
@@ -856,6 +864,9 @@ pub struct CatchClause {
     /// The local slot the handler's own first instruction stores the caught exception into: the
     /// clause's parameter, named by the same table every other local is named by.
     parameter: u16,
+    /// The clause's exception-table ordinals, in the table's own order: one per named type,
+    /// carried from the clause site the table stated ([`crate::guard::CatchSite::rows`]).
+    rows: Vec<u32>,
     /// The handler's body, from its entry to where the code after the `try` begins.
     body: Box<Region>,
 }
@@ -888,6 +899,13 @@ impl CatchClause {
     /// The slot the handler's first instruction stores the caught exception into.
     pub fn parameter(&self) -> u16 {
         self.parameter
+    }
+
+    /// The clause's exception-table ordinals, in the table's own order: one per named type.
+    /// A synthetic finally-owned `Try` states none, and its summary proof stays with the
+    /// weaker row agreement.
+    pub(crate) fn rows(&self) -> &[u32] {
+        &self.rows
     }
 
     /// The handler's body.
@@ -1297,6 +1315,20 @@ fn protected_prefix_loop_shape(body: &[Region]) -> bool {
     // The loop may be stated directly or behind the single-child `Sequence` a loop-only body is
     // kept in: [`Region::loop_leaf`] is the one reading of that fact.
     loop_region.loop_leaf().is_some()
+}
+
+/// A protected loop, with or without the straight prefix that precedes it.
+///
+/// [`protected_prefix_loop_shape`] stays the prefix-only predicate [`ordinary_try_list_scope`]
+/// uses. The exit bridge admits either spelling: the prefix is optional, the loop is not.
+fn protected_loop_body_shape(body: &[Region]) -> bool {
+    match body {
+        [Region::Straight { blocks }, loop_region] => {
+            !blocks.is_empty() && loop_region.loop_leaf().is_some()
+        }
+        [loop_region] => loop_region.loop_leaf().is_some(),
+        _ => false,
+    }
 }
 
 fn contains_guard_or_nested_try(region: &Region, budget: &mut Budget) -> Result<bool, StopReason> {
@@ -5599,6 +5631,7 @@ type OwnedTry = (
     Option<u32>,
     Option<crate::guard::TransparentHandler>,
     Option<RetryLoopFacts>,
+    Option<(u32, u32)>,
 );
 
 /// What one call of the walk proved, in the order the text writes it, and where the run continues.
@@ -6174,8 +6207,17 @@ impl Walker<'_> {
             if frame.own_try != Some(node)
                 && (frame.own_finally.is_none() || frame.nested_finally_row.is_some())
                 && self.starts_catch(&current)
-                && let Some((body, lead, catches, join, tails, exit_bci, transparent, retry)) =
-                    self.try_region(&current, node, frame, &prefix)?
+                && let Some((
+                    body,
+                    lead,
+                    catches,
+                    join,
+                    tails,
+                    exit_bci,
+                    transparent,
+                    retry,
+                    named_dispatch,
+                )) = self.try_region(&current, node, frame, &prefix)?
             {
                 return self.named_try_region(
                     prefix,
@@ -6190,6 +6232,7 @@ impl Walker<'_> {
                         exit_bci,
                         transparent,
                         retry,
+                        named_dispatch,
                     ),
                 );
             }
@@ -7776,7 +7819,7 @@ impl Walker<'_> {
         prefix: Vec<CanonicalBlockId>,
         current: &CanonicalBlockId,
         frame: &Frame,
-        (body, lead, catches, join, tails, exit_bci, transparent, retry): OwnedTry,
+        (body, lead, catches, join, tails, exit_bci, transparent, retry, named_dispatch): OwnedTry,
     ) -> Result<Run, StopReason> {
         let loop_entry_prefix = retry
             .as_ref()
@@ -7793,6 +7836,7 @@ impl Walker<'_> {
             body,
             catches,
             transparent,
+            named_dispatch,
             normal_exit_bci: exit_bci.or_else(|| {
                 self.fragmented.as_ref().and_then(|proof| {
                     (proof.outer_start != proof.inner_start && current.bci() == proof.inner_start)
@@ -11066,7 +11110,7 @@ impl Walker<'_> {
             loop_frame
         });
         let walk_frame = retry_frame.as_ref().unwrap_or(frame);
-        let (body, catches, join, tails, exit_bci) =
+        let (body, catches, join, tails, exit_bci, named_dispatch) =
             match self.try_level(start, node, walk_frame, &shape, retry.as_ref()) {
                 Ok(level) => level,
                 Err(stop) => {
@@ -11141,6 +11185,7 @@ impl Walker<'_> {
             exit_bci,
             shape.transparent,
             retry,
+            named_dispatch,
         )))
     }
 
@@ -11345,6 +11390,373 @@ impl Walker<'_> {
         Ok(Some(proof.clone()))
     }
 
+    /// One protected loop, with an empty or straight prefix, published only when the walked
+    /// child's own summary owns exactly the loop and the try body's exit is that summary's exit.
+    ///
+    /// `Ok(None)` is an ordinary refusal: the caller keeps the body it already walked, and this
+    /// trial restores the walker first. A stop restores too, then propagates. Budget spent on
+    /// the refused walk is not refunded.
+    fn try_composed_protected_loop(
+        &mut self,
+        prefix_blocks: &[CanonicalBlockId],
+        loop_header: &CanonicalBlockId,
+        shape: &crate::guard::Catches,
+        protected_frame: &Frame,
+    ) -> Result<Option<(Vec<Region>, Vec<Region>, Option<u32>)>, StopReason> {
+        poll(self.budget, Some(loop_header.bci()))?;
+        let checkpoint_items = self
+            .visited
+            .len()
+            .saturating_add(self.catch_joins.len())
+            .saturating_add(
+                self.loop_catch_terminal_owners
+                    .iter()
+                    .fold(0usize, |total, owner| {
+                        total.saturating_add(owner.blocks.len().saturating_add(4))
+                    }),
+            )
+            .saturating_add(self.fragmented.as_ref().map_or(0, |proof| {
+                proof
+                    .outer_rows
+                    .len()
+                    .saturating_add(proof.loop_entries.len())
+                    .saturating_add(proof.exceptional_blocks.len())
+                    .saturating_add(4)
+            }))
+            .saturating_add(
+                self.own_monitor
+                    .as_ref()
+                    .map_or(0, |monitor| monitor.owned.len()),
+            )
+            .saturating_add(protected_frame.scope.as_ref().map_or(0, BTreeSet::len))
+            .saturating_add(
+                protected_frame
+                    .case_entries
+                    .as_ref()
+                    .map_or(0, BTreeSet::len),
+            )
+            .saturating_add(
+                protected_frame
+                    .loop_targets
+                    .iter()
+                    .fold(0usize, |total, target| {
+                        total.saturating_add(1).saturating_add(target.exits.len())
+                    }),
+            );
+        charge(
+            self.budget,
+            CountedBudgetDimension::AnalysisSteps,
+            u64::try_from(checkpoint_items.saturating_mul(2)).unwrap_or(u64::MAX),
+            Some(loop_header.bci()),
+        )?;
+        let trial = TrialState::of(self);
+        let attempt = self.composed_protected_loop_attempt(
+            prefix_blocks,
+            loop_header,
+            shape,
+            protected_frame,
+            &trial,
+        );
+        match attempt {
+            Ok(published) => {
+                if published.is_none() {
+                    self.restore_trial_state(&trial);
+                }
+                Ok(published)
+            }
+            Err(stop) => {
+                self.restore_trial_state(&trial);
+                Err(stop)
+            }
+        }
+    }
+
+    fn composed_protected_loop_attempt(
+        &mut self,
+        prefix_blocks: &[CanonicalBlockId],
+        loop_header: &CanonicalBlockId,
+        shape: &crate::guard::Catches,
+        protected_frame: &Frame,
+        trial: &TrialState,
+    ) -> Result<Option<(Vec<Region>, Vec<Region>, Option<u32>)>, StopReason> {
+        let Some(rows) =
+            named_catch_rows_for_shape(self.canonical, self.handlers, shape, self.budget)?
+        else {
+            return Ok(None);
+        };
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let frame_copy_items = protected_frame
+            .scope
+            .as_ref()
+            .map_or(0, BTreeSet::len)
+            .saturating_add(
+                protected_frame
+                    .case_entries
+                    .as_ref()
+                    .map_or(0, BTreeSet::len),
+            )
+            .saturating_add(
+                protected_frame
+                    .loop_targets
+                    .iter()
+                    .fold(0usize, |total, target| {
+                        total.saturating_add(1).saturating_add(target.exits.len())
+                    }),
+            );
+        charge(
+            self.budget,
+            CountedBudgetDimension::AnalysisSteps,
+            u64::try_from(frame_copy_items).unwrap_or(u64::MAX),
+            Some(loop_header.bci()),
+        )?;
+        let mut loop_frame = protected_frame.clone();
+        loop_frame.named_catch_rows = Some(rows);
+        if !prefix_blocks.is_empty()
+            && !self.candidate_blocks_have_named_catch_scope(prefix_blocks, &loop_frame)?
+        {
+            return Ok(None);
+        }
+
+        let (loop_run, loop_next) = self.region_at(loop_header, &loop_frame)?;
+        let [loop_region] = loop_run.as_slice() else {
+            return Ok(None);
+        };
+        if loop_region.loop_leaf().is_none() {
+            return Ok(None);
+        }
+        // A zero-block fallback or a nested try/guard inside the loop is not this domain.
+        let Some(child_blocks) = candidate_region_blocks(loop_region, self.budget, false)? else {
+            return Ok(None);
+        };
+        charge(
+            self.budget,
+            CountedBudgetDimension::AnalysisSteps,
+            u64::try_from(child_blocks.len()).unwrap_or(u64::MAX),
+            Some(loop_header.bci()),
+        )?;
+        let mut child_nodes = BTreeSet::new();
+        for block in &child_blocks {
+            poll(self.budget, Some(block.bci()))?;
+            let Some(node) = self.view.index_of(block) else {
+                return Ok(None);
+            };
+            if trial.visited().contains(&node) || !child_nodes.insert(node) {
+                return Ok(None);
+            }
+        }
+
+        let delta_work = self.visited.len().saturating_add(trial.visited().len());
+        charge(
+            self.budget,
+            CountedBudgetDimension::AnalysisSteps,
+            u64::try_from(delta_work).unwrap_or(u64::MAX),
+            Some(loop_header.bci()),
+        )?;
+        let mut newly_visited = BTreeSet::new();
+        for node in &self.visited {
+            if let Some(block) = self.canonical.blocks().get(*node) {
+                poll(self.budget, Some(block.id().bci()))?;
+            }
+            if !trial.visited().contains(node) {
+                newly_visited.insert(*node);
+            }
+        }
+        if newly_visited != child_nodes {
+            return Ok(None);
+        }
+        if !self.candidate_blocks_have_named_catch_scope(&child_blocks, &loop_frame)? {
+            return Ok(None);
+        }
+        let Some(loop_leaf) = loop_region.loop_leaf() else {
+            return Ok(None);
+        };
+        // The published account is the complete protected body: the straight prefix, when
+        // there is one, and the loop. `composed_account` returning `None` is the duplicate
+        // ownership refusal. The body's exit is the loop summary's own exit, so a loop that
+        // states a different continuation is an unresolved exit.
+        let mut published =
+            Vec::with_capacity(prefix_blocks.is_empty().then_some(0).unwrap_or(1) + 1);
+        if !prefix_blocks.is_empty() {
+            published.push(Region::Straight {
+                blocks: prefix_blocks.to_vec(),
+            });
+        }
+        published.push(loop_leaf.clone());
+        let summaries = summary::summaries_of(&published, self.ssa, self.operations, self.budget)?;
+        let Some(account) = summary::composed_account(&summaries) else {
+            return Ok(None);
+        };
+        let mut expected_owned = prefix_blocks.iter().collect::<BTreeSet<_>>();
+        expected_owned.extend(child_blocks.iter());
+        if account != expected_owned {
+            return Ok(None);
+        }
+        let loop_summary = summaries.last().expect("the loop summary was just derived");
+        let stated_exit = loop_next.clone().into_iter().collect::<Vec<_>>();
+        if loop_summary.exits != stated_exit {
+            return Ok(None);
+        }
+        let prefix_block_count = prefix_blocks.len();
+        charge(
+            self.budget,
+            CountedBudgetDimension::AnalysisSteps,
+            u64::try_from(
+                prefix_block_count
+                    .saturating_add(loop_run.len())
+                    .saturating_add(1),
+            )
+            .unwrap_or(u64::MAX),
+            Some(loop_header.bci()),
+        )?;
+        let candidate_ir_items = prefix_block_count
+            .saturating_mul(2)
+            .saturating_add(child_blocks.len())
+            .saturating_add(loop_run.len())
+            .saturating_add(1);
+        charge(
+            self.budget,
+            CountedBudgetDimension::IrItems,
+            u64::try_from(candidate_ir_items).unwrap_or(u64::MAX),
+            Some(loop_header.bci()),
+        )?;
+        let mut candidate_body = Vec::with_capacity(loop_run.len().saturating_add(1));
+        if !prefix_blocks.is_empty() {
+            candidate_body.push(Region::Straight {
+                blocks: prefix_blocks.to_vec(),
+            });
+        }
+        candidate_body.extend(loop_run);
+        charge(
+            self.budget,
+            CountedBudgetDimension::AnalysisSteps,
+            u64::try_from(prefix_block_count.saturating_add(child_blocks.len()))
+                .unwrap_or(u64::MAX),
+            Some(loop_header.bci()),
+        )?;
+        let mut candidate_owner_blocks = prefix_blocks.to_vec();
+        candidate_owner_blocks.extend(child_blocks.iter().cloned());
+        if let Some(bridge) = loop_next
+            .as_ref()
+            .filter(|bridge| bridge.bci() == shape.protected_end)
+        {
+            // The range-end bridge is outside the protected range, so the prefix plus the
+            // loop is the whole protected body. A return tail still sits inside the range
+            // and is certified with the owners below, after it is appended.
+            if let Some((range_start, range_end)) =
+                self.named_loop_range(&loop_frame, loop_header.bci())?
+            {
+                let mut complete = BTreeSet::new();
+                for block in prefix_blocks.iter().chain(child_blocks.iter()) {
+                    poll(self.budget, Some(block.bci()))?;
+                    let Some(ssa) = self.ssa.block(block) else {
+                        return Ok(None);
+                    };
+                    if ssa.instructions().iter().any(|instruction| {
+                        let bci = instruction.bci();
+                        range_start <= bci && bci < range_end
+                    }) {
+                        complete.insert(block.clone());
+                    }
+                }
+                let mut physical = BTreeSet::new();
+                for block in self.canonical.blocks() {
+                    poll(self.budget, Some(block.id().bci()))?;
+                    let Some(ssa) = self.ssa.block(block.id()) else {
+                        return Ok(None);
+                    };
+                    if ssa.instructions().iter().any(|instruction| {
+                        let bci = instruction.bci();
+                        range_start <= bci && bci < range_end
+                    }) {
+                        physical.insert(block.id().clone());
+                    }
+                }
+                if complete != physical {
+                    return Ok(None);
+                }
+            }
+            if !self.certified_try_exit(
+                bridge,
+                &candidate_body,
+                shape,
+                protected_frame,
+                Some(&candidate_owner_blocks),
+            )? {
+                return Ok(None);
+            }
+            let (bridge_run, bridge_next) = self.region_at(bridge, protected_frame)?;
+            if bridge_next.is_some()
+                || !matches!(
+                    bridge_run.as_slice(),
+                    [Region::Straight { blocks }] if blocks.as_slice() == [bridge.clone()]
+                )
+            {
+                return Ok(None);
+            }
+            return Ok(Some((candidate_body, bridge_run, Some(bridge.bci()))));
+        }
+
+        // A method-return tail has no lexical join. Keep its expression in the Try body only
+        // when its exact row, owner set, and exclusive-boundary Return are independently
+        // certified. An empty prefix has no straight blocks for that certificate.
+        let Some(tail) = loop_next.as_ref() else {
+            return Ok(None);
+        };
+        if prefix_blocks.is_empty() || shape.join.is_some() {
+            return Ok(None);
+        }
+        let (tail_run, tail_next) = self.region_at(tail, &loop_frame)?;
+        if tail_next.is_some()
+            || !matches!(
+                tail_run.as_slice(),
+                [Region::Straight { blocks }] if blocks.as_slice() == [tail.clone()]
+            )
+        {
+            return Ok(None);
+        }
+        let Some(tail_blocks) = candidate_region_blocks(&tail_run[0], self.budget, false)? else {
+            return Ok(None);
+        };
+        if tail_blocks.as_slice() != [tail.clone()] {
+            return Ok(None);
+        }
+        let tail_extend_items = candidate_body
+            .len()
+            .saturating_add(tail_run.len())
+            .saturating_add(candidate_owner_blocks.len())
+            .saturating_add(tail_blocks.len());
+        charge(
+            self.budget,
+            CountedBudgetDimension::AnalysisSteps,
+            u64::try_from(tail_extend_items).unwrap_or(u64::MAX),
+            Some(tail.bci()),
+        )?;
+        charge(
+            self.budget,
+            CountedBudgetDimension::IrItems,
+            u64::try_from(tail_extend_items).unwrap_or(u64::MAX),
+            Some(tail.bci()),
+        )?;
+        poll(self.budget, Some(tail.bci()))?;
+        candidate_body.extend(tail_run);
+        candidate_owner_blocks.extend(tail_blocks);
+        if !self.certified_try_return_tail(
+            tail,
+            loop_header,
+            shape,
+            &loop_frame,
+            prefix_blocks,
+            &child_blocks,
+            &candidate_owner_blocks,
+            trial.visited(),
+        )? {
+            return Ok(None);
+        }
+        Ok(Some((candidate_body, Vec::new(), None)))
+    }
+
     /// One level of a `try`/`catch` statement: its body, its clauses, the block the code after the
     /// whole statement begins at, and the sibling quotes a gap inside it left behind ([`Run`]).
     ///
@@ -11372,6 +11784,7 @@ impl Walker<'_> {
             Option<CanonicalBlockId>,
             Vec<Region>,
             Option<u32>,
+            Option<(u32, u32)>,
         ),
         StopReason,
     > {
@@ -11389,7 +11802,7 @@ impl Walker<'_> {
         let certified = self.fragmented.as_ref().is_some_and(|proof| {
             start.bci() == proof.outer_start || start.bci() == proof.inner_start
         });
-        let (body, boundary) = match &shape.inner {
+        let (body, boundary, body_closed) = match &shape.inner {
             Some(inner) => {
                 let outer_frame = if self.fragmented.as_ref().is_some_and(|proof| {
                     start.bci() == proof.outer_start && proof.outer_start == proof.inner_start
@@ -11401,14 +11814,16 @@ impl Walker<'_> {
                 } else {
                     frame.clone()
                 };
-                let (body, catches, join, inner_tails, _) =
+                let (body, catches, join, inner_tails, _, inner_dispatch) =
                     self.try_level(start, node, &outer_frame, inner, None)?;
+                let body_closed = inner_dispatch.is_some();
                 let inner_region = Region::Try {
                     prefix: Vec::new(),
                     lead: inner.lead,
                     body: Box::new(body),
                     catches,
                     transparent: inner.transparent.clone(),
+                    named_dispatch: inner_dispatch,
                     normal_exit_bci: self.fragmented.as_ref().and_then(|proof| {
                         (start.bci() == proof.inner_start).then_some(proof.inner_exit_bci)
                     }),
@@ -11426,10 +11841,11 @@ impl Walker<'_> {
                             regions: vec![inner_region, sequence_region(tail)],
                         },
                         shape.join.clone(),
+                        body_closed,
                     )
                 } else {
                     let boundary = join.as_ref().map(|join| self.after_join(join));
-                    (inner_region, boundary)
+                    (inner_region, boundary, body_closed)
                 }
             }
             None => {
@@ -11444,9 +11860,7 @@ impl Walker<'_> {
                         Some((proof.rows[1], proof.range)),
                     ));
                 }
-                let (mut body, mut body_next) = self.region_at(start, &protected_frame)?;
-                let mut composed_prefix_loop = false;
-                if !certified
+                let composed_guards = !certified
                     && retry.is_none()
                     && self.fragmented.is_none()
                     && shape.transparent.is_none()
@@ -11456,7 +11870,32 @@ impl Walker<'_> {
                     && !frame.void_loop_finally
                     && !frame.lock_guard_finally
                     && frame.nested_finally_row.is_none()
-                    && self.own_monitor.is_none()
+                    && self.own_monitor.is_none();
+                // A protected body that starts at the loop header is the same domain with an
+                // empty prefix. Walking it first without the named rows would drop `own_try`
+                // and quote the throwing blocks, so the trial runs before that walk and
+                // restores completely when it refuses.
+                let zero_prefix = composed_guards
+                    && self.view.is_loop_header(node)
+                    && start.bci() >= shape.lead.1
+                    && start.bci() < shape.protected_end
+                    && !self.visited.contains(&node);
+                let mut composed_prefix_loop = false;
+                let (mut body, mut body_next) = if zero_prefix {
+                    match self.try_composed_protected_loop(&[], start, shape, &protected_frame)? {
+                        Some((candidate_body, bridge_run, bridge_bci)) => {
+                            tails.extend(bridge_run);
+                            exit_bci = bridge_bci;
+                            composed_prefix_loop = true;
+                            (candidate_body, None)
+                        }
+                        None => self.region_at(start, &protected_frame)?,
+                    }
+                } else {
+                    self.region_at(start, &protected_frame)?
+                };
+                if composed_guards
+                    && !composed_prefix_loop
                     && let [
                         Region::Straight {
                             blocks: prefix_blocks,
@@ -11469,307 +11908,28 @@ impl Walker<'_> {
                     && let Some(loop_node) = self.view.index_of(loop_header)
                     && self.view.is_loop_header(loop_node)
                     && !self.visited.contains(&loop_node)
-                {
-                    // A rejected child walk must not leave tentative owners or structural facts
-                    // behind. The immutable named-row set is candidate-local; budget use is not
-                    // refunded when the candidate refuses.
-                    poll(self.budget, Some(loop_header.bci()))?;
-                    let checkpoint_items = self
-                        .visited
-                        .len()
-                        .saturating_add(self.catch_joins.len())
-                        .saturating_add(self.loop_catch_terminal_owners.iter().fold(
-                            0usize,
-                            |total, owner| {
-                                total.saturating_add(owner.blocks.len().saturating_add(4))
-                            },
-                        ))
-                        .saturating_add(self.fragmented.as_ref().map_or(0, |proof| {
-                            proof
-                                .outer_rows
-                                .len()
-                                .saturating_add(proof.loop_entries.len())
-                                .saturating_add(proof.exceptional_blocks.len())
-                                .saturating_add(4)
-                        }))
-                        .saturating_add(
-                            self.own_monitor
-                                .as_ref()
-                                .map_or(0, |monitor| monitor.owned.len()),
-                        )
-                        .saturating_add(protected_frame.scope.as_ref().map_or(0, BTreeSet::len))
-                        .saturating_add(
-                            protected_frame
-                                .case_entries
-                                .as_ref()
-                                .map_or(0, BTreeSet::len),
-                        )
-                        .saturating_add(protected_frame.loop_targets.iter().fold(
-                            0usize,
-                            |total, target| {
-                                total.saturating_add(1).saturating_add(target.exits.len())
-                            },
-                        ));
-                    charge(
-                        self.budget,
-                        CountedBudgetDimension::AnalysisSteps,
-                        u64::try_from(checkpoint_items.saturating_mul(2)).unwrap_or(u64::MAX),
-                        Some(loop_header.bci()),
-                    )?;
-                    let trial = TrialState::of(self);
-                    let attempt: Result<
-                        Option<(Vec<Region>, Vec<Region>, Option<u32>)>,
-                        StopReason,
-                    > = (|| {
-                        let Some(rows) = named_catch_rows_for_shape(
-                            self.canonical,
-                            self.handlers,
-                            shape,
-                            self.budget,
-                        )?
-                        else {
-                            return Ok(None);
-                        };
-                        if rows.is_empty() {
-                            return Ok(None);
-                        }
-                        let frame_copy_items = protected_frame
-                            .scope
-                            .as_ref()
-                            .map_or(0, BTreeSet::len)
-                            .saturating_add(
-                                protected_frame
-                                    .case_entries
-                                    .as_ref()
-                                    .map_or(0, BTreeSet::len),
-                            )
-                            .saturating_add(protected_frame.loop_targets.iter().fold(
-                                0usize,
-                                |total, target| {
-                                    total.saturating_add(1).saturating_add(target.exits.len())
-                                },
-                            ));
-                        charge(
-                            self.budget,
-                            CountedBudgetDimension::AnalysisSteps,
-                            u64::try_from(frame_copy_items).unwrap_or(u64::MAX),
-                            Some(loop_header.bci()),
-                        )?;
-                        let mut loop_frame = protected_frame.clone();
-                        loop_frame.named_catch_rows = Some(rows);
-                        if !self
-                            .candidate_blocks_have_named_catch_scope(prefix_blocks, &loop_frame)?
-                        {
-                            return Ok(None);
-                        }
-
-                        let (loop_run, loop_next) = self.region_at(loop_header, &loop_frame)?;
-                        let one_loop = match loop_run.as_slice() {
-                            [Region::Loop { .. }] => true,
-                            [Region::Sequence { regions }] => {
-                                matches!(regions.as_slice(), [Region::Loop { .. }])
-                            }
-                            _ => false,
-                        };
-                        if !one_loop {
-                            return Ok(None);
-                        }
-                        let Some(child_blocks) =
-                            candidate_region_blocks(&loop_run[0], self.budget, false)?
-                        else {
-                            return Ok(None);
-                        };
-                        charge(
-                            self.budget,
-                            CountedBudgetDimension::AnalysisSteps,
-                            u64::try_from(child_blocks.len()).unwrap_or(u64::MAX),
-                            Some(loop_header.bci()),
-                        )?;
-                        let mut child_nodes = BTreeSet::new();
-                        for block in &child_blocks {
-                            poll(self.budget, Some(block.bci()))?;
-                            let Some(node) = self.view.index_of(block) else {
-                                return Ok(None);
-                            };
-                            if trial.visited().contains(&node) || !child_nodes.insert(node) {
-                                return Ok(None);
-                            }
-                        }
-
-                        let delta_work = self.visited.len().saturating_add(trial.visited().len());
-                        charge(
-                            self.budget,
-                            CountedBudgetDimension::AnalysisSteps,
-                            u64::try_from(delta_work).unwrap_or(u64::MAX),
-                            Some(loop_header.bci()),
-                        )?;
-                        let mut newly_visited = BTreeSet::new();
-                        for node in &self.visited {
-                            if let Some(block) = self.canonical.blocks().get(*node) {
-                                poll(self.budget, Some(block.id().bci()))?;
-                            }
-                            if !trial.visited().contains(node) {
-                                newly_visited.insert(*node);
-                            }
-                        }
-                        if newly_visited != child_nodes {
-                            return Ok(None);
-                        }
-                        if !self
-                            .candidate_blocks_have_named_catch_scope(&child_blocks, &loop_frame)?
-                        {
-                            return Ok(None);
-                        }
-                        let prefix_block_count = prefix_blocks.len();
-                        charge(
-                            self.budget,
-                            CountedBudgetDimension::AnalysisSteps,
-                            u64::try_from(
-                                prefix_block_count
-                                    .saturating_add(loop_run.len())
-                                    .saturating_add(1),
-                            )
-                            .unwrap_or(u64::MAX),
-                            Some(loop_header.bci()),
-                        )?;
-                        let candidate_ir_items = prefix_block_count
-                            .saturating_mul(2)
-                            .saturating_add(child_blocks.len())
-                            .saturating_add(loop_run.len())
-                            .saturating_add(1);
-                        charge(
-                            self.budget,
-                            CountedBudgetDimension::IrItems,
-                            u64::try_from(candidate_ir_items).unwrap_or(u64::MAX),
-                            Some(loop_header.bci()),
-                        )?;
-                        let mut candidate_body =
-                            Vec::with_capacity(loop_run.len().saturating_add(1));
-                        candidate_body.push(Region::Straight {
-                            blocks: prefix_blocks.clone(),
-                        });
-                        candidate_body.extend(loop_run);
-                        charge(
-                            self.budget,
-                            CountedBudgetDimension::AnalysisSteps,
-                            u64::try_from(prefix_block_count.saturating_add(child_blocks.len()))
-                                .unwrap_or(u64::MAX),
-                            Some(loop_header.bci()),
-                        )?;
-                        let mut candidate_owner_blocks = prefix_blocks.clone();
-                        candidate_owner_blocks.extend(child_blocks.iter().cloned());
-                        if let Some(bridge) = loop_next
-                            .as_ref()
-                            .filter(|bridge| bridge.bci() == shape.protected_end)
-                        {
-                            // Keep the existing range-end goto certificate unchanged. A
-                            // returned expression at the boundary is a separate proof below.
-                            if !self.certified_try_exit(
-                                bridge,
-                                &candidate_body,
-                                shape,
-                                &protected_frame,
-                                Some(&candidate_owner_blocks),
-                            )? {
-                                return Ok(None);
-                            }
-                            let (bridge_run, bridge_next) =
-                                self.region_at(bridge, &protected_frame)?;
-                            if bridge_next.is_some()
-                                || !matches!(
-                                    bridge_run.as_slice(),
-                                    [Region::Straight { blocks }]
-                                        if blocks.as_slice() == [bridge.clone()]
-                                )
-                            {
-                                return Ok(None);
-                            }
-                            return Ok(Some((candidate_body, bridge_run, Some(bridge.bci()))));
-                        }
-
-                        // A method-return tail has no lexical join. Keep its expression in the
-                        // Try body only when its exact row, owner set, and exclusive-boundary
-                        // Return are independently certified.
-                        let Some(tail) = loop_next.as_ref() else {
-                            return Ok(None);
-                        };
-                        if shape.join.is_some() {
-                            return Ok(None);
-                        }
-                        let (tail_run, tail_next) = self.region_at(tail, &loop_frame)?;
-                        if tail_next.is_some()
-                            || !matches!(
-                                tail_run.as_slice(),
-                                [Region::Straight { blocks }]
-                                    if blocks.as_slice() == [tail.clone()]
-                            )
-                        {
-                            return Ok(None);
-                        }
-                        let Some(tail_blocks) =
-                            candidate_region_blocks(&tail_run[0], self.budget, false)?
-                        else {
-                            return Ok(None);
-                        };
-                        if tail_blocks.as_slice() != [tail.clone()] {
-                            return Ok(None);
-                        }
-                        let tail_extend_items = candidate_body
-                            .len()
-                            .saturating_add(tail_run.len())
-                            .saturating_add(candidate_owner_blocks.len())
-                            .saturating_add(tail_blocks.len());
-                        charge(
-                            self.budget,
-                            CountedBudgetDimension::AnalysisSteps,
-                            u64::try_from(tail_extend_items).unwrap_or(u64::MAX),
-                            Some(tail.bci()),
-                        )?;
-                        charge(
-                            self.budget,
-                            CountedBudgetDimension::IrItems,
-                            u64::try_from(tail_extend_items).unwrap_or(u64::MAX),
-                            Some(tail.bci()),
-                        )?;
-                        poll(self.budget, Some(tail.bci()))?;
-                        candidate_body.extend(tail_run);
-                        candidate_owner_blocks.extend(tail_blocks);
-                        if !self.certified_try_return_tail(
-                            tail,
+                    && let Some((candidate_body, bridge_run, bridge_bci)) = self
+                        .try_composed_protected_loop(
+                            prefix_blocks,
                             loop_header,
                             shape,
-                            &loop_frame,
-                            prefix_blocks,
-                            &child_blocks,
-                            &candidate_owner_blocks,
-                            &trial.visited(),
-                        )? {
-                            return Ok(None);
-                        }
-                        Ok(Some((candidate_body, Vec::new(), None)))
-                    })();
-                    match attempt {
-                        Ok(Some((candidate_body, bridge_run, bridge_bci))) => {
-                            body = candidate_body;
-                            body_next = None;
-                            tails.extend(bridge_run);
-                            exit_bci = bridge_bci;
-                            composed_prefix_loop = true;
-                        }
-                        Ok(None) => self.restore_trial_state(&trial),
-                        Err(stop) => {
-                            self.restore_trial_state(&trial);
-                            return Err(stop);
-                        }
-                    }
+                            &protected_frame,
+                        )?
+                {
+                    body = candidate_body;
+                    body_next = None;
+                    tails.extend(bridge_run);
+                    exit_bci = bridge_bci;
+                    composed_prefix_loop = true;
                 }
                 if !composed_prefix_loop
-                    && let Some(bridge) = body_next
-                    && self.certified_try_exit(&bridge, &body, shape, &protected_frame, None)?
+                    && let Some(bridge) = body_next.as_ref()
+                    && self.certified_try_exit(bridge, &body, shape, &protected_frame, None)?
                 {
-                    let (bridge_run, _) = self.region_at(&bridge, &protected_frame)?;
+                    let (bridge_run, _) = self.region_at(bridge, &protected_frame)?;
                     body.extend(bridge_run);
                     exit_bci = Some(bridge.bci());
+                    body_next = None;
                 }
                 let body = if certified || retry.is_some() || composed_prefix_loop {
                     sequence_region(body)
@@ -11778,7 +11938,13 @@ impl Walker<'_> {
                     tails.extend(body_tails);
                     body
                 };
-                (body, boundary)
+                // The protected walk closed exactly when its continuation is the statement's own
+                // boundary — or was consumed by the certified bridge above. A `body_next` that is
+                // neither is a run the statement never closed (the uncovered-blocks sweep quotes
+                // it later), so the statement is not the closed range the admitted dispatch is
+                // about.
+                let body_closed = body_next.is_none() || body_next == boundary;
+                (body, boundary, body_closed)
             }
         };
         let boundary_node = boundary
@@ -11817,6 +11983,7 @@ impl Walker<'_> {
                         None,
                         Vec::new(),
                         None,
+                        None,
                     ));
                 }
                 let handler_blocks: Vec<_> =
@@ -11837,6 +12004,7 @@ impl Walker<'_> {
                             Vec::new(),
                             None,
                             Vec::new(),
+                            None,
                             None,
                         ));
                     };
@@ -11862,6 +12030,7 @@ impl Walker<'_> {
                             None,
                             Vec::new(),
                             None,
+                            None,
                         ));
                     }
                 } else {
@@ -11873,6 +12042,7 @@ impl Walker<'_> {
                             Vec::new(),
                             None,
                             Vec::new(),
+                            None,
                             None,
                         ));
                     }
@@ -11894,10 +12064,55 @@ impl Walker<'_> {
                 types: site.types.clone(),
                 handler: site.handler.clone(),
                 parameter: site.parameter,
+                rows: site.rows.clone(),
                 body: Box::new(handler),
             });
         }
-        Ok((body, catches, shape.join.clone(), tails, exit_bci))
+        let named_dispatch =
+            Self::named_try_dispatch(shape, certified, body_closed, &body, &catches, &tails);
+        Ok((
+            body,
+            catches,
+            shape.join.clone(),
+            tails,
+            exit_bci,
+            named_dispatch,
+        ))
+    }
+
+    /// The physical protected range a closed ordinary named `try` admits for the summary's
+    /// per-throw-site proof (A4.2): the protected walk closed at the statement's own boundary
+    /// (`body_closed` — a body whose continuation the walk left unconsumed is quoted by the
+    /// uncovered sweep later and is not this statement's closed range), no transparent rethrow,
+    /// no fragmented split-range certificate, a non-empty protected range, every clause a named
+    /// clause the table gave rows to, and no quoted gap in the protected body or the statement's
+    /// tails. Only then is this statement the one dispatch every throw of its lexical body
+    /// reaches, so the range and the ordered clauses may be held against the throw sites;
+    /// anything else states `None` and keeps the weaker row agreement of the boundary proof.
+    fn named_try_dispatch(
+        shape: &crate::guard::Catches,
+        certified: bool,
+        body_closed: bool,
+        body: &Region,
+        catches: &[CatchClause],
+        tails: &[Region],
+    ) -> Option<(u32, u32)> {
+        let ordinary = !catches.is_empty()
+            && catches.iter().all(|clause| {
+                matches!(clause.types(), crate::guard::CatchTypes::Named(_))
+                    && !clause.rows().is_empty()
+            });
+        let quoted_gap = !body.fallbacks().is_empty()
+            || tails.iter().any(|tail| {
+                matches!(tail, Region::Fallback { .. }) || !tail.fallbacks().is_empty()
+            });
+        (body_closed
+            && shape.transparent.is_none()
+            && !certified
+            && shape.lead.1 < shape.protected_end
+            && ordinary
+            && !quoted_gap)
+            .then_some((shape.lead.1, shape.protected_end))
     }
 
     /// Certify a named-row return tail with one terminal Return at the exclusive range end.
@@ -12278,7 +12493,7 @@ impl Walker<'_> {
             Some(bridge.bci()),
         )?;
         if !matches!(body, [Region::Switch { .. }])
-            && (candidate_owner_blocks.is_none() || !protected_prefix_loop_shape(body))
+            && (candidate_owner_blocks.is_none() || !protected_loop_body_shape(body))
         {
             return Ok(false);
         }
@@ -13632,10 +13847,12 @@ impl Walker<'_> {
             }),
             normal_exit_bci: None,
             transparent: None,
+            named_dispatch: None,
             catches: vec![CatchClause {
                 types: crate::guard::CatchTypes::Named(vec![*catch_type]),
                 handler: catch_handler.clone(),
                 parameter: *catch_parameter,
+                rows: Vec::new(),
                 // The certificate owns all three instructions in this block. The store
                 // supplies the header; the call and transfer are represented by finally.
                 body: Box::new(Region::Straight {
@@ -13684,12 +13901,14 @@ impl Walker<'_> {
             }),
             normal_exit_bci: None,
             transparent: None,
+            named_dispatch: None,
             catches: catches
                 .iter()
                 .map(|(handler, ty, parameter)| CatchClause {
                     types: crate::guard::CatchTypes::Named(vec![*ty]),
                     handler: handler.clone(),
                     parameter: *parameter,
+                    rows: Vec::new(),
                     body: Box::new(Region::Straight {
                         blocks: vec![handler.clone()],
                     }),
@@ -13756,10 +13975,12 @@ impl Walker<'_> {
                 }),
                 normal_exit_bci: None,
                 transparent: None,
+                named_dispatch: None,
                 catches: vec![CatchClause {
                     types: crate::guard::CatchTypes::Named(vec![*catch_type]),
                     handler: normal_handler.clone(),
                     parameter: *catch_parameter,
+                    rows: Vec::new(),
                     body: Box::new(Region::Straight {
                         blocks: vec![normal_handler.clone()],
                     }),
@@ -13842,10 +14063,12 @@ impl Walker<'_> {
             body: Box::new(try_body),
             normal_exit_bci: None,
             transparent: None,
+            named_dispatch: None,
             catches: vec![CatchClause {
                 types: crate::guard::CatchTypes::Named(vec![*catch_type]),
                 handler: catch_handler.clone(),
                 parameter: *catch_parameter,
+                rows: Vec::new(),
                 body: Box::new(catch),
             }],
         }))
@@ -13921,10 +14144,12 @@ impl Walker<'_> {
             body: Box::new(try_body),
             normal_exit_bci: None,
             transparent: None,
+            named_dispatch: None,
             catches: vec![CatchClause {
                 types: crate::guard::CatchTypes::Named(vec![*catch_type]),
                 handler: catch_handler.clone(),
                 parameter: *catch_parameter,
+                rows: Vec::new(),
                 body: Box::new(catch),
             }],
         }))
@@ -23308,22 +23533,57 @@ impl Walker<'_> {
         outgoing == [(CanonicalEdgeKind::Normal, exit.clone())]
     }
 
-    /// Validate the one ordinary named row allowed to own a protected loop. Exception edges are
-    /// accounted individually here; callers still pass only normal edges to the route closure.
-    fn named_loop_row_matches(&mut self, frame: &Frame, at: u32) -> Result<bool, StopReason> {
+    /// The handler table is closed for this route: empty outside a named row, and untruncated
+    /// when the named rows are the proof. A longer table may hold a same-range multi-catch or a
+    /// disjoint sibling; a short count may not.
+    fn named_catch_handler_table_closed(&self, named_row_context: bool) -> bool {
+        if named_row_context {
+            self.code.exception_handler_count as usize == self.code.exception_handlers.len()
+                && self.code.exception_handlers.len() == self.handlers.len()
+        } else {
+            self.handlers.is_empty()
+                && self.code.exception_handler_count == 0
+                && self.code.exception_handlers.is_empty()
+        }
+    }
+
+    /// The one protected range shared by every ordinal in `frame.named_catch_rows`.
+    ///
+    /// Each ordinal matches exactly one handler fact, one code-table row, and one canonical row,
+    /// all with the same `[start, end)`. Another handler that overlaps that range without being
+    /// one of those ordinals is overlapping protection. The try block's own span must cover the
+    /// range start, so a fused lead (`try_id.bci() < range_start`) still binds and an unrelated
+    /// `try_node` does not.
+    fn named_loop_range(
+        &mut self,
+        frame: &Frame,
+        at: u32,
+    ) -> Result<Option<(u32, u32)>, StopReason> {
         let (Some(rows), Some(try_node)) = (frame.named_catch_rows.as_ref(), frame.own_try) else {
-            return Ok(false);
+            return Ok(None);
         };
-        let ([row], [canonical_row]) = (self.handlers, self.canonical.handler_rows()) else {
-            return Ok(false);
-        };
+        if rows.is_empty() {
+            return Ok(None);
+        }
         let Some(try_id) = self.view.id_of(try_node) else {
-            return Ok(false);
+            return Ok(None);
         };
-        let work = self
-            .handlers
-            .len()
-            .saturating_add(self.canonical.handler_rows().len());
+        let Some(try_block) = self
+            .canonical
+            .blocks()
+            .iter()
+            .find(|block| block.id() == try_id)
+        else {
+            return Ok(None);
+        };
+        let try_end = try_block.end_bci();
+        let work = rows.len().saturating_mul(
+            self.handlers
+                .len()
+                .saturating_add(self.code.exception_handlers.len())
+                .saturating_add(self.canonical.handler_rows().len())
+                .saturating_add(1),
+        );
         charge(
             self.budget,
             CountedBudgetDimension::AnalysisSteps,
@@ -23331,24 +23591,83 @@ impl Walker<'_> {
             Some(at),
         )?;
         poll(self.budget, Some(at))?;
-        Ok(rows.len() == 1
-            && rows.contains(&row.ordinal)
-            && self.code.exception_handler_count == 1
-            && self.code.exception_handlers.len() == 1
-            && self.code.exception_handlers[0].ordinal == row.ordinal
-            && self.code.exception_handlers[0].start_bci == row.start_bci
-            && self.code.exception_handlers[0].end_bci == row.end_bci
-            && self.code.exception_handlers[0].handler_bci == row.handler_bci
-            && self.code.exception_handlers[0].catch_type_index == row.catch_type_index
-            && row.start_bci == try_id.bci()
-            && row.start_bci < row.end_bci
-            && row.catch_type_index.is_some()
-            && canonical_row.ordinal() == row.ordinal
-            && canonical_row.catch_type_index() == row.catch_type_index
-            && canonical_row.handler_bci() == row.handler_bci
-            && canonical_row.handler().is_some_and(|handler| {
-                handler.bci() == row.handler_bci && self.view.index_of(handler).is_some()
-            }))
+        let mut range = None;
+        for ordinal in rows.iter() {
+            poll(self.budget, Some(at))?;
+            let mut handler_row = None;
+            let mut handler_matches = 0usize;
+            for row in self.handlers {
+                if row.ordinal == *ordinal {
+                    handler_matches += 1;
+                    handler_row = Some(row);
+                }
+            }
+            let mut code_row = None;
+            let mut code_matches = 0usize;
+            for row in &self.code.exception_handlers {
+                if row.ordinal == *ordinal {
+                    code_matches += 1;
+                    code_row = Some(row);
+                }
+            }
+            let mut canonical_row = None;
+            let mut canonical_matches = 0usize;
+            for row in self.canonical.handler_rows() {
+                if row.ordinal() == *ordinal {
+                    canonical_matches += 1;
+                    canonical_row = Some(row);
+                }
+            }
+            let (Some(row), Some(code_row), Some(canonical_row)) =
+                (handler_row, code_row, canonical_row)
+            else {
+                return Ok(None);
+            };
+            if handler_matches != 1
+                || code_matches != 1
+                || canonical_matches != 1
+                || row.catch_type_index.is_none()
+                || row.start_bci >= row.end_bci
+                || code_row.start_bci != row.start_bci
+                || code_row.end_bci != row.end_bci
+                || code_row.handler_bci != row.handler_bci
+                || code_row.catch_type_index != row.catch_type_index
+                || canonical_row.catch_type_index() != row.catch_type_index
+                || canonical_row.handler_bci() != row.handler_bci
+                || canonical_row.handler().is_none_or(|handler| {
+                    handler.bci() != row.handler_bci || self.view.index_of(handler).is_none()
+                })
+            {
+                return Ok(None);
+            }
+            let this_range = (row.start_bci, row.end_bci);
+            if let Some(previous) = range
+                && previous != this_range
+            {
+                return Ok(None);
+            }
+            range = Some(this_range);
+        }
+        let Some((range_start, range_end)) = range else {
+            return Ok(None);
+        };
+        if range_start < try_id.bci() || range_start >= try_end {
+            return Ok(None);
+        }
+        for row in self.handlers {
+            poll(self.budget, Some(row.start_bci))?;
+            let overlaps = row.start_bci < range_end && range_start < row.end_bci;
+            if overlaps && !rows.contains(&row.ordinal) {
+                return Ok(None);
+            }
+        }
+        Ok(Some((range_start, range_end)))
+    }
+
+    /// Validate the exact same-range named rows allowed to own a protected loop. Exception edges
+    /// are accounted individually here; callers still pass only normal edges to the route closure.
+    fn named_loop_row_matches(&mut self, frame: &Frame, at: u32) -> Result<bool, StopReason> {
+        Ok(self.named_loop_range(frame, at)?.is_some())
     }
 
     /// Check all non-normal outgoing edges of one named-row owner without allowing them to become
@@ -23358,26 +23677,18 @@ impl Walker<'_> {
         owner: &CanonicalBlockId,
         frame: &Frame,
     ) -> Result<bool, StopReason> {
-        if !self.named_loop_row_matches(frame, owner.bci())? {
-            return Ok(false);
-        }
-        let [row] = self.handlers else {
+        let Some((range_start, range_end)) = self.named_loop_range(frame, owner.bci())? else {
             return Ok(false);
         };
-        let Some(canonical_handler) = self
-            .canonical
-            .handler_rows()
-            .iter()
-            .find(|candidate| candidate.ordinal() == row.ordinal)
-            .and_then(|candidate| candidate.handler())
-        else {
+        let Some(rows) = frame.named_catch_rows.as_ref() else {
             return Ok(false);
         };
         let work = self
             .canonical
             .edges()
             .len()
-            .saturating_add(self.canonical.throw_sites().len());
+            .saturating_add(self.canonical.throw_sites().len())
+            .saturating_mul(self.handlers.len().saturating_add(1));
         charge(
             self.budget,
             CountedBudgetDimension::AnalysisSteps,
@@ -23395,17 +23706,28 @@ impl Walker<'_> {
                     return Ok(false);
                 }
                 CanonicalEdgeKind::Exception { handler_ordinal } => {
-                    if handler_ordinal != row.ordinal
-                        || edge.to() != canonical_handler
+                    if !rows.contains(&handler_ordinal)
                         || !self.exception_edge_takeable(owner, handler_ordinal)
                     {
+                        return Ok(false);
+                    }
+                    let Some(canonical_handler) = self
+                        .canonical
+                        .handler_rows()
+                        .iter()
+                        .find(|candidate| candidate.ordinal() == handler_ordinal)
+                        .and_then(|candidate| candidate.handler())
+                    else {
+                        return Ok(false);
+                    };
+                    if edge.to() != canonical_handler {
                         return Ok(false);
                     }
                     let mut matching = false;
                     for site in self.canonical.throw_sites() {
                         poll(self.budget, Some(site.bci()))?;
                         if site.block() == owner && site.handlers().contains(&handler_ordinal) {
-                            if site.bci() < row.start_bci || site.bci() >= row.end_bci {
+                            if site.bci() < range_start || site.bci() >= range_end {
                                 return Ok(false);
                             }
                             matching = true;
@@ -23424,25 +23746,63 @@ impl Walker<'_> {
 
     /// Bind the complete protected physical span and its canonical exceptional-source inventory
     /// to this one candidate. The loop/route graph proof consumes only normal rows.
+    /// A range-end goto that `certified_try_exit` will certify again once the try body is closed.
+    /// An in-row return tail is not this bridge: its instructions overlap the range, so the scope
+    /// proof keeps that block in the physical set instead.
+    fn named_range_exit_bridge(
+        &self,
+        block: &CanonicalBlockId,
+        range_end: u32,
+        frame: &Frame,
+    ) -> bool {
+        let Some(boundary) = frame.boundary else {
+            return false;
+        };
+        if block.bci() != range_end {
+            return false;
+        }
+        let Some(instructions) = self.ssa.block(block).map(|block| block.instructions()) else {
+            return false;
+        };
+        let [only] = instructions else {
+            return false;
+        };
+        if only.bci() != range_end
+            || !matches!(self.operations.get(only.bci()), Some(Operation::Transfer))
+        {
+            return false;
+        }
+        let Some(node) = self.view.index_of(block) else {
+            return false;
+        };
+        self.view.successors(node) == [boundary]
+    }
+
     fn named_loop_scope_edges(
         &mut self,
         frame: &Frame,
         scoped: &BTreeSet<CanonicalBlockId>,
         at: u32,
     ) -> Result<bool, StopReason> {
-        if !self.named_loop_row_matches(frame, at)? {
-            return Ok(false);
-        }
-        let ([row], [canonical_row]) = (self.handlers, self.canonical.handler_rows()) else {
+        let Some((range_start, range_end)) = self.named_loop_range(frame, at)? else {
             return Ok(false);
         };
-        let Some(try_node) = frame
-            .own_try
-            .and_then(|node| self.view.id_of(node))
-            .cloned()
-        else {
+        let Some(rows) = frame.named_catch_rows.as_ref() else {
             return Ok(false);
         };
+        let Some(try_index) = frame.own_try else {
+            return Ok(false);
+        };
+        let Some(try_node) = self.view.id_of(try_index).cloned() else {
+            return Ok(false);
+        };
+        let protected_len = self
+            .canonical
+            .handler_rows()
+            .iter()
+            .filter(|row| rows.contains(&row.ordinal()))
+            .map(|row| row.protected().len())
+            .fold(0usize, usize::saturating_add);
         let inventory = scoped
             .len()
             .saturating_add(1)
@@ -23458,7 +23818,7 @@ impl Walker<'_> {
                     .len()
                     .saturating_mul(self.canonical.throw_sites().len().saturating_add(1)),
             )
-            .saturating_add(canonical_row.protected().len().saturating_mul(2));
+            .saturating_add(protected_len.saturating_mul(2));
         poll(self.budget, Some(at))?;
         charge(
             self.budget,
@@ -23466,8 +23826,6 @@ impl Walker<'_> {
             u64::try_from(inventory).unwrap_or(u64::MAX),
             Some(at),
         )?;
-        let mut physical = BTreeSet::from([try_node]);
-        physical.extend(scoped.iter().cloned());
         let mut physical_seen = BTreeSet::new();
         for block in self.canonical.blocks() {
             poll(self.budget, Some(block.id().bci()))?;
@@ -23477,16 +23835,56 @@ impl Walker<'_> {
             let mut overlaps = false;
             for instruction in ssa.instructions() {
                 poll(self.budget, Some(instruction.bci()))?;
-                overlaps |= row.start_bci <= instruction.bci() && instruction.bci() < row.end_bci;
+                overlaps |= range_start <= instruction.bci() && instruction.bci() < range_end;
             }
             if overlaps {
                 physical_seen.insert(block.id().clone());
             }
         }
-        // The terminal block at the protected return boundary is checked separately by the
-        // return-tail certificate; include it here because its expression instructions lie in-row.
-        if physical_seen != physical {
+        let mut considered = BTreeSet::from([try_node.clone()]);
+        considered.extend(scoped.iter().cloned());
+        let mut physical = BTreeSet::new();
+        let mut outside = Vec::new();
+        for id in &considered {
+            poll(self.budget, Some(id.bci()))?;
+            if physical_seen.contains(id) {
+                physical.insert(id.clone());
+            } else if scoped.contains(id) {
+                outside.push(id.clone());
+            } else {
+                return Ok(false);
+            }
+        }
+        if outside.len() > 1 {
             return Ok(false);
+        }
+        if let Some(bridge) = outside.first()
+            && !self.named_range_exit_bridge(bridge, range_end, frame)
+        {
+            return Ok(false);
+        }
+        if physical.iter().any(|block| !physical_seen.contains(block)) {
+            return Ok(false);
+        }
+        // Zero-prefix: the try starts at the loop header, so the loop's physical set is the
+        // whole protected span. A straight prefix is already visited and is checked again, as
+        // prefix ∪ child, when the exit bridge is certified.
+        if self.view.is_loop_header(try_index) {
+            if physical != physical_seen {
+                return Ok(false);
+            }
+        } else {
+            for block in &physical_seen {
+                if physical.contains(block) {
+                    continue;
+                }
+                let Some(node) = self.view.index_of(block) else {
+                    return Ok(false);
+                };
+                if !self.visited.contains(&node) {
+                    return Ok(false);
+                }
+            }
         }
         let mut edge_sources = BTreeSet::new();
         for edge in self.canonical.edges() {
@@ -23501,9 +23899,19 @@ impl Walker<'_> {
                     return Ok(false);
                 }
                 CanonicalEdgeKind::Exception { handler_ordinal } => {
-                    if !physical.contains(edge.from())
-                        || Some(edge.to()) != canonical_row.handler()
-                        || handler_ordinal != row.ordinal
+                    if !physical.contains(edge.from()) || !rows.contains(&handler_ordinal) {
+                        return Ok(false);
+                    }
+                    let Some(canonical_handler) = self
+                        .canonical
+                        .handler_rows()
+                        .iter()
+                        .find(|candidate| candidate.ordinal() == handler_ordinal)
+                        .and_then(|candidate| candidate.handler())
+                    else {
+                        return Ok(false);
+                    };
+                    if edge.to() != canonical_handler
                         || !self.exception_edge_takeable(edge.from(), handler_ordinal)
                     {
                         return Ok(false);
@@ -23513,7 +23921,7 @@ impl Walker<'_> {
                         poll(self.budget, Some(site.bci()))?;
                         if site.block() == edge.from() && site.handlers().contains(&handler_ordinal)
                         {
-                            if site.bci() < row.start_bci || site.bci() >= row.end_bci {
+                            if site.bci() < range_start || site.bci() >= range_end {
                                 return Ok(false);
                             }
                             matched = true;
@@ -23526,7 +23934,7 @@ impl Walker<'_> {
                             handler_ordinal,
                             frame,
                         )
-                        || !edge_sources.insert(edge.from().clone())
+                        || !edge_sources.insert((handler_ordinal, edge.from().clone()))
                     {
                         return Ok(false);
                     }
@@ -23534,10 +23942,15 @@ impl Walker<'_> {
             }
         }
         let mut protected = BTreeSet::new();
-        for owner in canonical_row.protected() {
-            poll(self.budget, Some(owner.bci()))?;
-            if !protected.insert(owner.clone()) {
-                return Ok(false);
+        for row in self.canonical.handler_rows() {
+            if !rows.contains(&row.ordinal()) {
+                continue;
+            }
+            for owner in row.protected() {
+                poll(self.budget, Some(owner.bci()))?;
+                if !protected.insert((row.ordinal(), owner.clone())) {
+                    return Ok(false);
+                }
             }
         }
         Ok(!edge_sources.is_empty() && edge_sources == protected)
@@ -23648,7 +24061,7 @@ impl Walker<'_> {
                 frame,
                 self.view.id_of(header).map_or(0, CanonicalBlockId::bci),
             )?;
-        if frame.boundary.is_some()
+        if (frame.boundary.is_some() && !named_row_context)
             || frame.if_arm.is_some()
             || frame.shared_tail.is_some()
             || frame.scope.is_some()
@@ -23667,9 +24080,7 @@ impl Walker<'_> {
             || frame.switch_continue.is_some()
             || self.method_synchronized != Some(false)
             || self.has_reachable_explicit_monitor
-            || (!self.handlers.is_empty() && !named_row_context)
-            || self.code.exception_handler_count as usize != usize::from(named_row_context)
-            || self.code.exception_handlers.len() != usize::from(named_row_context)
+            || !self.named_catch_handler_table_closed(named_row_context)
             || !self.loop_catch_terminal_owners.is_empty()
             || !self.catch_joins.is_empty()
             || self.fragmented.is_some()

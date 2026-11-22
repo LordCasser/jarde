@@ -187,6 +187,16 @@ pub(crate) enum RegionSummaryMismatch {
     /// clause's rows still match one-for-one in a reordered view, which is why the row agreement
     /// above cannot catch it: the order has to be proved on its own.
     ExceptionClauseOrderMismatch { handler: CanonicalBlockId },
+    /// A throw site's exception-table protection or dispatch handler disagrees with an admitted
+    /// closed ordinary named `try`'s lexical protected body and ordered clauses (A4.2).
+    ///
+    /// The admitted dispatch ([`super::Region::Try`]'s `named_dispatch`) makes the statement the
+    /// one owner of its lexical body's protection: every throw of a body block must sit inside the
+    /// physical range, dispatch through exactly the statement's ordered rows — as a contiguous
+    /// once-each subsequence where a nested exception region protects it first — and hold the
+    /// canonical exception edge to every clause its rows name. A throw outside the body that the
+    /// range or the rows still reach is the same disagreement from the other side.
+    ThrowSiteProtectionMismatch { block: CanonicalBlockId, bci: u32 },
     /// The target's arrival state does not name the boundary's recorded merge.
     MergeArrivalMismatch { block: CanonicalBlockId, slot: Slot },
     /// Along one normal edge, the successor's entry state disagrees with the predecessor's exit
@@ -507,6 +517,7 @@ pub(crate) fn reconcile_account(
     reconcile_stated_returns(summaries, regions, &mut mismatches);
     reconcile_exceptions(canonical, summaries, &mut mismatches);
     reconcile_exception_order(canonical, regions, &mut mismatches);
+    reconcile_named_try_dispatch(canonical, regions, budget, &mut mismatches)?;
     reconcile_boundary_edges(canonical, ssa, summaries, &mut mismatches);
     reconcile_effects(canonical, summaries, &mut mismatches);
     Ok(mismatches)
@@ -548,6 +559,7 @@ impl RegionSummaryMismatch {
             | Self::StatedReturnUnrecorded { block }
             | Self::ExceptionRowsMismatch { handler: block }
             | Self::ExceptionClauseOrderMismatch { handler: block } => vec![block.bci()],
+            Self::ThrowSiteProtectionMismatch { bci, .. } => vec![*bci],
             Self::ClaimedOutsideOwned { .. } => {
                 // The record states a block index, not a BCI, and the pair it usually fires
                 // with (`MissingOwnership`) names the block itself.
@@ -930,7 +942,10 @@ fn reconcile_exceptions(
 ///
 /// The order is read from the tree, and the table is what it must agree with. A statement holds at
 /// least two clauses for the fact to have content, and a clause whose rows the table does not
-/// resolve is the row agreement's business, not this proof's.
+/// resolve is the row agreement's business, not this proof's. An admitted closed ordinary named
+/// `try` is skipped here: [`reconcile_named_try_dispatch`] performs the strictly stronger
+/// ordered-row check on its own rows, and the min-ordinal reading of a multi-catch's interleaved
+/// rows would only restate what that proof already reports.
 fn reconcile_exception_order(
     canonical: &CanonicalCfg,
     regions: &[Region],
@@ -942,7 +957,14 @@ fn reconcile_exception_order(
         mismatches: &mut Vec<RegionSummaryMismatch>,
     ) {
         let clauses = region.exception_clauses();
-        if clauses.len() > 1 {
+        let admitted_dispatch = matches!(
+            region,
+            Region::Try {
+                named_dispatch: Some(_),
+                ..
+            }
+        );
+        if clauses.len() > 1 && !admitted_dispatch {
             let first_ordinal = |handler: &CanonicalBlockId| {
                 canonical
                     .handler_rows()
@@ -973,6 +995,245 @@ fn reconcile_exception_order(
     for region in regions {
         visit(region, canonical, mismatches);
     }
+}
+
+/// The blocks a nested exception region inside a protected body protects on its own: a
+/// descendant `Try`'s protected range — and, recursively, the `Try`/`Guard` regions its own
+/// clauses hold — and a descendant `Guard`'s owned blocks. The ordinary blocks of a clause body
+/// are handler code the clause's statement does not protect, so they enter this set only through
+/// a nested exception region inside them. A throw of one of these blocks dispatches through the
+/// nested region's rows before the enclosing statement's, which is why the inventory below must
+/// find the enclosing rows as a once-each subsequence of the site's handlers instead of its
+/// exact whole list.
+fn collect_nested_exception_blocks(region: &Region, out: &mut BTreeSet<CanonicalBlockId>) {
+    match region {
+        Region::Try { body, catches, .. } => {
+            for block in body.blocks() {
+                out.insert(block.clone());
+            }
+            for clause in catches {
+                collect_nested_exception_blocks(clause.body(), out);
+            }
+        }
+        Region::Guard { .. } => {
+            for block in region.blocks() {
+                out.insert(block.clone());
+            }
+        }
+        _ => {
+            for child in region.composed_children() {
+                collect_nested_exception_blocks(child, out);
+            }
+        }
+    }
+}
+
+/// The per-`Try` throw-site protection proof (A4.2), over the admitted closed ordinary named
+/// `try`s ([`super::Region::Try`]'s `named_dispatch`).
+///
+/// The boundary proofs above read the exception table against each clause's *handler*: one
+/// handler legitimately serves rows of several statements, so they cannot tell where one
+/// statement's protection ends. The admitted dispatch closes that gap: the statement is the one
+/// owner of a physical range, its clauses' rows are the table's own ordinals in order, and its
+/// protected body is a region of the tree — so every throw of that lexical body must sit inside
+/// the range, dispatch through exactly the statement's ordered rows, and hold the canonical
+/// exception edge to every clause its rows name. A throw outside the lexical body that the range
+/// or the rows still reach states protection the body does not hold, and refuses the same way.
+/// Non-ordinary `Try`s — fragmented, transparent, quoted-gap, synthetic — stay with the boundary
+/// proofs, which read their certificates' own facts.
+fn reconcile_named_try_dispatch(
+    canonical: &CanonicalCfg,
+    regions: &[Region],
+    budget: &mut Budget,
+    mismatches: &mut Vec<RegionSummaryMismatch>,
+) -> Result<(), StopReason> {
+    fn visit(
+        region: &Region,
+        has_enclosing_exception_region: bool,
+        canonical: &CanonicalCfg,
+        budget: &mut Budget,
+        mismatches: &mut Vec<RegionSummaryMismatch>,
+    ) -> Result<(), StopReason> {
+        let Region::Try {
+            lead,
+            body,
+            catches,
+            named_dispatch,
+            ..
+        } = region
+        else {
+            // A guard's whole statement is one protected shape, so its own children sit under
+            // an exception region; every other region inherits the flag it entered with.
+            let child_enclosing =
+                has_enclosing_exception_region || matches!(region, Region::Guard { .. });
+            for child in region.composed_children() {
+                visit(child, child_enclosing, canonical, budget, mismatches)?;
+            }
+            return Ok(());
+        };
+        let Some((range_start, range_end)) = named_dispatch else {
+            // The descent below is the same for an admitted and a non-admitted statement; only
+            // the per-site proof between here and there is.
+            visit(body, true, canonical, budget, mismatches)?;
+            for clause in catches {
+                visit(
+                    clause.body(),
+                    has_enclosing_exception_region,
+                    canonical,
+                    budget,
+                    mismatches,
+                )?;
+            }
+            return Ok(());
+        };
+
+        // A. The statement's own ordered rows, and the multi-catch grouping they state: the rows
+        // of one clause are consecutive in the table, so an ordinal at or below the rows read so
+        // far is either swapped clauses or an interleaved multi-catch — either way the clause
+        // order the JVM dispatches in is not the order the tree states.
+        let mut ordered_rows: Vec<u32> = Vec::new();
+        let mut previous_ordinal: Option<u32> = None;
+        for clause in catches {
+            let mut out_of_order = false;
+            for ordinal in clause.rows() {
+                if previous_ordinal.is_some_and(|previous| *ordinal <= previous) {
+                    out_of_order = true;
+                }
+                previous_ordinal =
+                    Some(previous_ordinal.map_or(*ordinal, |previous| previous.max(*ordinal)));
+                ordered_rows.push(*ordinal);
+            }
+            if out_of_order {
+                mismatches.push(RegionSummaryMismatch::ExceptionClauseOrderMismatch {
+                    handler: clause.handler().clone(),
+                });
+            }
+        }
+        // The rows name this clause's handler through the types the clause states: one row per
+        // named type, and no row the clause does not state.
+        for clause in catches {
+            let rows_agree = match clause.types() {
+                crate::guard::CatchTypes::Named(types) => {
+                    types.len() == clause.rows().len()
+                        && clause.rows().iter().zip(types.iter()).all(|(ordinal, ty)| {
+                            canonical.handler_rows().iter().any(|row| {
+                                row.ordinal() == *ordinal
+                                    && row.handler() == Some(clause.handler())
+                                    && row.catch_type_index() == Some(*ty)
+                            })
+                        })
+                }
+                crate::guard::CatchTypes::ProvenThrowable => false,
+            };
+            if !rows_agree {
+                mismatches.push(RegionSummaryMismatch::ExceptionRowsMismatch {
+                    handler: clause.handler().clone(),
+                });
+            }
+        }
+
+        // B. The lexical body, strictly from the region tree — never from the physical range:
+        // the range is the dispatch the body's throws must state, not the membership itself.
+        let body_blocks: BTreeSet<CanonicalBlockId> = body.blocks().into_iter().cloned().collect();
+        let mut nested_exception_blocks = BTreeSet::new();
+        collect_nested_exception_blocks(body, &mut nested_exception_blocks);
+        // The statement's own call path. An admitted statement always states at least one
+        // clause, so the clause reading resolves; the body fallback keeps a clause-less tree a
+        // clean per-site refusal instead of a panic.
+        let try_path = catches
+            .first()
+            .map(|clause| clause.handler().path())
+            .or_else(|| body_blocks.iter().next().map(|block| block.path()))
+            .unwrap_or(&[]);
+
+        // C. The throw-site inventory: every throw the body lexically holds, and every throw
+        // outside it the range or the rows still reach.
+        let exception_edges: BTreeSet<(&CanonicalBlockId, &CanonicalBlockId, u32)> = canonical
+            .edges()
+            .iter()
+            .filter_map(|edge| match edge.kind() {
+                CanonicalEdgeKind::Exception { handler_ordinal } => {
+                    Some((edge.from(), edge.to(), handler_ordinal))
+                }
+                _ => None,
+            })
+            .collect();
+        for site in canonical.throw_sites() {
+            poll(budget, Some(site.bci()))?;
+            let in_lexical_body = body_blocks.contains(site.block())
+                && !(lead.0 <= site.bci() && site.bci() < lead.1);
+            let same_path = site.block().path() == try_path;
+            let in_physical_range =
+                same_path && *range_start <= site.bci() && site.bci() < *range_end;
+            let protected = if in_lexical_body {
+                let under_other = has_enclosing_exception_region
+                    || nested_exception_blocks.contains(site.block());
+                // Check 1: the physical range covers the site. Check 2: the site dispatches
+                // through exactly this statement's ordered rows — verbatim where this statement
+                // is the innermost protection, as a contiguous once-each subsequence where a
+                // nested region's rows run first.
+                let mut protected = in_physical_range;
+                if protected && !under_other {
+                    protected = site.handlers() == ordered_rows.as_slice();
+                } else if protected {
+                    protected = !ordered_rows.is_empty()
+                        && site
+                            .handlers()
+                            .windows(ordered_rows.len())
+                            .any(|window| window == ordered_rows.as_slice())
+                        && ordered_rows.iter().all(|ordinal| {
+                            site.handlers().iter().filter(|h| h == &ordinal).count() == 1
+                        });
+                }
+                // Check 3: the canonical exception edge each clause's rows state, from this
+                // block to this clause's handler.
+                for clause in catches {
+                    for ordinal in clause.rows() {
+                        if !exception_edges.contains(&(site.block(), clause.handler(), *ordinal)) {
+                            protected = false;
+                        }
+                    }
+                }
+                protected
+            } else {
+                // Outside the lexical body, the range or the rows reaching this site states
+                // protection the body does not hold.
+                !(same_path
+                    && (in_physical_range
+                        || site
+                            .handlers()
+                            .iter()
+                            .any(|ordinal| ordered_rows.contains(ordinal))))
+            };
+            if !protected {
+                mismatches.push(RegionSummaryMismatch::ThrowSiteProtectionMismatch {
+                    block: site.block().clone(),
+                    bci: site.bci(),
+                });
+            }
+        }
+
+        // The protected range is the statement's own protection, so its sites sit under the
+        // rows the statement binds, whichever reading the proof gave them. A clause body is
+        // handler code outside that protection: it inherits the flag this statement entered
+        // with, so a nested `try` there keeps the strict exact-dispatch reading unless an
+        // outer exception region encloses the whole statement.
+        visit(body, true, canonical, budget, mismatches)?;
+        for clause in catches {
+            visit(
+                clause.body(),
+                has_enclosing_exception_region,
+                canonical,
+                budget,
+                mismatches,
+            )?;
+        }
+        Ok(())
+    }
+    for region in regions {
+        visit(region, false, canonical, budget, mismatches)?;
+    }
+    Ok(())
 }
 
 /// One slot's disagreement along a normal edge, as the boundary proof classifies it.

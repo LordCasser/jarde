@@ -232,7 +232,7 @@ fn run_loop5_try_level(
     let result = walker.try_level(start, node, &Frame::default(), shape, None);
     let published = result
         .as_ref()
-        .is_ok_and(|(body, _, _, _, _)| loop5_return_tail_body(body));
+        .is_ok_and(|(body, _, _, _, _, _)| loop5_return_tail_body(body));
     let snapshot = Loop5WalkSnapshot {
         visited: walker.visited.clone(),
         unclosed_tail_at: walker.unclosed_tail_at,

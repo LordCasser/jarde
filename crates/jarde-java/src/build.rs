@@ -6341,6 +6341,7 @@ fn own_blocks(region: &Region) -> Vec<CanonicalBlockId> {
             catches,
             normal_exit_bci: _,
             transparent,
+            ..
         } => {
             let mut blocks = prefix.clone();
             blocks.extend(body.blocks().into_iter().cloned());
@@ -24800,6 +24801,7 @@ impl<'a> Builder<'a> {
             catches,
             normal_exit_bci,
             transparent,
+            ..
         } = region
         else {
             unreachable!("try_region is dispatched only for Region::Try")

@@ -19032,6 +19032,11 @@ pub(crate) struct CatchSite {
     /// The local slot the handler's own first instruction stores the caught exception into: the
     /// clause's parameter.
     pub(crate) parameter: u16,
+    /// The clause's exception-table ordinals, in the table's own order: one ordinal per named
+    /// type, the row this statement's dispatch hands that type through. The JVM dispatches in
+    /// this order, so it is the order the clauses — and the types of a multi-catch — are
+    /// written in, and the identity the summary's throw-site proof reconciles against.
+    pub(crate) rows: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -19680,6 +19685,7 @@ fn exception_only_catch(
         types: CatchTypes::ProvenThrowable,
         handler,
         parameter: *parameter,
+        rows: vec![row.ordinal],
     }))
 }
 
@@ -19827,11 +19833,13 @@ fn clause_sites(facts: &Facts<'_>, rows: &[&ExceptionHandlerFact]) -> Option<Vec
                 if let CatchTypes::Named(indices) = &mut site.types {
                     indices.push(type_index);
                 }
+                site.rows.push(row.ordinal);
             }
             _ => sites.push(CatchSite {
                 types: CatchTypes::Named(vec![type_index]),
                 handler,
                 parameter: *slot,
+                rows: vec![row.ordinal],
             }),
         }
     }
