@@ -119,7 +119,11 @@ fn method_keys(report: &ClassSourceReport) -> BTreeSet<(Vec<u8>, Vec<u8>)> {
         .collect()
 }
 
-fn physical_bcis(bytes: &[u8], name: &str, descriptor: &str) -> BTreeSet<u32> {
+fn physical_facts(
+    bytes: &[u8],
+    name: &str,
+    descriptor: &str,
+) -> Vec<jarde_reader::classfile::InstructionFact> {
     let mut budget = task_budget(&[]).expect("reader task budget");
     let facts = inspect_method_bytecode(
         bytes,
@@ -134,8 +138,11 @@ fn physical_bcis(bytes: &[u8], name: &str, descriptor: &str) -> BTreeSet<u32> {
         facts.stopped_at.is_none(),
         "physical instruction scan is complete"
     );
-    facts
-        .instructions
+    facts.instructions
+}
+
+fn physical_bcis(bytes: &[u8], name: &str, descriptor: &str) -> BTreeSet<u32> {
+    physical_facts(bytes, name, descriptor)
         .into_iter()
         .map(|instruction| instruction.bci)
         .collect()
@@ -193,6 +200,48 @@ fn assert_source_map(input: &Input, member: &ClassSourceMethod, name: &str, desc
         assert!(
             mapped.contains(&123),
             "Loop5 source map retains terminal return BCI 123"
+        );
+        // The one physical instruction the quote map leaves out is exactly the `goto` the
+        // presented text omits — the same single-BCI gap on every frozen leg.
+        let gap = physical
+            .difference(&mapped)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            gap,
+            BTreeSet::from([103]),
+            "{}: Loop5 test's unmapped physical origins",
+            input.label
+        );
+        // The omitted instruction is the loop's own jump: a `goto` whose signed 16-bit offset
+        // reaches the physical loop header at BCI 14.
+        let jump = physical_facts(input.target_class, name, descriptor)
+            .into_iter()
+            .find(|instruction| instruction.bci == 103)
+            .expect("BCI 103 is a physical instruction");
+        assert_eq!(
+            jump.opcode, 0xa7,
+            "{}: the omitted instruction is a `goto`",
+            input.label
+        );
+        assert_eq!(
+            jump.width, 3,
+            "{}: the `goto` spans its two operand bytes",
+            input.label
+        );
+        let operands = &input.target_class[jump.operands_span.start as usize
+            ..(jump.operands_span.start + jump.operands_span.length) as usize];
+        assert_eq!(
+            operands.len(),
+            2,
+            "{}: the `goto` carries exactly its 16-bit offset",
+            input.label
+        );
+        let target = i64::from(103) + i64::from(i16::from_be_bytes([operands[0], operands[1]]));
+        assert_eq!(
+            target, 14,
+            "{}: the `goto` at BCI 103 jumps to the loop header",
+            input.label
         );
     }
 }

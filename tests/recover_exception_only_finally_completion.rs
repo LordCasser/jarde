@@ -2,6 +2,9 @@
 //! structured `try`/`finally`. The sealed seven-method class is also kept whole: this pins only its
 //! `tryThrowsFinallyRuns` member and does not claim its two explicit-finally controls.
 use jarde::*;
+use jarde_jvm::ir::Quality;
+use jarde_reader::classfile::{MethodSelector, inspect_method_bytecode};
+use std::collections::BTreeSet;
 use std::slice;
 
 const POSITIVE_LEGS: &[(&str, &[u8])] = &[
@@ -245,6 +248,64 @@ fn both_compilers_recover_the_independent_complete_source_with_all_physical_orig
     }
 }
 
+fn sealed_member<'a>(
+    report: &'a ClassSourceReport,
+    name: &str,
+    descriptor: &str,
+) -> &'a ClassSourceMethod {
+    report
+        .methods
+        .iter()
+        .find(|member| {
+            member.item.name.raw().0 == name.as_bytes()
+                && member.item.descriptor.raw().0 == descriptor.as_bytes()
+        })
+        .unwrap_or_else(|| panic!("missing method {name}{descriptor}"))
+}
+
+fn sealed_body(member: &ClassSourceMethod) -> &RecoveryReport {
+    match &member.outcome {
+        ClassSourceOutcome::Recovered { report, .. } => report,
+        other => panic!("expected a recovered body report: {other:?}"),
+    }
+}
+
+fn physical_bcis(bytes: &[u8], name: &str, descriptor: &str) -> BTreeSet<u32> {
+    let mut budget = task_budget(&[]).expect("reader task budget");
+    let facts = inspect_method_bytecode(
+        bytes,
+        MethodSelector {
+            name: JvmBytes(name.as_bytes().to_vec()),
+            descriptor: JvmBytes(descriptor.as_bytes().to_vec()),
+        },
+        &mut budget,
+    )
+    .expect("the frozen original Code is inspectable");
+    assert!(
+        facts.stopped_at.is_none(),
+        "physical instruction scan is complete"
+    );
+    facts
+        .instructions
+        .into_iter()
+        .map(|instruction| instruction.bci)
+        .collect()
+}
+
+/// The BCIs the body's own `// @bytecode` quote lines name.
+fn quoted_bcis(text: &str) -> BTreeSet<u32> {
+    let mut quoted = BTreeSet::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("// @bytecode ") else {
+            continue;
+        };
+        for token in rest.split_whitespace() {
+            quoted.insert(token.parse().expect("a quoted BCI is a number"));
+        }
+    }
+    quoted
+}
+
 #[test]
 fn both_sealed_originals_recover_only_the_throwing_target_and_keep_all_seven_methods() {
     let mut cross_compiler_text: Option<String> = None;
@@ -296,6 +357,76 @@ fn both_sealed_originals_recover_only_the_throwing_target_and_keep_all_seven_met
                     .iter()
                     .any(|method| method.item.name.raw().0 == name.as_bytes()),
                 "{leg}: the original physical method `{name}` remains present"
+            );
+        }
+        // The two explicit-finally controls stay quoted fallbacks: their shapes are not claimed,
+        // and the quote names every physical instruction the fallback keeps.
+        for (name, descriptor) in [("finallyReturns", "()I"), ("finallyThrows", "()I")] {
+            let member = sealed_member(&default, name, descriptor);
+            let body = sealed_body(member);
+            assert_eq!(
+                body.quality,
+                Quality::Fallback,
+                "{leg}: {name} keeps its fallback quality:\n{}",
+                body.text
+            );
+            assert!(
+                body.text.contains("@bytecode"),
+                "{leg}: {name} quotes its fallback region:\n{}",
+                body.text
+            );
+            assert_eq!(
+                body.fallbacks,
+                ["jre_region_exception_edge", "jre_region_uncovered_blocks"],
+                "{leg}: {name} keeps its observed fallback codes"
+            );
+            let physical = physical_bcis(bytes, name, descriptor);
+            let mapped: BTreeSet<u32> = body
+                .source_map
+                .segments()
+                .iter()
+                .flat_map(|segment| segment.origin().bcis())
+                .collect();
+            for segment in body.source_map.segments() {
+                for anchor in
+                    std::iter::once(segment.origin().primary()).chain(segment.origin().derived())
+                {
+                    assert_eq!(
+                        anchor.method(),
+                        Some(&member.item.identity),
+                        "{leg}: {name} anchors name the member itself"
+                    );
+                    assert!(
+                        physical.contains(&anchor.bci()),
+                        "{leg}: {name} BCI {} is physical",
+                        anchor.bci()
+                    );
+                }
+            }
+            assert_eq!(
+                mapped, physical,
+                "{leg}: {name} anchors every physical instruction of its fallback:\n{}",
+                body.text
+            );
+            assert_eq!(
+                quoted_bcis(&body.text),
+                physical,
+                "{leg}: {name} quotes exactly the physical instructions"
+            );
+            // The `all` evidence selection answers the same two shapes the same way.
+            let all_body = sealed_body(sealed_member(&all, name, descriptor));
+            assert_eq!(
+                body.quality, all_body.quality,
+                "{leg}: {name} quality stable"
+            );
+            assert_eq!(body.text, all_body.text, "{leg}: {name} text stable");
+            assert_eq!(
+                body.source_map, all_body.source_map,
+                "{leg}: {name} source map stable"
+            );
+            assert_eq!(
+                body.diagnostics, all_body.diagnostics,
+                "{leg}: {name} diagnostics stable"
             );
         }
     }

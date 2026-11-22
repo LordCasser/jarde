@@ -102,7 +102,11 @@ fn method_keys(report: &ClassSourceReport) -> BTreeSet<(Vec<u8>, Vec<u8>)> {
         .collect()
 }
 
-fn physical_bcis(bytes: &[u8], name: &str, descriptor: &str) -> BTreeSet<u32> {
+fn physical_facts(
+    bytes: &[u8],
+    name: &str,
+    descriptor: &str,
+) -> Vec<jarde_reader::classfile::InstructionFact> {
     let mut budget = task_budget(&[]).expect("reader task budget");
     let facts = inspect_method_bytecode(
         bytes,
@@ -117,8 +121,11 @@ fn physical_bcis(bytes: &[u8], name: &str, descriptor: &str) -> BTreeSet<u32> {
         facts.stopped_at.is_none(),
         "physical instruction scan is complete"
     );
-    facts
-        .instructions
+    facts.instructions
+}
+
+fn physical_bcis(bytes: &[u8], name: &str, descriptor: &str) -> BTreeSet<u32> {
+    physical_facts(bytes, name, descriptor)
         .into_iter()
         .map(|instruction| instruction.bci)
         .collect()
@@ -138,6 +145,7 @@ fn assert_source_map(input: &Input, member: &ClassSourceMethod) {
         "{}: source map exists",
         input.label
     );
+    let mut mapped = BTreeSet::new();
     for segment in body.source_map.segments() {
         assert!(segment.start() <= segment.end());
         assert!(
@@ -156,7 +164,52 @@ fn assert_source_map(input: &Input, member: &ClassSourceMethod) {
                 "BCI {} is physical in {name}{descriptor}",
                 anchor.bci()
             );
+            mapped.insert(anchor.bci());
         }
+    }
+    if name == "writeMore" {
+        // The physical instruction the quote map leaves out is exactly the retry `goto` the
+        // presented text omits — the same single-BCI gap on every frozen leg.
+        let gap = physical
+            .difference(&mapped)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            gap,
+            BTreeSet::from([88]),
+            "{}: writeMore's unmapped physical origins",
+            input.label
+        );
+        // The omitted instruction is the jump itself: a `goto` whose signed 16-bit offset reaches
+        // the loop's retry target at BCI 91.
+        let jump = physical_facts(input.target_class, name, descriptor)
+            .into_iter()
+            .find(|instruction| instruction.bci == 88)
+            .expect("BCI 88 is a physical instruction");
+        assert_eq!(
+            jump.opcode, 0xa7,
+            "{}: the omitted instruction is a `goto`",
+            input.label
+        );
+        assert_eq!(
+            jump.width, 3,
+            "{}: the `goto` spans its two operand bytes",
+            input.label
+        );
+        let operands = &input.target_class[jump.operands_span.start as usize
+            ..(jump.operands_span.start + jump.operands_span.length) as usize];
+        assert_eq!(
+            operands.len(),
+            2,
+            "{}: the `goto` carries exactly its 16-bit offset",
+            input.label
+        );
+        let target = i64::from(88) + i64::from(i16::from_be_bytes([operands[0], operands[1]]));
+        assert_eq!(
+            target, 91,
+            "{}: the `goto` at BCI 88 jumps to the retry target",
+            input.label
+        );
     }
 }
 

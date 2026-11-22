@@ -38,6 +38,7 @@
 //! run).
 
 use jarde::*;
+use jarde_jvm::ir::Quality;
 use rawzip::{CompressionMethod, ZipArchiveWriter, path::EntryPath};
 use std::fs;
 use std::io::{Cursor, Write};
@@ -492,5 +493,177 @@ fn the_rendered_text_runs_with_the_inner_lock_held() {
         String::from_utf8_lossy(&refused.stderr).contains("jarde_refused_body"),
         "the refusal names the reserved marker:\n{}",
         String::from_utf8_lossy(&refused.stderr)
+    );
+}
+
+/// One monitor, three exits: a normal body end, a `return` that first evaluates its value, and a
+/// thrown `RuntimeException`. Each exit's presented text must keep every subsequent read outside
+/// the braces — so the driver, compiled once and run against the original class and against the
+/// recovered text, sees `Thread.holdsLock` false after each leg and the thrown object returned by
+/// identity.
+const MONITOR_RELEASE_PROBE: &str = r#"public final class MonitorReleaseProbe {
+    public static void run(Object lock, Runnable body) {
+        synchronized (lock) {
+            body.run();
+        }
+    }
+
+    public static int returned(Object lock) {
+        synchronized (lock) {
+            return 17;
+        }
+    }
+}
+"#;
+
+const MONITOR_RELEASE_DRIVER: &str = r#"public final class MonitorReleaseDriver {
+    public static void main(String[] args) {
+        Object lock = new Object();
+        int[] calls = new int[1];
+        RuntimeException boom = new RuntimeException("boom");
+
+        MonitorReleaseProbe.run(lock, () -> {
+            if (!Thread.holdsLock(lock)) throw new AssertionError("not held in normal");
+            calls[0]++;
+        });
+        if (Thread.holdsLock(lock)) throw new AssertionError("still held after normal");
+        System.out.println("normal calls=" + calls[0] + " released=" + !Thread.holdsLock(lock));
+
+        int r = MonitorReleaseProbe.returned(lock);
+        if (Thread.holdsLock(lock)) throw new AssertionError("still held after return");
+        if (r != 17) throw new AssertionError("return value changed: " + r);
+        System.out.println("return value=" + r + " released=" + !Thread.holdsLock(lock));
+
+        try {
+            MonitorReleaseProbe.run(lock, () -> {
+                if (!Thread.holdsLock(lock)) throw new AssertionError("not held in throw");
+                calls[0]++;
+                throw boom;
+            });
+            throw new AssertionError("the throw leg did not throw");
+        } catch (RuntimeException caught) {
+            if (caught != boom) throw new AssertionError("thrown identity changed: " + caught);
+            if (Thread.holdsLock(lock)) throw new AssertionError("still held after throw");
+        }
+        System.out.println("throw identity=exact calls=" + calls[0] + " released=" + !Thread.holdsLock(lock));
+    }
+}
+"#;
+
+const MONITOR_RELEASE_STDOUT: &str = "normal calls=1 released=true\n\
+                                      return value=17 released=true\n\
+                                      throw identity=exact calls=2 released=true\n";
+
+#[test]
+fn returns_throws_and_fallthrough_release_the_same_monitor() {
+    let temp = TempDir::new("MonitorReleaseProbe");
+    let rendered = temp.path().join("rendered");
+    let original = temp.path().join("original");
+    let driver = temp.path().join("driver");
+    fs::create_dir_all(&rendered).expect("create the rendered directory");
+    fs::create_dir_all(&original).expect("create the original directory");
+    fs::create_dir_all(&driver).expect("create the driver directory");
+
+    fs::write(
+        temp.path().join("MonitorReleaseProbe.java"),
+        MONITOR_RELEASE_PROBE,
+    )
+    .expect("write the fixture source");
+    let fixture = Command::new("javac")
+        .args(["--release", "8", "-Xlint:-options", "-d"])
+        .arg(&original)
+        .arg(temp.path().join("MonitorReleaseProbe.java"))
+        .output()
+        .expect("the installed JDK provides javac");
+    assert!(
+        fixture.status.success(),
+        "javac rejected the fixture source:\n{}",
+        String::from_utf8_lossy(&fixture.stderr)
+    );
+    let bytes = fs::read(original.join("MonitorReleaseProbe.class"))
+        .expect("read the compiled fixture class");
+
+    let snapshot = open(&zip_of(&[(b"MonitorReleaseProbe.class", &bytes)]));
+    let report = class_source_of(
+        &snapshot,
+        "MonitorReleaseProbe",
+        EnvironmentPolicy::PlainJar,
+    );
+    for name in ["run", "returned"] {
+        assert_eq!(
+            recovered(&report, name).quality,
+            Quality::Structured,
+            "{name} recovers as a structured statement:\n{}",
+            method_of(&report, name).text
+        );
+        assert!(
+            method_of(&report, name).text.contains("synchronized"),
+            "{name} presents the monitor region:\n{}",
+            method_of(&report, name).text
+        );
+    }
+    let source = stripped(&report.text);
+    fs::write(rendered.join("MonitorReleaseProbe.java"), &source)
+        .expect("write the presented text");
+    let compile = Command::new("javac")
+        .args(["--release", "8", "-Xlint:-options", "-d"])
+        .arg(&rendered)
+        .arg(rendered.join("MonitorReleaseProbe.java"))
+        .output()
+        .expect("the installed JDK provides javac");
+    assert!(
+        compile.status.success(),
+        "javac rejected the presented text:\n{}\n{source}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    // One driver, compiled once, so both legs execute the exact same bytecode and differ only in
+    // which `MonitorReleaseProbe` their classpath resolves.
+    fs::write(
+        driver.join("MonitorReleaseDriver.java"),
+        MONITOR_RELEASE_DRIVER,
+    )
+    .expect("write the driver source");
+    let driver_compile = Command::new("javac")
+        .args(["--release", "8", "-Xlint:-options", "-cp"])
+        .arg(&original)
+        .arg("-d")
+        .arg(&driver)
+        .arg(driver.join("MonitorReleaseDriver.java"))
+        .output()
+        .expect("the installed JDK provides javac");
+    assert!(
+        driver_compile.status.success(),
+        "javac rejected the driver source:\n{}",
+        String::from_utf8_lossy(&driver_compile.stderr)
+    );
+
+    let mut stdouts = Vec::new();
+    for (leg, classpath) in [
+        ("original", original.as_path()),
+        ("rendered", rendered.as_path()),
+    ] {
+        let run = Command::new("java")
+            .args(["-Xverify:all", "-cp"])
+            .arg(format!("{}:{}", driver.display(), classpath.display()))
+            .arg("MonitorReleaseDriver")
+            .output()
+            .expect("the installed JDK provides java");
+        let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+        assert!(
+            run.status.success(),
+            "{leg}: the driver failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            stdout, MONITOR_RELEASE_STDOUT,
+            "{leg}: every exit leaves the monitor released and the effects in order"
+        );
+        stdouts.push(stdout);
+    }
+    assert_eq!(
+        stdouts[0], stdouts[1],
+        "the presented text answers what the class answers:\n{}",
+        source
     );
 }
