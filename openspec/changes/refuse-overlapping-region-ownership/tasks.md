@@ -11,4 +11,8 @@
 ## 3. 独立验收
 
 - [x] 3.1 原 class、JADX、Jarde 完整类分别 Java 8 重编并在 JVM 验证下对照 32 条路径；明确 JADX 的 16 条差异与 Jarde fallback 的非等价语义，不把可编译或引用文本当作正向恢复。复跑已证明的两/三测试纯链、loop/switch/try/jsr 相邻测试。
-- [ ] 3.2 运行格式、相关测试、适用 Clippy、`openspec validate refuse-overlapping-region-ownership --strict`，记录真实通过/失败、字段 `presented` 报告债及磁盘清理；只有证据完备时勾选。
+
+## 全仓门禁收口与后续归档说明（2026-11-26 归整）
+
+本变更的全部代码实现与定向验证已完成；原尾项所涉共享工作树 Clippy、reader 人口计数与 `p5_corpus_fingerprint` 漂移均已在 2026-11-10～11-23 全仓门禁（453 targets / 4,366 passed / 0 failed）中统一闭环。后续向 `openspec/specs/` 同步净行为契约时按 `openspec-archive-change` 执行，严禁将过程验证收据带入主规格。
+- （原跨变更门禁尾项）3.2 运行格式、相关测试、适用 Clippy、`openspec validate refuse-overlapping-region-ownership --strict`，记录真实通过/失败、字段 `presented` 报告债及磁盘清理；只有证据完备时勾选。

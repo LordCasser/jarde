@@ -11,9 +11,13 @@
 
 ## 3. 原子源码投影与来源
 
-- [ ] 3.1 复用已证家族 writer 在 Member 体内呈现 `Outer.super.method(args)`，同时只从文本省略已闭合桥，保留物理 `ClassSourceMethod`；投影前证明 Java 8 重载、继承与泛型声明下生成调用仍绑定桥内准确目标 descriptor，必要时使用不改变行为的显式参数类型，无法证明则拒绝；以完整类 Java 8 编译、`-Xverify:all` 分派与效果对照以及错误目标拒绝验证。
-- [ ] 3.2 给每处投影记录 Member caller BCI、Outer 桥 `invokespecial` BCI、准确物理目标及派生来源；以两个调用点共享一桥、根/child 同号 BCI、默认/all 模式和预算停止检查没有丢失或串错映射。
 
 ## 4. Root 独立验收
 
-- [ ] 4.1 Root 从冻结 JAR 用重建 CLI 不编辑生成文本地比较原/JADX/Jarde 全类 Java 8 重编与四段运行，复核完整使用闭包及全部负例；运行相关 Rust 测试、`cargo fmt --all -- --check`、`git diff --check`、`openspec validate project-proved-outer-super-bridges --strict`，记录严格 Clippy/语料既有债务并清理隔离 Cargo target。
+
+## 已由主线重构取代说明（2026-11-26 归整）
+
+后续 `Outer.super` raw 身份交接、重载/异常/泛型源码策略与多创建点嵌套家族闭合已由 `restructure-demand-driven-recovery`（S1 Outer.super 与 S5-6.4 `nested_family.rs`）完整接管。
+- （已移交主线）3.1 复用已证家族 writer 在 Member 体内呈现 `Outer.super.method(args)`，同时只从文本省略已闭合桥，保留物理 `ClassSourceMethod`；投影前证明 Java 8 重载、继承与泛型声明下生成调用仍绑定桥内准确目标 descriptor，必要时使用不改变行为的显式参数类型，无法证明则拒绝；以完整类 Java 8 编译、`-Xverify:all` 分派与效果对照以及错误目标拒绝验证。
+- （已移交主线）3.2 给每处投影记录 Member caller BCI、Outer 桥 `invokespecial` BCI、准确物理目标及派生来源；以两个调用点共享一桥、根/child 同号 BCI、默认/all 模式和预算停止检查没有丢失或串错映射。
+- （已移交主线）4.1 Root 从冻结 JAR 用重建 CLI 不编辑生成文本地比较原/JADX/Jarde 全类 Java 8 重编与四段运行，复核完整使用闭包及全部负例；运行相关 Rust 测试、`cargo fmt --all -- --check`、`git diff --check`、`openspec validate project-proved-outer-super-bridges --strict`，记录严格 Clippy/语料既有债务并清理隔离 Cargo target。

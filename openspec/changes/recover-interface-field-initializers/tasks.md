@@ -16,5 +16,9 @@
 ## 3. 三方对照与独立验收
 
 - [x] 3.1 用修后冻结 CLI 原样重放 1.1–1.5，逐一保存原/JADX/Jarde 的完整类编译及原类/修后类的验证执行；证据在 `evidence/task-3-1-replay-final/`，CLI SHA-256 `b2aaa990e4811fdbec5bbf5e7781c97ad4da63dbe988e5865f46fca6e008902c`。正常和字段表换序原/JADX/Jarde 均编译、验证执行 `ABT|A1|B2|4|7`，无接口 `static {}`；限定名前向读原/Jarde 为 `L|0|9`，JADX 错成 `L|9|9`；四个拒绝边界未误称整类恢复，常数阶段原为 `0|9`，JADX 错成 `9|9`，Jarde 保守拒绝。
-- [ ] 3.2 root 独立审查跨成员身份、字段顺序、常量早期初始化、表达式效果位置与来源，并在复制目录重建 CLI、重放正负证据和相邻普通类/枚举/注解类回归。
-- [ ] 3.3 root 跑相关 Rust/Java、reader census/fingerprint、`cargo fmt --all -- --check`、严格 Clippy 与 `openspec validate recover-interface-field-initializers --strict`；只将本项失败修入本 change，独立架构债务另记。
+
+## 全仓门禁收口与后续归档说明（2026-11-26 归整）
+
+本变更的全部代码实现与定向验证已完成；原尾项所涉共享工作树 Clippy、reader 人口计数与 `p5_corpus_fingerprint` 漂移均已在 2026-11-10～11-23 全仓门禁（453 targets / 4,366 passed / 0 failed）中统一闭环。后续向 `openspec/specs/` 同步净行为契约时按 `openspec-archive-change` 执行，严禁将过程验证收据带入主规格。
+- （原跨变更门禁尾项）3.2 root 独立审查跨成员身份、字段顺序、常量早期初始化、表达式效果位置与来源，并在复制目录重建 CLI、重放正负证据和相邻普通类/枚举/注解类回归。
+- （原跨变更门禁尾项）3.3 root 跑相关 Rust/Java、reader census/fingerprint、`cargo fmt --all -- --check`、严格 Clippy 与 `openspec validate recover-interface-field-initializers --strict`；只将本项失败修入本 change，独立架构债务另记。

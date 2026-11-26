@@ -272,7 +272,7 @@ jarde 交付的单位是**方法体 + 它的四个平面**（content/quality/rep
 
 ## 规格与验证
 
-当前架构调整已按[D12有限范围验收S1](openspec/changes/restructure-demand-driven-recovery/results/architecture-completion-v1/acceptance.json)，进度23/65，下一步S2a变量合法化，随后S3a求值顺序基线。raw/来源、typed stop、有效成功与旧失败分类、适用30项资源配置均有实际证据；原bulk失败和E1–E7独立债务保留。公开Java断言仍为unbound预览，Engine以私有同次读取提交binding，可选evidence不改变主体。预算停止保留原始维度、consumed/requested及elapsed首因，Code事实经query/callee传播原Error，停止后截断后继Body；恢复/解析合同为50/5。具体语法问题按D13留待架构完成后复核。
+当前主线重构 [restructure-demand-driven-recovery](openspec/changes/restructure-demand-driven-recovery/proposal.md) 已完成 `S0`、`S1`、`S2a`、`S2b-3.8`、`S3a`、`S3b`、`S4`（见 [S4 阶段验收](openspec/changes/restructure-demand-driven-recovery/verification-s4.md)）与 `S5-6.1`（进度 **45/65**）；下一步按 [design.md D14](openspec/changes/restructure-demand-driven-recovery/design.md#d14-逐级分层抽象按职责目录拆分与结构化单遍发射契约) 与 [handoff.md](handoff.md) 收口在途 `S5-6.2`、跨包 `HeaderDemandScope`/`RecoveryFactPort` 供给底座、`S2b` 继承泛型传播、结构化 `ClassUnit` 单遍发射器与 `S6` 按需查询管线。公开 Java 恢复入口仅返回未认证预览，Engine 以私有同次读取提交产物绑定，可选 `evidence` 不改变正文或恢复准入；具体语法扩展按 `D13` 留待主线架构收口后复核。
 
 | 内容 | 入口 |
 | --- | --- |

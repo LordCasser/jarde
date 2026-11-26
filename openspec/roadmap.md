@@ -56,7 +56,7 @@ P0–P5 与分层已按各阶段范围归档：P2 29/29、分层 7/7、P3 12/12�
 
 相关入口：[OpenSpec 规划入口](README.md)、[技术栈与依赖选型](dependencies.md)、[架构验收与阶段映射](acceptance.md)。
 
-**最新完成判定（复核 `ad0ffa6`，最后生产实现 `5c35cbf`）：T1–T4 约定判据通过，本轮确认关闭。** [第四轮复核](completion-review.md) 重跑针对性与编译执行、debug/release 深链门禁，核对三项归档及 CI；新发现 P1/T5：`append(int)` 消费 char 表达式时丢数值转换，另行处理。CLI 文档预算、类型忠实度等已登记边界保留，不能宣称全部恢复正确。性能专项及并行全量导出仍各 0/22。
+**历史完成判定（复核 `ad0ffa6`，当时生产实现 `5c35cbf`）：T1–T4 约定判据通过。** [第四轮复核](completion-review.md) 重跑针对性与编译执行、debug/release 深链门禁，核对三项归档及 CI；其后发现的 P1/T5（`append(int)` 消费 `char` 转换）、`optimize-demand-workloads`（22/22）与 `add-parallel-bulk-recovery`（22/22）均已完成收口，当前主线架构收敛与剩余 `bulk` 关闭门（E2/S6）统一由 [restructure-demand-driven-recovery](changes/restructure-demand-driven-recovery/proposal.md) 承接。
 
 历史 R1/P1（名称选择丢失搜索停止）与 R2/P2（类视图顶层漏汇总 body 停止）已由 [preserve-task-operation-stops](changes/archive/2026-09-20-preserve-task-operation-stops/tasks.md)（5/5，`8586356`）关闭。`8586356` 保留为当时冻结的性能比较臂，不代表后续恢复修正已被包含；新的正式候选须在声明缺口和范围后重新冻结。
 
@@ -105,7 +105,7 @@ P0 establish-p0-foundation → P1 p1-query-xref → P2 p2-jvm-ir → P3 p3-java8
 
 | 优先级与语法族 | 当前三方证据和差距 | 架构落点／已有任务 |
 | --- | --- | --- |
-| P0：可编译的结构基底 | 历史 [自写场景对照](changes/present-proved-java-structure/evidence/baseline-three-way.md)中，嵌套循环体、循环条件调用、`break/continue`、普通 switch 穿透及异常局部作用域会使 jarde 引用整段或生成不可编译类；简单 `while`、`do-while`、整数 switch 已可表达。JADX 有 `ForLoop`/`ForEachLoop`/`SwitchBreakVisitor`，但某些源码循环也被它改写。循环条件调用已在[三方执行对照](evidence/java-syntax-2026-09-24/loop-test-values/analysis.md)中闭合；普通 switch 穿透已在[独立验收](evidence/java-syntax-2026-09-24/switch-fallthrough/analysis.md)中闭合。 | 先闭合现有 Region 的块归属、分支转移、值消费与词法作用域；只为可证的新输出增加 `for`、`break/continue` 等必要 AST 形态。复用 [present-proved-java-structure](changes/present-proved-java-structure/tasks.md)（当前 58/91，2026-10-04 root 账本审计后）和 [preserve-local-scope-across-exception-regions](changes/preserve-local-scope-across-exception-regions/tasks.md)，不先造 foreach 专用机制。 |
+| P0：可编译的结构基底 | 历史 [自写场景对照](changes/present-proved-java-structure/evidence/baseline-three-way.md)中，嵌套循环体、循环条件调用、`break/continue`、普通 switch 穿透及异常局部作用域会使 jarde 引用整段或生成不可编译类；简单 `while`、`do-while`、整数 switch 已可表达。JADX 有 `ForLoop`/`ForEachLoop`/`SwitchBreakVisitor`，但某些源码循环也被它改写。循环条件调用已在[三方执行对照](evidence/java-syntax-2026-09-24/loop-test-values/analysis.md)中闭合；普通 switch 穿透已在[独立验收](evidence/java-syntax-2026-09-24/switch-fallthrough/analysis.md)中闭合。 | 块归属、分支转移、值消费、词法作用域与闭合普通 `catch`×循环组合已由 [restructure-demand-driven-recovery](changes/restructure-demand-driven-recovery/tasks.md)（S2a/S3/S4）闭合；剩余 9 项独立语法边角保留于 [present-proved-java-structure](changes/present-proved-java-structure/tasks.md)（D13 延后项），已交付子项不再重复记账。 |
 | P2：增强 `for` 的等价呈现 | [数组直接绑定的独立验收](changes/project-proved-enhanced-for-loops/verification-root-array.md)现已让 `int[]`、`Object[]` 的可证明子集写增强 `for`，完整类 Java 8 重编与原 class 运行相同；[数组包裹读取三方执行](evidence/java-syntax-2026-09-24/array-wrapped-binding/analysis.md)发现 JADX 把读取提前后有三条结果出错，Jarde 的[安全包装读取子集](changes/project-proved-wrapped-array-elements/verification.md)已投影、危险形状保留计数循环。[Iterable 边界](changes/project-proved-enhanced-for-loops/verification-root-iterable-boundaries.md)则证明 JADX 的 `-g` 增强 `for` 可把 `next()` 移出 `try`，`-g:none` 的 while 也可能挪动 cast 后的副作用。 | [project-proved-enhanced-for-loops](changes/project-proved-enhanced-for-loops/tasks.md)的数组和[直接 `Iterable` 子切片](changes/project-proved-enhanced-for-loops/verification-root-iterable.md)均已独立验收；[平台 List/Collection owner](changes/project-proved-platform-iterable-owners/verification-root.md)在有/无调试表下也可执行增强 `for`。独立 [project-proved-wrapped-array-elements](changes/project-proved-wrapped-array-elements/tasks.md)扩展安全数组表达式绑定，拒绝 JADX 的提前读取。后续做自定义子接口的有来源继承证明、普通参数化方法头及跨异常区的结构恢复；不能机械追平 JADX 的错误输出。 |
 | P1：普通表达式与类型 | 数组初始化、位运算、注解头部等已有完成记录，不能把旧 RED 当现状。[窄数组写入独立验收](changes/recover-narrow-array-stores/verification-root.md)已让 B/C/S 的 147 项值/异常和 24 项数组、下标、值求值顺序在完整类中对齐原 JVM；JADX 1.5.6 的该完整源码仍无法编译。[窄整数返回独立验收](changes/recover-narrow-integer-returns/verification-root.md)又使普通、同步、switch 汇合和字段自增的 B/C/S 返回对齐原 JVM；JADX 在部分整类无法编译，且把 verifier-valid 的 boolean 原始值 2 返回错误归一化为 1。[整数返回 boolean 的独立验收](changes/recover-integer-boolean-returns/verification-root.md)又证明真实 `ireturn Z` 对整数最低位的六个返回形状，原/Jarde 49 行相同，而 JADX 1.5.6 的完整源码无法编译。[boolean 数组写入的独立验收](changes/recover-boolean-array-stores/verification-root.md)使真实 `[Z` `bastore` 的原/Jarde 8 个值与 4 个异常/顺序结果相同；JADX 仍生成不可编译赋值。[`instanceof` 的 0/1 汇合](evidence/java-syntax-2026-09-25/instanceof-boolean-merge/analysis.md)已在原/JADX/Jarde 八行对齐，但 Jarde 多输出 `?:` 和 `% 2 != 0`，属源码简洁性而非行为缺口；其它静态类型及嵌套值仍有未验收项。位移基本路径已有独立验收。 | 从已解码 opcode、descriptor、SSA 消费位置复用现有表达式和类型节点；JADX 只供算法参考，不能替代 JVM 行为证明。`(I)Z` `ireturn` 已按 JVMS 最低位语义闭合，并保留 boolean→B/C/S raw 值拒绝；有证明 `[Z` 的真实 `bastore` 已按 [recover-boolean-array-stores](changes/recover-boolean-array-stores/verification-root.md) 独立闭合。[boolean 数组初始化器的独立验收](changes/recover-boolean-array-initializers/verification-root.md)已在既有证明计划中配对每元素与真实 store BCI；原/Jarde 完整类的五个最低位元素及五行副作用/异常轨迹相同，JADX 1.5.6 两份原样源码均不能以 Java 8 编译。0/1 美化可在现有条件值/布尔消费接缝精确证明，不新建机制且不得损坏非 0/1 最低位语义。其余按相应 active change 验收。见 [持续巡查](evidence/java-syntax-2026-09-22/README.md)。 |
 | P1：`try/catch/finally` | JADX 有区域与可选 finally 提取；jarde 的有界 TWR 已能通过多资源和 null 头的部分三方执行对照。[结构化非覆盖清理](changes/recover-structured-finally-bodies/tasks.md)现已让 `ImplicitCleanup.run()` 的分支/抛出正文生成单个 `try/finally`，完整类四条正常、原异常、清理异常覆盖路径与原 class 一致；JADX 同一清理覆盖返回路径仍会重复清理为 `299`。多正常出口、显式覆盖清理及异常边上的共同局部仍需分别证明。 | 复用现有 Guard/Region、半开指令归属和声明规划；继续按 [recover-proved-finally-cleanup](changes/recover-proved-finally-cleanup/tasks.md)、[recover-structured-finally-bodies](changes/recover-structured-finally-bodies/tasks.md) 与异常作用域 change 拆开验收，未闭合的额外边/停止负例不冒充完成。 |
@@ -132,7 +132,7 @@ P0 establish-p0-foundation → P1 p1-query-xref → P2 p2-jvm-ir → P3 p3-java8
 
 **布尔条件返回的文本质量已独立验收。** [三方八行修前对照](evidence/java-syntax-2026-09-25/instanceof-boolean-merge/analysis.md)确认旧 Jarde 的 `instanceof ? 0 : 1` 加 `% 2 != 0` 语义正确但比 JADX 的 `!instanceof` 冗长。[根代理修后验收](changes/simplify-proved-boolean-conditional-returns/verification-root.md)使真实 `ireturn Z`、精确 0/1 两臂和 Boolean 测试写成测试本身或 `!`；原/JADX/Jarde 两个完整类各八行一致，Jarde 与 JADX 的重编 class 相同。verifier-valid 2/3 改码类仍经 `% 2 != 0` 重编执行一致。额外 consumer/外部入口的专用负例未补，故该 change 1.2 仍开放。
 
-**混合短路值的可读性另有架构边界。** 实例字段已恢复可执行行为，但最新[完整类文本](evidence/java-syntax-2026-09-25/mixed-short-circuit-instance-field/jarde-after-instance-field-root-MixedShortCircuitField.java)仍用嵌套 `?: 1 : 0` 和 `% 2 != 0` 表达 `(a && b()) || c()`。当前 AST 的 `BinaryOp::BitwiseAnd/BitwiseOr` 是急切求值，不能直接改写为 `&&/||`；如要追平 JADX 的源码简洁度，需在独立文本质量任务中为已证明的有序短路图增加懒求值 AST 运算，并逐路径证明调用次数、异常时点和来源。它不应混进数组三操作数消费者或本轮的单层 0/1 返回缩写。
+**混合短路值的可读性另有架构边界。** 实例字段已恢复可执行行为，但最新[实例字段短路对照分析](evidence/java-syntax-2026-09-25/mixed-short-circuit-instance-field/analysis.md)仍用嵌套 `?: 1 : 0` 和 `% 2 != 0` 表达 `(a && b()) || c()`。当前 AST 的 `BinaryOp::BitwiseAnd/BitwiseOr` 是急切求值，不能直接改写为 `&&/||`；如要追平 JADX 的源码简洁度，需在独立文本质量任务中为已证明的有序短路图增加懒求值 AST 运算，并逐路径证明调用次数、异常时点和来源。它不应混进数组三操作数消费者或本轮的单层 0/1 返回缩写。
 
 **数组初始化器依 JVM 物理顺序扩展。** [多维嵌套与 JADX 重排反例](evidence/java-syntax-2026-09-25/nested-array-initializer/analysis.md)证明旧 Jarde 对 `int[][]`、`String[][]` 均缺 return；JADX 在正例能恢复，但把 `result[1]=mark(1); result[0]=mark(2)` 折叠后将 trace `12` 改成 `21`。Jarde 现有一维规则保留这两条写入及正确执行；[多维 OpenSpec 独立验收](changes/recover-nested-array-initializers/verification-root.md)已沿原计划自内向外证明；原/JADX/Jarde 三份正例 class 逐字节相同，两个方法共 53 个 BCI 全可追，乱序反例的 Jarde 仍为 `12`，没有照搬 JADX 的索引排序。[局部后置自增元素](evidence/java-syntax-2026-09-25/array-postfix-element/analysis.md)是另一个独立缺口：JADX 的 `i,(i+1)*2` 五组值正确但 `TestArrayFill2` 标未完成，旧 Jarde 因中途 `iinc` 整链拒绝；[独立验收](changes/recover-local-postfix-array-elements/verification-root.md)已复用 `PostIncrement` 在完整类中恢复 `new int[]{1,arg0++,arg0*2}`，原/JADX/Jarde 五组 Java 8 验证运行相同，18 个 BCI 全可追；verifier-valid 的 `iinc +2` 与另槽更新均拒绝误折叠。本 fixture 八项指纹均已登记；全局清单另有 121 个其它 fixture 未登记，作为独立债务处理。
 
@@ -227,26 +227,26 @@ P0 establish-p0-foundation → P1 p1-query-xref → P2 p2-jvm-ir → P3 p3-java8
 | 独立债务 | CLI 停止报告的文档预算 | 请求停止与最终报告共用 output_bytes，部分发射中止只能 exit 2/stderr；库清理和可交付 CLI 停止已通过，文档交付能力未闭环 |
 | 核实 | 历史 clone/toString 报错 | 逐条保存 opcode、owner、descriptor 和包装器上下文；`ArrayUtils.removeElement` 是静态 helper 正向对照，不作为丢 receiver 反例 |
 | 5 | 重新冻结 benchmark 候选 | 保留历史版本身份；新候选登记 T1–T5 关闭及其它已知边界、构建与输入摘要，不把不同版本/构建配置结果相互替代 |
-| 6 | `optimize-demand-workloads`，0/22 | 调查继续；正式对照先 G0 与 O1 证据复核；已确认的 W6a 全量并行交给下述子 change，其余候选独立处置 |
-| 6a | [add-parallel-bulk-recovery](changes/add-parallel-bulk-recovery/tasks.md)，主体已实现，验收以任务表为准 | 类准备复用 → 串行流式 bulk → 共享总账和类间并行 → CLI → 真实 1/2/4/6 worker 全量门禁；发布前验证普通 worker 栈和同一正确性基线 |
+| 6 | [optimize-demand-workloads](changes/optimize-demand-workloads/tasks.md)，已完成（22/22） | 按需读取与测量归因已完成；组合负载与资源总门在 `restructure-demand-driven-recovery` S6 统一复核 |
+| 6a | [add-parallel-bulk-recovery](changes/add-parallel-bulk-recovery/tasks.md)，已完成（22/22；关闭协议尾债归 E2） | 类准备复用、串行/并行流式 bulk 与 CLI 已落地；`Prepared`/关闭帧与慢消费者尾债独立归 `restructure-demand-driven-recovery` E2/S6 |
 
-## 全量导出架构（2026-09-21，主体已实现，验收继续）
+## 全量导出架构（2026-09-21 立项，主体与 22/22 任务已完成，E2 尾债归 S6）
 
-多线程已是明确需求，不再以“尚无并发宿主”为理由暂缓本场景。[设计](changes/add-parallel-bulk-recovery/design.md) 与 [bulk 契约](changes/add-parallel-bulk-recovery/specs/bulk-recovery/spec.md) 定义：一次打开输入、按类共享准备、类间有界 worker、按方法有序交付，共用总预算与有界保留。CLI 目标默认 `--jobs auto`，单线程是同一操作的 `--jobs 1` 配置；数值容量和启用依据仍需实施门禁确认。
+多线程已是明确需求，不再以“尚无并发宿主”为理由暂缓本场景。[设计](changes/add-parallel-bulk-recovery/design.md) 与 [bulk 契约](changes/add-parallel-bulk-recovery/specs/bulk-recovery/spec.md) 定义：一次打开输入、按类共享准备、类间有界 worker、按方法有序交付，共用总预算与有界保留。CLI 目标默认 `--jobs auto`，单线程是同一操作的 `--jobs 1` 配置。
 
-bulk 子 change 唯一拥有 O2 批量准备、O4 bulk/class-source、O7 类间并行及活动容器交接，父专项继续测量归因；普通 prepared 交接、增量分页和可选证据归下述新 change，预热与跨请求 single-flight 仍独立。首版导出方法 JSONL，不能宣称等于 jadx 的完整 Java 工程。性能判据是包含准备、编码及输出关闭的实测总时间，不能用 warm p50 推导整包追平。主 specs 在真实实现验收归档前不提升为已交付能力。
+bulk 子 change 唯一拥有 O2 批量准备、O4 bulk/class-source、O7 类间并行及活动容器交接，父专项继续测量归因；普通 prepared 交接、增量分页和可选证据归下述 change，预热与跨请求 single-flight 仍独立。首版导出方法 JSONL，不能宣称等于 jadx 的完整 Java 工程。性能判据是包含准备、编码及输出关闭的实测总时间，不能用 warm p50 推导整包追平。主 specs 在真实实现验收归档前不提升为已交付能力。
 
-## 渐进式核心结果（2026-09-21，规划就绪、实现未开始）
+## 渐进式核心结果（2026-09-21 立项，32/32 已完成）
 
-[add-demand-driven-core-results](changes/add-demand-driven-core-results/proposal.md) 将本轮讨论落为可执行计划：[架构设计](changes/add-demand-driven-core-results/design.md)、[行为规格](changes/add-demand-driven-core-results/specs/demand-driven-results/spec.md)、[0/32 实施任务](changes/add-demand-driven-core-results/tasks.md)。默认必要结果、显式详细证据、可信类事实交接与真正增量查询各自有 D01–D12 外部判据；不增加公共 Session、协议层、持久 IR 或全程序索引。
+[add-demand-driven-core-results](changes/add-demand-driven-core-results/proposal.md) 已完成全部实施与验收：[架构设计](changes/add-demand-driven-core-results/design.md)、[行为规格](changes/add-demand-driven-core-results/specs/demand-driven-results/spec.md)、[32/32 实施任务](changes/add-demand-driven-core-results/tasks.md)。默认必要结果、显式详细证据、可信类事实交接与真正增量查询各自满足 D01–D12 外部判据；不增加跨请求公共 Session、协议层、持久 IR 或全程序索引。
 
-按 D0 基线 → D1 结果/选择 → D2 普通 prepared 交接 → D3 可选证据/产物绑定 → D4 增量 query → D5 独立验收推进；D2 与 D4 可按共享 reader 边界协调实施。新默认和 query cursor 为显式 breaking 变更，完整审计调用者明确选择 All。正文提交后详细证据停止不丢正文，但请求整体停止仍可见。
+按 D0 基线 → D1 结果/选择 → D2 普通 prepared 交接 → D3 可选证据/产物绑定 → D4 增量 query → D5 独立验收已闭环。新默认和 query cursor 为显式 breaking 变更，完整审计调用者明确选择 All。正文提交后详细证据停止不丢正文，但请求整体停止仍可见。
 
-T5 转换问题已由 [make-required-conversions-explicit](changes/make-required-conversions-explicit/verification.md) 独立修复并通过定向文本与原类执行对照；其失败不能通过默认精简、删除样本或更宽拒绝被隐藏。数组槽宽已由 `fix-descriptor-slot-facts` 关闭。父性能专项负责归因，不重复拥有新 change 的实现；主 specs 在真实代码验收后同步，不由本次规划提前宣称完成。
+T5 转换问题已由 [make-required-conversions-explicit](changes/make-required-conversions-explicit/verification.md) 独立修复并通过定向文本与原类执行对照；其失败不能通过默认精简、删除样本或更宽拒绝被隐藏。数组槽宽已由 `fix-descriptor-slot-facts` 关闭。
 
-## 已证明的源码结构（2026-09-25，43/86 在研）
+## 已证明的源码结构（2026-09-25 立项，已完成 58 项，已去重移交 24 项，剩余 9 项归 D13 延后）
 
-[present-proved-java-structure](changes/present-proved-java-structure/proposal.md) 把 Behinder 对照里 jarde 弱于 jadx 的结构写成可执行规格：[设计](changes/present-proved-java-structure/design.md)、[行为规格](changes/present-proved-java-structure/specs/java8-recovery/spec.md)、[43/86 任务](changes/present-proved-java-structure/tasks.md)。完成条件是 P01–P09：已证明前缀不被缺口吞掉、命名 `catch` 不冒充失败的 TWR 或 `finally`、`break`/`continue`/`for` 只在证明成立时出现、纯 accessor 与 lambda/匿名类使用点、以及 `package`/`throws`/varargs/Unicode 标量。验收是自行编写的源码场景，编译后对照源码、jadx 与 jarde；原 class 的执行行为和 classfile 属性是语义判据。语料计数不是验收。`finally`、泛型、嵌套 jar 与 T5 不在本 change 内；数组槽宽已由独立 change 修复并关闭。
+[present-proved-java-structure](changes/present-proved-java-structure/proposal.md) 把 Behinder 对照里 jarde 弱于 jadx 的结构写成可执行规格：[设计](changes/present-proved-java-structure/design.md)、[行为规格](changes/present-proved-java-structure/specs/java8-recovery/spec.md)、[任务清单](changes/present-proved-java-structure/tasks.md)。其中已由独立子变更或 [restructure-demand-driven-recovery](changes/restructure-demand-driven-recovery/tasks.md) S1–S5 完成/接管的 24 项已去重归并，仅保留 9 项独立语法长尾在 D14 架构收敛后按 D13 实施。
 
 2026-09-25 的类级对照缩小了 5.2/5.3 的实现边界：[多语句 lambda](evidence/java-syntax-2026-09-25/lambda-body-inline/report.md)显示 Jarde 已恢复 helper 正文，却因保留原名 `lambda$build$0` 与 javac 为箭头生成的符号冲突而不能整类重编。[普通方法直接调用该 helper](evidence/java-syntax-2026-09-25/lambda-helper-direct-call/analysis.md)的 verifier-valid 改写又证明，JADX 1.5.6 隐藏 helper 声明时会留下无法重编的调用；Jarde 5.2 应按物理成员身份给源码 helper 分配别名，同步改写已证明的调用，并在全部使用点证明成立后才改写箭头。不能照搬 JADX 的无条件隐藏策略。[同方法双分配点](evidence/java-syntax-2026-09-25/anonymous-double-site/report.md)显示 JADX 1.5.6 两处内联后改变 `getClass()` 同一性，5.3 须按分配 BCI 计数。[跨类同目标](evidence/java-syntax-2026-09-25/anonymous-cross-class-use/report.md)进一步证明仅扫调用者所有方法仍不足以认定唯一，须检查所选输入内其它类的完整 XRef；JADX 此例全量输出无法重编。两项匿名负例都不应为了模仿 JADX 而放宽证明。
 
@@ -285,7 +285,9 @@ T5 转换问题已由 [make-required-conversions-explicit](changes/make-required
 
 三者依赖顺序固定，现已按当时验证范围归档；R1/R2 的独立修正也已关闭，不回写历史归档为失败。显式 artifact-tree 发现和 prefix root 已交付，仍未实施的是自动 WAR/Boot layout policy，不应将两者合并成“树发现未实现”。
 
-## 分开处理的后续范围
+## 分开处理的后续范围（历史台账；当前有效待办以 `restructure-demand-driven-recovery` 与 [handoff](../handoff.md) 为准）
+
+> **2026-11-26 状态校准**：下表记录 2026-09-25～09-26 巡查时的局部边界；其中 `Outer.super` 桥、`assert` 源级形态、整仓 Clippy 门禁、`jarde-reader` fixture census 与 `p5_corpus_fingerprint`（3,680 项 / 1,898 类）、预先取消停止传播及旧拒绝断言回归均已在 2026-10～11 月闭合；剩余类级共同提交、整类 `ClassSourceMap` 与 `bulk` 关闭协议归 [restructure-demand-driven-recovery](changes/restructure-demand-driven-recovery/tasks.md) S5/S6，长尾语法微变更按 D13 在架构收口后独立处理。
 
 | 范围 | 当前边界 | 何时继续 |
 | --- | --- | --- |

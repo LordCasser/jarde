@@ -180,3 +180,4 @@ Archive a completed change in the experimental workflow.
 - Existing CLI checks, resolved paths, prompts, and command contracts are unchanged
 - Artifact rules constrain only the specs being written and are never operation guidance
 - Never copy runtime context, operation guidance, or artifact-rule text verbatim into output files
+- Never merge verbose verification evidence, test pass/fail counts, timing/RSS numbers, dated checkpoint logs, `results/`/`verification*.md` links, or internal module/call-site counts into `openspec/specs/**/spec.md` during archive sync; strip any non-contract receipt prose from delta specs before syncing main specs, keeping `Requirement` statements concise (`<= 500` chars) and purely behavioral

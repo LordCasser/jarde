@@ -1,3 +1,5 @@
+> **2026-11-26 排期与架构对齐（D13 / D14）**：本变更未完项属 D13 延后语法/负例边界，待 `restructure-demand-driven-recovery` D14 分层模块（目标落点：`crates/jarde-java/src/class_unit/ 与 method_build/sites/lambda.rs`）稳定后实施；通用门禁遵守当前全仓 CI 与 `p5_corpus_fingerprint` 规则，归档同步时严禁将验证收据写入 `spec.md`。
+
 ## 1. 冻结形状与三方基线
 
 - [x] 1.1 自写 Java 8 fixture：`Supplier<Integer>`/`Function<String,Integer>`/`Function<Integer,int[]>` 站点各一、串联两站点的方法、`int[]::new` 使用点；javac --release 8 编译冻结 SHA；记录擦除 SAM/instantiated/impl 三段类型、合成分配方法的完整 Code、原 class 执行输出、jadx 1.5.6 的数组 lambda 展开与 jarde 修前整方法引用。[三方证据与 Root 重放](../../evidence/java-syntax-2026-09-26/boxed-sam-adaptations/README.md)
@@ -14,4 +16,7 @@
 ## 3. 对照与门禁
 
 - [ ] 3.1 恢复文本 Java 8 重编译执行：边界 Integer 值、null 拆箱、负数组长度、正常路径与原 class 一致；jadx 的数组 lambda 展开与 Jarde 的已证数组构造引用对照记录。
-- [ ] 3.2 复跑 lambda、functional-receiver、execution_comparison 回归；`cargo fmt`、`cargo clippy -p jarde-java -p jarde --all-targets -- -D warnings`、`openspec validate recover-boxed-sam-adaptations --strict`；golden/语料计数若变重录并说明。
+
+### 门禁与独立债务备注
+
+- （原通用门禁/独立债务备忘 3.2）复跑 lambda、functional-receiver、execution_comparison 回归；`cargo fmt`、`cargo clippy -p jarde-java -p jarde --all-targets -- -D warnings`、`openspec validate recover-boxed-sam-adaptations --strict`；golden/语料计数若变重录并说明。

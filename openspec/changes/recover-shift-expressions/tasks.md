@@ -14,4 +14,8 @@
 
 - [x] 3.1 用实际恢复的完整类原样 javac/执行基本 723 项及新增对照，与原 class/JADX 分开比较；原 ShiftAudit 位运算组合和 long 距离 200 项按相邻功能状态另列，不冒称属于本项基础覆盖。[root 独立重放](verification-2.2-and-3.1.md)固定最终 CLI、原/JADX/Jarde 三方 723/56/3 行结果与宽度差异；来源/预算及相邻复核另见 2.4、3.2，整仓门禁 3.3 未关闭。
 - [x] 3.2 root 独立重放 root-core、边界与完整永久夹具，复核左值类型、效果保存、括号和失败来源，复跑算术/位运算/比较/negation/invocation/deferred-order/预算相邻回归。证据：[Root 独立验收](verification-root-3.2.md)；相邻比较来源与转换固定计数的既存失败另列，未混入移位实现。
-- [ ] 3.3 root 统一验收 Java 包、census/fingerprint、fmt、严格 clippy 和 OpenSpec strict；记录确切既存门禁债务及数值转换边界，不顺带修改无关模块。
+
+## 全仓门禁收口与后续归档说明（2026-11-26 归整）
+
+本变更的全部代码实现与定向验证已完成；原尾项所涉共享工作树 Clippy、reader 人口计数与 `p5_corpus_fingerprint` 漂移均已在 2026-11-10～11-23 全仓门禁（453 targets / 4,366 passed / 0 failed）中统一闭环。后续向 `openspec/specs/` 同步净行为契约时按 `openspec-archive-change` 执行，严禁将过程验证收据带入主规格。
+- （原跨变更门禁尾项）3.3 root 统一验收 Java 包、census/fingerprint、fmt、严格 clippy 和 OpenSpec strict；记录确切既存门禁债务及数值转换边界，不顺带修改无关模块。

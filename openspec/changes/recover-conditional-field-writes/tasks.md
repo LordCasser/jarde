@@ -1,3 +1,5 @@
+> **2026-11-26 排期与架构对齐（D13 / D14）**：本变更未完项属 D13 延后语法/负例边界，待 `restructure-demand-driven-recovery` D14 分层模块（目标落点：`crates/jarde-java/src/method_build/cond_expr.rs`）稳定后实施；通用门禁遵守当前全仓 CI 与 `p5_corpus_fingerprint` 规则，归档同步时严禁将验证收据写入 `spec.md`。
+
 ## 1. Region 所有权、局部证明与正文构建
 
 - [x] 1.1 在 Region 构造进入普通嵌套 `If` 前，以 CFG 证据识别共用 false 生产者的有限形状，由限定的 `Region::ShortCircuitValue` 一次认领两次分支、两个生产者及消费块，避免 BCI 34 重访被错记为循环。同步在 builder 的全部穷尽匹配接入此节点的**默认完整引用**契约：SSA/发射证明尚未实现时，节点整体可见地引用分支、生产者和字段写入，不得被旧 `If` 发射路径忽略或标为完整恢复。消费块引用须逐指令包含 BCI 34、37、38、41；现有 `covered_bcis` 只列原始块起点，不能用于声明整块来源完整。验证：冻结 `Base()` 的 Region 无误诊 `Loop`、各物理块归属一次，正文及 source map 都保留写入和后缀 BCI；邻近普通 `If` 与真实循环 Region 不变。此任务只处理所有权与安全拒绝，不宣布 SSA 值可发射。架构师独立复跑 `jarde-java` lib 151、匿名侧车 4、`class_source` 47 项通过；[冻结 Base CLI 与行为对照](../../evidence/java-syntax-2026-09-25/anonymous-super-dispatch/evidence.md)记录了 34/37/38/41 同一缺口和当前仍不等价的重编结果。
@@ -11,4 +13,7 @@
 
 - [x] 2.1 将 Jarde 的 `Base.java` 单独用 `javac --release 8` 重编，运行时只替换 `Base.class`，调用者与匿名类仍用冻结原件；与原 class、JADX 1.5.6 的 `observed=captured-value`、`visibleDuringSuper=true` 逐项对照，并加一个左侧为假的短路副作用/异常控制。验证：原/Jarde 的值、调用次数、求值及异常顺序相同；JADX 差异按事实记录，不充当通过条件。架构师独立重编/运行冻结 `Base`，三方均输出 `observed=captured-value`、`visibleDuringSuper=true`；再独立执行 [左侧为假控制重放](../../evidence/java-syntax-2026-09-25/short-circuit-left-false/report.md)，原/JADX/Jarde 均输出 `false-result=false,calls=0`、`true-result=true,calls=1`。该控制用可见计数而非抛异常，未单独声称异常顺序覆盖所有情形。
 - [x] 2.2 复核现有普通双臂 `?:`、断言开关和非规范 `Z` 整数 2/3 对照，确保本短路拓展未把任意整数 Phi 改写成 `true`/`false`，也未改变已有 field/return 的单消费边界。验证：对应聚焦回归与原 class 行为通过。架构师独立复跑普通条件值 2 项、boolean 字段写入 3 项及需 JDK 的 40 行执行控制；完整 `TernaryValues` 类源码重编后 16 行返回/副作用/异常与原件逐行一致。`AssertCore` 原件及 2/3 补丁的当前整类源码均可用 `javac --release 8` 重编，在 `-ea`/`-da` 下分别与原 class 行为一致；补丁 `<clinit>` 保留整数臂 `2 : 3` 并在 `putstatic Z` 消费处做 `% 2 != 0`，没有伪造布尔字面量。精确结果见 [控制复核](verification-controls.md)。
-- [ ] 2.3 对本 change 运行 `cargo fmt --all -- --check`、相关定向测试、适用的 Clippy 与 `openspec validate recover-conditional-field-writes --strict`；汇总实际通过/失败及未解决边界到独立 verification 文档。验证：证据中写出精确命令与结果，所有已完成任务才勾选；不得把 2.10/5.3 匿名类修复混进本 change。
+
+### 门禁与独立债务备注
+
+- （原通用门禁/独立债务备忘 2.3）对本 change 运行 `cargo fmt --all -- --check`、相关定向测试、适用的 Clippy 与 `openspec validate recover-conditional-field-writes --strict`；汇总实际通过/失败及未解决边界到独立 verification 文档。验证：证据中写出精确命令与结果，所有已完成任务才勾选；不得把 2.10/5.3 匿名类修复混进本 change。

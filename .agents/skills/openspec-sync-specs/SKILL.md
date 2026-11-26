@@ -260,3 +260,4 @@ Main specs are now updated. The change remains active - archive when implementat
 - Fetch specs instructions once for direct sync, or reuse the archive-supplied snapshot inline
 - Stop before every main-spec write on a non-zero or invalid JSON specs-instruction response
 - Artifact rules constrain only the specs being written and are never copied into output files
+- Never sync verbose verification evidence, test pass/fail counts, timing/RSS numbers, dated checkpoint logs, `results/`/`verification*.md` links, or internal module/call-site counts into `openspec/specs/**/spec.md`; strip any non-contract receipt prose before writing main specs and keep every `Requirement` statement `<= 500` characters

@@ -7,10 +7,14 @@
 
 - [x] 2.1 将 query 现有签名 grammar 提炼到 reader 的共享按需解析入口，产生结构化方法结果并完整消费、限制深度/节点；query 改由该结果遍历引用且保持原顺序。用有效简单签名与 1.2 反例运行 reader/query 定向测试，证明 Decompiler 不依赖 XRef。
 - [x] 2.2 从同一物理成员唯一 `Signature` 与 descriptor 建立方法局部变量作用域和逐位置擦除证明；reader 只提供语法/擦除事实，不在这一层判定源码形状。`<T:Number>(TT;TT;Z)TT;` 准入，界/返回不符和未知变量拒绝；javac 有效 `Signature` 无 `^`、`Exceptions` 有 IOException 的类不能误拒。证据：[reader 原字节与负例测试](verification-reader-2.1-2.2.md)。
-- [ ] 2.3 在 class-source 投影层决定已支持形状的完整拼写与复杂合法形状的明确拒绝；核对类型变量名、上界、参数/返回、`Exceptions`、varargs/type-use 注解接缝；复用 AST/SSA 证明正文中类型变量赋值、返回、表达式合流与调用目标，以及当前类其他方法对目标的调用绑定。无法保真时整项拒绝；用相邻重载、无调用、正文类型不兼容、注解与复杂签名 fixture 测试。
 
 ## 3. 完整类投影与主代理验收
 
-- [ ] 3.1 类级方法头只在签名及正文源级类型关系均已证时加入 `<T extends ...>` 并替换对应类型位置；原物理身份、属性、独立恢复报告、body 与参数 slot 名保留。重编完整 Jarde 类，普通调用及 `getTypeParameters/getGenericParameterTypes/getGenericReturnType` 对原/JADX 逐项相同；擦除匹配而正文不兼容的反例保持 descriptor 声明且可重编。
 - [x] 3.2 属性读取、语法、擦除、来源与输出按既有预算计费并轮询取消；低预算/取消不发布半泛型头，essential/all 正文相同，定向库/CLI 测试核对物理记录和停止原因。证据：[Root 预算/取消及 CLI 复核](verification-root-3.2.md)；预取消发生在类选择前，物理成员保留由方法体及内部预算停止覆盖。
-- [ ] 3.3 root 在独立目录重放正负例，审读语法唯一性、擦除/绑定证明及来源；运行 query/class-source/相邻调用测试、reader census/fingerprint、`cargo fmt --all -- --check`、严格 Clippy 和 `openspec validate recover-generic-method-signatures --strict`，仅证据齐全后勾选。
+
+## 已由主线重构取代说明（2026-11-26 归整）
+
+后续泛型方法 `Signature`（void/throws/NoBody/ordinary/同类调用连通分量）已由 `restructure-demand-driven-recovery`（S1 W/X/Y/Z 与 S5-6.2 `generic_decl.rs`）完整接管。
+- （已移交主线）2.3 在 class-source 投影层决定已支持形状的完整拼写与复杂合法形状的明确拒绝；核对类型变量名、上界、参数/返回、`Exceptions`、varargs/type-use 注解接缝；复用 AST/SSA 证明正文中类型变量赋值、返回、表达式合流与调用目标，以及当前类其他方法对目标的调用绑定。无法保真时整项拒绝；用相邻重载、无调用、正文类型不兼容、注解与复杂签名 fixture 测试。
+- （已移交主线）3.1 类级方法头只在签名及正文源级类型关系均已证时加入 `<T extends ...>` 并替换对应类型位置；原物理身份、属性、独立恢复报告、body 与参数 slot 名保留。重编完整 Jarde 类，普通调用及 `getTypeParameters/getGenericParameterTypes/getGenericReturnType` 对原/JADX 逐项相同；擦除匹配而正文不兼容的反例保持 descriptor 声明且可重编。
+- （已移交主线）3.3 root 在独立目录重放正负例，审读语法唯一性、擦除/绑定证明及来源；运行 query/class-source/相邻调用测试、reader census/fingerprint、`cargo fmt --all -- --check`、严格 Clippy 和 `openspec validate recover-generic-method-signatures --strict`，仅证据齐全后勾选。

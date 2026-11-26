@@ -21,4 +21,9 @@ openspec status --change <change-name>
 openspec validate --all --strict --no-interactive
 ```
 
-已完成 change 的证据可能仍被工具和冻结收据引用。归档时须按各 change 的引用关系处理，文档整理不批量搬迁 evidence、工具或规格。
+## 文档职责与归档净契约边界
+
+- **`specs/`（主规格与变更内 delta `spec.md`）**：仅承载可观察的外部行为契约（合法标题仅限 `## Purpose`、`## Requirements` 或 delta 的 `## ADDED/MODIFIED/REMOVED/RENAMED Requirements`、`### Requirement:`、`#### Scenario:`，且每条 `Requirement` 正文 `<= 500` 字符）。**严禁将测试通过数、运行原流、耗时/内存峰值、内部调用计数、日期检查点流水账或 `results/` 链接写入 `spec.md`，在同步或归档进入 `openspec/specs/` 时必须剥离一切过程验证证据。**
+- **`proposal.md` / `design.md` / `tasks.md`**：保持精炼且反映当前真实主线状态；已被主线重构或独立子变更取代的过时未完成项须及时清理或归并说明，不在规划与任务文档中堆砌多轮日常日志或断链收据。
+- **`verification*.md`**：独立记录阶段验收结论摘要与对照索引，不反向复制进 `spec.md`。
+- 已完成 change 下被 Rust 测试（如 `include_bytes!`）引用的验证夹具须保留原路径或先迁移引用后再归档，文档整理不盲目批量搬迁目录。

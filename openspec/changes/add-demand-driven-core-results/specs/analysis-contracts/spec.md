@@ -1,6 +1,13 @@
 ## MODIFIED Requirements
 
 ### Requirement: Independent analysis planes
+
+系统 SHALL 保持打开 artifact 轻量并共享输入解码与身份契约，Query 与 Decompiler MUST NOT 隐式互相启动；同次组合操作 SHALL 复用已取得的类读取与定义准备，同时保留逐方法独立阶段状态、覆盖、诊断与预算快照。
+
+#### Scenario: 组合平面复用与独立阶段状态完整契约
+- **WHEN** 打开 artifact 并执行独立查询、恢复或同次组合类视图操作
+- **THEN** 系统 MUST 满足以下完整契约：
+
 系统 SHALL 允许直接打开 artifact 请求事实或单个方法，不要求全程序加载、全局索引、持久数据库或预先反编译。Query 与 Decompiler MUST 共享输入解码和身份契约，但不得隐式互相启动；依赖默认只扩展 Header，Body 升级必须附理由和预算。任务导向操作 SHALL 在同一契约下组合这些平面：打开 artifact 自身保持轻量，组合操作 SHALL 在一次请求内复用同一次类读取与成员列举，并让每个方法保留自己的阶段结果、覆盖、执行状态与诊断，MUST NOT 为每个方法重新扫描、重新读取或重建已经取得的类事实。组合类视图的顶层 execution SHALL 汇总本次搜索、成员读取与所有已请求方法体的停止；任一请求部分未完成时不得发布顶层 Complete。各 coverage 维度 SHALL 仍按实际读取范围报告，不能因方法体失败而否认已完整读取的成员表。
 
 同次组合操作在完成目标绑定和可信类准备后，随后选择的 driver 方法及必要的同类 callee SHALL 消费该次已取得的定义事实；对同一 selected physical definition，不得因从绑定进入准备、driver 解码或 callee 证据而再次读取或准备。未选择的方法和未被依赖的定义不得因此提前解码。该复用 MUST 保留每个方法独立的 stage、coverage、execution、diagnostics，并按既有报告边界发布完整 `Limits`、`UsageSnapshot`，不要求在每个条目重复复制共同配置；复用只能减少重复物化，不能把未请求的事实变成已读取或把局部停止改成 Complete。

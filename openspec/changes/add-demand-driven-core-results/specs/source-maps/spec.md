@@ -2,6 +2,12 @@
 
 ### Requirement: BCI-to-source evidence
 
+系统 SHALL 为恢复片段提供绑定实际物理定义与完整方法身份的 origin 集合；内部始终保留核心判断所需 origin，默认必要结果 MUST NOT 物化完整映射段表，仅在显式请求时按所选范围交付并绑定确切产物身份。
+
+#### Scenario: 按需物化与跨方法来源绑定完整契约
+- **WHEN** 恢复过程维护内部 origin 并按请求的可选映射范围物化公开映射
+- **THEN** 系统 MUST 满足以下完整契约：
+
 系统 SHALL 为恢复的声明、表达式、语句、异常路径和降级片段提供 origin set，能够映射到原始 BCI/attribute/CP 位置；每个位置 MUST 绑定实际物理定义及适用的完整方法身份，复用既有身份词汇，不能把 BCI 当作跨方法全局键。派生 accessor/lambda 映射 MUST 标注派生关系和覆盖范围。
 
 恢复内部 SHALL 始终保留构造正文、降级和证据判断所需的 origin；默认必要结果 MUST 不构造完整映射段表，并明确区分 `NotRequested`、已请求的 Complete 空映射、Partial、NotPerformed 和不支持。仅在序列化时删掉完整表不满足要求。选择交付映射时，只能物化所选范围及解释它所需的 origin 闭包，并将每个位置绑定到确切 artifact、物理方法、分析配置和当前文本产物；局部范围涉及 accessor/lambda/callee 时，跨方法来源也必须保留各自完整身份。

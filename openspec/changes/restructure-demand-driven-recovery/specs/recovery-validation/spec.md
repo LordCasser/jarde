@@ -44,6 +44,11 @@
 - **WHEN** 已有受控反例证明生成结果错误，而报告仍使用 Unproven 或 NotPerformed
 - **THEN** 验收 MUST 将其计为已知失败；未证明标签不能豁免错误，修正错误与新增恢复覆盖分别统计
 
+#### Scenario: Sample-specific instruction offset or opcode tables are absent from production admission
+
+- **WHEN** 审查或验证控制流守卫、`finally`/循环转移及表达式恢复准入规则
+- **THEN** 生产代码 MUST NOT 依赖样本专属的定长 `BCIS`/`OPCODES` 数组、固定 SSA 值总数、固定局部槽号或输入摘要放行；保留为 `Structured` 的规则 SHALL 在同时组合标识符改名、常量/槽位改值与前置指令偏移扰动的三轴变形测试下经公开 `Engine` 原样重编并与原 class 执行一致，同时拒绝破坏清理或异常语义的反例；暂无法以通用 CFG/异常表/SSA 结构事实证明的形状 SHALL 删除样本指纹并诚实输出保守 `Fallback`，在验收收据中将移除样本专用放行与真实回归明确分列
+
 ### Requirement: Real artifact gains and resource costs use frozen denominators
 
 阶段报告 SHALL 同时给出固定真实 JAR/WAR 的方法与完整类分母、适用与排除范围、含语句/可编译/实际行为对照/停止分类，以及请求读取、Body/IR 工作、时间、内存和取消结果。阶段收益 MUST 由同输入同配置的新旧产品对照支持；诊断减少、Produced 比例或文本相似度不能替代恢复和行为证据。

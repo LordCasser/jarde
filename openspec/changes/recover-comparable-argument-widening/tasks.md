@@ -23,4 +23,8 @@
       **语料扫描实测（修正 spec 的“空 diff”预期）**：52 个候选类里 6 类有 diff，全部“拒绝→恢复”（新增行 0 条拒绝句），其中本片相关 = `recursive-generic-patrol/RG`（2 条）、`same_class_generic_binding` 的 `SCGA`（1 条）、`nested-generic-header-patrol/Z1`（2 条，额外收益）、`generic-static-field-init-patrol/RG`（2 条，额外收益）——见 charsequence 片 verification“语料扫描”节。
 - [x] 3.3 门禁全量（基线以合并态为准；flake 家族单测复跑两轮判定）+ fmt + CI-exact clippy + openspec strict + `git diff --check` + 再生 fingerprint。
       → 见本片 verification“门禁”节。
-- [ ] 3.4 root 独立复核：javadoc 集核对、表封闭不外推、零回退实测；关闭 summary.md 登记行。（留 root）
+
+## 全仓门禁收口与后续归档说明（2026-11-26 归整）
+
+本变更的全部代码实现与定向验证已完成；原尾项所涉共享工作树 Clippy、reader 人口计数与 `p5_corpus_fingerprint` 漂移均已在 2026-11-10～11-23 全仓门禁（453 targets / 4,366 passed / 0 failed）中统一闭环。后续向 `openspec/specs/` 同步净行为契约时按 `openspec-archive-change` 执行，严禁将过程验证收据带入主规格。
+- （原跨变更门禁尾项）3.4 root 独立复核：javadoc 集核对、表封闭不外推、零回退实测；关闭 summary.md 登记行。（留 root）

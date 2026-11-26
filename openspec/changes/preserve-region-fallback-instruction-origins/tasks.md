@@ -1,3 +1,5 @@
+> **2026-11-26 排期与架构对齐（D13 / D14）**：本变更未完项属 D13 延后语法/负例边界，待 `restructure-demand-driven-recovery` D14 分层模块（目标落点：`crates/jarde-java/src/emit/source_map.rs 与 region/`）稳定后实施；通用门禁遵守当前全仓 CI 与 `p5_corpus_fingerprint` 规则，归档同步时严禁将验证收据写入 `spec.md`。
+
 ## 1. 确认可靠的指令归属
 
 - [x] 1.1 用永久 `PostfixHandlerBoundary` 样本追踪 Region fallback、canonical 块、SSA、原始 CFG 和 Code 的 BCI 集合，明确 BCI 3–12 在哪一层丢失；核对 `covered_bcis` 的唯一/其他调用者。
@@ -11,4 +13,7 @@
 ## 3. 独立验收
 
 - [ ] 3.1 对 1.2 全部样本验证 source map 精确覆盖，默认/完整正文一致，来源预算及取消时无伪完整报告。
-- [ ] 3.2 复跑 handler-boundary 的原 class 与 JADX 执行对照及相邻 Region/来源回归，核对 OpenSpec strict、受影响 Clippy、磁盘占用；将与本变更无关的图策略债务继续单列。
+
+### 门禁与独立债务备注
+
+- （原通用门禁/独立债务备忘 3.2）复跑 handler-boundary 的原 class 与 JADX 执行对照及相邻 Region/来源回归，核对 OpenSpec strict、受影响 Clippy、磁盘占用；将与本变更无关的图策略债务继续单列。

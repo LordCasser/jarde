@@ -1,3 +1,5 @@
+> **2026-11-26 排期与架构对齐（D13 / D14）**：本变更未完项属 D13 延后语法/负例边界，待 `restructure-demand-driven-recovery` D14 分层模块（目标落点：`crates/jarde-java/src/region/guard/twr.rs`）稳定后实施；通用门禁遵守当前全仓 CI 与 `p5_corpus_fingerprint` 规则，归档同步时严禁将验证收据写入 `spec.md`。
+
 ## 1. 取证与基线（root 已完成大半）
 
 - [x] 1.0 双腿指令级/异常表级几何差、行变体排除、guard CFG 驱动性、MVP 边界（单资源先行）——全部实测并归档于 [TWR 巡查](../../evidence/java-syntax-2026-10-04/twr-javac8-codegen-patrol/README.md) 各节。（root 已完成）
@@ -16,5 +18,8 @@
 - [ ] 3.1 主锚：`TR.one()` 双腿同构恢复（`try (TR local1 = new TR(arg0)) { … }`）、0 引注、整类渲染源集 `javac --release 8` exit 0、`java -Xverify:all` 输出与原 class 逐行一致（真 javac 8 腿修复前 6 引注/拒）。
 - [ ] 3.2 零回退：javac 23 腿逐字节不变；`Shape::Resources`/finally 家族测试全绿；`TwrAudit` 不变；corpus 双腿扫描差异仅真 javac 8 TWR 形。
 - [ ] 3.3 负例三条各保持拒绝（与 1.3 冻结态一致）。
-- [ ] 3.4 门禁全量（基线以合并态为准；flake 单测复跑两轮判定）+ fmt + CI-exact clippy（ci.yml 46-76 逐字）+ openspec strict + `git diff --check` + 再生 corpus fingerprint。
-- [ ] 3.5 root 独立复核：插桩转录与选向理由、既有判据零放宽（diff 逐条）、主锚/零回退/负例实测、无版本判据；更新 CF-17 账本（真 javac 8 腿从缺口改为已修，指向本片）与 dual-javac-sweep P08 行。（留 root）
+
+### 门禁与独立债务备注
+
+- （原通用门禁/独立债务备忘 3.4）门禁全量（基线以合并态为准；flake 单测复跑两轮判定）+ fmt + CI-exact clippy（ci.yml 46-76 逐字）+ openspec strict + `git diff --check` + 再生 corpus fingerprint。
+- （原通用门禁/独立债务备忘 3.5）root 独立复核：插桩转录与选向理由、既有判据零放宽（diff 逐条）、主锚/零回退/负例实测、无版本判据；更新 CF-17 账本（真 javac 8 腿从缺口改为已修，指向本片）与 dual-javac-sweep P08 行。（留 root）

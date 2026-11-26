@@ -1,3 +1,5 @@
+> **2026-11-26 排期与架构对齐（D13 / D14）**：本变更未完项属 D13 延后语法/负例边界，待 `restructure-demand-driven-recovery` D14 分层模块（目标落点：`crates/jarde-java/src/class_unit/channels/nested_family.rs 与 method_build/sites/init.rs（与 S5-6.4 协同）`）稳定后实施；通用门禁遵守当前全仓 CI 与 `p5_corpus_fingerprint` 规则，归档同步时严禁将验证收据写入 `spec.md`。
+
 ## 0. 前置确认（root 已完成）
 
 - [x] 0.1 root 已用**决定性单变量实验**证明缺口存在并锁定判据落点：同一 `N1.java` 用 javac 23 `--release 8` 编 → `requireNonNull` 形 → 渲染引注 3 且 `arg1.new Inner(9).total()` 折叠；用真 javac 8（Corretto 1.8.0_432）编 → `getClass()` 形 → 引注 **18**、整方法 `not recovered`。两处判据（`init.rs:985-998`、`member_inner.rs:126-131`）已读码核实。取证与全部实验记录见 [qualified-outer-alloc-getclass-patrol](../../evidence/java-syntax-2026-10-04/qualified-outer-alloc-getclass-patrol/README.md)。（root 已完成）
@@ -71,4 +73,7 @@
    >
    > **仍属推断、须后续片自行取证的部分（root 未做，不外推）**：(1) 为何 `outside_readers` 对 BCI 16 的实例只返回 `[23]` 而非 `[23, 29]`（BCI 29 的成员构造器也读该实例）——涉及 SSA 值定义归属与"已被其它站点认领的读者是否排除"的逻辑，root 未逐值追证；(2) `N1$Stat.use`（参数限定符形，本片已修）与 `main`（分配限定符形，未修）的诊断链是否共用同一门。**后续片必须先做块图 + SSA 值级取证回答 (1)，再决定修复是"让 687 门认得被丢弃的检查三元组为合法读者"还是别的落点**——不得继承 root 或实现者的任一方归因。
 3. **root 自己 spec 的错误前提已在 proposal/design 就地更正**（保留原文 + 追加更正段，不改写历史）。
-- [ ] 3.6 **独立债务登记（不并入本片）**：(a) `accessor.rs:480` 有意拒绝**返回值形写访问器** `(LC;I)I`（真 javac 8 对内部类写外部私有字段发射 `dup_x1; putfield; ireturn`），呈现为空 stub → 整类不可编译（响亮）；root 普查 `tests/fixtures` 532 类中**含 `access$` 的类为 0**、`p3_accessor_edges.rs:146-149` 合成访问器**全为读形**，故写臂从未被真实产物行使。取证须先读 `d09f5dea`（"recover proved parent field writes and private setter helper"，已合入主线，改 `build.rs`+250/`field.rs`+40）已交付的通路。(b) 整个 `tests/fixtures` 语料对该构造**只有 javac 9+ 拼写**（`getClass` 形 0 类），CI 结构性地无法发现此类版本耦合——是否做一次"真 javac 8 双腿语料"的系统性补强属独立大颗粒项，须单独评估。（留 root）
+
+### 门禁与独立债务备注
+
+- （原通用门禁/独立债务备忘 3.6）**独立债务登记（不并入本片）**：(a) `accessor.rs:480` 有意拒绝**返回值形写访问器** `(LC;I)I`（真 javac 8 对内部类写外部私有字段发射 `dup_x1; putfield; ireturn`），呈现为空 stub → 整类不可编译（响亮）；root 普查 `tests/fixtures` 532 类中**含 `access$` 的类为 0**、`p3_accessor_edges.rs:146-149` 合成访问器**全为读形**，故写臂从未被真实产物行使。取证须先读 `d09f5dea`（"recover proved parent field writes and private setter helper"，已合入主线，改 `build.rs`+250/`field.rs`+40）已交付的通路。(b) 整个 `tests/fixtures` 语料对该构造**只有 javac 9+ 拼写**（`getClass` 形 0 类），CI 结构性地无法发现此类版本耦合——是否做一次"真 javac 8 双腿语料"的系统性补强属独立大颗粒项，须单独评估。（留 root）

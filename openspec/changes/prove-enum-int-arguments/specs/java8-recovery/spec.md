@@ -52,8 +52,6 @@
 - **WHEN** 选定环境对外部字段 owner 的解析或完整字段表读取因预算或取消停止
 - **THEN** enum proof SHALL 保持 stopped，且 MUST NOT 发射任何该组常量
 
-enum initializer prefix MUST 由同次完整、无 exception handler 的 raw Code/BCI 证书逐指令证明，包括每个常量的构造、实参求值、constructor call、`putstatic` 顺序与符号引用，以及 `$VALUES` 工厂和发布。AST sidecar 仅提供同次 initializer 身份与 handler 状态，不得因其无法分类交错 `new; dup; getstatic; invokespecial` 而否定完整 raw Code 证书。物理 initializer method fallback、markers 和诊断 MUST 保留。prefix 后仅可接受已证明的单条 terminal return 或当前既有完整 static assignment suffix；其他尾部 MUST 拒绝投影。
-
-## Non-Goals
-
-本 change 不证明或发射 `String...`/数组参数，不支持其他算术或方法调用，也不更改单方法 recovery 或任意 constructor body 的通用表达式范围。`TestEnums4` 风格的空 varargs、显式数组 literal 与 Signature 尾参由独立后续任务定义。
+#### Scenario: Out-of-grammar varargs and general constructor expressions remain excluded
+- **WHEN** enum 常量实参涉及 `String...`/数组参数、其他算术或方法调用
+- **THEN** 本要求 SHALL NOT 证明或发射该组常量；initializer prefix MUST 继续由同次完整、无 exception handler 的 raw Code/BCI 证书逐指令证明，物理 initializer fallback、markers 和诊断 MUST 保留

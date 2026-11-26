@@ -33,6 +33,12 @@
 
 ### Requirement: Complete cache identity and invalidation
 
+任何缓存或索引条目 SHALL 按所在缓存层（CP/Header、定义读取、X1、resolution、IR/source）完整绑定其实际依赖的内容摘要、物理位置或语义版本；物理 origin SHALL 在返回时单独绑定，输入或语义依赖变化时 MUST 失效。
+
+#### Scenario: 分层缓存键与失效边界完整契约
+- **WHEN** 各层物理事实或解析缓存写入、命中与失效校验
+- **THEN** 系统 MUST 满足以下完整契约：
+
 任何 cache/index entry SHALL 按所在缓存层绑定其实际依赖的语义维度：CP/Header 使用 class 内容摘要、parser/registry 版本和 parse policy；**定义读取层**使用不可变 snapshot、完整物理位置（origin chain 与 ordinal）、内容 digest、声明 length、变体（multi-release 选择结果）与读取 schema 版本，并记录当时完成的校验（CRC/size/span）；X1 使用 class/resource 摘要与 consumer/scanner schema；resolution 再加入 symbol/source context、view/domain/platform/dependency snapshot；IR/source 按需增加方法内容、analysis/recovery 版本、依赖事实、output level 与命名配置。物理 origin 在返回结果时单独绑定，MUST 不因内容缓存共享而合并；不完整结果不得覆盖完整项。输入或语义依赖改变时 MUST 失效或返回不命中。
 
 #### Scenario: Dependency becomes available

@@ -1,3 +1,5 @@
+> **2026-11-26 排期与架构对齐（D13 / D14）**：本变更未完项属 D13 延后语法/负例边界，待 `restructure-demand-driven-recovery` D14 分层模块（目标落点：`crates/jarde-java/src/method_build/sites/init.rs 与 lower.rs`）稳定后实施；通用门禁遵守当前全仓 CI 与 `p5_corpus_fingerprint` 规则，归档同步时严禁将验证收据写入 `spec.md`。
+
 ## 1. 取证与基线（root 已完成大半）
 
 - [x] 1.0 四形判别、jadx 有解、CD 级联、根因推断——实测归档。（root 已完成）
@@ -14,5 +16,8 @@
 
 - [ ] 3.1 主锚：`DN.discarded` 恢复、整类 `javac --release 8` exit 0、行为一致（含真 8 腿）；`CD.main` quotes 3→0 级联解锁。
 - [ ] 3.2 零回退：DN 三消费形逐字节不变；既有分配/构造测试全绿；负例（多读者）仍拒；corpus 双腿扫描差异类仅为丢弃分配形。
-- [ ] 3.3 门禁全量（基线以合并态为准；flake 家族单测复跑两轮判定）+ fmt + CI-exact clippy + openspec strict + `git diff --check` + 再生 fingerprint。
-- [ ] 3.4 root 独立复核：落点插桩、三分支判据未破（>1 拒 / ==1 旧路径 / ==0 新语句形）、零回退实测；关闭 summary.md 登记行。（留 root）
+
+### 门禁与独立债务备注
+
+- （原通用门禁/独立债务备忘 3.3）门禁全量（基线以合并态为准；flake 家族单测复跑两轮判定）+ fmt + CI-exact clippy + openspec strict + `git diff --check` + 再生 fingerprint。
+- （原通用门禁/独立债务备忘 3.4）root 独立复核：落点插桩、三分支判据未破（>1 拒 / ==1 旧路径 / ==0 新语句形）、零回退实测；关闭 summary.md 登记行。（留 root）

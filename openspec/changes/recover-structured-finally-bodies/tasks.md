@@ -1,3 +1,5 @@
+> **2026-11-26 排期与架构对齐（D13 / D14）**：本变更未完项属 D13 延后语法/负例边界，待 `restructure-demand-driven-recovery` D14 分层模块（目标落点：`crates/jarde-java/src/region/guard/finally.rs（衔接 D14 A.2 结构证明）`）稳定后实施；通用门禁遵守当前全仓 CI 与 `p5_corpus_fingerprint` 规则，归档同步时严禁将验证收据写入 `spec.md`。
+
 ## 1. 冻结边界与证书
 
 - [x] 1.1 重新核对 `ImplicitCleanup.run()` 的 Java 8 class、异常表、SSA/CFG、原/JADX/Jarde 完整类与四行 runner；冻结哈希和执行差异，并用 `java -Xverify:all` 复现 JADX 的 `299` 与原类的 `29`。

@@ -1,3 +1,5 @@
+> **2026-11-26 排期与架构对齐（D13 / D14）**：本变更未完项属 D13 延后语法/负例边界，待 `restructure-demand-driven-recovery` D14 分层模块（目标落点：`crates/jarde-java/src/method_build/cond_expr.rs`）稳定后实施；通用门禁遵守当前全仓 CI 与 `p5_corpus_fingerprint` 规则，归档同步时严禁将验证收据写入 `spec.md`。
+
 ## 1. 扩展消费者前先解决已观测到的 Region 边界
 
 - [x] 1.1 跟踪规范 BCI 20 在 Region 构造、完整所有权校验和报告中的流转；[Region/SSA 证据](../../evidence/java-syntax-2026-09-25/mixed-short-circuit-instance-field/region-trace.md)确认消费者锚点首先漏掉 `putfield`，其后的通用 `if` 树真实重叠，所有权校验本身正确。

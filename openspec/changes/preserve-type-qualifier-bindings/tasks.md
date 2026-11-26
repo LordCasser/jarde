@@ -1,3 +1,5 @@
+> **2026-11-26 排期与架构对齐（D13 / D14）**：本变更未完项属 D13 延后语法/负例边界，待 `restructure-demand-driven-recovery` D14 分层模块（目标落点：`crates/jarde-java/src/ir_facts/names.rs`）稳定后实施；通用门禁遵守当前全仓 CI 与 `p5_corpus_fingerprint` 规则，归档同步时严禁将验证收据写入 `spec.md`。
+
 ## 1. 固定名称改绑的实际反例
 
 - [x] 1.1 将默认包 arg0 的 static field read/write 与外部 static call 对照整理为最小永久 Java8 主类，helper/runner source-only；保存完整原/JADX/jarde 基线、hash/Code，并保留 null/非 null 下成员目标和双方字段值的逐行结果。
@@ -13,4 +15,7 @@
 
 - [ ] 3.1 原样重编译实际恢复完整类，执行冻结 fixture 及 root 两份12项反例和包前缀3项；校验静态返回值、双方字段、null 参数、无冲突名字，不手改恢复文本或删除成员。
 - [ ] 3.2 root 独立审读名称约束来源及限定符选择，复跑 final-static、static-call、field、invocation、alias、lambda、deferred-order 和命名/预算相邻回归；新增方法引用或类级成员债务单列。
-- [ ] 3.3 root 统一 Java 包、census/fingerprint、fmt、严格 clippy 和 OpenSpec strict；记录确切既存门禁债务，不把本次可编译范围扩大成项目级编译承诺。
+
+### 门禁与独立债务备注
+
+- （原通用门禁/独立债务备忘 3.3）root 统一 Java 包、census/fingerprint、fmt、严格 clippy 和 OpenSpec strict；记录确切既存门禁债务，不把本次可编译范围扩大成项目级编译承诺。

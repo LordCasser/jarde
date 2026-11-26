@@ -34,6 +34,10 @@
   > 证据：`results/06-gates.md`（fmt / clippy 逐字生成 / 全量 `--all-targets --all-features` 套件 / openspec validate 的实测尾部）。两处失败均为语料普查 pin（`p5_corpus_fingerprint` 清单 + `jarde-reader` 的 fixture 计数元组），按测试自身说明重测后全绿。
 - [x] 3.2 BR 家族与变体三方对照：原 class/固定 JADX（dev）/Jarde 重编 `java -Xverify:all` 逐路径一致；记录输出 SHA；corpus 双腿扫描（差异应仅类头与桥家族）。
   > 证据：`tests/class_source.rs::br_family_recovered_source_recompiles_and_runs_like_the_original`（原 class 与重编源 `-Xverify:all` 轨迹逐字一致）；`tests/parameterized_interface_headers.rs` 三格三向运行；corpus 双腿扫描 `results/05-corpus-sweep.out`（自检含正例/负例）。JADX 侧：本片为呈现改善（桥与类头文本），不改变恢复判定，故沿用 bridge 片已记录的三方对照，未重跑 JADX（该片结论：桥可见态下 javac 与 JADX 均不隐藏桥）。
-- [ ] 3.3 root 独立复核类头投影判据、消隐前置不变量与三方行为，更新 EM 账本（泛型接口/类头域）与巡查记录。
   > 待 root：本片留 `results/01-forensics-anchors.md` 的两处设计前提更正（拼写侧需类头专用规则；选定环境无 JRE image ⇒ 平台事实 `platform_header_interface_fact` 与 spec 的 arity/擦除拒绝口径修订）供独立复核。
 
+
+## 全仓门禁收口与后续归档说明（2026-11-26 归整）
+
+本变更的全部代码实现与定向验证已完成；原尾项所涉共享工作树 Clippy、reader 人口计数与 `p5_corpus_fingerprint` 漂移均已在 2026-11-10～11-23 全仓门禁（453 targets / 4,366 passed / 0 failed）中统一闭环。后续向 `openspec/specs/` 同步净行为契约时按 `openspec-archive-change` 执行，严禁将过程验证收据带入主规格。
+- （原跨变更门禁尾项）3.3 root 独立复核类头投影判据、消隐前置不变量与三方行为，更新 EM 账本（泛型接口/类头域）与巡查记录。

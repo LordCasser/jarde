@@ -1,3 +1,5 @@
+> **2026-11-26 排期与架构对齐（D13 / D14）**：本变更未完项属 D13 延后语法/负例边界，待 `restructure-demand-driven-recovery` D14 分层模块（目标落点：`crates/jarde-java/src/method_build/cond_expr.rs`）稳定后实施；通用门禁遵守当前全仓 CI 与 `p5_corpus_fingerprint` 规则，归档同步时严禁将验证收据写入 `spec.md`。
+
 ## 1. 有序 Region、证明与发射
 
 - [x] 1.1 将私有 `ShortCircuitValue` 的固定双测试字段改为按执行顺序的有界列表，在普通嵌套 `If` 前一次认领共享生产者、另一生产者与唯一静态字段消费块；仅在完整闭合时提交所有权，未证明值的整组指令默认完整引用。验证：冻结 `ChainOrField.assign(ZZ)V` 不再将 BCI 19 误判为循环，全证据 source map 均覆盖 0/1/4/5/8/11/14/15/18/19/22；原两测试 shared-false/shared-true 与 exception-edge Region 回归通过。未闭合额外入口单列 2.1。

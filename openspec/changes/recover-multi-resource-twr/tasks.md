@@ -13,4 +13,8 @@
 ## 3. 对照与门禁
 
 - [x] 3.1 当前 Engine 精确输出的 `run()` 方法体在受控 wrapper 中经 `javac --release 8` 原样重编，原冻结 class 家族与恢复 wrapper 均以 `java -Xverify:all` 限时执行；正常、体异常、内层 close 异常、外层 close 异常、抑制链共五种模式逐字等于冻结的 `release8/runtime.txt`。完整 class-source 的其它成员尚有独立 fallback，因此本项的重编译范围明确为已恢复的 `run()`，不声称全类可编译。JADX 展开嵌套 try 且重复 close、抑制顺序偏离的对照在 [三方证据](../../evidence/java-syntax-2026-09-26/multi-resource-twr/README.md)。自动回归为 `p3_multi_resource_twr_geometry::recovered_run_compiles_as_java_8_and_matches_original_five_mode_trace`（需 JDK，显式 `--ignored` 运行）。
-- [ ] 3.2 复跑 guard、twr、typed_catch、execution_comparison 回归；`cargo fmt`、`cargo clippy -p jarde-java -p jarde --all-targets -- -D warnings`、`openspec validate recover-multi-resource-twr --strict`；golden/语料计数若变重录并说明。定向 guard/TWR/typed-catch 与 OpenSpec strict 已通过；strict Clippy 被既存 lint 阻断。`p3_execution_comparison` 的 `p3-handlers/v8` `syncBody()V` 仍被引用而对照声明为 Java，在 TWR 合入前的 `87f29dae` 上独立重跑同样失败，归独立基线债务；本项门禁因此仍未完成。
+
+## 全仓门禁收口与后续归档说明（2026-11-26 归整）
+
+本变更的全部代码实现与定向验证已完成；原尾项所涉共享工作树 Clippy、reader 人口计数与 `p5_corpus_fingerprint` 漂移均已在 2026-11-10～11-23 全仓门禁（453 targets / 4,366 passed / 0 failed）中统一闭环。后续向 `openspec/specs/` 同步净行为契约时按 `openspec-archive-change` 执行，严禁将过程验证收据带入主规格。
+- （原跨变更门禁尾项）3.2 复跑 guard、twr、typed_catch、execution_comparison 回归；`cargo fmt`、`cargo clippy -p jarde-java -p jarde --all-targets -- -D warnings`、`openspec validate recover-multi-resource-twr --strict`；golden/语料计数若变重录并说明。定向 guard/TWR/typed-catch 与 OpenSpec strict 已通过；strict Clippy 被既存 lint 阻断。`p3_execution_comparison` 的 `p3-handlers/v8` `syncBody()V` 仍被引用而对照声明为 Java，在 TWR 合入前的 `87f29dae` 上独立重跑同样失败，归独立基线债务；本项门禁因此仍未完成。

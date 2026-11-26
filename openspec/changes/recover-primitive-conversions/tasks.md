@@ -1,3 +1,5 @@
+> **2026-11-26 排期与架构对齐（D13 / D14）**：本变更未完项属 D13 延后语法/负例边界，待 `restructure-demand-driven-recovery` D14 分层模块（目标落点：`crates/jarde-java/src/method_build/ 与 types/（浮点常量已接入）`）稳定后实施；通用门禁遵守当前全仓 CI 与 `p5_corpus_fingerprint` 规则，归档同步时严禁将验证收据写入 `spec.md`。
+
 ## 1. 固定原始转换与链式语义
 
 - [x] 1.1 将15个opcode基线及root链式对照收成一份最小永久Java8主class，helper/runner保持源码；记录hash/Code/真实opcode、完整原/JADX/jarde阶段与修前红测试。253项原始审计保留独立输入，JADX13项重载及7项链式错误不得当oracle。root统一冻结语料。

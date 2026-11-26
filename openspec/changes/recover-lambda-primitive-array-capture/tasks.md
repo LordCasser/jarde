@@ -7,7 +7,7 @@
 ## 2. 实现
 
 - [x] 2.1 按 1.2 结论实现方向 A（帧层 `atype`→有名描述符类型）或方向 B（捕获门用陈述类型），`lambda.rs:765-779` 三方一致判据**逐字不动**。**落地方向 B**：新增 `crates/jarde-java/src/build.rs` 的 `capture_value_type`（紧邻 `written_type`），`Builder::lambda_expr` 的 `captures` 改用它；帧为 `RefType::Unknown` 时取 `array_of_value` 读出的创建指令 `atype` 陈述，其余取值路径逐字不变。判据块（`// A capture runs while the functional value is created` → `let adaptation = match adaptation_plan(`，29 行，含 `frame_type != site_type || site_type != implementation_type` 与拒绝文本模板）与 `git show HEAD:crates/jarde-java/src/lambda.rs` **byte-identical**（sha256 前缀 `f0bba913` 两侧相同）。
-- [ ] ~~2.2 若走 A：`RefType::Unknown` 消费面逐个核对记录~~ **不适用（走 B）**：A 的消费面核对已在 task 1.2(c) 完成，其结论（C1 `frame_oracle.rs:437` 投影、C3 `enumswitch.rs:1472` 取值、P3 `merged_reference` 合并三处行为变化）正是**否决 A** 的证据，记录在 [instrumentation.md](instrumentation.md) §1.2(c)。
+  - 注（原备选分支 2.2 已否决，采用分支 B）：若走 A：`RefType::Unknown` 消费面逐个核对记录 — **不适用（走 B）**：A 的消费面核对已在 task 1.2(c) 完成，其结论（C1 `frame_oracle.rs:437` 投影、C3 `enumswitch.rs:1472` 取值、P3 `merged_reference` 合并三处行为变化）正是**否决 A** 的证据，记录在 [instrumentation.md](instrumentation.md) §1.2(c)。
 - [x] 2.3 拒绝文本与注释随取值来源变化同步（若帧类型来源语义变了，注释如实更新，不发明新拒绝码）。**实测：拒绝文本模板一字未改**（`captured operand {position} is \`{}\` in the frame, …` 对拍相同）；更新的是 `lambda.rs` 两处描述"类型从哪来"的注释/doc（`plan` 的 doc、`capture_types` 上方那句原本写"names table"的来源，现为值流帧 entry 或创建指令 `atype`）与 `build.rs` 新函数的 doc。`lambda.rs` 的 diff **只含注释**。
 
 ## 3. 验证与验收

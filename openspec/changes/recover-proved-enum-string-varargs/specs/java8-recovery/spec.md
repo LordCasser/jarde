@@ -30,16 +30,12 @@
 
 ### Requirement: String varargs proof consumes exact same-run Code and source metadata
 
-数组证明 MUST 消耗完整、连续且无 handler 的同次 raw Code/BCI 初始化前缀：每个常量包含有界非负长度 literal、一个精确的 `anewarray java/lang/String`，随后每个元素恰好包含一组 `dup`、精确 index literal、`ldc` 字符串 literal 和 `aastore`，再紧接唯一预期的构造调用和常量 `putstatic`。证明 MUST 检查 opcode operand、constant-pool reference、指令 width 与 BCI、栈使用形式、完整类和 member 表、唯一构造器和字段目标，以及所有既有 group gates；AST 文本和 JADX 输出 MUST NOT 替代缺失证据。零长度数组也 MUST 证明真实分配。物理构造器的源 Signature、descriptor 与 varargs flag MUST 一致，且唯一用户可见效果为将该数组存入自身唯一实例字段。
+数组证明 MUST 消耗完整、连续且无 handler 的同次 raw Code/BCI 初始化前缀，检查 opcode operand、constant-pool reference、指令 width 与 BCI、栈使用形式、完整类和 member 表、唯一构造器和字段目标及既有 group gates；AST 文本和 JADX 输出 MUST NOT 替代缺失证据。零长度数组 MUST 证明真实分配；物理构造器的源 Signature、descriptor 与 varargs flag MUST 一致，且唯一用户可见效果为将该数组存入自身唯一实例字段。
 
 #### Scenario: Incomplete metadata or interrupted proof
 - **WHEN** Code、Signature、flag、字段/构造器 identity、symbolic reference、指令覆盖或 group use census 缺失/歧义，或预算/取消停止依赖读取
 - **THEN** SHALL NOT 发布 String-varargs enum 投影；停止状态 MUST 保持 stopped，物理成员仍可独立查询
 
-#### Scenario: Extra initializer work remains unsupported
-- **WHEN** 前缀包含未证明指令或副作用，或 suffix 不符合已有 terminal-return 或完整 static-assignment 规则
-- **THEN** 整组 MUST 拒绝，而不是丢弃或移动额外行为
-
-## Non-Goals
-
-本变更不恢复任意 Java 数组表达式、非 literal varargs、非 ASCII literal、超过 64 个元素、重载 enum 构造器、匿名常量体、其他 varargs 元素类型或一般构造表达式。它不改变公开 report 格式或单方法恢复。
+#### Scenario: Extra initializer work or out-of-scope varargs shapes remain unsupported
+- **WHEN** 前缀包含未证明指令或副作用、suffix 不符合已有 terminal-return 或完整 static-assignment 规则，或涉及非 literal/非 ASCII/超 64 元素/重载构造器/匿名常量体
+- **THEN** 整组 MUST 拒绝，而不是丢弃或移动额外行为，且 MUST NOT 改变公开 report 格式或单方法恢复

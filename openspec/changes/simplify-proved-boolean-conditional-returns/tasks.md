@@ -1,3 +1,5 @@
+> **2026-11-26 排期与架构对齐（D13 / D14）**：本变更未完项属 D13 延后语法/负例边界，待 `restructure-demand-driven-recovery` D14 分层模块（目标落点：`crates/jarde-java/src/method_build/cond_expr.rs`）稳定后实施；通用门禁遵守当前全仓 CI 与 `p5_corpus_fingerprint` 规则，归档同步时严禁将验证收据写入 `spec.md`。
+
 ## 1. 固定正反边界
 
 - [x] 1.1 将冻结的 `InstanceOfMerge` 类和 Runner 接入定向测试，先钉修前八行原/JADX/Jarde 一致、调用次数均为 1，以及旧 Jarde `?: 0 : 1` 加 `% 2 != 0` 的源码形状；检查 class SHA 与 BCI 4/7/10/11/14/15。修前证据与修后独立验收分开保留。

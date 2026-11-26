@@ -1470,7 +1470,7 @@ Java恢复 SHALL 支持已证明闭合的普通具名catch重试：每次尝试�
 
 ### Requirement: CURRENT — Sequential local copies retain evaluation and exception order
 
-For same-block category-1 copies whose existing proof closes every consumer, the system SHALL present the producer once and preserve the order of the physical local stores and later consumers. Two consecutive local stores may reuse the first stored local; a non-consecutive addition/store consumer closure may use one saved value at the producer. This narrowly supersedes the shared-value and embedded-local-assignment refusal expectations in historical `recover-crossing-array-read-values` only for independently proved sequential forms. Its historical proposal, design, tasks, spec and evidence remain unchanged. A local assignment such as `k = 2` MUST NOT be treated as an unproved external effect merely because it occurs inside the original expression.
+For same-block category-1 copies whose existing proof closes every consumer, the system SHALL present the producer once and preserve the order of the physical local stores and later consumers. Two consecutive local stores may reuse the first stored local; a non-consecutive addition/store consumer closure may use one saved value at the producer. A local assignment such as `k = 2` MUST NOT be treated as an unproved external effect merely because it occurs inside the original expression.
 
 #### Scenario: A shared protected read preserves old locals on failure
 
@@ -1494,7 +1494,7 @@ For same-block category-1 copies whose existing proof closes every consumer, the
 
 ### Requirement: CURRENT — Shared initializer recovery and counted-header ownership remain separate proofs
 
-A proved same-block category-1 shared initializer SHALL preserve one evaluation and the physical order of its stores and effects. This explicitly supersedes only the old shared-value fallback expectations for `SharedStoreInput.find` and `ComputedForControls.shared` in `recover-proved-computed-for-initializers`; its historical artifacts remain unchanged. `Structured` quality alone is not semantic evidence and MUST NOT authorize a `for` projection. The independent CFG/local-use header proof remains necessary.
+A proved same-block category-1 shared initializer SHALL preserve one evaluation and the physical order of its stores and effects. `Structured` quality alone is not semantic evidence and MUST NOT authorize a `for` projection; the independent CFG/local-use header proof SHALL remain required.
 
 #### Scenario: Shared result precedes a proved header assignment
 

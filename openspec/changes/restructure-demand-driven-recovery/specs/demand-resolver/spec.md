@@ -29,6 +29,11 @@
 - **WHEN** 相同需求分别在禁用、冷、热或容量不足的物理事实缓存下以足够预算执行
 - **THEN** 取得的完整事实与绑定的物理来源 SHALL 一致，同次 live facts 可继续复用；同 bytes 不同 origin 不合并，实际读取和计费按真实路径报告
 
+#### Scenario: Intra-request header lookups preserve decoded facts across loader chains
+
+- **WHEN** 同次请求在物理事实缓存禁用或启用的情况下，沿调用方或选定 defining loader 链按需解析超类、父接口或依赖类 Header，或复用同次已构建方法分析持有的当前类 Header
+- **THEN** 请求内解析结果 SHALL 直接保留已选中定义的物理身份、defining loader、完整已解码 Header 事实以及该次需求的原始执行状态与环境诊断；同一请求对同一 `(initiating loader, raw internal name)` 的物理字节物化与结构解码 MUST NOT 因缺少跨请求缓存而执行第二次，后继父链需求 MUST 从已选中的 defining loader 继续发起而不得通过克隆篡改环境近似，且缓存热命中前 SHALL 继续检查取消与预算停止
+
 ### Requirement: Recovery fact decisions preserve resolution uncertainty and stops
 
 恢复依赖结果 SHALL 区分取得事实、完整搜索后缺失、歧义、尚未决定的关系与执行停止。类型关系 MUST 依据实际 defining loader 与物理定义解释；平台契约与已读取物理 Header 的来源必须可区分。

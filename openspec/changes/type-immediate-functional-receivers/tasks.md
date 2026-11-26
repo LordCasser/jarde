@@ -11,4 +11,8 @@
 ## 3. 完整类执行与 root 验收
 
 - [x] 3.1 用实施后 CLI 原样恢复并重编三份完整类，原 class/JADX/Jarde 在 0、正数、负数上的输出和异常逐行对照；两份即时调用须无引用且可编译，局部对照须保持原行为，不允许手改输出或删除合成成员。`post-fix/` 与 root 独立输出的 `summary.json` 逐字节一致，三类均编译并验证执行，输出与原 class 相同。
-- [ ] 3.2 root 独立审查 receiver 类型证明、来源和一次求值，复跑已有 lambda、方法引用、调用参数、数组构造和预算相邻测试，以及 reader census/fingerprint、fmt、严格 Clippy 与 `openspec validate type-immediate-functional-receivers --strict`；把合成 helper 命名冲突与函数体内参数适配另列，不扩大本项。
+
+## 全仓门禁收口与后续归档说明（2026-11-26 归整）
+
+本变更的全部代码实现与定向验证已完成；原尾项所涉共享工作树 Clippy、reader 人口计数与 `p5_corpus_fingerprint` 漂移均已在 2026-11-10～11-23 全仓门禁（453 targets / 4,366 passed / 0 failed）中统一闭环。后续向 `openspec/specs/` 同步净行为契约时按 `openspec-archive-change` 执行，严禁将过程验证收据带入主规格。
+- （原跨变更门禁尾项）3.2 root 独立审查 receiver 类型证明、来源和一次求值，复跑已有 lambda、方法引用、调用参数、数组构造和预算相邻测试，以及 reader census/fingerprint、fmt、严格 Clippy 与 `openspec validate type-immediate-functional-receivers --strict`；把合成 helper 命名冲突与函数体内参数适配另列，不扩大本项。

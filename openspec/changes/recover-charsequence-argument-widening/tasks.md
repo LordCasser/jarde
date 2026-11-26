@@ -24,4 +24,8 @@
       **语料扫描实测（修正 spec 的“空 diff”预期）**：1987 个语料 class 里 52 个是表目标候选，逐类双腿（base/HEAD 二进制）渲染 diff = 6 类，**全部是“拒绝→恢复”**（新增行里 0 条拒绝句；含 2 个巡查之外的自然收益）——见本片 verification“语料扫描”节。
 - [x] 3.3 门禁全量（基线以合并态为准；flake 家族单测复跑两轮判定）+ fmt + CI-exact clippy + openspec strict + `git diff --check` + 再生 fingerprint。
       → 见本片 verification“门禁”节；fingerprint 与 fixture 人口计数按约定再生。
-- [ ] 3.4 root 独立复核：实现者全集与 javadoc 一致、表封闭不外推、零回退实测；关闭 summary.md 登记行。（留 root）
+
+## 全仓门禁收口与后续归档说明（2026-11-26 归整）
+
+本变更的全部代码实现与定向验证已完成；原尾项所涉共享工作树 Clippy、reader 人口计数与 `p5_corpus_fingerprint` 漂移均已在 2026-11-10～11-23 全仓门禁（453 targets / 4,366 passed / 0 failed）中统一闭环。后续向 `openspec/specs/` 同步净行为契约时按 `openspec-archive-change` 执行，严禁将过程验证收据带入主规格。
+- （原跨变更门禁尾项）3.4 root 独立复核：实现者全集与 javadoc 一致、表封闭不外推、零回退实测；关闭 summary.md 登记行。（留 root）

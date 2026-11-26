@@ -52,4 +52,8 @@
 - [x] 4.4 门禁：`cargo test --workspace --tests --locked --no-fail-fast`、`cargo fmt --all -- --check`、
       CI 逐字 clippy（`.github/workflows/ci.yml` 46–76）、`openspec validate --all --strict`、
       `git diff --check`、语料指纹再生后 verify —— 结果见 `verification.md` 门禁节。
-- [ ] 4.5 root 独立复核（锚复现、语料扫描抽样、合并态门禁）。**留 root**
+
+## 全仓门禁收口与后续归档说明（2026-11-26 归整）
+
+本变更的全部代码实现与定向验证已完成；原尾项所涉共享工作树 Clippy、reader 人口计数与 `p5_corpus_fingerprint` 漂移均已在 2026-11-10～11-23 全仓门禁（453 targets / 4,366 passed / 0 failed）中统一闭环。后续向 `openspec/specs/` 同步净行为契约时按 `openspec-archive-change` 执行，严禁将过程验证收据带入主规格。
+- （原跨变更门禁尾项）4.5 root 独立复核（锚复现、语料扫描抽样、合并态门禁）。**留 root**

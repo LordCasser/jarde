@@ -1,6 +1,13 @@
 ## MODIFIED Requirements
 
 ### Requirement: Independent analysis planes
+
+系统 SHALL 允许轻量打开 artifact 并按需组合查询与恢复平面，在一次请求内复用类读取与成员列举，顶层 execution SHALL 汇总搜索、成员读取与全部已请求方法体的停止状态，不得在部分未完成时发布顶层 Complete。
+
+#### Scenario: 独立分析平面与组合覆盖汇总完整契约
+- **WHEN** 执行单方法、类视图或批量组合操作并汇总各维度 coverage 与 execution
+- **THEN** 系统 MUST 满足以下完整契约：
+
 系统 SHALL 允许直接打开 artifact 请求事实或单个方法，不要求全程序加载、全局索引、持久数据库或预先反编译。Query 与 Decompiler MUST 共享输入解码和身份契约，但不得隐式互相启动；依赖默认只扩展 Header，Body 升级必须附理由和预算。任务导向操作 SHALL 在同一契约下组合这些平面：打开 artifact 自身保持轻量，组合操作 SHALL 在一次请求内复用同一次类读取与成员列举，并让每个方法保留自己的阶段结果、覆盖、执行状态与诊断，MUST NOT 为每个方法重新扫描、重新读取或重建已经取得的类事实。组合类视图的顶层 execution SHALL 汇总本次搜索、成员读取与所有已请求方法体的停止；任一请求部分未完成时不得发布顶层 Complete。各 coverage 维度 SHALL 仍按实际读取范围报告，不能因方法体失败而否认已完整读取的成员表。
 
 显式批量恢复 SHALL 允许并行消费同一操作的可信类准备证据。共享准备只发布一次，逐方法引用该证据并保留自身结果；新并行操作的紧预算/取消部分集合可受调度影响，按 bulk-recovery 分别报告执行和交付覆盖，不承诺与串行取得相同部分集合。原有单请求和类视图的顺序、停止及按需契约保持。
@@ -41,6 +48,12 @@
 - **THEN** 不再派发新的工作，已有任务在许可及取消检查边界停止；保留实际付费工作和已确认交付范围，顶层非 Complete，不能清零已执行未交付任务（B04/B06）
 
 ### Requirement: Provenance and execution are explicit
+
+所有公开报告 SHALL 显式携带来源、coverage、execution、diagnostics 与完整预算维度（含非累加高水位 `nested_depth` 与 `dependency_depth`）；批量操作 SHALL 分别报告发现、执行与交付覆盖及显式并发窗口配置。
+
+#### Scenario: 预算高水位与批量三类覆盖完整契约
+- **WHEN** 库或 CLI 生成单次或批量操作报告并校验预算维度与调度容量配置
+- **THEN** 系统 MUST 满足以下完整契约：
 
 系统 SHALL 为枚举、artifact-tree、Header、bytecode、解析/闭包和方法分析返回快照/entry 身份及适用的 container origin、class offset 或方法 BCI，并分别返回 coverage、execution、diagnostics 和预算消耗。非累加的高水位预算维度 SHALL 进入 limits、usage 和 BudgetExceeded 结果：`nested_depth` 表示已接受的容器嵌套深度（root container depth 为 0，直接 child 为 1），`dependency_depth` 表示已接受的依赖闭包深度；两者相互独立，任一维度不得代替或改写另一维度。任何计费维度 SHALL 同时出现在 `Limits`、`UsageSnapshot`、终止维度枚举以及库与 CLI 两个请求 schema 中，请求 schema 保持显式——缺失维度是协议错误，不静默取默认值。
 
@@ -103,6 +116,12 @@
 - **THEN** 完整有效配置随开始记录发布；0、未知项或不可满足的配置在派发前拒绝，不暗改总预算或隐藏调度降级（B03/B08）
 
 ### Requirement: Task-oriented CLI is a thin adapter over library operations
+
+CLI SHALL 作为库级任务操作的薄适配器，共享唯一报告来源、输出字节检查与可区分退出码，MUST NOT 重新扫描或补造结果；`export` 子命令 SHALL 直接流式消费库级批量事件写出 JSONL。
+
+#### Scenario: 薄 CLI 单文档与流式导出完整契约
+- **WHEN** 通过 CLI 执行单次任务命令或流式 `export` 批量导出
+- **THEN** 系统 MUST 满足以下完整契约：
 
 CLI SHALL 提供任务链命令，每条命令直接调用相应的库操作，并把该操作的报告（含 coverage、execution、diagnostics 与 usage）作为唯一结果来源；CLI MUST NOT 重新扫描 artifact、重新选择目标、重新分析文本或补造结果。既有单次任务请求 SHALL 支持文本与 JSON 两种输出，两者 MUST 由同一份报告派生且语义一致。诊断 MUST 与正文分离：正文进入标准输出或输出文件，诊断进入独立字段或标准错误，不得混入代码正文。输出文件选项 SHALL 在写入前执行与标准输出相同的 `output_bytes` 检查，文件内容 MUST 与标准输出模式一致，执行未完整时 MUST NOT 写出伪装成功的文档。命令 SHALL 使用显式、稳定、可区分的退出状态：成功为 0，用法/输入错误、需要调用方选择（名称歧义）与执行未完整（Partial/Cancelled/Stopped）各自给出不同的非零状态。任务链内的后续命令 SHALL 接受前一条命令返回的物理身份，MUST NOT 要求调用方手工重拼身份。
 

@@ -23,6 +23,12 @@
 
 ### Requirement: Optimization comparison preserves full determinism checks
 
+评测 SHALL 区分同执行配置的完整报告确定性 fingerprint 与跨加速/多 worker 路径的语义 fingerprint，固定允许排除的资源/耗时白名单，MUST NOT 排除正文、身份、来源、拒绝、语义诊断或语义覆盖。
+
+#### Scenario: 串行确定性与并行语义对照完整契约
+- **WHEN** 在串行、冷热缓存或多 worker 批量配置下执行优化对照评测
+- **THEN** 系统 MUST 满足以下完整契约：
+
 评测 SHALL 区分同执行配置的完整报告确定性 fingerprint 与跨加速路径的语义 fingerprint；执行配置 MUST 包含 cache policy、容量、初始预热状态以及 worker 数和调度模式。既有串行入口及新批量单 worker 的完整报告重复对照 SHALL 继续只排除 elapsed_millis，保留其它字段及预算计数；跨 direct/cold/warm 的语义对照仅排除实际工作 usage、cache 状态/计数和耗时。两类记录 MUST 分别命名，不能用语义子集通过替代完整报告的确定性门禁。
 
 新批量多 worker 另有明确的 parallel 记录：足额完整时 SHALL 对展开共享证据后的逐方法语义、顺序及覆盖做全量对照；实际 usage、cache 计数、worker 配置及耗时进入独立的资源记录。资源归属可能随共享准入/调度变化，不承诺这些字段逐字节相同，但 MUST 检查全局额度、归属求和及差异来源。对照允许排除的路径须固定白名单，不能排除正文、身份、来源、规则/拒绝、语义诊断或语义覆盖。此项不得放宽旧串行门禁，也不允许把非完整运行混入完整语义对照。

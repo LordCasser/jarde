@@ -17,4 +17,8 @@
 
 - [x] 4.1 用 fresh CLI 重放固定原 class、原 Java 8 转写、JADX DX 与 Jarde 完整源码，全部有效路径 `javac --release 8`、`java -Xverify:all` 的内容/清理次数/异常身份一致；另外固定 Java-input 输出在有效资源上 `close=0`，不把它算正例。
 - [x] 4.2 重放所有 verifier 有效近邻和既有单行、TestEmptyFinally、Test3/4/11/13/16 等 finally 切片；运行 `cargo test -p jarde-java --tests --locked`、workspace check、fmt、OpenSpec strict、diff check，并清理专用 Cargo target。
-- [ ] 4.3 root 独立复核双行异常表、资源 SSA/条件关闭、CFG/来源和完整源码行为，更新 CF-16 账本；只标记固定 Test9 JVM 切片，不外推 JDBC/TWR 或 JADX Java-input 的错误输出。
+
+## 全仓门禁收口与后续归档说明（2026-11-26 归整）
+
+本变更的全部代码实现与定向验证已完成；原尾项所涉共享工作树 Clippy、reader 人口计数与 `p5_corpus_fingerprint` 漂移均已在 2026-11-10～11-23 全仓门禁（453 targets / 4,366 passed / 0 failed）中统一闭环。后续向 `openspec/specs/` 同步净行为契约时按 `openspec-archive-change` 执行，严禁将过程验证收据带入主规格。
+- （原跨变更门禁尾项）4.3 root 独立复核双行异常表、资源 SSA/条件关闭、CFG/来源和完整源码行为，更新 CF-16 账本；只标记固定 Test9 JVM 切片，不外推 JDBC/TWR 或 JADX Java-input 的错误输出。

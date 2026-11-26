@@ -1,3 +1,5 @@
+> **2026-11-26 排期与架构对齐（D13 / D14）**：本变更未完项属 D13 延后语法/负例边界，待 `restructure-demand-driven-recovery` D14 分层模块（目标落点：`crates/jarde-java/src/types/locals.rs 与 method_build/cond_expr.rs`）稳定后实施；通用门禁遵守当前全仓 CI 与 `p5_corpus_fingerprint` 规则，归档同步时严禁将验证收据写入 `spec.md`。
+
 ## 1. 固定 Store 与 local 的直接/间接 use 边界
 
 - [x] 1.1 为冻结正例增加测试，断言 Phi 直接 use 只有 BCI 21 的 `istore_1`，Store 后 local 的 BCI 22/26 读取均绑定同一变量；以定向测试验证区分。

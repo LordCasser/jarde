@@ -23,16 +23,22 @@ context: |
   Keep the smallest complete change. Do not create speculative crates or abstractions.
   Favor long-term architecture; do not maintain backward compatibility by default.
   Record unrelated architectural debt separately instead of expanding a change.
+  Keep planning artifacts clean and current: remove or update superseded unfinished tasks instead of leaving stale duplicate checkboxes or pasting multi-round checkpoint logs.
+  Never put verification receipts, test pass/fail counts, resource measurements, raw logs, `results/` links, or internal module/call-count details into `spec.md` or archive them into `openspec/specs/`.
 
 rules:
   proposal:
     - State stage prerequisites and explicit non-goals; do not imply planned capabilities exist.
+    - Keep proposals concise and current; do not append dated execution logs or checkpoint walls.
   specs:
-    - Use observable SHALL/MUST requirements and testable WHEN/THEN scenarios.
+    - Use observable SHALL/MUST requirements and testable WHEN/THEN scenarios; keep each Requirement statement at most 500 characters.
     - Keep dependencies and implementation choices in design, not behavioral specs.
+    - Never include execution evidence, test counts, benchmark/resource numbers, dated checkpoint notes, or `results/`/`verification*.md` links in delta or main `spec.md`; strip any non-contract prose before syncing or archiving specs.
   design:
     - Evaluate library reuse, maintenance, licensing and missing capabilities before custom code.
     - Distinguish parse, dialect validation, runtime selection, verification and source recovery.
+    - Keep architectural contracts authoritative and free of duplicated daily run logs.
   tasks:
     - Give each implementation task a verification method or acceptance ID.
     - Only mark work complete after its stated validation; planning completion is not implementation completion.
+    - Clean up or explicitly retire obsolete/superseded open items so `tasks.md` reflects real remaining work; store detailed acceptance summaries in `verification*.md` instead of inlining log walls.

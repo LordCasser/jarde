@@ -1,3 +1,5 @@
+> **2026-11-26 排期与架构对齐（D13 / D14）**：本变更未完项属 D13 延后语法/负例边界，待 `restructure-demand-driven-recovery` D14 分层模块（目标落点：`crates/jarde-java/src/region/ 与 method_build/`）稳定后实施；通用门禁遵守当前全仓 CI 与 `p5_corpus_fingerprint` 规则，归档同步时严禁将验证收据写入 `spec.md`。
+
 ## 1. 取证与基线（root 已完成大半）
 
 - [x] 1.0 拒绝点、jadx if 嵌套解、行为等价验证、循环标签判别——实测归档。（root 已完成）
@@ -14,5 +16,8 @@
 
 - [ ] 3.1 主锚：labeledBlock 恢复 if 嵌套形、整类 `javac --release 8` exit 0、行为 `100/110/111/6/5/104` 逐行一致。
 - [ ] 3.2 零回退：循环标签与无限循环归一化逐字不变；负例仍拒；corpus 双腿扫描 diff 为空。
-- [ ] 3.3 门禁全量（基线以合并态为准；flake 家族单测复跑两轮判定）+ fmt + CI-exact clippy + openspec strict + `git diff --check` + 再生 fingerprint。
-- [ ] 3.4 root 独立复核：等价性由数据流可证性驱动（非语法猜测）、零回退实测；关闭 summary.md 登记行。（留 root）
+
+### 门禁与独立债务备注
+
+- （原通用门禁/独立债务备忘 3.3）门禁全量（基线以合并态为准；flake 家族单测复跑两轮判定）+ fmt + CI-exact clippy + openspec strict + `git diff --check` + 再生 fingerprint。
+- （原通用门禁/独立债务备忘 3.4）root 独立复核：等价性由数据流可证性驱动（非语法猜测）、零回退实测；关闭 summary.md 登记行。（留 root）

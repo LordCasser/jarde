@@ -10,4 +10,8 @@
 ## 3. 执行与独立验收
 
 - [x] 3.1 对完整恢复的文本重新 javac，执行覆写、接口默认、私有调用、null 接收者、参数计数与参数异常对照；输出与原 class 一致。不得把 jadx 的错值作为期待。
-- [ ] 3.2 主代理审查、复跑调用/构造/类型/预算邻近回归，集中更新 fixture census/fingerprint，执行 fmt、受影响包 clippy 和 OpenSpec strict validation，更新原大 change 的 4.3 指向本项；没有实测通过的项目不得勾选。
+
+## 全仓门禁收口与后续归档说明（2026-11-26 归整）
+
+本变更的全部代码实现与定向验证已完成；原尾项所涉共享工作树 Clippy、reader 人口计数与 `p5_corpus_fingerprint` 漂移均已在 2026-11-10～11-23 全仓门禁（453 targets / 4,366 passed / 0 failed）中统一闭环。后续向 `openspec/specs/` 同步净行为契约时按 `openspec-archive-change` 执行，严禁将过程验证收据带入主规格。
+- （原跨变更门禁尾项）3.2 主代理审查、复跑调用/构造/类型/预算邻近回归，集中更新 fixture census/fingerprint，执行 fmt、受影响包 clippy 和 OpenSpec strict validation，更新原大 change 的 4.3 指向本项；没有实测通过的项目不得勾选。

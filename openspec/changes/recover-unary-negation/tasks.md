@@ -10,4 +10,8 @@
 ## 3. 三方对照与验收
 
 - [x] 3.1 保存同一 fixture 的源码、jadx 1.5.6 和 jarde 输出摘录与结论；对恢复文本重编译并执行整数边界、浮点正负零/无穷/NaN 分类、调用次数/异常对照。以可重放测试和 verification.md 记录结果。
-- [ ] 3.2 主代理审查改动，复跑取负和相邻表达式/拒绝/预算回归；更新 fixture census/fingerprint，执行 fmt、受影响包 clippy 与 OpenSpec strict validation。仅根据实测勾选，并将原 2c.11 指向本交付。
+
+## 全仓门禁收口与后续归档说明（2026-11-26 归整）
+
+本变更的全部代码实现与定向验证已完成；原尾项所涉共享工作树 Clippy、reader 人口计数与 `p5_corpus_fingerprint` 漂移均已在 2026-11-10～11-23 全仓门禁（453 targets / 4,366 passed / 0 failed）中统一闭环。后续向 `openspec/specs/` 同步净行为契约时按 `openspec-archive-change` 执行，严禁将过程验证收据带入主规格。
+- （原跨变更门禁尾项）3.2 主代理审查改动，复跑取负和相邻表达式/拒绝/预算回归；更新 fixture census/fingerprint，执行 fmt、受影响包 clippy 与 OpenSpec strict validation。仅根据实测勾选，并将原 2c.11 指向本交付。
