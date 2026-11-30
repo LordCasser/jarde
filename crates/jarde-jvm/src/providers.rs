@@ -174,6 +174,24 @@ impl HeaderLookup {
     }
 }
 
+/// The bindings one decided lookup consulted: the selected definition of a `Found` lookup,
+/// every candidate of an `Ambiguous` one, and none of a clean miss.
+fn lookup_bindings(lookup: &HeaderLookup) -> Vec<(LoaderId, PhysicalDefinitionId)> {
+    match lookup.state {
+        HeaderLookupState::Found => lookup
+            .location
+            .iter()
+            .map(|location| (location.loader.clone(), location.definition.clone()))
+            .collect(),
+        HeaderLookupState::Ambiguous => lookup
+            .candidates
+            .iter()
+            .map(|location| (location.loader.clone(), location.definition.clone()))
+            .collect(),
+        HeaderLookupState::Missing => Vec::new(),
+    }
+}
+
 /// Minimal wrapper of the existing reader facts for one definition's header.
 ///
 /// It adds no field and no public type: it is the reader's [`ClassFacts`] bundle
@@ -220,6 +238,19 @@ impl NodeIdentity {
     }
 }
 
+/// One header this search parsed, kept so a later election of the same physical definition
+/// does not materialize it again.
+///
+/// The legacy resolver leaves the list empty. [`HeaderDemandScope`](crate::engine::HeaderDemandScope)
+/// asks the search to fill it, including a standalone root whose `this_class` was not the
+/// demanded name: that read is a positive physical fact, not a negative answer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MaterializedRead {
+    pub(crate) location: HeaderLocation,
+    pub(crate) facts: Arc<ClassFacts>,
+    pub(crate) bytes: Option<Arc<[u8]>>,
+}
+
 /// One lookup attempt plus the extent of the effective order that produced it.
 ///
 /// The 2.1 contract fixes the lookup itself ([`HeaderLookup`]); the extent is what only the
@@ -249,6 +280,9 @@ pub(crate) struct HeaderSearch {
     /// a refused charge produce no definition identity, and their evidence is the diagnostic
     /// that names them. Each recorded read is one charged `ClassHeaders` attempt.
     pub(crate) reads: Vec<HeaderLocation>,
+    /// Parsed headers captured for a scope that re-elects without a negative memo. Empty for
+    /// the legacy resolver, which does not ask to keep them.
+    pub(crate) materialized: Vec<MaterializedRead>,
 }
 
 impl HeaderSearch {
@@ -259,8 +293,29 @@ impl HeaderSearch {
             examined: 0,
             positions: 0,
             reads: Vec::new(),
+            materialized: Vec::new(),
         }
     }
+}
+
+/// Retained parses a scope search may reuse, plus the list the current search fills.
+struct ProbeIo<'a> {
+    retained: &'a [MaterializedRead],
+    captured: &'a mut Vec<MaterializedRead>,
+    /// `false` keeps the legacy search: no reuse list and no extra retention.
+    enabled: bool,
+    /// Prepared definitions whose member table did not finish. A position that holds one is not
+    /// a complete header: the demanded name stops with that read's own code, and any other name
+    /// simply does not match.
+    incomplete: &'a [IncompleteHeader<'a>],
+}
+
+/// A prepared class whose member table stopped. Its facts are a prefix, not a header.
+struct IncompleteHeader<'a> {
+    definition: &'a PhysicalDefinitionId,
+    this_class: Vec<u8>,
+    code: String,
+    message: String,
 }
 
 /// Looks one raw class internal name up in the effective search order of one **initiating
@@ -277,6 +332,7 @@ impl HeaderSearch {
 /// declaring it, while the request's first name comes from the caller. 1.1 binds
 /// `runtime.load_domain` to the caller's `CallerContext::loader`, so the caller-side start is
 /// the runtime domain's loader; a supertype's start comes from [`HeaderLocation::loader`].
+#[cfg(test)]
 pub(crate) fn lookup_class_header(
     content: &[ArtifactSnapshot],
     environment: &ResolutionEnvironment,
@@ -290,6 +346,9 @@ pub(crate) fn lookup_class_header(
         initiating_loader,
         internal_name,
         None,
+        &[],
+        &[],
+        false,
         budget,
     )
 }
@@ -327,31 +386,40 @@ impl ReadDefinition<'_> {
         position: &SearchPosition<'_>,
         entry: Option<&PhysicalEntry>,
     ) -> Option<HeaderLocation> {
-        let entry = match (&self.definition.location, entry) {
-            (PhysicalClassLocation::ArchiveEntry { entry: claimed }, Some(candidate))
-                if claimed == &candidate.id
-                    && self.definition.variant
-                        == physical_variant_for_path(&candidate.id.raw_name.0) =>
-            {
-                Some(candidate.id.clone())
-            }
-            (PhysicalClassLocation::StandaloneRoot { snapshot: claimed }, None)
-                if claimed == snapshot.id() && self.definition.variant == PhysicalVariant::Base =>
-            {
-                None
-            }
-            // A standalone claim is not the entry a ZIP position names, a ZIP entry is not the
-            // standalone root of a whole snapshot, and a coordinate or variant that disagrees
-            // with the position is not this definition at this position at all.
-            _ => return None,
-        };
-        Some(HeaderLocation {
-            loader: position.loader.clone(),
-            root_index: position.root_index,
-            definition: self.definition.clone(),
-            entry,
-        })
+        located_definition(self.definition, snapshot, position, entry)
     }
+}
+
+/// The location `definition` has at one search position, when that position really holds it.
+fn located_definition(
+    definition: &PhysicalDefinitionId,
+    snapshot: &ArtifactSnapshot,
+    position: &SearchPosition<'_>,
+    entry: Option<&PhysicalEntry>,
+) -> Option<HeaderLocation> {
+    let entry = match (&definition.location, entry) {
+        (PhysicalClassLocation::ArchiveEntry { entry: claimed }, Some(candidate))
+            if claimed == &candidate.id
+                && definition.variant == physical_variant_for_path(&candidate.id.raw_name.0) =>
+        {
+            Some(candidate.id.clone())
+        }
+        (PhysicalClassLocation::StandaloneRoot { snapshot: claimed }, None)
+            if claimed == snapshot.id() && definition.variant == PhysicalVariant::Base =>
+        {
+            None
+        }
+        // A standalone claim is not the entry a ZIP position names, a ZIP entry is not the
+        // standalone root of a whole snapshot, and a coordinate or variant that disagrees
+        // with the position is not this definition at this position at all.
+        _ => return None,
+    };
+    Some(HeaderLocation {
+        loader: position.loader.clone(),
+        root_index: position.root_index,
+        definition: definition.clone(),
+        entry,
+    })
 }
 
 /// The lookup itself, with the option of answering one already-read definition from the facts in
@@ -367,6 +435,9 @@ fn search_class_header(
     initiating_loader: &LoaderId,
     internal_name: &[u8],
     known: Option<&ReadDefinition<'_>>,
+    retained: &[MaterializedRead],
+    incomplete: &[IncompleteHeader<'_>],
+    capture: bool,
     budget: &mut Budget,
 ) -> HeaderSearch {
     let domains = match ordered_domains(environment, initiating_loader) {
@@ -377,43 +448,59 @@ fn search_class_header(
     let total = u32::try_from(positions.len()).unwrap_or(u32::MAX);
 
     let mut reads = Vec::new();
-    let mut examined = 0_u32;
-    if let Err(error) = budget.poll() {
-        return HeaderSearch {
+    let mut captured = Vec::new();
+    let walked = {
+        let mut io = ProbeIo {
+            retained,
+            captured: &mut captured,
+            enabled: capture,
+            incomplete,
+        };
+        let mut examined = 0_u32;
+        if let Err(error) = budget.poll() {
+            Err((error, examined))
+        } else {
+            let mut stop = None;
+            for position in &positions {
+                match probe_root(
+                    content,
+                    position,
+                    internal_name,
+                    known,
+                    budget,
+                    &mut reads,
+                    &mut io,
+                ) {
+                    Ok(None) => examined = examined.saturating_add(1),
+                    Ok(Some(lookup)) => {
+                        examined = examined.saturating_add(1);
+                        stop = Some(Ok((lookup, examined)));
+                        break;
+                    }
+                    Err(error) => {
+                        stop = Some(Err((error, examined)));
+                        break;
+                    }
+                }
+            }
+            stop.unwrap_or(Ok((HeaderLookup::missing(), examined)))
+        }
+    };
+    match walked {
+        Ok((lookup, examined)) => HeaderSearch {
+            lookup: Ok(lookup),
+            examined,
+            positions: total,
+            reads,
+            materialized: captured,
+        },
+        Err((error, examined)) => HeaderSearch {
             lookup: Err(error),
             examined,
             positions: total,
             reads,
-        };
-    }
-    for position in &positions {
-        let decided = match probe_root(content, position, internal_name, known, budget, &mut reads)
-        {
-            Ok(decided) => decided,
-            Err(error) => {
-                return HeaderSearch {
-                    lookup: Err(error),
-                    examined,
-                    positions: total,
-                    reads,
-                };
-            }
-        };
-        examined = examined.saturating_add(1);
-        if let Some(lookup) = decided {
-            return HeaderSearch {
-                lookup: Ok(lookup),
-                examined,
-                positions: total,
-                reads,
-            };
-        }
-    }
-    HeaderSearch {
-        lookup: Ok(HeaderLookup::missing()),
-        examined,
-        positions: total,
-        reads,
+            materialized: captured,
+        },
     }
 }
 
@@ -554,6 +641,13 @@ pub(crate) struct SearchExtent {
 pub(crate) struct DemandAnswer {
     /// The class this demand decided, or the stop that ended it before deciding anything.
     pub(crate) decision: Result<ClassHandle>,
+    /// `false` when the answer came from a memo hit. A miss that is re-elected is `true`
+    /// even when no new bytes were materialized. Read only by the header-scope tests.
+    #[cfg(test)]
+    pub(crate) searched: bool,
+    /// Positions this demand's own search examined and declared. Both zero on a memo hit.
+    pub(crate) examined: u32,
+    pub(crate) positions: u32,
 }
 
 /// One request-scoped closure over class headers.
@@ -574,12 +668,26 @@ pub(crate) struct DemandAnswer {
 /// A closure reads headers only. It has no method-body path at all: upgrading a body needs the
 /// explicit `DriverMethodBody` demand of the analysis slices, and no closure demand may read
 /// one.
+struct KnownHint<'a> {
+    definition: &'a PhysicalDefinitionId,
+    facts: &'a Arc<ClassFacts>,
+    bytes: Option<Arc<[u8]>>,
+}
+
 pub(crate) struct HeaderClosure<'a> {
     content: &'a [ArtifactSnapshot],
     environment: &'a ResolutionEnvironment,
-    /// A physical header already paid for by the caller's IR read. It is only a read hint:
-    /// each search still elects its own position and defining loader.
-    known: Option<(&'a PhysicalDefinitionId, &'a Arc<ClassFacts>)>,
+    /// A physical header already paid for by the caller's IR or prepared read. It is only a
+    /// read hint: each search still elects its own position and defining loader.
+    known: Option<KnownHint<'a>>,
+    /// `false` only for [`crate::engine::HeaderDemandScope`]: a clean `Missing` is not a memo
+    /// hit, so the next demand of that key elects again. Stops are never memoized.
+    remember_missing: bool,
+    /// Parsed headers kept across elections of one scope, including non-matching standalone
+    /// roots. The legacy resolver leaves this empty.
+    materialized: Vec<MaterializedRead>,
+    /// Prepared definitions this scope must not publish as complete headers.
+    incomplete: Vec<IncompleteHeader<'a>>,
     /// The initiating loader of the request's own caller domain.
     ///
     /// It starts only the request's **first** symbol demand ([`HeaderClosure::demand_from_caller`]);
@@ -596,6 +704,13 @@ pub(crate) struct HeaderClosure<'a> {
     diagnostics: Vec<Diagnostic>,
     /// Positions examined and declared by every class-name search this request really ran.
     searched: (u64, u64),
+    /// The physical bindings one scope member call consults, while it consults them: `Some`
+    /// only between [`HeaderClosure::begin_support`] and [`HeaderClosure::take_support`].
+    ///
+    /// This is the per-call support of a decision, not a second read ledger and not a
+    /// long-lived cache: a memo hit enters it (the binding is consulted even though no byte is
+    /// read), and [`HeaderClosure::take_support`] hands it back and ends the recording.
+    support: Option<Vec<HeaderReadRecord>>,
 }
 
 impl<'a> HeaderClosure<'a> {
@@ -609,11 +724,15 @@ impl<'a> HeaderClosure<'a> {
             content,
             environment,
             known: None,
+            remember_missing: true,
+            materialized: Vec::new(),
+            incomplete: Vec::new(),
             resolutions: Vec::new(),
             reads: Vec::new(),
             read_identities: Vec::new(),
             diagnostics: Vec::new(),
             searched: (0, 0),
+            support: None,
         }
     }
 
@@ -622,8 +741,121 @@ impl<'a> HeaderClosure<'a> {
         definition: &'a PhysicalDefinitionId,
         facts: &'a Arc<ClassFacts>,
     ) -> Self {
-        self.known = Some((definition, facts));
+        self.known = Some(KnownHint {
+            definition,
+            facts,
+            bytes: None,
+        });
         self
+    }
+
+    /// Scope mode: re-elect a clean miss, and keep the bytes of headers this closure parses.
+    pub(crate) fn for_header_scope(mut self) -> Self {
+        self.remember_missing = false;
+        self
+    }
+
+    /// Starts recording the physical bindings one member call consults.
+    ///
+    /// The recording is per call and ends with [`HeaderClosure::take_support`]: a binding a
+    /// later call consults again is not remembered here, because a memo hit is one of the uses
+    /// this record is meant to name. Nothing is recorded outside a member call, so the plain
+    /// header demands of a scope keep their own read ledger untouched.
+    pub(crate) fn begin_support(&mut self) {
+        self.support = Some(Vec::new());
+    }
+
+    /// Ends the recording of [`HeaderClosure::begin_support`] and hands back its bindings, in
+    /// first-consulted order and once per `(defining loader, definition)` binding.
+    pub(crate) fn take_support(&mut self) -> Vec<HeaderReadRecord> {
+        self.support.take().unwrap_or_default()
+    }
+
+    /// Records one binding the member call consulted, under the demand that consulted it.
+    fn record_support(
+        &mut self,
+        loader: &LoaderId,
+        definition: &PhysicalDefinitionId,
+        demand: HeaderDemand,
+    ) {
+        let Some(support) = self.support.as_mut() else {
+            return;
+        };
+        if support
+            .iter()
+            .any(|read| &read.loader == loader && &read.definition == definition)
+        {
+            return;
+        }
+        support.push(HeaderReadRecord {
+            loader: loader.clone(),
+            definition: definition.clone(),
+            demand,
+        });
+    }
+
+    /// Records the bindings one decided lookup consulted, under the demand that consulted them.
+    fn record_support_bindings(
+        &mut self,
+        bindings: Vec<(LoaderId, PhysicalDefinitionId)>,
+        demand: HeaderDemand,
+    ) {
+        for (loader, definition) in bindings {
+            self.record_support(&loader, &definition, demand);
+        }
+    }
+
+    pub(crate) fn retained_byte_arc(&self, definition: &PhysicalDefinitionId) -> Option<Arc<[u8]>> {
+        self.materialized.iter().find_map(|item| {
+            (&item.location.definition == definition)
+                .then(|| item.bytes.clone())
+                .flatten()
+        })
+    }
+
+    /// The retained header of one exact definition, with the verified bytes it was parsed from.
+    ///
+    /// A scope that parsed the definition and kept its bytes answers this; a definition that only
+    /// reached the scope as a facts hint has no bytes to decode a body from and answers `None`.
+    /// The handles are shared, so nothing is copied and the caller's own references stay valid.
+    pub(crate) fn retained_header(
+        &self,
+        definition: &PhysicalDefinitionId,
+    ) -> Option<(Arc<ClassFacts>, Arc<[u8]>)> {
+        self.materialized
+            .iter()
+            .find(|item| &item.location.definition == definition)
+            .and_then(|item| Some((Arc::clone(&item.facts), item.bytes.clone()?)))
+    }
+
+    /// The ordered search stops with this code when it selects `definition`, instead of publishing
+    /// the prepared prefix as a complete header.
+    pub(crate) fn reject_incomplete_header(
+        &mut self,
+        definition: &'a PhysicalDefinitionId,
+        this_class: &[u8],
+        code: String,
+        message: String,
+    ) {
+        self.incomplete.push(IncompleteHeader {
+            definition,
+            this_class: this_class.to_vec(),
+            code,
+            message,
+        });
+    }
+
+    pub(crate) fn set_physical_hint(
+        &mut self,
+        definition: &'a PhysicalDefinitionId,
+        facts: &'a Arc<ClassFacts>,
+        bytes: Option<Arc<[u8]>>,
+    ) {
+        self.known = Some(KnownHint {
+            definition,
+            facts,
+            bytes,
+        });
     }
 
     /// Demands one class header as the request's **caller** would.
@@ -680,54 +912,147 @@ impl<'a> HeaderClosure<'a> {
         budget: &mut Budget,
     ) -> DemandAnswer {
         if let Some(index) = self.remembered(initiating_loader, name) {
+            // The poll is the gate before the hit (A1.4): a stop refuses the memo answer
+            // instead of serving a binding the request can no longer afford, and the binding
+            // is support only when the hit really answered.
+            let decision = budget.poll().map(|()| ClassHandle(index));
+            if decision.is_ok() {
+                let bindings = lookup_bindings(&self.resolutions[index].lookup);
+                self.record_support_bindings(bindings, demand);
+            }
             return DemandAnswer {
-                decision: budget.poll().map(|()| ClassHandle(index)),
+                decision,
+                #[cfg(test)]
+                searched: false,
+                examined: 0,
+                positions: 0,
             };
         }
-        let shared_header = self.known.map(|(_, facts)| ClassHeaderFacts {
-            facts: Arc::clone(facts),
+        let shared_header = self.known.as_ref().map(|known| ClassHeaderFacts {
+            facts: Arc::clone(known.facts),
         });
         let shared_read = self
             .known
+            .as_ref()
             .zip(shared_header.as_ref())
-            .map(|((definition, _), header)| ReadDefinition { definition, header });
-        let search = match known.or(shared_read.as_ref()) {
-            Some(known) => search_class_header(
-                self.content,
-                self.environment,
-                initiating_loader,
-                name,
-                Some(known),
-                budget,
-            ),
-            None => lookup_class_header(
-                self.content,
-                self.environment,
-                initiating_loader,
-                name,
-                budget,
-            ),
-        };
+            .map(|(known, header)| ReadDefinition {
+                definition: known.definition,
+                header,
+            });
+        let capture = !self.remember_missing;
+        let search = search_class_header(
+            self.content,
+            self.environment,
+            initiating_loader,
+            name,
+            known.or(shared_read.as_ref()),
+            if capture { &self.materialized } else { &[] },
+            &self.incomplete,
+            capture,
+            budget,
+        );
         for location in &search.reads {
             self.record_read(&location.loader, &location.definition, demand);
         }
+        // A position the search decided from a retained parse, or from a definition the request
+        // already read, is support even though it is no read of this call: the decision consumed
+        // the binding, which is what the support of a member call names.
+        if let Ok(lookup) = &search.lookup {
+            let bindings = lookup_bindings(lookup);
+            self.record_support_bindings(bindings, demand);
+        }
+        self.absorb_materialized(search.materialized);
         self.searched.0 = self.searched.0.saturating_add(u64::from(search.examined));
         self.searched.1 = self.searched.1.saturating_add(u64::from(search.positions));
+        let examined = search.examined;
+        let positions = search.positions;
         match search.lookup {
             Ok(lookup) => {
-                self.resolutions.push(ClassResolution {
+                self.note_hint_bytes(&lookup);
+                let resolution = ClassResolution {
                     initiating_loader: initiating_loader.clone(),
                     name: JvmBytes(name.to_vec()),
                     lookup,
-                });
+                };
+                if !self.remember_missing
+                    && resolution.lookup.state == HeaderLookupState::Missing
+                    && let Some(index) = self.missing_slot(initiating_loader, name)
+                {
+                    self.resolutions[index] = resolution;
+                    return DemandAnswer {
+                        decision: Ok(ClassHandle(index)),
+                        #[cfg(test)]
+                        searched: true,
+                        examined,
+                        positions,
+                    };
+                }
+                self.resolutions.push(resolution);
                 DemandAnswer {
                     decision: Ok(ClassHandle(self.resolutions.len() - 1)),
+                    #[cfg(test)]
+                    searched: true,
+                    examined,
+                    positions,
                 }
             }
             Err(error) => DemandAnswer {
                 decision: Err(error),
+                #[cfg(test)]
+                searched: true,
+                examined,
+                positions,
             },
         }
+    }
+
+    fn missing_slot(&self, loader: &LoaderId, name: &[u8]) -> Option<usize> {
+        self.resolutions.iter().position(|resolution| {
+            &resolution.initiating_loader == loader
+                && resolution.name.0 == name
+                && resolution.lookup.state == HeaderLookupState::Missing
+        })
+    }
+
+    fn absorb_materialized(&mut self, reads: Vec<MaterializedRead>) {
+        for read in reads {
+            if self
+                .materialized
+                .iter()
+                .any(|existing| existing.location.definition == read.location.definition)
+            {
+                continue;
+            }
+            self.materialized.push(read);
+        }
+    }
+
+    /// A hint that supplied the elected definition keeps its verified bytes, without a second read.
+    fn note_hint_bytes(&mut self, lookup: &HeaderLookup) {
+        let Some(location) = lookup.location.as_ref() else {
+            return;
+        };
+        if self
+            .materialized
+            .iter()
+            .any(|item| item.location.definition == location.definition)
+        {
+            return;
+        }
+        let Some(known) = &self.known else {
+            return;
+        };
+        if known.definition != &location.definition {
+            return;
+        }
+        let Some(header) = lookup.header.as_ref() else {
+            return;
+        };
+        self.materialized.push(MaterializedRead {
+            location: location.clone(),
+            facts: Arc::clone(&header.facts),
+            bytes: known.bytes.clone(),
+        });
     }
 
     /// The initiating loader of the request's own caller: the start of the **first** symbol
@@ -765,7 +1090,9 @@ impl<'a> HeaderClosure<'a> {
     /// The index of an already decided key, if the request remembers one.
     fn remembered(&self, loader: &LoaderId, name: &[u8]) -> Option<usize> {
         self.resolutions.iter().position(|resolution| {
-            &resolution.initiating_loader == loader && resolution.name.0 == name
+            &resolution.initiating_loader == loader
+                && resolution.name.0 == name
+                && (self.remember_missing || resolution.lookup.state != HeaderLookupState::Missing)
         })
     }
 
@@ -776,6 +1103,10 @@ impl<'a> HeaderClosure<'a> {
         definition: &PhysicalDefinitionId,
         demand: HeaderDemand,
     ) {
+        // A binding this call consults again is support even when the request read it earlier
+        // and the read ledger has nothing to add: the support of a decision names what the
+        // decision consumed, not what this call charged for.
+        self.record_support(loader, definition, demand);
         let identity = NodeIdentity::new(loader, definition);
         if self.read_identities.contains(&identity) {
             return;
@@ -832,11 +1163,42 @@ impl<'a> HeaderClosure<'a> {
         budget.poll()?;
         let claimed = NodeIdentity::new(defining_loader, definition);
         if let Some(header) = self.bound_header(&claimed) {
+            // A verified binding answered from the memo is still a binding the member decision
+            // consulted: it is support, and it is not a read this call paid for.
+            self.record_support(defining_loader, definition, demand);
+            return Ok(header);
+        }
+        // An exact trusted hint is the class the caller already read: bind it under the declared
+        // loader's own order and record its support, but do not materialize the bytes a second
+        // time. The hint's facts are complete (the scope admits no other), so the binding check
+        // is the one decision a read would have added — and no read record is published for a
+        // read this request did not perform.
+        if let Some(header) = self.hinted_header(definition) {
+            self.bind_definition_unrecorded(
+                defining_loader,
+                definition,
+                &header.facts,
+                demand,
+                budget,
+            )?;
+            self.record_support(defining_loader, definition, demand);
             return Ok(header);
         }
         Ok(self
             .read_own_definition(defining_loader, definition, demand, budget)?
             .header)
+    }
+
+    /// The header of the exact definition a trusted hint names, when the scope holds one.
+    ///
+    /// The hint is the caller's own evidence — a method IR's class read or a prepared class — and
+    /// the scope admits it only for a complete header. It is not a read of this request, so it
+    /// never becomes a read record; it is a binding to check and a support to record.
+    fn hinted_header(&self, definition: &PhysicalDefinitionId) -> Option<ClassHeaderFacts> {
+        let known = self.known.as_ref()?;
+        (known.definition == definition).then(|| ClassHeaderFacts {
+            facts: Arc::clone(known.facts),
+        })
     }
 
     /// Reads one class definition the request names by identity as its **own** demand, and binds
@@ -899,14 +1261,32 @@ impl<'a> HeaderClosure<'a> {
         demand: HeaderDemand,
         budget: &mut Budget,
     ) -> Result<()> {
-        let claimed = NodeIdentity::new(defining_loader, definition);
-        let header = ClassHeaderFacts {
-            facts: Arc::clone(facts),
-        };
         // The read happened where the bytes were verified — in this request (`read_own_definition`)
         // or in the read that prepared the class — so the record is published here, under the
         // demand that caused it, before the binding check decides.
         self.record_read(defining_loader, definition, demand);
+        self.bind_definition_unrecorded(defining_loader, definition, facts, demand, budget)
+    }
+
+    /// [`HeaderClosure::bind_definition`] without its read record: the binding of a header the
+    /// caller already holds, where no byte of this request produced the facts.
+    ///
+    /// The search is the same one, with the same `known` handover (a position holding exactly
+    /// this definition is decided from these facts and neither read nor charged) and the same
+    /// [`UNBOUND_DEFINITION`] refusal. Only the record is absent: a hint is the caller's evidence,
+    /// and a read this request did not perform is not a read its report publishes.
+    fn bind_definition_unrecorded(
+        &mut self,
+        defining_loader: &LoaderId,
+        definition: &PhysicalDefinitionId,
+        facts: &Arc<ClassFacts>,
+        demand: HeaderDemand,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        let claimed = NodeIdentity::new(defining_loader, definition);
+        let header = ClassHeaderFacts {
+            facts: Arc::clone(facts),
+        };
         let name = header.facts.this_class.raw().0.clone();
         // The definition the caller holds is one position the verification search will walk:
         // handing it over as `known` keeps the bytes it came from read exactly once instead of
@@ -1664,6 +2044,7 @@ fn probe_root(
     known: Option<&ReadDefinition<'_>>,
     budget: &mut Budget,
     reads: &mut Vec<HeaderLocation>,
+    io: &mut ProbeIo<'_>,
 ) -> Result<Option<HeaderLookup>> {
     let label = position_label(position);
     let Some(snapshot) = content
@@ -1688,7 +2069,7 @@ fn probe_root(
         )),
         LoadRoot::StandaloneClass { .. } => match snapshot.kind() {
             ArtifactKind::StandaloneClass => {
-                standalone_probe(snapshot, position, internal_name, known, budget, reads)
+                standalone_probe(snapshot, position, internal_name, known, budget, reads, io)
             }
             // A standalone CLASS root names exactly the shape a whole CLASS file has; a ZIP
             // cannot be that root, so the declaration is refused where it is read.
@@ -1713,6 +2094,7 @@ fn probe_root(
                 known,
                 budget,
                 reads,
+                io,
             )
         }
     }
@@ -1820,10 +2202,14 @@ fn decide(
     known: Option<&ReadDefinition<'_>>,
     budget: &mut Budget,
     reads: &mut Vec<HeaderLocation>,
+    io: &mut ProbeIo<'_>,
 ) -> Result<Option<HeaderLookup>> {
     match candidates.as_slice() {
         [] => Ok(None),
         [entry] => {
+            if let Some(stop) = incomplete_at(io, snapshot, position, Some(entry)) {
+                return incomplete_answer(stop, internal_name);
+            }
             let reused = known.and_then(|known| {
                 known
                     .location_at(snapshot, position, Some(entry))
@@ -1834,16 +2220,28 @@ fn decide(
                 require_candidate_name(&header.facts.this_class.raw().0, internal_name, &origin)?;
                 return Ok(Some(HeaderLookup::found(location, header.clone())));
             }
+            if let Some(prior) = prior_header(io, snapshot, position, Some(entry)) {
+                let origin = format!("{} {}", position_label(position), entry_label(&entry.id));
+                require_candidate_name(&prior.facts.this_class.raw().0, internal_name, &origin)?;
+                return Ok(Some(HeaderLookup::found(
+                    located_definition(&prior.location.definition, snapshot, position, Some(entry))
+                        .expect("prior_header only returns a definition this position holds"),
+                    ClassHeaderFacts {
+                        facts: Arc::clone(&prior.facts),
+                    },
+                )));
+            }
             let content = read_candidate(snapshot, position, entry, budget)?;
-            let facts = class_facts(&content.bytes, budget)
-                .map_err(|error| at_origin(error, &content.origin))?;
+            let facts = Arc::new(
+                class_facts(&content.bytes, budget)
+                    .map_err(|error| at_origin(error, &content.origin))?,
+            );
             reads.push(content.location.clone());
+            capture_read(io, &content.location, &facts, &content.bytes);
             require_candidate_name(&facts.this_class.raw().0, internal_name, &content.origin)?;
             Ok(Some(HeaderLookup::found(
                 content.location,
-                ClassHeaderFacts {
-                    facts: Arc::new(facts),
-                },
+                ClassHeaderFacts { facts },
             )))
         }
         several => {
@@ -1947,7 +2345,11 @@ fn standalone_probe(
     known: Option<&ReadDefinition<'_>>,
     budget: &mut Budget,
     reads: &mut Vec<HeaderLocation>,
+    io: &mut ProbeIo<'_>,
 ) -> Result<Option<HeaderLookup>> {
+    if let Some(stop) = incomplete_at(io, snapshot, position, None) {
+        return incomplete_answer(stop, internal_name);
+    }
     // The root is the definition the request already read: the requested name is the name that
     // read found, so a name that agrees is provided by this position and a name that disagrees
     // is not — decided from the facts in hand, without a read and without a charge.
@@ -1963,12 +2365,25 @@ fn standalone_probe(
         Some(_) => return Ok(None),
         None => {}
     }
+    if let Some(prior) = prior_header(io, snapshot, position, None) {
+        if prior.facts.this_class.raw().0 == internal_name {
+            let location = located_definition(&prior.location.definition, snapshot, position, None)
+                .expect("prior_header only returns a definition this position holds");
+            return Ok(Some(HeaderLookup::found(
+                location,
+                ClassHeaderFacts {
+                    facts: Arc::clone(&prior.facts),
+                },
+            )));
+        }
+        return Ok(None);
+    }
     let origin = format!("{} (standalone CLASS root)", position_label(position));
     charge_header_attempt(budget)?;
     let bytes = snapshot
         .root_bytes_for_analysis(budget)
         .map_err(|error| at_origin(error, &origin))?;
-    let facts = class_facts(&bytes, budget).map_err(|error| at_origin(error, &origin))?;
+    let facts = Arc::new(class_facts(&bytes, budget).map_err(|error| at_origin(error, &origin))?);
     let length = u64::try_from(bytes.len()).map_err(|_| {
         Error::invalid_input("class_size_overflow", "class length does not fit u64")
     })?;
@@ -1988,15 +2403,74 @@ fn standalone_probe(
         entry: None,
     };
     reads.push(location.clone());
+    capture_read(io, &location, &facts, &bytes);
     if facts.this_class.raw().0 != internal_name {
         return Ok(None);
     }
     Ok(Some(HeaderLookup::found(
         location,
-        ClassHeaderFacts {
-            facts: Arc::new(facts),
-        },
+        ClassHeaderFacts { facts },
     )))
+}
+
+/// A prepared prefix this position holds, when the scope refused to treat it as a header.
+fn incomplete_at<'a>(
+    io: &'a ProbeIo<'_>,
+    snapshot: &ArtifactSnapshot,
+    position: &SearchPosition<'_>,
+    entry: Option<&PhysicalEntry>,
+) -> Option<&'a IncompleteHeader<'a>> {
+    io.incomplete
+        .iter()
+        .find(|hint| located_definition(hint.definition, snapshot, position, entry).is_some())
+}
+
+/// The demanded name is this incomplete class: stop with the member-table read's own code.
+/// Any other name is not this position.
+fn incomplete_answer(
+    stop: &IncompleteHeader<'_>,
+    internal_name: &[u8],
+) -> Result<Option<HeaderLookup>> {
+    if stop.this_class.as_slice() != internal_name {
+        return Ok(None);
+    }
+    Err(Error::invalid_input(
+        stop.code.clone(),
+        stop.message.clone(),
+    ))
+}
+
+/// A previously parsed header this position holds, when the scope asked to reuse one.
+fn prior_header<'a>(
+    io: &'a ProbeIo<'_>,
+    snapshot: &ArtifactSnapshot,
+    position: &SearchPosition<'_>,
+    entry: Option<&PhysicalEntry>,
+) -> Option<&'a MaterializedRead> {
+    if !io.enabled {
+        return None;
+    }
+    io.retained.iter().find(|prior| {
+        located_definition(&prior.location.definition, snapshot, position, entry).is_some()
+    })
+}
+
+/// Keeps one successful parse for a later election. A disabled probe keeps nothing, so the
+/// legacy resolver does not retain bytes it never asked for.
+fn capture_read(
+    io: &mut ProbeIo<'_>,
+    location: &HeaderLocation,
+    facts: &Arc<ClassFacts>,
+    bytes: &[u8],
+) {
+    if !io.enabled {
+        return;
+    }
+    io.captured.push(MaterializedRead {
+        location: location.clone(),
+        facts: Arc::clone(facts),
+        bytes: Some(Arc::<[u8]>::from(bytes)),
+    });
 }
 
 /// Reads one definition's header by identity: the bytes the definition names, parsed the way

@@ -98,7 +98,28 @@ pub const ARTIFACT_SCHEMA: u16 = 14;
 /// resolution semantics 6 are unchanged.
 /// 73 → 74: pure integer source-local Store expressions can preserve stale loads after
 /// an intervening increment, only with a closed declaration and whole-prefix proof.
-pub const RECOVERY_SEMANTICS: u16 = 74;
+/// 74 → 75: class-level generic declaration candidates and their affected uses commit per
+/// connected component, so a local refusal keeps the disjoint components independent.
+/// 75 → 76: method, bulk and class recovery share selected-header proofs. A standalone
+/// method may consume declared types when their source use needs no class transaction.
+/// 76 → 77: finally recovery admits control-flow and value-flow proofs and retains
+/// fallback for former sample-specific shapes without a structural proof.
+/// 77 → 78: raw inheritance retains erasure and typed call proof preserves the original
+/// physical overload under final declarations.
+/// 78 → 79: unchecked raw overload candidates remain unresolved and typed calls preserve
+/// the original symbolic qualifier.
+/// 79 → 80: a folded inner constructor anchors its removed capture parameter without
+/// including the first retained parameter. A non-BMP type can now survive this placement.
+/// 80 → 81: a projected static member construction's end spans the inserted
+/// `new Simple()` spelling's byte length, not the removed physical needle length.
+/// 81 → 82: two equivalent handler-and-normal iterable cleanups recover as one
+/// `try/finally` loop. A shape that does not prove that copy stays a fallback.
+/// 82 → 83: closed-JAR synthetic hiding checks declared field/method descriptor dependencies
+/// and distinguishes `ldc` from bootstrap `MethodHandle` refs; Java 8 `ACC_FINAL` anonymous
+/// superclass children and inline `<clinit>` `$VALUES` enums prove under both JDK 8 and
+/// JDK 23 `--release 8`; member-inner call and generic-diamond proofs drop literal `make`/`V`/`T`
+/// names.
+pub const RECOVERY_SEMANTICS: u16 = 83;
 
 /// Actual Java and optional facade implementations participating in this recovery.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

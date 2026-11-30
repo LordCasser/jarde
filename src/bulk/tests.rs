@@ -12,12 +12,14 @@ enum Received {
     Header,
     Prepared(u64),
     Method(u64, u64),
+    Diagnostic(Option<u64>),
     End(u64, ClassCompletion),
 }
 
 #[derive(Clone, Copy)]
 enum Action {
     Continue,
+    RecordAll,
     StopPrepared,
     StopSecondMethod,
     FailSecondMethod,
@@ -89,19 +91,25 @@ impl RecoverySink for Recorder {
     fn class_end(&mut self, event: &ClassEndEvent) -> Result<SinkControl> {
         self.calls
             .push(Received::End(event.class_ordinal, event.completion.clone()));
-        if matches!(event.completion, ClassCompletion::Completed { .. }) {
-            assert!(matches!(event.execution, ExecutionReport::Complete { .. }));
-        } else {
-            assert!(matches!(
-                &event.execution,
-                ExecutionReport::Failed { reason: TerminationReason::Error { code }, .. }
-                    if code == "bulk_worker_panicked"
-            ));
+        if !matches!(self.action, Action::RecordAll) {
+            if matches!(event.completion, ClassCompletion::Completed { .. }) {
+                assert!(matches!(event.execution, ExecutionReport::Complete { .. }));
+            } else {
+                assert!(matches!(
+                    &event.execution,
+                    ExecutionReport::Failed { reason: TerminationReason::Error { code }, .. }
+                        if code == "bulk_worker_panicked"
+                ));
+            }
         }
         Ok(SinkControl::Continue)
     }
 
-    fn diagnostic(&mut self, _: &BulkDiagnosticEvent) -> Result<SinkControl> {
+    fn diagnostic(&mut self, event: &BulkDiagnosticEvent) -> Result<SinkControl> {
+        if matches!(self.action, Action::RecordAll) {
+            self.calls.push(Received::Diagnostic(event.class_ordinal));
+            return Ok(SinkControl::Continue);
+        }
         panic!("a prepared worker panic does not take the Refused branch");
     }
 
@@ -224,11 +232,13 @@ fn with_operation(
         faults: Faults::from_request(&request),
     };
     let account = DeliveryAccount::of(&ledger, budget.limits());
+    let action = sink.action;
     let mut delivery = Delivery {
         sink,
         budget: &mut budget,
         account,
         closed: false,
+        active_class: None,
         observation,
     };
     let header = BulkHeaderEvent {
@@ -254,13 +264,15 @@ fn with_operation(
         .expect("read class")
         .expect("one class");
     check(&operation, &mut delivery, class);
-    assert!(
-        matches!(
-            registry.ending(),
-            Some(Ending::Infrastructure { code, .. }) if code == "bulk_worker_panicked"
-        ),
-        "the first infrastructure cause survives delivery stops"
-    );
+    if !matches!(action, Action::RecordAll) {
+        assert!(
+            matches!(
+                registry.ending(),
+                Some(Ending::Infrastructure { code, .. }) if code == "bulk_worker_panicked"
+            ),
+            "the first infrastructure cause survives delivery stops"
+        );
+    }
     // Whether delivered or discarded, each charge leaves exactly once. The high-water readings
     // are retained; cleanup must not erase the evidence of the window that really existed.
     let mut state = registry.lock();
@@ -712,4 +724,125 @@ fn coordinator_confirms_prefix_before_worker_panics_without_losing_or_replaying_
             ]
         );
     }
+}
+
+#[test]
+fn class_delivery_phase_enforces_e2_frame_invariants() {
+    // 1. Pre-prepare Closed without confirmed Prepared cannot emit a non-Refused ClassEnd:
+    //    it transitions to RefusedAtPrepare and publishes Diagnostic + ClassCompletion::Refused.
+    let mut sink = Recorder::new(Action::RecordAll);
+    with_operation(&mut sink, 0, 2_000, |operation, delivery, class| {
+        assert_eq!(delivery.phase_for(0), ClassDeliveryPhase::NotPrepared);
+        assert!(publish_class_end(
+            operation,
+            delivery,
+            0,
+            &class,
+            ClassEnding::Closed {
+                closing: None,
+                execution: None,
+            },
+        ));
+        assert_eq!(delivery.phase_for(0), ClassDeliveryPhase::NotPrepared);
+    });
+    assert!(
+        sink.calls
+            .iter()
+            .any(|call| matches!(call, Received::End(0, ClassCompletion::Refused { .. }))),
+        "pre-prepare close must take Refused rather than non-Refused ClassEnd: {:?}",
+        sink.calls
+    );
+    assert!(
+        sink.calls.contains(&Received::Diagnostic(Some(0))),
+        "pre-prepare close must emit located diagnostic: {:?}",
+        sink.calls
+    );
+    assert!(
+        !sink
+            .calls
+            .iter()
+            .any(|call| matches!(call, Received::Prepared(0))),
+        "pre-prepare close must not synthesize a Prepared callback"
+    );
+
+    // 2. Confirmed Prepared + 1 delivered method followed by ClassEnding::Prepared { methods: declared }
+    //    (partial drain) reports Stopped { methods: 1 }, never claiming Completed { methods: declared }.
+    let mut sink = Recorder::new(Action::RecordAll);
+    with_operation(&mut sink, 0, 2_000, |operation, delivery, class| {
+        let mut budget =
+            operation.budget_for(operation.discovery_limits.clone(), UsageOwner::Discovery);
+        let read = read_class(operation, &class, &mut budget).expect("read class");
+        let prepared = PreparedClass::prepare(&read, &mut budget).expect("prepare class");
+        let definition = definition_of(&read);
+        let control = ClassPreparedEvent {
+            class_ordinal: 0,
+            location: prepared.location().clone(),
+            class_bytes: prepared.class_bytes().clone(),
+            container: read.container.clone(),
+            depth: read.depth,
+            declared_methods: prepared.method_count(),
+            member_table_stop: prepared.member_table_stop().cloned(),
+        };
+        assert!(publish(
+            operation,
+            delivery,
+            Record::Prepared(&control),
+            None
+        ));
+        assert_eq!(
+            delivery.phase_for(0),
+            ClassDeliveryPhase::PreparedDelivered {
+                expected_methods: prepared.method_count(),
+                delivered_methods: 0,
+            }
+        );
+        let slot = prepared
+            .method_slots()
+            .first()
+            .expect("at least one method");
+        let method_event = MethodResultEvent {
+            class_ordinal: 0,
+            member_ordinal: u64::from(slot.ordinal.0),
+            method: method_identity(&definition, slot),
+            delivery: MethodDelivery::Refused {
+                diagnostics: Vec::new(),
+                execution: ExecutionReport::Complete {
+                    usage: budget.usage(),
+                },
+            },
+            weight: 0,
+        };
+        assert!(publish(
+            operation,
+            delivery,
+            Record::Method(&method_event),
+            Some(&method_event)
+        ));
+        assert_eq!(
+            delivery.phase_for(0),
+            ClassDeliveryPhase::PreparedDelivered {
+                expected_methods: prepared.method_count(),
+                delivered_methods: 1,
+            }
+        );
+        assert!(publish_class_end(
+            operation,
+            delivery,
+            0,
+            &class,
+            ClassEnding::Prepared {
+                methods: prepared.method_count(),
+                execution: None,
+            },
+        ));
+        assert_eq!(delivery.phase_for(0), ClassDeliveryPhase::NotPrepared);
+    });
+    assert!(
+        sink.calls.iter().any(|call| matches!(
+            call,
+            Received::End(0, ClassCompletion::Stopped { methods: 1, .. })
+        )),
+        "partial delivery after confirmed Prepared must report exact confirmed prefix: {:?}",
+        sink.calls
+    );
 }

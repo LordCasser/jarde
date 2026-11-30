@@ -1,9 +1,9 @@
 //! CHECKCAST collector tests on actual analyzed method IR and selected physical headers.
 use jarde_java::{
-    report::ReferenceRelation,
-    source_proof::{
+    class_unit::channels::source_proof::{
         DependencyResult, RecoveryHeaders, ReferenceClassHeader, prove_reference_relations,
     },
+    report::ReferenceRelation,
 };
 use jarde_jvm::{
     engine::analyze_method_ir,

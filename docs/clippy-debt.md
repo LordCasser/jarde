@@ -96,3 +96,7 @@ not a conclusion that every warning should be fixed mechanically.
 Rust/Clippy1.99.1 的完整 workspace/all-targets/all-features 严格检查已通过。分层实际暴露并修复33项未被既有例外表覆盖的问题：19项生产代码等价写法、14项测试写法。没有新增 allow、删断言、改 fixture 身份或更改恢复语义版本。既有例外表和上方322项历史清单保持原记录，不声称重新清点了被允许的警告。
 
 同一代码另通过受影响的688个原生测试：feature-enabled 根层选定6项、p3_scope12项、shared prepared callee4项、Java库621项、两个S2b套件45项；默认栈、源码冻结、target清理。全量双seed执行属于后续独立回归门，不由Clippy或本组选定测试替代。
+
+## 2026-11-30 机械项清债（CI 例外表 29 → 11）
+
+清零并从 `.github/workflows/ci.yml` 永久移除 18 项 Clippy 例外（`map_clone`、`unneeded_struct_pattern`、`filter_map_bool_then`、`replace_box`、`map_identity`、`redundant_slicing`、`unnecessary_mut_passed`、`comparison_to_empty`、`redundant_locals`、`unnecessary_to_owned`、`unnecessary_get_then_check`、`if_same_then_else`、`redundant_guards`、`unnecessary_unwrap`、`single_element_loop`、`needless_option_as_deref`、`filter_next`、`op_ref`），剩余 11 项高密度/结构性例外继续留在 CI 例外表中按所属模块增量收敛。

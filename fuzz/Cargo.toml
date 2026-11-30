@@ -52,3 +52,11 @@ path = "fuzz_targets/method_analysis.rs"
 test = false
 doc = false
 bench = false
+
+# S5 6.8: bounded class-level recovery and projection target reaching `Engine::class_source`.
+[[bin]]
+name = "class_source_projection"
+path = "fuzz_targets/class_source_projection.rs"
+test = false
+doc = false
+bench = false

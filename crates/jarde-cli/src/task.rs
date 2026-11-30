@@ -44,12 +44,15 @@ use clap::{ArgAction, Args, Subcommand, ValueEnum};
 use jarde::{
     ArtifactInput, ArtifactSnapshot, BodyRef, Budget, BudgetOverride, BytecodeRange,
     ClassNameQuery, ClassRef, ClassSourceReport, ClassSourceRequest, ClassViewReport,
-    ClassViewRequest, ConsumerKind, ConsumerSchema, CountedBudgetDimension, Engine,
-    EnvironmentPolicy, EnvironmentRequest, Error, ExecutionReport, JvmBytes, LayoutMode, LoadRoot,
-    LoaderId, MethodOperationRequest, MethodRecoveryReport, MethodRef, MultiReleasePolicy,
-    OperationOutcome, PhysicalDefinitionId, PhysicalScope, PhysicalView, QueryRelation,
-    QueryRequest, QueryTarget, RecoveryEvidenceKind, RecoveryEvidenceRequest, ReferenceGrouping,
-    ReferenceSource, RuntimeProfile, SymbolRef, UsageSnapshot, task_budget,
+    ClassViewRequest, CompositeProjectionPolicy, CompositeQueryCursor, CompositeQueryRequest,
+    CompositeRecoveryStage, CompositeRecoveryTarget, CompositeResolutionStage, CompositeSourceMode,
+    ConsumerKind, ConsumerSchema, CountedBudgetDimension, Engine, EnvironmentPolicy,
+    EnvironmentRequest, Error, ExecutionReport, JvmBytes, LayoutMode, LoadRoot, LoaderId,
+    MethodOperationRequest, MethodRecoveryReport, MethodRef, MultiReleasePolicy, OperationOutcome,
+    PhysicalDefinitionId, PhysicalScope, PhysicalView, QueryRelation, QueryRequest, QueryTarget,
+    RecoveryEvidenceKind, RecoveryEvidenceRequest, ReferenceGrouping, ReferenceSource,
+    RuntimeProfile, SourceTarget, SourceTreePathPolicy, SourceTreeRequest, SymbolRef,
+    UsageSnapshot, resolver::DispatchScope, task_budget,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -138,6 +141,18 @@ pub(crate) enum Command {
     /// its records and its exit statuses live in [`crate::export`], and what it shares with the
     /// commands above is the plumbing this module owns.
     Export(crate::export::Export),
+    /// Run an explicit three-stage composite query (structural filter, optional declaration/dispatch
+    /// resolution, and optional on-demand Java source delivery).
+    ///
+    /// Library entry: `Engine::composite_query` — zero separate semantic logic in the CLI adapter;
+    /// per-stage coverage, top-level execution, skipped items, and continuation cursor come directly
+    /// from the library report.
+    Composite(Composite),
+    /// Export an artifact-level `.java` source tree and machine-readable manifest (JV-B).
+    ///
+    /// Library entry: `Engine::export_source_tree` — zero separate scheduler or recoverer in the
+    /// CLI adapter.
+    SourceTree(SourceTree),
 }
 
 /// The parameters every task command carries.
@@ -254,6 +269,106 @@ pub(crate) struct References {
     /// operation's, where the cursor identity is replayed verbatim.
     #[arg(long = "max-items", default_value_t = 0)]
     max_items: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum RecoverModeArg {
+    Method,
+    ClassSource,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum RecoverTargetArg {
+    Enclosing,
+    ResolvedTarget,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum ProjectionPolicyArg {
+    Standard,
+    PreserveExplicitCasts,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum SourceTreePathPolicyArg {
+    DisambiguatePhysical,
+    RefuseCollision,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct SourceTree {
+    #[command(flatten)]
+    common: Common,
+    #[command(flatten)]
+    source: SourceArgs,
+    #[command(flatten)]
+    environment: EnvironmentArgs,
+    /// Target directory where `.java` units (and optional resources) are written.
+    #[arg(long, value_name = "DIR")]
+    output_dir: PathBuf,
+    /// Explicitly opt in to copying non-class resource entries into `resources/` under
+    /// `--output-dir` (budget-charged; off by default).
+    #[arg(long)]
+    copy_resources: bool,
+    /// Collision handling policy for multiple physical entries mapping to the same relative path.
+    #[arg(long, value_enum, default_value = "disambiguate-physical")]
+    path_policy: SourceTreePathPolicyArg,
+    /// Optional path to write the JSON manifest file using `create_new` (in addition to normal
+    /// command output).
+    #[arg(long, value_name = "FILE")]
+    manifest: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct Composite {
+    #[command(flatten)]
+    common: Common,
+    /// The class the referenced symbol's owner is named by (`a/b/C` or `a.b.C`).
+    #[arg(long, value_name = "NAME")]
+    class_name: String,
+    /// What kind of symbol is referenced.
+    #[arg(long, value_enum, default_value = "class")]
+    member: MemberKind,
+    /// The member's raw name.
+    #[arg(long, value_name = "NAME")]
+    member_name: Option<String>,
+    /// The member's raw descriptor.
+    #[arg(long, value_name = "DESCRIPTOR")]
+    descriptor: Option<String>,
+    /// Stage 1 structural relation.
+    #[arg(long, value_enum, default_value = "mentions-symbol")]
+    relation: Relation,
+    /// Stage 1 structural consumer categories (repeatable; at least one required).
+    #[arg(long = "consumer", value_name = "KIND", action = ArgAction::Append)]
+    consumers: Vec<String>,
+    /// Stage 1 page item limit (`0` = no page limit).
+    #[arg(long = "max-items", default_value_t = 0)]
+    max_items: u64,
+    /// Enable Stage 2 declaration resolution under the declared environment.
+    #[arg(long)]
+    resolve: bool,
+    /// Enable Stage 2 bounded known-candidate dispatch over the declared physical scope.
+    #[arg(long)]
+    dispatch: bool,
+    /// Enable Stage 3 on-demand Java source delivery (`method` or `class-source`).
+    #[arg(long, value_enum)]
+    recover_mode: Option<RecoverModeArg>,
+    /// Which physical unit Stage 3 recovers (`enclosing` or `resolved-target`).
+    #[arg(long, value_enum, default_value = "enclosing")]
+    recover_target: RecoverTargetArg,
+    /// Java source syntax target for Stage 3 (7 or 8); rejected when Stage 3 is not requested.
+    #[arg(long, value_name = "RELEASE")]
+    source_target: Option<u16>,
+    /// Stage 3 projection policy bound into the cursor.
+    #[arg(long, value_enum, default_value = "standard")]
+    projection_policy: ProjectionPolicyArg,
+    /// Continuation cursor from a previous page (JSON or `@FILE`).
+    #[arg(long, value_name = "JSON")]
+    cursor: Option<String>,
+    #[command(flatten)]
+    environment: EnvironmentArgs,
+    #[command(flatten)]
+    evidence: EvidenceArgs,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -890,6 +1005,8 @@ fn dispatch(command: Command) -> Result<Dispatched, Failure> {
         Command::Recover(args) => Ok(recover(args)?.into()),
         Command::ClassSource(args) => Ok(class_source(args)?.into()),
         Command::Export(args) => crate::export::run(args).map(Dispatched::Stream),
+        Command::Composite(args) => Ok(composite(args)?.into()),
+        Command::SourceTree(args) => Ok(source_tree(args)?.into()),
     }
 }
 
@@ -974,6 +1091,199 @@ fn references(args: References) -> Result<(Answer, Session), Failure> {
         | ReferenceSource::Declaration { execution, .. } => plane_of(execution),
     };
     let answer = Answer::report(&grouping, plane)?;
+    Ok((answer, session))
+}
+
+fn composite(args: Composite) -> Result<(Answer, Session), Failure> {
+    let Composite {
+        common,
+        class_name,
+        member,
+        member_name,
+        descriptor,
+        relation,
+        consumers,
+        max_items,
+        resolve,
+        dispatch,
+        recover_mode,
+        recover_target,
+        source_target,
+        projection_policy,
+        cursor,
+        environment,
+        evidence,
+    } = args;
+    if recover_mode.is_none() && source_target.is_some() {
+        return Err(Failure::refused_default(Error::invalid_input(
+            "cli_source_target_without_recovery",
+            "`--source-target` requires `--recover-mode`; Stage 1/2 queries never select a Java \
+             source target",
+        )));
+    }
+    if dispatch && !resolve {
+        return Err(Failure::refused_default(Error::invalid_input(
+            "cli_dispatch_without_resolve",
+            "`--dispatch` requires `--resolve`",
+        )));
+    }
+    let parsed_cursor: Option<CompositeQueryCursor> = match cursor {
+        Some(raw) => Some(parse_argument(
+            &raw,
+            "cli_composite_cursor_json",
+            "the composite query cursor",
+        )?),
+        None => None,
+    };
+    let consumers_schema = consumer_schema(&consumers)?;
+    let target_symbol = symbol(
+        &class_name,
+        member,
+        member_name.as_deref(),
+        descriptor.as_deref(),
+    )?;
+    let needs_env = resolve || recover_mode.is_some();
+    let declaration = if needs_env {
+        Some(environment.declaration()?)
+    } else {
+        None
+    };
+    let recovery = match recover_mode {
+        Some(mode) => {
+            let st = SourceTarget::new(source_target.unwrap_or(8))?;
+            let ev = evidence.selection()?;
+            Some(CompositeRecoveryStage {
+                mode: match mode {
+                    RecoverModeArg::Method => CompositeSourceMode::Method,
+                    RecoverModeArg::ClassSource => CompositeSourceMode::ClassSource,
+                },
+                target: match recover_target {
+                    RecoverTargetArg::Enclosing => CompositeRecoveryTarget::Enclosing,
+                    RecoverTargetArg::ResolvedTarget => CompositeRecoveryTarget::ResolvedTarget,
+                },
+                source_target: st,
+                projection_policy: match projection_policy {
+                    ProjectionPolicyArg::Standard => CompositeProjectionPolicy::Standard,
+                    ProjectionPolicyArg::PreserveExplicitCasts => {
+                        CompositeProjectionPolicy::PreserveExplicitCasts
+                    }
+                },
+                evidence: ev,
+                limits: None,
+            })
+        }
+        None => None,
+    };
+    let mut session = Session::open(common)?;
+    let bound_env = declaration
+        .as_ref()
+        .map(|decl| decl.bind(&session.snapshot, &session.scope));
+    let resolution = if resolve {
+        Some(CompositeResolutionStage {
+            dispatch: if dispatch {
+                Some(DispatchScope {
+                    scope: session.scope.clone(),
+                    consumers: consumers_schema.clone(),
+                })
+            } else {
+                None
+            },
+            limits: None,
+        })
+    } else {
+        None
+    };
+    let request = CompositeQueryRequest {
+        query: QueryRequest {
+            relation: relation.into_query(),
+            target: QueryTarget::Symbol {
+                value: target_symbol,
+            },
+            physical: PhysicalView {
+                snapshot: session.snapshot.id().clone(),
+                scope: session.scope.clone(),
+            },
+            consumers: consumers_schema,
+            max_items,
+            cursor: None,
+        },
+        stage1_limits: None,
+        environment: bound_env,
+        resolution,
+        recovery,
+        cursor: parsed_cursor,
+    };
+    let report = session.call(|engine, snapshot, budget| {
+        engine.composite_query(slice::from_ref(snapshot), &request, budget)
+    })?;
+    let answer = Answer::report(&report, plane_of(&report.execution))?;
+    Ok((answer, session))
+}
+
+fn source_tree(args: SourceTree) -> Result<(Answer, Session), Failure> {
+    let SourceTree {
+        common,
+        source,
+        environment,
+        output_dir,
+        copy_resources,
+        path_policy,
+        manifest: manifest_path,
+    } = args;
+    let source_target = source.target()?;
+    let declaration = environment.declaration()?;
+    let mut session = Session::open(common)?;
+    let env_request = declaration.bind(&session.snapshot, &session.scope);
+    let request = SourceTreeRequest {
+        source_target,
+        environment: env_request,
+        copy_resources,
+        path_policy: match path_policy {
+            SourceTreePathPolicyArg::DisambiguatePhysical => {
+                SourceTreePathPolicy::DisambiguatePhysical
+            }
+            SourceTreePathPolicyArg::RefuseCollision => SourceTreePathPolicy::RefuseCollision,
+        },
+    };
+    let manifest = session.call(|engine, snapshot, budget| {
+        engine.export_source_tree(slice::from_ref(snapshot), &request, &output_dir, budget)
+    })?;
+    if let Some(path) = manifest_path {
+        let json = serde_json::to_vec_pretty(&manifest).map_err(|err| {
+            Failure::refused(
+                Error::invalid_input(
+                    "cli_source_tree_manifest_encode",
+                    format!("serialize source-tree manifest: {err}"),
+                ),
+                session.budget.usage(),
+            )
+        })?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|err| {
+                Failure::refused(
+                    Error::invalid_input(
+                        "cli_source_tree_manifest_create",
+                        format!("create manifest `{}`: {err}", path.display()),
+                    ),
+                    session.budget.usage(),
+                )
+            })?;
+        if let Err(err) = file.write_all(&json).and_then(|()| file.flush()) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(Failure::refused(
+                Error::invalid_input(
+                    "cli_source_tree_manifest_write",
+                    format!("write/flush manifest `{}`: {err}", path.display()),
+                ),
+                session.budget.usage(),
+            ));
+        }
+    }
+    let answer = Answer::report(&manifest, plane_of(&manifest.execution))?;
     Ok((answer, session))
 }
 

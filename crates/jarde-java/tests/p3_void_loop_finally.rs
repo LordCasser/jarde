@@ -1,6 +1,7 @@
-//! The fixed CF-16 Test2 void finally: one protected body of three ordinary loops, two cleanup
-//! copies of one `close`, and a void completion. The certificate is deliberately closed, so every
-//! verifier-valid neighbor of the frozen class refuses and stops stay whole.
+//! The CF-16 Test2 void finally: a looping protected body, two cleanup copies of one `close`,
+//! and a void completion. This file keeps the frozen class's physical BCI span, the typed stops,
+//! and the verifier-valid refusals. The renamed, shifted, recompiled differential lives in the
+//! root `recover_void_loop_finally` test.
 
 use std::collections::BTreeSet;
 
@@ -258,6 +259,24 @@ fn void_loop_test2_budget_and_cancellation_discard_partial_output() {
     );
     assert!(cancelled.stop().is_some_and(StopReason::is_cancelled));
     assert!(cancelled.text.is_empty() && cancelled.source_map.is_empty());
+}
+
+#[test]
+fn void_loop_copy_mismatch_refuses_the_finally() {
+    for name in ["different-receiver", "different-target"] {
+        let class = VOID_LOOP_TEST2_NEIGHBORS
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .map(|(_, class)| *class)
+            .expect("the copy-mismatch neighbor is part of the frozen set");
+        let report = recover_void_loop_test2(class, None);
+        assert!(
+            !report.text.contains("finally {"),
+            "{name}: {}",
+            report.text
+        );
+        assert_eq!(report.quality, Quality::Fallback, "{name}: {}", report.text);
+    }
 }
 
 #[test]

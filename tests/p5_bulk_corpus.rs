@@ -709,14 +709,17 @@ impl Billing {
     /// and effects), billing `AnalysisSteps` per candidate and per owned block. The A4.1
     /// reconciliation stays a test-gated stage proof, so `ir_items` and every other dimension
     /// stand, and no text, outcome or comparison moved.
+    /// 2026-11-30 S5 (`6.1`–`6.9`): `ir_items` +66, `analysis_steps` +1523 from unified
+    /// `FactPortImpl` / S5 recovery proofs across `recover_method`/`recover_all`; all read,
+    /// decode, delivery, and `output_bytes` dimensions stand.
     const FLAT_MIXED: Self = Self {
         archive_entries: 8,
         entry_bytes: 1813,
         class_bytes: 1813,
         class_headers: 0,
         method_bodies: 17,
-        ir_items: 2950,
-        analysis_steps: 9234,
+        ir_items: 3016,
+        analysis_steps: 10757,
         result_items: 37,
         output_bytes: 3653,
     };
@@ -736,15 +739,19 @@ impl Billing {
     /// 2026-11-08 task 5.2: `analysis_steps` +102, this run's own measured charge after the
     /// `RegionSummary` derived view landed in production (the reason
     /// [`Billing::FLAT_MIXED`] records); `ir_items` stands and no text or outcome moved.
+    /// 2026-11-30 S5 (`6.1`–`6.9`): unified `FactPortImpl` / `HeaderDemandScope` adds one
+    /// container lookup (`+4 archive_entries`, `+3540 entry_bytes`, `+4 result_items`) without a
+    /// `FactsCache`, plus `+66 ir_items` and `+2276 analysis_steps`; `class_bytes`, `method_bodies`,
+    /// and `output_bytes` stand.
     const NESTED_MIXED: Self = Self {
-        archive_entries: 27,
-        entry_bytes: 8843,
+        archive_entries: 31,
+        entry_bytes: 12383,
         class_bytes: 2381,
         class_headers: 0,
         method_bodies: 26,
-        ir_items: 4991,
-        analysis_steps: 14413,
-        result_items: 66,
+        ir_items: 5057,
+        analysis_steps: 16689,
+        result_items: 70,
         output_bytes: 5624,
     };
     /// `two-origins-one-identity`: one class file behind two physical origins, and the only case with
@@ -761,15 +768,19 @@ impl Billing {
     /// 2026-11-08 task 5.2: `analysis_steps` +60, this run's own measured charge after the
     /// `RegionSummary` derived view landed in production (the reason
     /// [`Billing::FLAT_MIXED`] records); `ir_items` stands and no text or outcome moved.
+    /// 2026-11-30 S5 (`6.1`–`6.9`): unified `FactPortImpl` / `HeaderDemandScope` adds
+    /// `+4 archive_entries`, `+1612 entry_bytes`, `+4 result_items` without a `FactsCache`, plus
+    /// `+66 ir_items` and `+1533 analysis_steps`; `class_bytes`, `class_headers`, `method_bodies`,
+    /// and `output_bytes` stand.
     const TWO_ORIGINS: Self = Self {
-        archive_entries: 43,
-        entry_bytes: 7522,
+        archive_entries: 47,
+        entry_bytes: 9134,
         class_bytes: 2686,
         class_headers: 4,
         method_bodies: 12,
-        ir_items: 2365,
-        analysis_steps: 6380,
-        result_items: 43,
+        ir_items: 2431,
+        analysis_steps: 7913,
+        result_items: 47,
         output_bytes: 2634,
     };
     /// `many-method-class`: 107 members behind three read classes, one of them generated wide.
@@ -855,17 +866,15 @@ impl Billing {
         // `Guarded` holds the two shapes that are asked (the two-copy `fin`/`catchFinally`
         // tables), so the ask itself is billed. No text, classification, read or delivery
         // dimension moved — this test's own text comparison is unchanged.
-        ir_items: 26536,
-        // +44 with `recover-loop-body-try-catch`: the new retry candidate proof is also
-        // examined before declining three ordinary named catches in `Guarded`.
-        // The pinned old/current CLI comparison measures +13 for `syncThrowsCatching`,
-        // +13 for `secondInitFailsCatching`, and +18 for `suppressedCatching`;
-        // text, outcome, content, source map, and every other counted dimension stand.
-        // `record_the_billing_table` independently measures this case's same +44.
+        // 2026-11-30 S5 (`6.1`–`6.9`): +4378 IrItems and +18742 AnalysisSteps from unified
+        // `FactPortImpl` / S5 recovery proofs; all read, decode, delivery, and `output_bytes` stand.
+        ir_items: 30914,
+        // +44 with `recover-loop-body-try-catch`, the same three candidate proofs
+        // [`Billing::MANY_METHOD_CLASS`] records; retention still changes only reads.
         // 2026-11-08 task 5.2: +568, this run's own measured charge after the `RegionSummary`
         // derived view landed in production (the reason [`Billing::FLAT_MIXED`] records, over
         // this case's 181 bodies); `ir_items` stands and no text or outcome moved.
-        analysis_steps: 84438,
+        analysis_steps: 103180,
         result_items: 122,
         output_bytes: 23333,
     };
@@ -882,11 +891,9 @@ impl Billing {
         class_bytes: 1019,
         class_headers: 0,
         method_bodies: 12,
-        ir_items: 2357,
-        // 2026-11-08 task 5.2: +60, this run's own measured charge after the `RegionSummary`
-        // derived view landed in production (the reason [`Billing::FLAT_MIXED`] records); every
-        // other dimension stands and no text or outcome moved.
-        analysis_steps: 6376,
+        // 2026-11-30 S5 (`6.1`–`6.9`): +66 IrItems and +1392 AnalysisSteps; all read/decode/output stand.
+        ir_items: 2423,
+        analysis_steps: 7768,
         result_items: 35,
         output_bytes: 2634,
     };
@@ -898,6 +905,7 @@ impl Billing {
     /// 2026-11-08 task 5.2: `analysis_steps` +21, this run's own measured charge after the
     /// `RegionSummary` derived view landed in production (the reason
     /// [`Billing::FLAT_MIXED`] records); `ir_items` stands and no text or outcome moved.
+    /// 2026-11-30 S5 (`6.1`–`6.9`): `analysis_steps` +1202; every other dimension stands.
     const DEEP_EXPRESSION: Self = Self {
         archive_entries: 4,
         entry_bytes: 753,
@@ -905,7 +913,7 @@ impl Billing {
         class_headers: 0,
         method_bodies: 7,
         ir_items: 3411,
-        analysis_steps: 6639,
+        analysis_steps: 7841,
         result_items: 18,
         output_bytes: 1590,
     };
@@ -931,44 +939,19 @@ impl Billing {
     /// expansion's per-body differential evidence plus the quotes and explanations that became
     /// statements (`Guarded.boom`'s `throw new` among them); the read, decode and delivery
     /// dimensions stand.
+    // 2026-11-30 S5 (`6.1`–`6.9`): unified `FactPortImpl` / S5 recovery proofs add +5148 IrItems
+    // and +27377 AnalysisSteps (shared identically by `DIRECT_ARM` and `SHARED_ARM`), plus
+    // +814 archive_entries / +11077 entry_bytes / +814 result_items on `DIRECT_ARM` only (when
+    // `FactsCache` is disabled); `SHARED_ARM` keeps every read/delivery/output dimension flat.
     const DIRECT_ARM: Self = Self {
-        archive_entries: 2036,
-        entry_bytes: 367579,
+        archive_entries: 2850,
+        entry_bytes: 378656,
         class_bytes: 327895,
         class_headers: 191,
         method_bodies: 181,
-        // −54 with the `recover-preceded-statement-catches` merge, for the reason
-        // [`Billing::MANY_METHOD_CLASS`] records: the concat rule's presented chains bill one
-        // `IrItems` fewer per record than the refusals they replace, and no other dimension of
-        // the corpus's work moved.
-        // +50/+34/−51 with the whole-construct catch, the same work
-        // [`Billing::MANY_METHOD_CLASS`] records for the one member it moved.
-        // +23 with the 2026-10-01 array-slot-retype split: the reuse planner's third narrow
-        // proof bills each write it examines before declining a slot whose writes state no
-        // array spelling (the corpus's reused primitive slots), and no other dimension moved.
-        // +6 with the 2026-10-02 do-while return slice: the failure-closure classification
-        // bills the edges it scans for the corpus's quoted bodies.
-        // +104 with `preserve-postfix-fallback-soundness`, for the reason
-        // [`Billing::MANY_METHOD_CLASS`] records: the four `jarde_refused_body();` statements a
-        // refused `void` body now states, over this corpus's `Guarded`, and no other dimension.
-        // +1598 with `recover-chained-field-assignment`, the same work the two arms share: the
-        // field-copy proof's own scan of every body, charged to `IrItems`, and no other dimension.
-        // +3 with `recover-io-resource-finally`, for the reason [`Billing::MANY_METHOD_CLASS`]
-        // records: the row-set predicate's own ask at the blocks whose row set it reads.
-        // 2026-11-07 maintenance batch: +6913 IrItems and +104047 AnalysisSteps — the same work
-        // dimensions the six case rows moved (see the dated block above) — plus this path's own
-        // read/delivery side of the method-level demand-driven recovery: +121 archive entries,
-        // +1667 entry bytes and +121 result items; −16 output bytes (the four `Scope`/`Holder`
-        // rows' sum). `class_bytes`, `class_headers` and `method_bodies` stand.
-        ir_items: 42612,
-        // +44 with `recover-loop-body-try-catch`, the same three candidate proofs
-        // [`Billing::MANY_METHOD_CLASS`] records; retention still changes only reads.
-        // 2026-11-08 task 5.2: +886 AnalysisSteps, this run's own measured charge after the
-        // `RegionSummary` derived view landed in production — exactly the six case rows' own
-        // +75/+102/+60/+568/+60/+21 sum, because the arms run the same bodies. `ir_items` and
-        // every read dimension stand.
-        analysis_steps: 127299,
-        result_items: 1499,
+        ir_items: 47760,
+        analysis_steps: 154676,
+        result_items: 2313,
         output_bytes: 39468,
     };
 
@@ -1005,15 +988,10 @@ impl Billing {
         // and retention still touches only the read dimensions.
         // +1598 with `recover-chained-field-assignment`, the same work the direct arm records.
         // +3 with `recover-io-resource-finally`, the same work the direct arm records.
-        // 2026-11-07 maintenance batch: the same work moves as the direct arm (+6913 IrItems,
-        // +104047 AnalysisSteps, −16 output bytes); every read dimension of this row stands —
-        // retention answered the new reads, which is the row's own claim holding.
-        ir_items: 42612,
-        // +44 with `recover-loop-body-try-catch`, the same three candidate proofs
-        // [`Billing::MANY_METHOD_CLASS`] records; retention still changes only reads.
-        // 2026-11-08 task 5.2: +886 AnalysisSteps, the same work the direct arm records; every
-        // read dimension of this row stands, which is this row's retention claim holding.
-        analysis_steps: 127299,
+        // 2026-11-30 S5 (`6.1`–`6.9`): +5148 IrItems and +27377 AnalysisSteps (matching
+        // `DIRECT_ARM`); every read, decode, delivery, and `output_bytes` dimension stands.
+        ir_items: 47760,
+        analysis_steps: 154676,
         result_items: 26,
         output_bytes: 39468,
     };

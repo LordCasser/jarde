@@ -59,6 +59,11 @@ use serde::Serialize;
 
 use jarde_reader::model::{JvmBytes, OriginMember, PhysicalDefinitionId, PhysicalMethodId};
 
+pub use crate::emit::source_map::{
+    ClassSourceMap, ClassSourceMapGap, ClassSourceMapGapKind, ClassSourceMapState,
+    ClassSourceMetadataKind, ClassSourceMetadataOrigin, MaterializedClassSourceMap,
+};
+
 /// Where one anchor of a node's text comes from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize)]
 pub enum Provenance {
@@ -441,6 +446,10 @@ pub enum MemberFamilyDerivedKind {
     /// anchors name the physical field beside the class definition it was proved against, and
     /// the span is the header the field's declaration would have followed.
     HiddenAssertSwitchField,
+    /// One slice of class text taken from a recovered method body's own source segment.
+    /// The anchor is that segment's primary method point. The range is the writer's
+    /// translation of the segment's span inside the method text, not a later search.
+    MethodBodyOrigin,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

@@ -374,27 +374,25 @@ public class CatchProtectedLoop {
     let bytes = std::fs::read(dir.join("CatchProtectedLoop.class")).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 
-    let mut budget = Budget::new({
-        let mut limits = <jarde_reader::budget::Limits as Default>::default();
-        limits.input_bytes = 1 << 20;
-        limits.archive_entries = 100;
-        limits.entry_bytes = 1 << 20;
-        limits.read_bytes = 1 << 20;
-        limits.class_bytes = 1 << 20;
-        limits.attribute_bytes = 1 << 20;
-        limits.code_bytes = 1 << 20;
-        limits.result_items = 1 << 20;
-        limits.output_bytes = 1 << 20;
-        limits.class_headers = 100;
-        limits.method_bodies = 100;
-        limits.ir_items = 1 << 20;
-        limits.ir_edges = 1 << 20;
-        limits.analysis_steps = 1 << 20;
-        limits.normalization_clones = 1 << 20;
-        limits.nested_depth = 32;
-        limits.dependency_depth = 32;
-        limits.elapsed_millis = u64::MAX;
-        limits
+    let mut budget = Budget::new(jarde_reader::budget::Limits {
+        input_bytes: 1 << 20,
+        archive_entries: 100,
+        entry_bytes: 1 << 20,
+        read_bytes: 1 << 20,
+        class_bytes: 1 << 20,
+        attribute_bytes: 1 << 20,
+        code_bytes: 1 << 20,
+        result_items: 1 << 20,
+        output_bytes: 1 << 20,
+        class_headers: 100,
+        method_bodies: 100,
+        ir_items: 1 << 20,
+        ir_edges: 1 << 20,
+        analysis_steps: 1 << 20,
+        normalization_clones: 1 << 20,
+        nested_depth: 32,
+        dependency_depth: 32,
+        elapsed_millis: u64::MAX,
     });
     let snapshot = ArtifactSnapshot::open(ArtifactInput::bytes(bytes.to_vec()), &mut budget)
         .expect("the shape opens");
@@ -457,27 +455,25 @@ public class CatchProtectedLoop {
     let view = crate::normal_flow::NormalFlowView::build(canonical, &mut budget).expect("view");
     let chains = Plan::empty();
     let sites = Sites::empty();
-    let mut gate_budget = Budget::new({
-        let mut limits = <jarde_reader::budget::Limits as Default>::default();
-        limits.input_bytes = 1 << 20;
-        limits.archive_entries = 100;
-        limits.entry_bytes = 1 << 20;
-        limits.read_bytes = 1 << 20;
-        limits.class_bytes = 1 << 20;
-        limits.attribute_bytes = 1 << 20;
-        limits.code_bytes = 1 << 20;
-        limits.result_items = 1 << 20;
-        limits.output_bytes = 1 << 20;
-        limits.class_headers = 100;
-        limits.method_bodies = 100;
-        limits.ir_items = 1 << 20;
-        limits.ir_edges = 1 << 20;
-        limits.analysis_steps = 1 << 20;
-        limits.normalization_clones = 1 << 20;
-        limits.nested_depth = 32;
-        limits.dependency_depth = 32;
-        limits.elapsed_millis = u64::MAX;
-        limits
+    let mut gate_budget = Budget::new(jarde_reader::budget::Limits {
+        input_bytes: 1 << 20,
+        archive_entries: 100,
+        entry_bytes: 1 << 20,
+        read_bytes: 1 << 20,
+        class_bytes: 1 << 20,
+        attribute_bytes: 1 << 20,
+        code_bytes: 1 << 20,
+        result_items: 1 << 20,
+        output_bytes: 1 << 20,
+        class_headers: 100,
+        method_bodies: 100,
+        ir_items: 1 << 20,
+        ir_edges: 1 << 20,
+        analysis_steps: 1 << 20,
+        normalization_clones: 1 << 20,
+        nested_depth: 32,
+        dependency_depth: 32,
+        elapsed_millis: u64::MAX,
     });
     let mut gate_walker = super::Walker {
         canonical,

@@ -400,17 +400,16 @@ fn the_refused_shapes_keep_their_refusals() {
     let report = class_text(REFUSED, "Cf10Refused");
     // Independent baseline exposure found only the cross-block phi still refused. Shared reads
     // and embedded local assignments are checked below and by whole-class JVM source matrices.
-    for name in ["crossBlock"] {
-        let member = method(&report, name);
-        assert!(
-            member.text.contains("@bytecode"),
-            "{name} keeps its quote:\n{}",
-            member.text
-        );
-        let before = method_segment(REFUSED_BASELINE, &format!("static int {name}("));
-        let after = method_segment(&report.text, &format!("static int {name}("));
-        assert_eq!(before, after, "{name} must not change by one character");
-    }
+    let name = "crossBlock";
+    let member = method(&report, name);
+    assert!(
+        member.text.contains("@bytecode"),
+        "{name} keeps its quote:\n{}",
+        member.text
+    );
+    let before = method_segment(REFUSED_BASELINE, &format!("static int {name}("));
+    let after = method_segment(&report.text, &format!("static int {name}("));
+    assert_eq!(before, after, "{name} must not change by one character");
     assert_eq!(
         report.text.matches("crosses a ").count(),
         1,

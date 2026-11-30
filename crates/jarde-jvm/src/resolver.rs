@@ -534,6 +534,8 @@ pub(crate) fn resolution_report_with_ir(
     resolution_report_with_header(content, request, ir.and_then(|ir| ir.class_read()), budget)
 }
 
+/// The request's own closure — fresh for this request, seeded with the header a caller already
+/// holds — handed to the shared mapping of [`resolution_report_in_closure`].
 pub(crate) fn resolution_report_with_header(
     content: &[ArtifactSnapshot],
     request: &ResolutionRequest,
@@ -542,23 +544,75 @@ pub(crate) fn resolution_report_with_header(
 ) -> ResolutionReport {
     let (problems, environment_identity) =
         validate_environment_with_caller(content, &request.environment, &request.caller);
-    let mut diagnostics = environment_diagnostics(&problems);
-    let Some(performable) = performable_target(&request.target, request.use_kind, &problems) else {
+    let mut closure = HeaderClosure::new(content, &request.environment);
+    if let Some((definition, facts)) = known {
+        closure = closure.with_header(definition, facts);
+    }
+    resolution_report_in_closure(
+        content,
+        &request.environment,
+        &request.target,
+        request.use_kind,
+        &request.caller,
+        request.dispatch.as_ref(),
+        &problems,
+        &environment_identity,
+        &mut closure,
+        budget,
+    )
+}
+
+/// One resolution request answered inside a closure the caller may already have used.
+///
+/// This is the whole mapping of [`resolution_report_with_header`] after the environment decision
+/// and the closure's construction, and it is one mapping for a fresh closure and for the closure
+/// of a wider run: `problems` and `environment_identity` are the decision the caller already
+/// reached for `environment` and this request's `caller` ([`validate_environment_with_caller`]),
+/// so a rejected environment keeps the honest unavailable state here and nothing is read for it,
+/// exactly as the request entry reports it.
+///
+/// A closure that already served earlier requests holds the demands they decided, and its memo
+/// answers this request from them. The report publishes what **this** request added: the reads
+/// and the closure diagnostics that appeared since the call began, and the search extent this
+/// call's own demands examined. A demand the memo answers runs no search — it reads no header,
+/// examines no position and publishes no read — so a request answered entirely from earlier
+/// decisions publishes no reads and an empty, complete coverage instead of a second copy of the
+/// first request's. A demand the memo does not hold (one that stopped before deciding) is
+/// searched again, and a branch this search still cannot read is published beside the decision as
+/// an unread dependency, never as `Missing` (A11).
+///
+/// The earliest stop keeps governing `execution` in the request entry's order — a refused rule
+/// diagnostic, then a dispatch plane that stopped, then the closure diagnostics a refused charge
+/// kept out of the report — so a stop is never replaced by a later one.
+pub(crate) fn resolution_report_in_closure(
+    content: &[ArtifactSnapshot],
+    environment: &ResolutionEnvironment,
+    target: &SymbolRef,
+    use_kind: ReferenceUse,
+    caller: &CallerContext,
+    dispatch: Option<&DispatchScope>,
+    problems: &[EnvironmentProblem],
+    environment_identity: &EnvironmentIdentity,
+    closure: &mut HeaderClosure<'_>,
+    budget: &mut Budget,
+) -> ResolutionReport {
+    let mut diagnostics = environment_diagnostics(problems);
+    let Some(performable) = performable_target(target, use_kind, problems) else {
         diagnostics.push(unavailable_diagnostic(
             RESOLUTION_NOT_IMPLEMENTED,
             "demand-bound symbol resolution",
         ));
         // A dispatch report would claim a performed candidate enumeration, and this request
         // performed nothing at all, so the requested range is named and no dispatch is claimed.
-        if request.dispatch.is_some() {
+        if dispatch.is_some() {
             diagnostics.push(dispatch_no_declaration_diagnostic());
         }
         return ResolutionReport {
-            environment_identity,
-            environment_problems: problems,
-            target: request.target.clone(),
-            use_kind: request.use_kind,
-            caller: request.caller.clone(),
+            environment_identity: environment_identity.clone(),
+            environment_problems: problems.to_vec(),
+            target: target.clone(),
+            use_kind,
+            caller: caller.clone(),
             analysis: ResolutionAnalysis::NotPerformed,
             state: None,
             resolved: None,
@@ -578,10 +632,12 @@ pub(crate) fn resolution_report_with_header(
         };
     };
 
-    let mut closure = HeaderClosure::new(content, &request.environment);
-    if let Some((definition, facts)) = known {
-        closure = closure.with_header(definition, facts);
-    }
+    // Where this request starts inside a closure that may already hold the reads, diagnostics
+    // and search extent of earlier requests: the report publishes the difference, so nothing an
+    // earlier request paid for is published twice and nothing this request read is left out.
+    let reads_before = closure.reads().len();
+    let closure_diagnostics_before = closure.diagnostics().len();
+    let extent_before = closure.searched_extent();
     // A refused charge during the publication of a resolution result: the entries already
     // published stay, and the stop is the execution the report has to name. It is recorded at
     // the phase that refused (2.3's rule diagnostics or the closure's own diagnostics), so the
@@ -607,13 +663,13 @@ pub(crate) fn resolution_report_with_header(
                         HeaderLookupState::Ambiguous => ResolutionState::Ambiguous,
                     };
                     let resolved = lookup.location.as_ref().map(|location| {
-                        resolved_class(&location.loader, &location.definition, &request.target)
+                        resolved_class(&location.loader, &location.definition, target)
                     });
                     let candidates = lookup
                         .candidates
                         .iter()
                         .map(|location| {
-                            resolved_class(&location.loader, &location.definition, &request.target)
+                            resolved_class(&location.loader, &location.definition, target)
                         })
                         .collect();
                     (
@@ -650,18 +706,12 @@ pub(crate) fn resolution_report_with_header(
             }
         }
         Performable::Member(target, use_kind) => {
-            let outcome = crate::members::resolve_member(
-                &mut closure,
-                target,
-                use_kind,
-                &request.caller,
-                budget,
-            );
+            let outcome = crate::members::resolve_member(closure, target, use_kind, caller, budget);
             let usage = budget.usage();
             match outcome {
                 Ok(outcome) => {
                     let (state, resolved, candidates) =
-                        member_planes(&outcome.decision, &request.target, &outcome.unread);
+                        member_planes(&outcome.decision, target, &outcome.unread);
                     let complete = outcome.hierarchy_complete();
                     // The branches the search could not read are published before the rule
                     // diagnostics: they are the evidence the state above is read with, and the
@@ -723,12 +773,12 @@ pub(crate) fn resolution_report_with_header(
     // report, and a range this request could not pay for is not a range it searched — `dispatch`
     // stays absent, exactly like a request that stopped before the plane, and the stop explains
     // why.
-    let mut dispatch = None;
+    let mut dispatch_report = None;
     let mut dispatch_incomplete = false;
     let mut dispatch_execution = None;
     let mut dispatch_search_stopped = false;
     match (
-        request.dispatch.as_ref().filter(|_| rule_stop.is_none()),
+        dispatch.filter(|_| rule_stop.is_none()),
         state,
         resolved.as_ref(),
     ) {
@@ -737,8 +787,8 @@ pub(crate) fn resolution_report_with_header(
                 Some(shape) => {
                     let outcome = dispatch::dispatch_candidates(
                         content,
-                        &request.environment,
-                        &mut closure,
+                        environment,
+                        closure,
                         &scope.scope,
                         &shape,
                         budget,
@@ -759,7 +809,7 @@ pub(crate) fn resolution_report_with_header(
                     dispatch_incomplete = outcome.stop.is_some()
                         || outcome.undecided_positions
                         || !outcome.unread.is_empty();
-                    dispatch = Some(DispatchReport {
+                    dispatch_report = Some(DispatchReport {
                         scope: scope.scope.clone(),
                         candidates: outcome.candidates.iter().map(dispatch_candidate).collect(),
                         open_world: outcome.open_world,
@@ -775,10 +825,11 @@ pub(crate) fn resolution_report_with_header(
     }
     // The closure's own diagnostics belong to this report: a refused cyclic hierarchy names
     // the classes and loader it refused, and dropping it would hide the reason a closure is
-    // short.
+    // short. Only the ones this call produced are this report's: an earlier request over the
+    // same closure published its own.
     let mut closure_stop: Option<ExecutionReport> = None;
-    for diagnostic in closure.diagnostics().to_vec() {
-        match charge_and_publish(diagnostic, &mut diagnostics, budget) {
+    for diagnostic in &closure.diagnostics()[closure_diagnostics_before..] {
+        match charge_and_publish(diagnostic.clone(), &mut diagnostics, budget) {
             None => {}
             Some(stop) => {
                 push_stop_diagnostic(&mut diagnostics, stop.diagnostic);
@@ -797,26 +848,28 @@ pub(crate) fn resolution_report_with_header(
     // `ResultItems` charge reached their own conclusions, so their remaining declared positions
     // are not unsearched range, and a skipped range would claim a search this request never
     // left unfinished.
+    // The extent is this call's own: what the closure examined since the call began, so a demand
+    // the memo answered adds nothing and a search this call stopped adds the positions it reached.
     let extent = closure.searched_extent();
     let coverage = search_coverage(
-        extent.examined,
-        extent.positions,
+        extent.examined.saturating_sub(extent_before.examined),
+        extent.positions.saturating_sub(extent_before.positions),
         concluded && !dispatch_search_stopped,
         covered && !dispatch_incomplete && rule_stop.is_none() && closure_stop.is_none(),
     );
     ResolutionReport {
-        environment_identity,
-        environment_problems: problems,
-        target: request.target.clone(),
-        use_kind: request.use_kind,
-        caller: request.caller.clone(),
+        environment_identity: environment_identity.clone(),
+        environment_problems: problems.to_vec(),
+        target: target.clone(),
+        use_kind,
+        caller: caller.clone(),
         analysis,
         state,
         resolved,
         candidates,
-        dispatch,
+        dispatch: dispatch_report,
         unresolved_dependencies: unresolved,
-        reads: published_reads(&closure),
+        reads: published_reads_since(closure, reads_before),
         coverage,
         // The usage snapshot of the whole request: the dispatch range's own reads and published
         // candidates happened after the resolution built its execution, so the report publishes
@@ -834,90 +887,21 @@ pub(crate) fn resolution_report_with_header(
     }
 }
 
-/// Publishes one dispatch outcome into the report's own planes.
+/// The read records one request added to a closure, in read order.
 ///
-/// The range's listing diagnostics and the stop explanation enter `diagnostics`; the returned
-/// execution is the one the report has to publish instead of the resolution's own, and it is
-/// present exactly when the plane stopped. The open-world answer is not answered here: the plane
-/// states it (including the fact a stop adds, because a stopped plane covers an unknown part of
-/// the range) and the report publishes the plane's own field, so the two can never disagree.
-fn publish_dispatch(
-    outcome: &DispatchOutcome,
-    diagnostics: &mut Vec<Diagnostic>,
-    usage: UsageSnapshot,
-) -> Option<ExecutionReport> {
-    diagnostics.extend(outcome.diagnostics.iter().cloned());
-    let stop = outcome.stop.as_ref()?;
-    Some(match stop {
-        // The listing's own execution already names its stop; only its usage snapshot is
-        // replaced, so the report's usage is the usage of the whole request.
-        DispatchStop::Truncated(execution) => with_usage(execution.clone(), usage),
-        DispatchStop::Refused(error) => {
-            let (execution, diagnostic) = terminal(error, usage);
-            diagnostics.push(diagnostic);
-            execution
-        }
-    })
-}
-
-/// The member shape a dispatch request enumerates overrides of.
-///
-/// A class symbol names a type, not a member declaration, so it has no shape: the candidate
-/// rules of 2.5 are member rules and there is nothing to compare a class against.
-fn declaration_shape(declaration: &ResolvedMemberRef) -> Option<DeclarationShape<'_>> {
-    match &declaration.member {
-        SymbolRef::Field {
-            name, descriptor, ..
-        } => Some(DeclarationShape {
-            kind: crate::members::MemberKind::Field,
-            declaring: declaring_node(declaration),
-            name: &name.0,
-            descriptor: &descriptor.0,
-        }),
-        SymbolRef::Method {
-            name, descriptor, ..
-        } => Some(DeclarationShape {
-            kind: crate::members::MemberKind::Method,
-            declaring: declaring_node(declaration),
-            name: &name.0,
-            descriptor: &descriptor.0,
-        }),
-        SymbolRef::Class { .. } => None,
-    }
-}
-
-/// The declaring class of one resolved member as a **node**.
-///
-/// The dispatch subtype test compares this pair, never the owner string: a class another loader
-/// defines under the declaring name is a different class and overrides nothing (0.1).
-fn declaring_node(declaration: &ResolvedMemberRef) -> crate::providers::NodeIdentity {
-    crate::providers::NodeIdentity::new(&declaration.loader, &declaration.definition)
-}
-
-/// One crate-private candidate as the report publishes it.
-fn dispatch_candidate(candidate: &dispatch::DispatchCandidate) -> DispatchCandidate {
-    DispatchCandidate {
-        member: ResolvedMemberRef {
-            loader: candidate.loader.clone(),
-            definition: candidate.definition.clone(),
-            member: candidate.member.clone(),
-        },
-        evidence: candidate.evidence.map(open_world_evidence),
-    }
-}
-
-/// The crate-private evidence vocabulary as the public one.
-///
-/// The mapping is exhaustive at the boundary that owns the public vocabulary, so an evidence
-/// kind added later fails to compile until it is mapped.
-fn open_world_evidence(evidence: DispatchEvidence) -> OpenWorldEvidence {
-    match evidence {
-        DispatchEvidence::ExternalSubclass => OpenWorldEvidence::ExternalSubclass,
-        DispatchEvidence::UnknownLoader => OpenWorldEvidence::UnknownLoader,
-        DispatchEvidence::RuntimeTransformation => OpenWorldEvidence::RuntimeTransformation,
-        DispatchEvidence::MissingDependency => OpenWorldEvidence::MissingDependency,
-        DispatchEvidence::OrderedRoot { index } => OpenWorldEvidence::OrderedRoot { index },
-    }
+/// [`published_reads`] states every record of a closure one request owned from its first demand;
+/// a closure shared by several requests publishes each request's own slice of the same list, so
+/// a header an earlier request paid for is not reported a second time. The record-to-read mapping
+/// and the reason vocabulary are the ones of [`published_reads`] and [`read_reason`].
+pub(crate) fn published_reads_since(closure: &HeaderClosure<'_>, first: usize) -> Vec<HeaderRead> {
+    closure.reads()[first..]
+        .iter()
+        .map(|read| HeaderRead {
+            loader: read.loader.clone(),
+            definition: read.definition.clone(),
+            reason: read_reason(read.demand),
+        })
+        .collect()
 }
 
 /// The read records of one performed closure, in read order.
@@ -931,15 +915,7 @@ fn open_world_evidence(evidence: DispatchEvidence) -> OpenWorldEvidence {
 /// publishes reads — the resolution slice's own `published_reads` match cannot drift from the
 /// body demand's.
 pub(crate) fn published_reads(closure: &HeaderClosure<'_>) -> Vec<HeaderRead> {
-    closure
-        .reads()
-        .iter()
-        .map(|read| HeaderRead {
-            loader: read.loader.clone(),
-            definition: read.definition.clone(),
-            reason: read_reason(read.demand),
-        })
-        .collect()
+    published_reads_since(closure, 0)
 }
 
 /// The public reason of one crate-private demand.
@@ -948,7 +924,7 @@ pub(crate) fn published_reads(closure: &HeaderClosure<'_>) -> Vec<HeaderRead> {
 /// added later fails to compile until it is named here. The read records and the unread-branch
 /// records therefore state one and the same demand the same way — an edge is a `ParentChain` edge
 /// in both, whatever it turned out to reach.
-fn read_reason(demand: HeaderDemand) -> ReadReason {
+pub(crate) fn read_reason(demand: HeaderDemand) -> ReadReason {
     match demand {
         HeaderDemand::RequestedDefinition => ReadReason::RequestedDefinition,
         HeaderDemand::ParentChain => ReadReason::ParentChain,
@@ -959,6 +935,23 @@ fn read_reason(demand: HeaderDemand) -> ReadReason {
         HeaderDemand::CalleeMemberBody => ReadReason::CalleeMemberBody,
         HeaderDemand::PatternScan => ReadReason::PatternScan,
         HeaderDemand::PatternTarget => ReadReason::PatternTarget,
+    }
+}
+
+/// The crate-private demand of one public read reason.
+///
+/// The inverse of [`read_reason`], kept beside it so the two vocabularies cannot drift.
+pub(crate) fn demand_for(reason: ReadReason) -> HeaderDemand {
+    match reason {
+        ReadReason::RequestedDefinition => HeaderDemand::RequestedDefinition,
+        ReadReason::ParentChain => HeaderDemand::ParentChain,
+        ReadReason::HierarchyClosure => HeaderDemand::HierarchyClosure,
+        ReadReason::DispatchScope => HeaderDemand::DispatchScope,
+        ReadReason::MemberOwner => HeaderDemand::MemberOwner,
+        ReadReason::DriverMethodBody => HeaderDemand::DriverMethodBody,
+        ReadReason::CalleeMemberBody => HeaderDemand::CalleeMemberBody,
+        ReadReason::PatternScan => HeaderDemand::PatternScan,
+        ReadReason::PatternTarget => HeaderDemand::PatternTarget,
     }
 }
 
@@ -1222,7 +1215,7 @@ pub(crate) fn search_coverage_with_artifact(
 /// Terminal mapping of a refusal, under the same contract the physical reports use: a budget
 /// stop is a partial execution that names its dimension, a cancellation is a cancellation, and
 /// a structural failure keeps the reader's or listing's own code.
-fn terminal(error: &Error, usage: UsageSnapshot) -> (ExecutionReport, Diagnostic) {
+pub(crate) fn terminal(error: &Error, usage: UsageSnapshot) -> (ExecutionReport, Diagnostic) {
     let diagnostic = |code: String, severity: DiagnosticSeverity| Diagnostic {
         code,
         severity,
@@ -1961,10 +1954,527 @@ fn unavailable_declaration_reference_report(
 }
 
 /// Symbol kind of one reference, for messages that must not invent an owner.
-fn symbol_kind(symbol: &SymbolRef) -> &'static str {
+pub(crate) fn symbol_kind(symbol: &SymbolRef) -> &'static str {
     match symbol {
         SymbolRef::Class { .. } => "class",
         SymbolRef::Field { .. } => "field",
         SymbolRef::Method { .. } => "method",
+    }
+}
+
+/// Publishes one dispatch outcome into the report's own planes.
+///
+/// The range's listing diagnostics and the stop explanation enter `diagnostics`; the returned
+/// execution is the one the report has to publish instead of the resolution's own, and it is
+/// present exactly when the plane stopped. The open-world answer is not answered here: the plane
+/// states it (including the fact a stop adds, because a stopped plane covers an unknown part of
+/// the range) and the report publishes the plane's own field, so the two can never disagree.
+fn publish_dispatch(
+    outcome: &DispatchOutcome,
+    diagnostics: &mut Vec<Diagnostic>,
+    usage: UsageSnapshot,
+) -> Option<ExecutionReport> {
+    diagnostics.extend(outcome.diagnostics.iter().cloned());
+    let stop = outcome.stop.as_ref()?;
+    Some(match stop {
+        // The listing's own execution already names its stop; only its usage snapshot is
+        // replaced, so the report's usage is the usage of the whole request.
+        DispatchStop::Truncated(execution) => with_usage(execution.clone(), usage),
+        DispatchStop::Refused(error) => {
+            let (execution, diagnostic) = terminal(error, usage);
+            diagnostics.push(diagnostic);
+            execution
+        }
+    })
+}
+
+/// The member shape a dispatch request enumerates overrides of.
+///
+/// A class symbol names a type, not a member declaration, so it has no shape: the candidate
+/// rules of 2.5 are member rules and there is nothing to compare a class against.
+fn declaration_shape(declaration: &ResolvedMemberRef) -> Option<DeclarationShape<'_>> {
+    match &declaration.member {
+        SymbolRef::Field {
+            name, descriptor, ..
+        } => Some(DeclarationShape {
+            kind: crate::members::MemberKind::Field,
+            declaring: declaring_node(declaration),
+            name: &name.0,
+            descriptor: &descriptor.0,
+        }),
+        SymbolRef::Method {
+            name, descriptor, ..
+        } => Some(DeclarationShape {
+            kind: crate::members::MemberKind::Method,
+            declaring: declaring_node(declaration),
+            name: &name.0,
+            descriptor: &descriptor.0,
+        }),
+        SymbolRef::Class { .. } => None,
+    }
+}
+
+/// The declaring class of one resolved member as a **node**.
+///
+/// The dispatch subtype test compares this pair, never the owner string: a class another loader
+/// defines under the declaring name is a different class and overrides nothing (0.1).
+fn declaring_node(declaration: &ResolvedMemberRef) -> crate::providers::NodeIdentity {
+    crate::providers::NodeIdentity::new(&declaration.loader, &declaration.definition)
+}
+
+/// One crate-private candidate as the report publishes it.
+fn dispatch_candidate(candidate: &dispatch::DispatchCandidate) -> DispatchCandidate {
+    DispatchCandidate {
+        member: ResolvedMemberRef {
+            loader: candidate.loader.clone(),
+            definition: candidate.definition.clone(),
+            member: candidate.member.clone(),
+        },
+        evidence: candidate.evidence.map(open_world_evidence),
+    }
+}
+
+/// The crate-private evidence vocabulary as the public one.
+///
+/// The mapping is exhaustive at the boundary that owns the public vocabulary, so an evidence
+/// kind added later fails to compile until it is mapped.
+fn open_world_evidence(evidence: DispatchEvidence) -> OpenWorldEvidence {
+    match evidence {
+        DispatchEvidence::ExternalSubclass => OpenWorldEvidence::ExternalSubclass,
+        DispatchEvidence::UnknownLoader => OpenWorldEvidence::UnknownLoader,
+        DispatchEvidence::RuntimeTransformation => OpenWorldEvidence::RuntimeTransformation,
+        DispatchEvidence::MissingDependency => OpenWorldEvidence::MissingDependency,
+        DispatchEvidence::OrderedRoot { index } => OpenWorldEvidence::OrderedRoot { index },
+    }
+}
+
+/// [`resolution_report_in_closure`] against the closure of a wider run: one fixture, one
+/// environment decision, and the closure handed from request to request.
+#[cfg(test)]
+mod closure_scope_tests {
+    use super::*;
+    use jarde_reader::artifact::ArtifactInput;
+    use jarde_reader::budget::Limits;
+    use jarde_reader::classfile::test_class;
+    use jarde_reader::view::{
+        DelegationPolicy, LayoutMode, LoadDomain, LoadRoot, ModuleMode, MultiReleasePolicy,
+        PhysicalScope, PhysicalView, RuntimeProfile, RuntimeUncertainty, RuntimeView,
+    };
+
+    /// Limits with every dimension a header-only resolution charges funded; `class_headers` is
+    /// the one a test narrows to stop a demand.
+    fn limits(class_headers: u64) -> Limits {
+        Limits {
+            input_bytes: 1 << 20,
+            archive_entries: 1_000,
+            entry_bytes: 1 << 20,
+            read_bytes: 1 << 20,
+            class_bytes: 1 << 20,
+            attribute_bytes: 1 << 20,
+            output_bytes: 1 << 20,
+            result_items: 10_000,
+            class_headers,
+            nested_depth: 4,
+            dependency_depth: 4,
+            analysis_steps: 1_000,
+            elapsed_millis: u64::MAX,
+            ..Limits::default()
+        }
+    }
+
+    /// The reader's shared `Test` class — public static `method()V` over `java/lang/Object`,
+    /// which the fixture does not provide — as the one standalone snapshot of an `app` loader,
+    /// with the decision the validator reached for it once and the caller every request issues
+    /// from: what a scope holds across its requests.
+    struct Scope {
+        snapshot: ArtifactSnapshot,
+        environment: ResolutionEnvironment,
+        problems: Vec<EnvironmentProblem>,
+        identity: EnvironmentIdentity,
+        caller: CallerContext,
+    }
+
+    impl Scope {
+        fn new() -> Self {
+            let snapshot = ArtifactSnapshot::open(
+                ArtifactInput::bytes(test_class::single_method(52, 1, 1, &[0xb1])),
+                &mut Budget::new(limits(100)),
+            )
+            .expect("the fixture class opens");
+            let domain = LoadDomain {
+                loader: app(),
+                parent_loader: None,
+                delegation: DelegationPolicy::ParentFirst,
+                roots: vec![LoadRoot::StandaloneClass {
+                    snapshot: snapshot.id().clone(),
+                }],
+                module_mode: ModuleMode::ClassPath,
+                external_override: RuntimeUncertainty::None,
+                runtime_transformation: RuntimeUncertainty::None,
+            };
+            let environment = ResolutionEnvironment {
+                runtime: RuntimeView {
+                    physical: PhysicalView {
+                        snapshot: snapshot.id().clone(),
+                        scope: PhysicalScope::SnapshotAll,
+                    },
+                    profile: RuntimeProfile {
+                        java_release: 8,
+                        multi_release: MultiReleasePolicy::Disabled,
+                        layout: LayoutMode::Generic,
+                    },
+                    load_domain: domain.clone(),
+                },
+                domains: vec![domain],
+                providers: Vec::new(),
+            };
+            let caller = CallerContext {
+                loader: environment.runtime.load_domain.loader.clone(),
+                enclosing: None,
+            };
+            let (problems, identity) = validate_environment_with_caller(
+                std::slice::from_ref(&snapshot),
+                &environment,
+                &caller,
+            );
+            assert!(problems.is_empty(), "the fixture environment is usable");
+            Self {
+                snapshot,
+                environment,
+                problems,
+                identity,
+                caller,
+            }
+        }
+
+        fn content(&self) -> &[ArtifactSnapshot] {
+            std::slice::from_ref(&self.snapshot)
+        }
+
+        /// The same request the request entry takes.
+        fn request(&self, target: SymbolRef, use_kind: ReferenceUse) -> ResolutionRequest {
+            ResolutionRequest {
+                environment: self.environment.clone(),
+                target,
+                use_kind,
+                caller: self.caller.clone(),
+                dispatch: None,
+            }
+        }
+
+        /// One request of the scope, answered in the scope's closure under the given budget.
+        fn resolve(
+            &self,
+            target: &SymbolRef,
+            use_kind: ReferenceUse,
+            closure: &mut HeaderClosure<'_>,
+            budget: &mut Budget,
+        ) -> ResolutionReport {
+            resolution_report_in_closure(
+                self.content(),
+                &self.environment,
+                target,
+                use_kind,
+                &self.caller,
+                None,
+                &self.problems,
+                &self.identity,
+                closure,
+                budget,
+            )
+        }
+    }
+
+    fn app() -> LoaderId {
+        LoaderId("app".to_string())
+    }
+
+    fn class(owner: &[u8]) -> SymbolRef {
+        SymbolRef::Class {
+            owner: JvmBytes(owner.to_vec()),
+        }
+    }
+
+    fn field(owner: &[u8], name: &[u8], descriptor: &[u8]) -> SymbolRef {
+        SymbolRef::Field {
+            owner: JvmBytes(owner.to_vec()),
+            name: JvmBytes(name.to_vec()),
+            descriptor: JvmBytes(descriptor.to_vec()),
+        }
+    }
+
+    fn method(owner: &[u8], name: &[u8], descriptor: &[u8]) -> SymbolRef {
+        SymbolRef::Method {
+            owner: JvmBytes(owner.to_vec()),
+            name: JvmBytes(name.to_vec()),
+            descriptor: JvmBytes(descriptor.to_vec()),
+        }
+    }
+
+    /// The one position a concluded search over a standalone root examined, as coverage states it.
+    fn one_position() -> Vec<CoverageRange> {
+        vec![CoverageRange {
+            label: "provider_search_position".to_string(),
+            start: 0,
+            end: 1,
+        }]
+    }
+
+    /// The report with its wall-clock figure zeroed, so two runs of one request compare equal.
+    fn without_elapsed(mut report: ResolutionReport) -> ResolutionReport {
+        match &mut report.execution {
+            ExecutionReport::Complete { usage }
+            | ExecutionReport::Partial { usage, .. }
+            | ExecutionReport::Cancelled { usage }
+            | ExecutionReport::Failed { usage, .. } => usage.elapsed_millis = 0,
+        }
+        report
+    }
+
+    #[test]
+    fn a_fresh_closure_answers_what_the_request_entry_answers() {
+        let scope = Scope::new();
+        let target = method(b"Test", b"method", b"()V");
+        let request = scope.request(target.clone(), ReferenceUse::InvokeStatic);
+        let through_entry =
+            resolution_report(scope.content(), &request, &mut Budget::new(limits(100)));
+
+        let mut closure = HeaderClosure::new(scope.content(), &scope.environment);
+        let mut budget = Budget::new(limits(100));
+        let through_closure = scope.resolve(
+            &target,
+            ReferenceUse::InvokeStatic,
+            &mut closure,
+            &mut budget,
+        );
+
+        assert_eq!(
+            without_elapsed(through_entry),
+            without_elapsed(through_closure.clone())
+        );
+        assert_eq!(through_closure.state, Some(ResolutionState::Resolved));
+        let resolved = through_closure
+            .resolved
+            .as_ref()
+            .expect("the declaration resolved");
+        assert_eq!(resolved.loader, app());
+        assert_eq!(resolved.member, target);
+        assert_eq!(
+            through_closure.reads.len(),
+            1,
+            "the owner's header is the one read"
+        );
+        assert_eq!(through_closure.reads[0].loader, app());
+        assert_eq!(through_closure.reads[0].definition, resolved.definition);
+        assert_eq!(through_closure.reads[0].reason, ReadReason::MemberOwner);
+        let plane = &through_closure.coverage.runtime_resolution;
+        assert_eq!(plane.state, CoverageState::CompleteWithinSchema);
+        assert_eq!(plane.scanned, one_position());
+        assert!(plane.skipped.is_empty());
+        assert!(matches!(
+            through_closure.execution,
+            ExecutionReport::Complete { .. }
+        ));
+        assert_eq!(budget.usage().class_headers, 1);
+    }
+
+    #[test]
+    fn a_request_the_memo_answers_publishes_no_read_and_no_searched_position() {
+        let scope = Scope::new();
+        let target = method(b"Test", b"method", b"()V");
+        let mut closure = HeaderClosure::new(scope.content(), &scope.environment);
+        let first = scope.resolve(
+            &target,
+            ReferenceUse::InvokeStatic,
+            &mut closure,
+            &mut Budget::new(limits(100)),
+        );
+        assert_eq!(
+            first.reads.len(),
+            1,
+            "the first request read the owner's header"
+        );
+
+        let mut budget = Budget::new(limits(100));
+        let second = scope.resolve(
+            &target,
+            ReferenceUse::InvokeStatic,
+            &mut closure,
+            &mut budget,
+        );
+
+        assert_eq!(second.state, Some(ResolutionState::Resolved));
+        assert_eq!(
+            second.resolved, first.resolved,
+            "the memo's decision is the first request's"
+        );
+        assert!(
+            second.reads.is_empty(),
+            "a demand the memo answers reads no header"
+        );
+        let plane = &second.coverage.runtime_resolution;
+        assert_eq!(
+            plane.state,
+            CoverageState::CompleteWithinSchema,
+            "concluded over a hierarchy the request read completely"
+        );
+        assert!(
+            plane.scanned.is_empty() && plane.skipped.is_empty(),
+            "no position was examined for this request"
+        );
+        assert_eq!(
+            budget.usage().class_headers,
+            0,
+            "a memo hit is no access, and none is published"
+        );
+        assert_eq!(closure.reads().len(), 1);
+        assert_eq!(closure.searched_extent().examined, 1);
+    }
+
+    #[test]
+    fn a_probe_of_a_binding_already_published_adds_its_position_and_no_second_read() {
+        let scope = Scope::new();
+        let mut closure = HeaderClosure::new(scope.content(), &scope.environment);
+        scope.resolve(
+            &method(b"Test", b"method", b"()V"),
+            ReferenceUse::InvokeStatic,
+            &mut closure,
+            &mut Budget::new(limits(100)),
+        );
+
+        let mut budget = Budget::new(limits(100));
+        let report = scope.resolve(
+            &class(b"other/C"),
+            ReferenceUse::ClassReference,
+            &mut closure,
+            &mut budget,
+        );
+
+        assert_eq!(
+            report.state,
+            Some(ResolutionState::Missing),
+            "a name no position holds is a decided fact"
+        );
+        assert!(
+            report.reads.is_empty(),
+            "the standalone root is the binding the first request already published"
+        );
+        assert_eq!(
+            report.coverage.runtime_resolution.scanned,
+            one_position(),
+            "the extent is this request's own search, not the closure's sum"
+        );
+        assert_eq!(budget.usage().class_headers, 1);
+        assert_eq!(closure.reads().len(), 1, "one binding is one record");
+    }
+
+    #[test]
+    fn a_demand_that_stopped_is_searched_again_and_never_reported_missing() {
+        let scope = Scope::new();
+        let target = field(b"Test", b"f", b"I");
+        let mut closure = HeaderClosure::new(scope.content(), &scope.environment);
+
+        // One affordable header is the owner's; the superclass demand stops the request.
+        let stopped = scope.resolve(
+            &target,
+            ReferenceUse::FieldRead,
+            &mut closure,
+            &mut Budget::new(limits(1)),
+        );
+        assert_eq!(stopped.state, Some(ResolutionState::BudgetExceeded));
+        assert!(matches!(
+            stopped.execution,
+            ExecutionReport::Partial {
+                reason: TerminationReason::BudgetExceeded { .. },
+                ..
+            }
+        ));
+        assert!(
+            stopped.unresolved_dependencies.is_empty(),
+            "a stop is not an unread branch"
+        );
+        assert_eq!(stopped.reads.len(), 1);
+        assert_eq!(stopped.coverage.runtime_resolution.scanned, one_position());
+
+        // The stopped demand decided nothing, so the memo does not hold it: it is searched
+        // again, the order holds no `java/lang/Object`, and the branch is an unread dependency
+        // beside the decision — never the negation `Missing`.
+        let mut again = Budget::new(limits(100));
+        let report = scope.resolve(&target, ReferenceUse::FieldRead, &mut closure, &mut again);
+        assert_eq!(report.state, Some(ResolutionState::UnresolvedDependency));
+        assert_eq!(
+            report.unresolved_dependencies,
+            vec![UnresolvedDependency {
+                name: JvmBytes(b"java/lang/Object".to_vec()),
+                loader: app(),
+                reason: ReadReason::ParentChain,
+                declared_by: Some(JvmBytes(b"Test".to_vec())),
+                gap: DependencyGap::Missing,
+            }]
+        );
+        assert!(
+            report.reads.is_empty(),
+            "the probe reached the binding the first request published"
+        );
+        assert_eq!(
+            report.coverage.runtime_resolution.scanned,
+            one_position(),
+            "only this request's search is its extent"
+        );
+        assert_eq!(
+            report.coverage.runtime_resolution.state,
+            CoverageState::Partial
+        );
+        assert_eq!(again.usage().class_headers, 1);
+
+        // The miss is now a decided fact of the order: the memo restates it without a search.
+        let mut memo = Budget::new(limits(100));
+        let report = scope.resolve(&target, ReferenceUse::FieldRead, &mut closure, &mut memo);
+        assert_eq!(report.state, Some(ResolutionState::UnresolvedDependency));
+        assert_eq!(report.unresolved_dependencies.len(), 1);
+        assert_eq!(memo.usage().class_headers, 0);
+        assert!(report.reads.is_empty());
+        assert!(report.coverage.runtime_resolution.scanned.is_empty());
+    }
+
+    #[test]
+    fn closure_diagnostics_an_earlier_request_published_are_not_published_or_charged_again() {
+        let scope = Scope::new();
+        let target = method(b"Test", b"method", b"()V");
+        let mut closure = HeaderClosure::new(scope.content(), &scope.environment);
+        let mut budget = Budget::new(limits(100));
+        let first = scope.resolve(
+            &target,
+            ReferenceUse::InvokeStatic,
+            &mut closure,
+            &mut budget,
+        );
+        assert!(first.diagnostics.is_empty());
+
+        // A walk of another request over the same closure refused a cycle and handed its
+        // diagnostic to the closure (the providers' own entry); that request published it.
+        closure.record_diagnostic(Diagnostic {
+            code: "resolution_hierarchy_cycle".to_string(),
+            severity: DiagnosticSeverity::Warning,
+            message: "an earlier request's cycle".to_string(),
+            provenance: None,
+        });
+
+        let second = scope.resolve(
+            &target,
+            ReferenceUse::InvokeStatic,
+            &mut closure,
+            &mut budget,
+        );
+        assert!(
+            second.diagnostics.is_empty(),
+            "the earlier request's closure diagnostic is not this report's"
+        );
+        assert_eq!(budget.usage().result_items, 0, "and is not charged again");
+        assert_eq!(
+            closure.diagnostics().len(),
+            1,
+            "the closure keeps what the earlier request published"
+        );
     }
 }

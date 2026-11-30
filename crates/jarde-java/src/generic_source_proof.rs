@@ -524,7 +524,7 @@ pub fn prove_generic_call_site_from_ast(
     )
 }
 
-pub fn generic_call_site_avoids_catch_shadow(
+pub(crate) fn generic_call_site_avoids_catch_shadow(
     body: &jarde_java::report::ClassSourceMethodBodyConsumers,
     site: &jarde_java::report::ClassSourceInvokeAstSite,
     call_bci: u32,
@@ -655,7 +655,7 @@ pub fn generic_call_load_matches_formal(
         && matches!(read.definition, Definition::Entry { slot: Slot::Local(actual), .. } if actual == slot)
 }
 
-pub fn generic_call_null_matches(
+pub(crate) fn generic_call_null_matches(
     body_values: &[class_source::SameClassBodyValueSite],
     value: &class_source::SameClassInvokeValueFact,
     expression: &jarde_java::report::ClassSourceInvokeAstExpression,
@@ -787,7 +787,7 @@ pub fn generic_call_receiver_is_initialized_this_at(
 /// Proves one physical call and every direct AST use of its result from the final caller and
 /// callee Signatures. The returned boolean says that this call is the caller's returned source.
 #[allow(clippy::too_many_arguments)]
-pub fn prove_generic_call_source_site(
+pub(crate) fn prove_generic_call_source_site(
     invoke: &class_source::SameClassInvokeUse,
     ast_site: &jarde_java::report::ClassSourceInvokeAstSite,
     caller: &class_source::SameClassGenericMethodContract,
@@ -875,23 +875,7 @@ pub fn prove_generic_call_source_site(
         let Some(receiver_fact) = invoke.receiver_value_fact.as_ref() else {
             reject_generic_call_site!();
         };
-        if ast_site.receiver.is_none() {
-            // An unqualified instance call has no receiver expression in this AST. Its
-            // implicit receiver is still required to be the physical initialized `this`.
-            if !generic_call_receiver_is_initialized_this(
-                invoke,
-                receiver_fact,
-                caller_header,
-                class_internal,
-                class_superclass,
-                caller_init_record,
-                body_values,
-                invokes,
-            ) {
-                reject_generic_call_site!();
-            }
-        } else {
-            let receiver = ast_site.receiver.as_ref().expect("checked above");
+        if let Some(receiver) = ast_site.receiver.as_ref() {
             let receiver_slot = receiver
                 .direct_local_name
                 .as_deref()
@@ -930,6 +914,21 @@ pub fn prove_generic_call_source_site(
                 )? {
                     reject_generic_call_site!();
                 }
+            }
+        } else {
+            // An unqualified instance call has no receiver expression in this AST. Its
+            // implicit receiver is still required to be the physical initialized `this`.
+            if !generic_call_receiver_is_initialized_this(
+                invoke,
+                receiver_fact,
+                caller_header,
+                class_internal,
+                class_superclass,
+                caller_init_record,
+                body_values,
+                invokes,
+            ) {
+                reject_generic_call_site!();
             }
         }
     }
@@ -1483,10 +1482,7 @@ pub fn prove_generic_method_body(
         |name: &str, expression_bci: u32, consumer_bci: u32| -> Option<(u16, usize)> {
             let formal = formal_names.iter().find(|formal| formal.name == name)?;
             let position = slots.iter().position(|slot| *slot == formal.slot)?;
-            let site = body_values
-                .iter()
-                .filter(|site| site.bci == expression_bci)
-                .next()?;
+            let site = body_values.iter().find(|site| site.bci == expression_bci)?;
             if body_values
                 .iter()
                 .filter(|candidate| candidate.bci == expression_bci)
@@ -2407,6 +2403,497 @@ pub fn same_class_invoke_value_fact(
     })
 }
 
+/// Select one allocation by physical `new` BCI only after every supplied caller scan completed.
+/// The caller supplies scans for every method with Code; a missing or partial scan is a refusal.
+/// The bounded use-site inventory of one member body: every invoke and field-access site of the
+/// decoded Code, every readable handle/indirect source, and whether the scan covered everything.
+/// A member whose decode stopped, or a source this scan cannot classify, clears `complete`, which
+/// makes the class-level proof hold every deferred candidate on its erased declaration.
+#[derive(Clone, Debug, Default)]
+pub struct MemberUseScan {
+    pub complete: bool,
+    pub member: Option<PhysicalMethodId>,
+    pub invokes: Vec<class_source::SameClassInvokeUse>,
+    pub field_uses: Vec<class_source::SameClassFieldUse>,
+    pub member_refs: Vec<class_source::SameClassMemberRef>,
+    pub body_values: Vec<class_source::SameClassBodyValueSite>,
+    pub allocations: Vec<(u32, Vec<u8>)>,
+    pub bootstrap_captured: bool,
+}
+
+pub fn scan_member_uses(
+    ir: &jarde_jvm::method_ir::MethodIr,
+    capture_bootstrap: bool,
+    capture_generic_call_values: bool,
+    budget: &mut Budget,
+) -> Result<Option<MemberUseScan>> {
+    use jarde_reader::classfile::CpEntryKind as K;
+
+    let Some(code) = ir.code() else {
+        return Ok(None);
+    };
+    let instruction_cost = u64::try_from(code.instructions.len()).unwrap_or(u64::MAX);
+    let bootstrap_cost = if capture_bootstrap {
+        ir.bootstrap_methods().iter().fold(0_u64, |sum, bootstrap| {
+            sum.saturating_add(1 + u64::try_from(bootstrap.arguments.len()).unwrap_or(u64::MAX))
+        })
+    } else {
+        0
+    };
+    budget.charge(
+        CountedBudgetDimension::IrItems,
+        instruction_cost.saturating_add(bootstrap_cost),
+    )?;
+    let ssa = ir.ssa();
+    let ssa_instruction_count = ssa.map_or(0, |ssa| {
+        ssa.blocks()
+            .iter()
+            .map(|block| block.instructions().len())
+            .sum::<usize>()
+    });
+    budget.charge(
+        CountedBudgetDimension::AnalysisSteps,
+        u64::try_from(ssa_instruction_count).unwrap_or(u64::MAX),
+    )?;
+    let mut ssa_by_bci = std::collections::HashMap::new();
+    if let Some(ssa) = ssa {
+        for block in ssa.blocks() {
+            for instruction in block.instructions() {
+                budget.poll()?;
+                ssa_by_bci.insert(instruction.bci(), instruction);
+            }
+        }
+    }
+    let ssa_bci_is_unique = ssa_by_bci.len() == ssa_instruction_count;
+    let mut code_by_bci = std::collections::HashMap::new();
+    for instruction in &code.instructions {
+        budget.poll()?;
+        code_by_bci.insert(instruction.bci, instruction);
+    }
+    let pool = ir.constant_pool();
+    let caller = ir
+        .declaration()
+        .map(|declaration| {
+            let identity = declaration.identity();
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&identity.name.0),
+                String::from_utf8_lossy(&identity.descriptor.0),
+            )
+        })
+        .unwrap_or_default();
+    let mut scan = MemberUseScan {
+        complete: code.stopped_at.is_none(),
+        member: ir
+            .declaration()
+            .map(|declaration| declaration.identity().clone()),
+        ..MemberUseScan::default()
+    };
+    for (instruction_index, (instruction, operands)) in
+        code.instructions.iter().zip(code.operands()).enumerate()
+    {
+        budget.poll()?;
+        let opcode = operands.effective_opcode;
+        if capture_generic_call_values
+            && let (Some(ssa), Some(ssa_instruction)) = (ssa, ssa_by_bci.get(&instruction.bci))
+            && ssa_bci_is_unique
+            && ssa_instruction.opcode() == opcode
+        {
+            let mut stack_writes = Vec::new();
+            let mut stack_reads = Vec::new();
+            let mut local_reads = Vec::new();
+            let mut local_writes = Vec::new();
+            budget.charge(
+                CountedBudgetDimension::AnalysisSteps,
+                u64::try_from(
+                    ssa_instruction
+                        .reads()
+                        .len()
+                        .saturating_add(ssa_instruction.writes().len()),
+                )
+                .unwrap_or(u64::MAX),
+            )?;
+            for (slot, value) in ssa_instruction.reads() {
+                budget.poll()?;
+                match slot {
+                    jarde_jvm::method_ir::Slot::Local(slot) => local_reads
+                        .push((*slot, same_class_invoke_value_fact(ssa, *value, budget)?)),
+                    jarde_jvm::method_ir::Slot::Stack(depth) => stack_reads
+                        .push((*depth, same_class_invoke_value_fact(ssa, *value, budget)?)),
+                }
+            }
+            stack_reads.sort_by_key(|(depth, _)| *depth);
+            for (slot, value) in ssa_instruction.writes() {
+                budget.poll()?;
+                let fact = same_class_invoke_value_fact(ssa, *value, budget)?;
+                match slot {
+                    jarde_jvm::method_ir::Slot::Stack(_) => stack_writes.push(fact),
+                    jarde_jvm::method_ir::Slot::Local(slot) => local_writes.push((*slot, fact)),
+                }
+            }
+            if !stack_reads.is_empty()
+                || !stack_writes.is_empty()
+                || !local_reads.is_empty()
+                || !local_writes.is_empty()
+            {
+                scan.body_values.push(class_source::SameClassBodyValueSite {
+                    bci: instruction.bci,
+                    opcode,
+                    stack_reads,
+                    stack_writes,
+                    local_reads,
+                    local_writes,
+                });
+            }
+        }
+        let Some(index) = operands.constant_pool_index else {
+            continue;
+        };
+        let entry = match jarde_reader::classfile::cp_entry(pool, index) {
+            Ok(entry) => entry,
+            Err(_) => {
+                scan.complete = false;
+                continue;
+            }
+        };
+        if opcode == 0xbb {
+            match &entry.kind {
+                K::Class { name, .. } => {
+                    scan.allocations.push((instruction.bci, name.0.clone()));
+                }
+                _ => scan.complete = false,
+            }
+        }
+        if (0xb6..=0xb9).contains(&opcode) {
+            match &entry.kind {
+                K::MethodRef {
+                    owner,
+                    name,
+                    descriptor,
+                    ..
+                }
+                | K::InterfaceMethodRef {
+                    owner,
+                    name,
+                    descriptor,
+                    ..
+                } => {
+                    let physical_caller = scan.member.clone();
+                    let constructor_receiver = if name.0 == b"<init>" {
+                        budget.poll()?;
+                        budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                        let receiver = if opcode != 0xb7 || !ssa_bci_is_unique {
+                            class_source::SameClassConstructorReceiver::Unknown
+                        } else if let Some(ssa_instruction) = ssa_by_bci.get(&instruction.bci)
+                            && ssa_instruction.opcode() == opcode
+                        {
+                            budget.charge(
+                                CountedBudgetDimension::AnalysisSteps,
+                                u64::try_from(ssa_instruction.reads().len()).unwrap_or(u64::MAX),
+                            )?;
+                            // Invocation reads consume arguments before the receiver. Its stack
+                            // depth is not fixed: `new; dup` leaves the receiver at Stack(1).
+                            match ssa_instruction.reads().last() {
+                                Some((jarde_jvm::method_ir::Slot::Stack(_), receiver)) => {
+                                    match ssa.map(|ssa| ssa.value(*receiver).ty()) {
+                                        Some(jarde_jvm::method_ir::Value::UninitializedThis) => {
+                                            class_source::SameClassConstructorReceiver::UninitializedThis
+                                        }
+                                        Some(jarde_jvm::method_ir::Value::Uninitialized { .. }) => {
+                                            class_source::SameClassConstructorReceiver::NewObject
+                                        }
+                                        _ => class_source::SameClassConstructorReceiver::Unknown,
+                                    }
+                                }
+                                _ => class_source::SameClassConstructorReceiver::Unknown,
+                            }
+                        } else {
+                            class_source::SameClassConstructorReceiver::Unknown
+                        };
+                        Some(receiver)
+                    } else {
+                        None
+                    };
+                    let (argument_values, receiver_value, result_value, ssa_operands_complete) =
+                        if capture_generic_call_values {
+                            match (
+                                descriptor_facts(&descriptor.0, DescriptorKind::Method).ok(),
+                                ssa_by_bci.get(&instruction.bci),
+                                ssa_bci_is_unique,
+                            ) {
+                                (Some(descriptor), Some(ssa_instruction), true)
+                                    if ssa_instruction.opcode() == opcode =>
+                                {
+                                    budget.charge(
+                                        CountedBudgetDimension::AnalysisSteps,
+                                        u64::try_from(
+                                            ssa_instruction
+                                                .reads()
+                                                .len()
+                                                .saturating_add(ssa_instruction.writes().len()),
+                                        )
+                                        .unwrap_or(u64::MAX),
+                                    )?;
+                                    let mut stack_reads = ssa_instruction
+                                        .reads()
+                                        .iter()
+                                        .filter_map(|(slot, value)| match slot {
+                                            jarde_jvm::method_ir::Slot::Stack(depth) => {
+                                                Some((*depth, *value))
+                                            }
+                                            jarde_jvm::method_ir::Slot::Local(_) => None,
+                                        })
+                                        .collect::<Vec<_>>();
+                                    stack_reads.sort_by_key(|(depth, _)| *depth);
+                                    let has_receiver = opcode != 0xb8;
+                                    let expected_reads = descriptor
+                                        .parameters()
+                                        .len()
+                                        .saturating_add(usize::from(has_receiver));
+                                    let reads_complete = stack_reads.len() == expected_reads
+                                        && ssa_instruction.reads().len() == expected_reads;
+                                    let receiver = has_receiver
+                                        .then(|| stack_reads.first().map(|(_, value)| *value))
+                                        .flatten();
+                                    let argument_start = usize::from(has_receiver);
+                                    let arguments = if reads_complete {
+                                        stack_reads
+                                            .get(argument_start..)
+                                            .unwrap_or_default()
+                                            .iter()
+                                            .map(|(_, value)| *value)
+                                            .collect::<Vec<_>>()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let has_result = descriptor.result().is_some();
+                                    let stack_writes = ssa_instruction
+                                        .writes()
+                                        .iter()
+                                        .filter_map(|(slot, value)| match slot {
+                                            jarde_jvm::method_ir::Slot::Stack(_) => Some(*value),
+                                            jarde_jvm::method_ir::Slot::Local(_) => None,
+                                        })
+                                        .collect::<Vec<_>>();
+                                    let result = match (has_result, stack_writes.as_slice()) {
+                                        (false, []) => None,
+                                        (true, [value]) => Some(*value),
+                                        _ => None,
+                                    };
+                                    let complete = reads_complete
+                                        && arguments.len() == descriptor.parameters().len()
+                                        && (!has_result || result.is_some());
+                                    (arguments, receiver, result, complete)
+                                }
+                                _ => (Vec::new(), None, None, false),
+                            }
+                        } else {
+                            (Vec::new(), None, None, false)
+                        };
+                    let mut argument_value_facts = Vec::with_capacity(argument_values.len());
+                    let mut complete_value_facts = capture_generic_call_values && ssa.is_some();
+                    for value in &argument_values {
+                        budget.poll()?;
+                        if let Some(ssa) = ssa {
+                            argument_value_facts
+                                .push(same_class_invoke_value_fact(ssa, *value, budget)?);
+                        } else {
+                            complete_value_facts = false;
+                        }
+                    }
+                    let receiver_value_fact = match (ssa, receiver_value) {
+                        (Some(ssa), Some(value)) => {
+                            Some(same_class_invoke_value_fact(ssa, value, budget)?)
+                        }
+                        _ => None,
+                    };
+                    let result_value_fact = match (ssa, result_value) {
+                        (Some(ssa), Some(value)) => {
+                            Some(same_class_invoke_value_fact(ssa, value, budget)?)
+                        }
+                        _ => None,
+                    };
+                    let ssa_operands_complete = ssa_operands_complete
+                        && capture_generic_call_values
+                        && complete_value_facts
+                        && argument_value_facts.len() == argument_values.len()
+                        && (receiver_value.is_none() || receiver_value_fact.is_some())
+                        && (result_value.is_none() || result_value_fact.is_some());
+                    let Some(physical_caller) = physical_caller else {
+                        scan.complete = false;
+                        continue;
+                    };
+                    scan.invokes.push(class_source::SameClassInvokeUse {
+                        caller: caller.clone(),
+                        physical_caller,
+                        bci: instruction.bci,
+                        opcode,
+                        owner: owner.0.clone(),
+                        name: name.0.clone(),
+                        descriptor: descriptor.0.clone(),
+                        argument_values,
+                        receiver_value,
+                        result_value,
+                        argument_value_facts,
+                        receiver_value_fact,
+                        result_value_fact,
+                        ssa_operands_complete,
+                        constructor_receiver,
+                    });
+                }
+                _ => scan.complete = false,
+            }
+        } else if matches!(opcode, 0xb2 | 0xb3 | 0xb4 | 0xb5) {
+            let K::FieldRef {
+                owner,
+                name,
+                descriptor,
+                ..
+            } = &entry.kind
+            else {
+                scan.complete = false;
+                continue;
+            };
+            // 0xb2 `getstatic` and 0xb4 `getfield` are the reads; 0xb3/0xb5 the writes.
+            let read_expressible = if matches!(opcode, 0xb2 | 0xb4) {
+                Some(classify_field_read_consumers(
+                    ir,
+                    instruction.bci,
+                    pool,
+                    descriptor.0.as_slice(),
+                ))
+            } else {
+                None
+            };
+            let write_source = if matches!(opcode, 0xb3 | 0xb5) {
+                match ssa {
+                    Some(ssa) => field_write_source(
+                        ir,
+                        code,
+                        instruction_index,
+                        descriptor.0.as_slice(),
+                        ssa,
+                        &ssa_by_bci,
+                        &code_by_bci,
+                        ssa_bci_is_unique,
+                        budget,
+                    )?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let Some(physical_method) = scan.member.clone() else {
+                scan.complete = false;
+                continue;
+            };
+            scan.field_uses.push(class_source::SameClassFieldUse {
+                caller: caller.clone(),
+                physical_method,
+                bci: instruction.bci,
+                opcode,
+                owner: owner.0.clone(),
+                name: name.0.clone(),
+                descriptor: descriptor.0.clone(),
+                read_expressible,
+                write_source,
+                receiver_source: None,
+                source_complete: false,
+            });
+        } else if matches!(opcode, 0x12..=0x14) {
+            if let K::MethodHandle { .. } = &entry.kind {
+                match method_handle_reference(pool, index, MemberRefSource::LdcMethodHandle) {
+                    Some(reference) => scan.member_refs.push(reference),
+                    None => scan.complete = false,
+                }
+            }
+        } else if opcode == 0xba && !matches!(entry.kind, K::InvokeDynamic { .. }) {
+            scan.complete = false;
+        }
+    }
+    if capture_bootstrap {
+        scan.bootstrap_captured = true;
+        for bootstrap in ir.bootstrap_methods().iter() {
+            match method_handle_reference(
+                pool,
+                bootstrap.method_ref,
+                MemberRefSource::BootstrapMethod,
+            ) {
+                Some(reference) => scan.member_refs.push(reference),
+                None => scan.complete = false,
+            }
+            for cp_index in bootstrap.arguments.iter().copied() {
+                if matches!(
+                    jarde_reader::classfile::cp_entry(pool, cp_index).map(|entry| &entry.kind),
+                    Ok(K::MethodHandle { .. })
+                ) {
+                    match method_handle_reference(pool, cp_index, MemberRefSource::BootstrapMethod)
+                    {
+                        Some(reference) => scan.member_refs.push(reference),
+                        None => scan.complete = false,
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(scan))
+}
+
+/// The member a method handle names, with whether it names a method (reference kinds 5-9) or a
+/// field accessor (kinds 1-4). A handle whose kind and target kind disagree is not a member this
+/// scan can name.
+fn method_handle_reference(
+    pool: &[jarde_reader::classfile::CpEntryFacts],
+    index: u16,
+    source: MemberRefSource,
+) -> Option<class_source::SameClassMemberRef> {
+    use jarde_reader::classfile::CpEntryKind as K;
+    let K::MethodHandle {
+        reference_kind,
+        reference_index,
+    } = &jarde_reader::classfile::cp_entry(pool, index).ok()?.kind
+    else {
+        return None;
+    };
+    let method = (5..=9).contains(reference_kind);
+    match &jarde_reader::classfile::cp_entry(pool, *reference_index)
+        .ok()?
+        .kind
+    {
+        K::MethodRef {
+            owner,
+            name,
+            descriptor,
+            ..
+        }
+        | K::InterfaceMethodRef {
+            owner,
+            name,
+            descriptor,
+            ..
+        } if method => Some(class_source::SameClassMemberRef {
+            owner: owner.0.clone(),
+            name: name.0.clone(),
+            descriptor: descriptor.0.clone(),
+            method: true,
+            source,
+        }),
+        K::FieldRef {
+            owner,
+            name,
+            descriptor,
+            ..
+        } if !method => Some(class_source::SameClassMemberRef {
+            owner: owner.0.clone(),
+            name: name.0.clone(),
+            descriptor: descriptor.0.clone(),
+            method: false,
+            source,
+        }),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GenericCallSiteProof {
     pub direct_return: bool,
@@ -2557,6 +3044,13 @@ pub struct SameClassPublishedMethodParameters {
     pub method_type_parameters: Vec<TypeParameter>,
 }
 
+/// Where a non-body `MethodHandle` reference was observed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemberRefSource {
+    LdcMethodHandle,
+    BootstrapMethod,
+}
+
 /// A member a readable but non-body reference source names: an `ldc` method handle or a
 /// bootstrap-table row/argument. The first slice reads these to keep the inventory honest but does
 /// not prove a functional-position target, so a candidate such a source names stays refused.
@@ -2566,6 +3060,7 @@ pub struct SameClassMemberRef {
     pub name: Vec<u8>,
     pub descriptor: Vec<u8>,
     pub method: bool,
+    pub source: MemberRefSource,
 }
 
 /// The bounded use-site inventory of one selected class, as the commit phase hands it to the
@@ -4105,7 +4600,7 @@ pub fn overload_source_type_assignable(
         }
         (SignatureType::TypeVariable(name), SignatureType::Class(target)) => {
             let target = SignatureType::Class(target.clone());
-            if signature_class_erasure(&target).as_deref() == Some(b"java/lang/Object") {
+            if signature_class_erasure(&target) == Some(b"java/lang/Object") {
                 return Ok(Some(true));
             }
             let Some(binder) = overload_find_binder(
@@ -6042,6 +6537,1000 @@ pub fn same_class_overload_candidates<'facts>(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Pure generic declaration-use component partitioning
+// ---------------------------------------------------------------------------------------------
+
+/// One declaration position in a class's generic declaration-use graph. The `usize` is the
+/// caller's own member-table position: this module never names members by name or descriptor,
+/// so the partitioning stays usable by any channel that holds physical positions.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum GenericDeclarationNode {
+    /// The class header. Its projected type-parameter scope couples every member declaration
+    /// that spells one of its type parameters.
+    ClassHeader,
+    /// One field declaration.
+    Field(usize),
+    /// One method declaration.
+    Method(usize),
+}
+
+/// Why two generic declarations are coupled into one component. The edge is undirected: it
+/// states that the declarations must stage, prove, commit and roll back together, not which
+/// one textually depends on the other.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum GenericDeclarationEdgeKind {
+    /// One declaration invokes the other in the physical bytecode.
+    DirectCall,
+    /// Same-name, same-arity declarations compete for the same call sites, so their overload
+    /// resolution is decided against one staged set.
+    SiblingOverload,
+    /// The declarations read or write the same field.
+    FieldUse,
+    /// The class header's own projected scope.
+    HeaderScope,
+    /// A member declaration consumes the header's projected type parameters.
+    HeaderConsumer,
+}
+
+/// One undirected coupling edge of the declaration-use graph.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct GenericDeclarationEdge {
+    pub a: GenericDeclarationNode,
+    pub b: GenericDeclarationNode,
+    pub kind: GenericDeclarationEdgeKind,
+}
+
+/// Partition generic declarations into deterministic connected components over the undirected
+/// coupling edges. Nodes are deduplicated, each component is sorted, and the components come
+/// out ordered by their smallest node, so the result only depends on the stated graph. Edges
+/// naming an undeclared node, or coupling a node with itself, carry no coupling and stay out:
+/// the caller only declares the nodes it can actually stage, and a partition this pure has no
+/// business growing that set on its own.
+pub fn generic_declaration_components(
+    nodes: &[GenericDeclarationNode],
+    edges: &[GenericDeclarationEdge],
+    budget: &mut Budget,
+) -> Result<Vec<Vec<GenericDeclarationNode>>> {
+    budget.charge(
+        CountedBudgetDimension::AnalysisSteps,
+        u64::try_from(nodes.len().saturating_add(edges.len())).unwrap_or(u64::MAX),
+    )?;
+    let mut declared = std::collections::BTreeSet::new();
+    for node in nodes {
+        budget.poll()?;
+        declared.insert(*node);
+    }
+    let mut adjacency = std::collections::BTreeMap::<GenericDeclarationNode, Vec<_>>::new();
+    for edge in edges {
+        budget.poll()?;
+        if edge.a == edge.b || !declared.contains(&edge.a) || !declared.contains(&edge.b) {
+            continue;
+        }
+        adjacency.entry(edge.a).or_default().push(edge.b);
+        adjacency.entry(edge.b).or_default().push(edge.a);
+    }
+    for neighbors in adjacency.values_mut() {
+        budget.charge(
+            CountedBudgetDimension::AnalysisSteps,
+            u64::try_from(neighbors.len()).unwrap_or(u64::MAX),
+        )?;
+        neighbors.sort_unstable();
+        neighbors.dedup();
+    }
+
+    let mut remaining = declared;
+    let mut components = Vec::new();
+    while let Some(start) = remaining.first().copied() {
+        budget.poll()?;
+        budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+        let mut pending = vec![start];
+        let mut component = Vec::new();
+        remaining.remove(&start);
+        while let Some(node) = pending.pop() {
+            budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+            component.push(node);
+            for neighbor in adjacency.get(&node).into_iter().flatten() {
+                budget.poll()?;
+                if remaining.remove(neighbor) {
+                    budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                    pending.push(*neighbor);
+                }
+            }
+        }
+        // Every component is discovered from the smallest node still unassigned, so sorting
+        // each one leaves the whole result ordered by each component's smallest node.
+        component.sort_unstable();
+        components.push(component);
+    }
+    Ok(components)
+}
+
+/// The retained declared arena and its availability for this class transaction. A replay can
+/// witness an unchanged body as well as supply a new one.
+pub struct DeclaredComponentBody<'a> {
+    pub ast: &'a crate::report::ClassSourceMethodAst,
+    pub uses_header: bool,
+    pub state: DeclaredComponentBodyState,
+}
+
+pub enum DeclaredComponentBodyState {
+    Erased,
+    Replayed { changes_signature: bool },
+}
+
+pub struct DeclaredComponentMethod<'a> {
+    pub identity: &'a PhysicalMethodId,
+    pub published_signature: bool,
+    pub body: Option<DeclaredComponentBody<'a>>,
+    pub uses: Option<SameClassUseFacts<'a>>,
+}
+
+impl DeclaredComponentMethod<'_> {
+    fn replay(&self) -> Option<&crate::report::ClassSourceMethodAst> {
+        self.body.as_ref().and_then(|body| match body.state {
+            DeclaredComponentBodyState::Erased => None,
+            DeclaredComponentBodyState::Replayed { .. } => Some(body.ast),
+        })
+    }
+
+    fn changes_signature(&self) -> bool {
+        self.body.as_ref().is_some_and(|body| {
+            matches!(
+                body.state,
+                DeclaredComponentBodyState::Replayed {
+                    changes_signature: true
+                }
+            )
+        })
+    }
+}
+
+/// Check whether the retained source can run with the physical class header. This check can
+/// decline an already header-dependent replay before allocating its output.
+pub fn declared_body_uses_header(
+    ast: &crate::report::ClassSourceMethodAst,
+    class_internal: &[u8],
+    own_fields: &[(&[u8], &[u8])],
+    uses: &[SameClassFieldUse],
+    budget: &mut Budget,
+) -> Result<bool> {
+    crate::report::class_source_declared_uses_header(ast, class_internal, own_fields, uses, budget)
+        .map_err(|stop| {
+            enum_projection_stop_error(
+                stop,
+                "declared header dependency",
+                "declared_header_dependency_stopped",
+            )
+        })
+}
+
+pub enum DeclaredComponentField {
+    Physical,
+    Published,
+    Staged { uses_header: bool },
+}
+
+pub enum DeclaredComponentHeader<'a> {
+    Unchanged,
+    Unavailable,
+    Proposed {
+        parent: &'a crate::source_proof::ReferenceClassHeader,
+        scope_fields: &'a [usize],
+    },
+    PublishedWithGenericParents,
+}
+
+pub struct DeclaredGenericComponent {
+    pub nodes: Vec<GenericDeclarationNode>,
+    /// Physical positions proved by this component. None denotes a refused closure.
+    pub sites: Option<Vec<(usize, u32)>>,
+}
+
+pub struct DeclaredGenericComponents {
+    pub components: Vec<DeclaredGenericComponent>,
+    pub erase_published_parents_on_header_refusal: bool,
+}
+
+#[derive(Default)]
+struct DeclaredUseGraph {
+    nodes: std::collections::BTreeSet<GenericDeclarationNode>,
+    edges: Vec<GenericDeclarationEdge>,
+    refused: std::collections::BTreeSet<GenericDeclarationNode>,
+    sites: std::collections::BTreeMap<GenericDeclarationNode, Vec<(usize, u32)>>,
+}
+
+impl DeclaredUseGraph {
+    fn connect(
+        &mut self,
+        a: GenericDeclarationNode,
+        b: GenericDeclarationNode,
+        kind: GenericDeclarationEdgeKind,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        budget.charge(CountedBudgetDimension::IrEdges, 1)?;
+        self.nodes.extend([a, b]);
+        self.edges.push(GenericDeclarationEdge { a, b, kind });
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        node: GenericDeclarationNode,
+        caller: usize,
+        bci: u32,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        budget.charge(CountedBudgetDimension::IrItems, 1)?;
+        self.sites.entry(node).or_default().push((caller, bci));
+        Ok(())
+    }
+}
+
+/// Prove the finite own-class use closure over the states available to a late replay. An
+/// unavailable participant stays in the graph, so its refusal follows every incoming and
+/// outgoing dependency before the adapter attempts a slot commit.
+pub fn prove_declared_generic_components(
+    class: &ClassMemberFacts,
+    header: DeclaredComponentHeader<'_>,
+    methods: &[DeclaredComponentMethod<'_>],
+    fields: &[DeclaredComponentField],
+    inventory_complete: bool,
+    budget: &mut Budget,
+) -> Result<DeclaredGenericComponents> {
+    use crate::report::{self, DeclaredGenericMemberTypes as Member};
+    use GenericDeclarationEdgeKind as Edge;
+    use GenericDeclarationNode::{ClassHeader, Field, Method};
+    use jarde_reader::model::SymbolRef;
+    use std::collections::BTreeMap;
+
+    fn key(row: &MemberHeader) -> (&[u8], &[u8]) {
+        (
+            row.name.raw().0.as_slice(),
+            row.descriptor.raw().0.as_slice(),
+        )
+    }
+
+    let class_internal = class.this_class.raw().0.as_slice();
+    let mut field_positions = BTreeMap::new();
+    let mut method_positions = BTreeMap::new();
+    let mut methods_by_name = BTreeMap::<&[u8], Vec<usize>>::new();
+    let mut graph = DeclaredUseGraph::default();
+    let proposed = matches!(header, DeclaredComponentHeader::Proposed { .. });
+    let published = matches!(header, DeclaredComponentHeader::PublishedWithGenericParents);
+    let track_header = !matches!(header, DeclaredComponentHeader::Unchanged);
+    if track_header {
+        graph.nodes.insert(ClassHeader);
+        if !inventory_complete || matches!(header, DeclaredComponentHeader::Unavailable) {
+            graph.refused.insert(ClassHeader);
+        }
+    }
+    for (index, (row, field)) in class.fields.iter().zip(fields).enumerate() {
+        budget.poll()?;
+        budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+        field_positions.insert(key(row), index);
+        if let DeclaredComponentField::Staged { uses_header } = field {
+            graph.nodes.insert(Field(index));
+            if !inventory_complete {
+                graph.refused.insert(Field(index));
+            }
+            if track_header && *uses_header {
+                graph.connect(ClassHeader, Field(index), Edge::HeaderScope, budget)?;
+            }
+        }
+    }
+    for (index, (row, method)) in class.methods.iter().zip(methods).enumerate() {
+        budget.poll()?;
+        budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+        method_positions.insert(key(row), index);
+        methods_by_name
+            .entry(&row.name.raw().0)
+            .or_default()
+            .push(index);
+        if method.replay().is_some() {
+            graph.nodes.insert(Method(index));
+            if method.changes_signature() && !inventory_complete {
+                graph.refused.insert(Method(index));
+            }
+        }
+    }
+    if let DeclaredComponentHeader::Proposed { scope_fields, .. } = header {
+        for &index in scope_fields {
+            graph.connect(ClassHeader, Field(index), Edge::HeaderScope, budget)?;
+            if matches!(fields[index], DeclaredComponentField::Physical) {
+                graph.refused.insert(Field(index));
+            }
+        }
+    }
+
+    let signature_present = |row: &MemberHeader| {
+        row.attributes
+            .iter()
+            .any(|attribute| attribute.name.raw().0 == b"Signature")
+    };
+    let changed_method = |index: usize| methods[index].changes_signature();
+    let changed_field =
+        |index: usize| matches!(fields[index], DeclaredComponentField::Staged { .. });
+    let own_fields: Vec<_> = field_positions.keys().copied().collect();
+    let mut erase_published_parents_on_header_refusal = false;
+    for (index, (row, method)) in class.methods.iter().zip(methods).enumerate() {
+        budget.poll()?;
+        let node = Method(index);
+        let ast = method.replay();
+        let types = method
+            .body
+            .as_ref()
+            .and_then(|body| report::class_source_declared_types(body.ast));
+        let mut bindings = BTreeMap::new();
+        if let Some(types) = types {
+            for (block, member) in &types.members {
+                budget.poll()?;
+                budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                let (bci, declaration, kind) = match member {
+                    Member::Method {
+                        bci, declaration, ..
+                    } => (*bci, declaration, Edge::DirectCall),
+                    Member::Field {
+                        bci, declaration, ..
+                    } => (*bci, declaration, Edge::FieldUse),
+                };
+                // Two arena entries at one physical position cannot certify one source use.
+                bindings
+                    .entry(bci)
+                    .and_modify(|binding| *binding = None)
+                    .or_insert(Some((block, member, declaration)));
+                if ast.is_none() || declaration.definition != method.identity.owner {
+                    continue;
+                }
+                let target = match &declaration.member {
+                    SymbolRef::Field {
+                        name, descriptor, ..
+                    } => field_positions
+                        .get(&(name.0.as_slice(), descriptor.0.as_slice()))
+                        .copied()
+                        .map(Field),
+                    SymbolRef::Method {
+                        name, descriptor, ..
+                    } => method_positions
+                        .get(&(name.0.as_slice(), descriptor.0.as_slice()))
+                        .copied()
+                        .map(Method),
+                    _ => None,
+                };
+                match target {
+                    Some(Field(target))
+                        if signature_present(&class.fields[target])
+                            && !matches!(fields[target], DeclaredComponentField::Published) =>
+                    {
+                        graph.connect(node, Field(target), kind, budget)?;
+                        if !changed_field(target) {
+                            graph.refused.insert(Field(target));
+                        }
+                    }
+                    Some(Method(target))
+                        if signature_present(&class.methods[target])
+                            && !methods[target].published_signature =>
+                    {
+                        graph.connect(node, Method(target), kind, budget)?;
+                        if methods[target].replay().is_none() {
+                            graph.refused.insert(Method(target));
+                        }
+                    }
+                    None => {
+                        graph.refused.insert(node);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let uses = method.uses.unwrap_or(SameClassUseFacts {
+            complete: false,
+            invokes: &[],
+            field_uses: &[],
+            member_refs: &[],
+        });
+        if track_header {
+            let instance = row.access_flags & ACC_STATIC == 0;
+            let constructor = row.name.raw().0 == b"<init>";
+            let bridge = instance && row.access_flags & crate::facts::ACC_BRIDGE != 0;
+            let mut potential_inheritance = false;
+            let mut unbound_inheritance = false;
+            for invoke in uses.invokes {
+                budget.poll()?;
+                budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                if invoke.opcode != 0xb8
+                    && invoke.name != b"<init>"
+                    && (invoke.owner == class_internal || proposed && method.body.is_none())
+                    && !(invoke.owner == class_internal
+                        && method_positions
+                            .contains_key(&(invoke.name.as_slice(), invoke.descriptor.as_slice())))
+                {
+                    potential_inheritance = true;
+                    unbound_inheritance |= bindings.get(&invoke.bci).is_none_or(Option::is_none);
+                }
+            }
+            for site in uses.field_uses {
+                budget.poll()?;
+                budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                if matches!(site.opcode, 0xb4 | 0xb5)
+                    && (site.owner == class_internal || proposed && method.body.is_none())
+                    && !(site.owner == class_internal
+                        && field_positions
+                            .contains_key(&(site.name.as_slice(), site.descriptor.as_slice())))
+                {
+                    potential_inheritance = true;
+                    unbound_inheritance |= bindings.get(&site.bci).is_none_or(Option::is_none);
+                }
+            }
+            let uses_header = method.body.as_ref().is_some_and(|body| body.uses_header);
+            // A prospective head still accounts for every unstaged instance and bridge. A
+            // staged, positively independent instance body has no edge to that refusal.
+            let unsupported_instance = proposed && instance && (ast.is_none() || bridge);
+            if (proposed && constructor)
+                || uses_header
+                || potential_inheritance
+                || unsupported_instance
+                || (!uses.complete
+                    && (ast.is_some()
+                        || class.methods[index]
+                            .attributes
+                            .iter()
+                            .any(|attribute| attribute.name.raw().0 == b"Code")))
+            {
+                graph.connect(ClassHeader, node, Edge::HeaderConsumer, budget)?;
+                let fallback = types.is_some_and(|types| types.raw_header_fallback);
+                let mut affected_hierarchy = fallback || potential_inheritance;
+                if published
+                    && uses_header
+                    && !affected_hierarchy
+                    && let Some(types) = types
+                {
+                    for (_, member, target) in bindings.values().flatten() {
+                        budget.poll()?;
+                        if target.definition == method.identity.owner {
+                            continue;
+                        }
+                        let application = match member {
+                            Member::Field { application, .. }
+                            | Member::Method { application, .. } => *application,
+                        };
+                        budget.charge(
+                            CountedBudgetDimension::AnalysisSteps,
+                            types.relations.len() as u64,
+                        )?;
+                        let inherited = types.relations.iter().any(|(receiver, parent)| {
+                            *parent == application
+                                && matches!(types.types.get(*receiver),
+                                Some(report::DeclaredGenericType::Reference { declaration, .. })
+                                    if declaration.definition == method.identity.owner)
+                        });
+                        if inherited
+                            && crate::generic_types::has_source_arguments(
+                                types,
+                                application,
+                                budget,
+                            )?
+                        {
+                            affected_hierarchy = true;
+                            break;
+                        }
+                    }
+                }
+                erase_published_parents_on_header_refusal |= published && affected_hierarchy;
+                if fallback
+                    || unsupported_instance
+                    || (proposed && unbound_inheritance)
+                    || (potential_inheritance && ast.is_none())
+                    || (proposed && uses_header && ast.is_none())
+                    || (published && affected_hierarchy && ast.is_none() && !bridge)
+                {
+                    graph.refused.insert(ClassHeader);
+                }
+                if let Some(ast) = ast {
+                    if let DeclaredComponentHeader::Proposed { parent, .. } = header {
+                        let proved = match &class.super_class {
+                            Some(parent_name) => report::class_source_declared_header_consumers(
+                                ast,
+                                parent,
+                                class_internal,
+                                &parent_name.raw().0,
+                                uses.invokes,
+                                budget,
+                            )
+                            .map_err(|stop| {
+                                enum_projection_stop_error(
+                                    stop,
+                                    "declared class consumers",
+                                    "declared_class_consumers_stopped",
+                                )
+                            })?,
+                            None => false,
+                        };
+                        if !proved
+                            || !report::class_source_declared_header_field_consumers(
+                                ast,
+                                &own_fields,
+                                uses.field_uses,
+                                budget,
+                            )
+                            .map_err(|stop| {
+                                enum_projection_stop_error(
+                                    stop,
+                                    "declared class field consumers",
+                                    "declared_class_field_consumers_stopped",
+                                )
+                            })?
+                        {
+                            graph.refused.insert(ClassHeader);
+                        }
+                    }
+                    for bci in uses
+                        .invokes
+                        .iter()
+                        .map(|site| site.bci)
+                        .chain(uses.field_uses.iter().map(|site| site.bci))
+                    {
+                        graph.record(ClassHeader, index, bci, budget)?;
+                    }
+                }
+            }
+        }
+
+        for invoke in uses.invokes {
+            budget.poll()?;
+            budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+            let binding = bindings.get(&invoke.bci).and_then(Option::as_ref);
+            // A foreign symbolic owner can still refer to an inherited own member. A
+            // physical binding to another definition lets us exclude it; absence does not.
+            if invoke.owner != class_internal
+                && binding.is_some_and(|(_, _, target)| target.definition != method.identity.owner)
+            {
+                continue;
+            }
+            let Some(overloads) = methods_by_name.get(invoke.name.as_slice()) else {
+                continue;
+            };
+            let arity = method_descriptor(&invoke.descriptor, false, false)
+                .map(|descriptor| descriptor.parameters.len());
+            let mut competition = Vec::new();
+            for &target in overloads {
+                budget.poll()?;
+                budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                let row = &class.methods[target];
+                if row.descriptor.raw().0 == invoke.descriptor
+                    || row.access_flags & ACC_VARARGS != 0
+                    || arity
+                        == method_descriptor(&row.descriptor.raw().0, false, false)
+                            .map(|descriptor| descriptor.parameters.len())
+                {
+                    competition.push(target);
+                }
+            }
+            if !competition.iter().any(|target| changed_method(*target)) {
+                continue;
+            }
+            for target in competition {
+                if changed_method(target)
+                    || (!methods[target].published_signature
+                        && signature_present(&class.methods[target]))
+                {
+                    let kind = if class.methods[target].descriptor.raw().0 == invoke.descriptor {
+                        Edge::DirectCall
+                    } else {
+                        Edge::SiblingOverload
+                    };
+                    graph.connect(node, Method(target), kind, budget)?;
+                    if methods[target].replay().is_none() {
+                        graph.refused.insert(Method(target));
+                    }
+                }
+            }
+            graph.record(node, index, invoke.bci, budget)?;
+            let bound = binding.is_some_and(|(block, member, target)| {
+                matches!(member, Member::Method { .. })
+                    && target.definition == method.identity.owner
+                    && matches!(&target.member, SymbolRef::Method { name, descriptor, .. }
+                        if name.0 == invoke.name && descriptor.0 == invoke.descriptor)
+                    && types.is_some_and(|types| {
+                        types
+                            .unique_calls
+                            .iter()
+                            .any(|call| call.bci == invoke.bci && &call.block == *block)
+                    })
+            });
+            if let Some(ast) = ast
+                && bound
+                && matches!(invoke.opcode, 0xb6 | 0xb8 | 0xb9)
+                && report::class_source_declared_call_consumed(ast, invoke.bci, budget).map_err(
+                    |stop| {
+                        enum_projection_stop_error(
+                            stop,
+                            "declared call consumption",
+                            "declared_call_consumption_stopped",
+                        )
+                    },
+                )?
+            {
+                continue;
+            }
+            graph.refused.insert(node);
+        }
+        for site in uses.field_uses {
+            budget.poll()?;
+            budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+            let binding = bindings.get(&site.bci).and_then(Option::as_ref);
+            if site.owner != class_internal
+                && binding.is_some_and(|(_, _, target)| target.definition != method.identity.owner)
+            {
+                continue;
+            }
+            let Some(&target) =
+                field_positions.get(&(site.name.as_slice(), site.descriptor.as_slice()))
+            else {
+                continue;
+            };
+            if !changed_field(target) {
+                continue;
+            }
+            graph.connect(node, Field(target), Edge::FieldUse, budget)?;
+            graph.record(node, index, site.bci, budget)?;
+            let bound = binding.is_some_and(|(_, member, actual)| {
+                matches!(member, Member::Field { .. })
+                    && actual.definition == method.identity.owner
+                    && matches!(&actual.member, SymbolRef::Field { name, descriptor, .. }
+                        if name.0 == site.name && descriptor.0 == site.descriptor)
+            });
+            if let Some(ast) = ast
+                && bound
+                && report::class_source_declared_field_consumed(
+                    ast,
+                    site.bci,
+                    matches!(site.opcode, 0xb3 | 0xb5),
+                    budget,
+                )
+                .map_err(|stop| {
+                    enum_projection_stop_error(
+                        stop,
+                        "declared field consumption",
+                        "declared_field_consumption_stopped",
+                    )
+                })?
+            {
+                continue;
+            }
+            graph.refused.insert(node);
+        }
+        for reference in uses.member_refs {
+            budget.poll()?;
+            budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+            let key = (reference.name.as_slice(), reference.descriptor.as_slice());
+            if reference.method
+                && let Some(&target) = method_positions.get(&key)
+                && changed_method(target)
+            {
+                graph.refused.insert(Method(target));
+            }
+            if !reference.method
+                && let Some(&target) = field_positions.get(&key)
+                && changed_field(target)
+            {
+                graph.refused.insert(Field(target));
+            }
+            // Bootstrap and handle uses do not carry a source receiver proof. A handle
+            // naming this class's inherited view may depend on the projected hierarchy.
+            if track_header
+                && reference.owner == class_internal
+                && if reference.method {
+                    !method_positions.contains_key(&key)
+                } else {
+                    !field_positions.contains_key(&key)
+                }
+            {
+                graph.refused.insert(ClassHeader);
+                erase_published_parents_on_header_refusal |= published;
+            }
+        }
+    }
+
+    let nodes: Vec<_> = graph.nodes.into_iter().collect();
+    let groups = generic_declaration_components(&nodes, &graph.edges, budget)?;
+    let mut components = Vec::with_capacity(groups.len());
+    for nodes in groups {
+        budget.poll()?;
+        let sites = if nodes.iter().any(|node| graph.refused.contains(node)) {
+            None
+        } else {
+            let mut sites: Vec<_> = nodes
+                .iter()
+                .flat_map(|node| graph.sites.remove(node).into_iter().flatten())
+                .collect();
+            budget.charge(CountedBudgetDimension::AnalysisSteps, sites.len() as u64)?;
+            sites.sort_unstable();
+            sites.dedup();
+            Some(sites)
+        };
+        components.push(DeclaredGenericComponent { nodes, sites });
+    }
+    Ok(DeclaredGenericComponents {
+        components,
+        erase_published_parents_on_header_refusal,
+    })
+}
+
+#[cfg(test)]
+mod generic_declaration_component_tests {
+    use super::*;
+    use jarde_reader::budget::{BudgetDimension, Limits};
+
+    fn budget(steps: u64) -> Budget {
+        Budget::new(Limits {
+            analysis_steps: steps,
+            elapsed_millis: u64::MAX,
+            ..Limits::default()
+        })
+    }
+
+    fn edge(
+        a: GenericDeclarationNode,
+        b: GenericDeclarationNode,
+        kind: GenericDeclarationEdgeKind,
+    ) -> GenericDeclarationEdge {
+        GenericDeclarationEdge { a, b, kind }
+    }
+
+    #[test]
+    fn a_disjoint_static_method_stays_separate_from_the_header_coupled_instance_component() {
+        // The static helper has no header coupling; the instance method consumes the class
+        // header's projected scope. They never share a transaction.
+        let components = generic_declaration_components(
+            &[
+                GenericDeclarationNode::ClassHeader,
+                GenericDeclarationNode::Method(0),
+                GenericDeclarationNode::Method(1),
+            ],
+            &[edge(
+                GenericDeclarationNode::ClassHeader,
+                GenericDeclarationNode::Method(1),
+                GenericDeclarationEdgeKind::HeaderConsumer,
+            )],
+            &mut budget(u64::MAX),
+        )
+        .unwrap();
+        assert_eq!(
+            components,
+            vec![
+                vec![
+                    GenericDeclarationNode::ClassHeader,
+                    GenericDeclarationNode::Method(1)
+                ],
+                vec![GenericDeclarationNode::Method(0)],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_direct_call_edge_couples_the_caller_with_its_callee() {
+        let components = generic_declaration_components(
+            &[
+                GenericDeclarationNode::Method(0),
+                GenericDeclarationNode::Method(1),
+            ],
+            &[edge(
+                GenericDeclarationNode::Method(0),
+                GenericDeclarationNode::Method(1),
+                GenericDeclarationEdgeKind::DirectCall,
+            )],
+            &mut budget(u64::MAX),
+        )
+        .unwrap();
+        assert_eq!(
+            components,
+            vec![vec![
+                GenericDeclarationNode::Method(0),
+                GenericDeclarationNode::Method(1)
+            ]]
+        );
+    }
+
+    #[test]
+    fn sibling_overload_edges_couple_the_target_its_sibling_and_the_caller() {
+        // Method(2) calls a same-name same-arity pair; Methods(0) and (1) do not call each
+        // other, yet the competition alone stages them together.
+        let components = generic_declaration_components(
+            &[
+                GenericDeclarationNode::Method(0),
+                GenericDeclarationNode::Method(1),
+                GenericDeclarationNode::Method(2),
+            ],
+            &[
+                edge(
+                    GenericDeclarationNode::Method(0),
+                    GenericDeclarationNode::Method(1),
+                    GenericDeclarationEdgeKind::SiblingOverload,
+                ),
+                edge(
+                    GenericDeclarationNode::Method(2),
+                    GenericDeclarationNode::Method(0),
+                    GenericDeclarationEdgeKind::SiblingOverload,
+                ),
+                edge(
+                    GenericDeclarationNode::Method(2),
+                    GenericDeclarationNode::Method(1),
+                    GenericDeclarationEdgeKind::SiblingOverload,
+                ),
+            ],
+            &mut budget(u64::MAX),
+        )
+        .unwrap();
+        assert_eq!(
+            components,
+            vec![vec![
+                GenericDeclarationNode::Method(0),
+                GenericDeclarationNode::Method(1),
+                GenericDeclarationNode::Method(2),
+            ]]
+        );
+    }
+
+    #[test]
+    fn field_use_edges_couple_the_field_with_every_reader_and_writer() {
+        let field = GenericDeclarationNode::Field(3);
+        let components = generic_declaration_components(
+            &[
+                GenericDeclarationNode::Method(0),
+                GenericDeclarationNode::Method(1),
+                GenericDeclarationNode::Method(2),
+                field,
+            ],
+            &[
+                edge(
+                    field,
+                    GenericDeclarationNode::Method(0),
+                    GenericDeclarationEdgeKind::FieldUse,
+                ),
+                edge(
+                    field,
+                    GenericDeclarationNode::Method(1),
+                    GenericDeclarationEdgeKind::FieldUse,
+                ),
+                edge(
+                    field,
+                    GenericDeclarationNode::Method(2),
+                    GenericDeclarationEdgeKind::FieldUse,
+                ),
+            ],
+            &mut budget(u64::MAX),
+        )
+        .unwrap();
+        assert_eq!(
+            components,
+            vec![vec![
+                field,
+                GenericDeclarationNode::Method(0),
+                GenericDeclarationNode::Method(1),
+                GenericDeclarationNode::Method(2),
+            ]]
+        );
+    }
+
+    #[test]
+    fn a_shared_caller_couples_its_two_callees_into_one_component() {
+        let components = generic_declaration_components(
+            &[
+                GenericDeclarationNode::Method(0),
+                GenericDeclarationNode::Method(1),
+                GenericDeclarationNode::Method(2),
+            ],
+            &[
+                edge(
+                    GenericDeclarationNode::Method(0),
+                    GenericDeclarationNode::Method(1),
+                    GenericDeclarationEdgeKind::DirectCall,
+                ),
+                edge(
+                    GenericDeclarationNode::Method(0),
+                    GenericDeclarationNode::Method(2),
+                    GenericDeclarationEdgeKind::DirectCall,
+                ),
+            ],
+            &mut budget(u64::MAX),
+        )
+        .unwrap();
+        assert_eq!(
+            components,
+            vec![vec![
+                GenericDeclarationNode::Method(0),
+                GenericDeclarationNode::Method(1),
+                GenericDeclarationNode::Method(2),
+            ]]
+        );
+    }
+
+    #[test]
+    fn duplicates_and_undeclared_edge_endpoints_never_change_the_partition() {
+        let direct = edge(
+            GenericDeclarationNode::Method(1),
+            GenericDeclarationNode::Method(2),
+            GenericDeclarationEdgeKind::DirectCall,
+        );
+        let stated = generic_declaration_components(
+            &[
+                GenericDeclarationNode::Method(2),
+                GenericDeclarationNode::Method(1),
+            ],
+            std::slice::from_ref(&direct),
+            &mut budget(u64::MAX),
+        )
+        .unwrap();
+        // Duplicate nodes, a repeated edge, a self edge, and an edge naming an undeclared
+        // node all stay out; the partition is a pure function of the stated graph.
+        let noisy = generic_declaration_components(
+            &[
+                GenericDeclarationNode::Method(2),
+                GenericDeclarationNode::Method(1),
+                GenericDeclarationNode::Method(1),
+            ],
+            &[
+                direct,
+                edge(
+                    GenericDeclarationNode::Method(1),
+                    GenericDeclarationNode::Method(2),
+                    GenericDeclarationEdgeKind::SiblingOverload,
+                ),
+                edge(
+                    GenericDeclarationNode::Method(0),
+                    GenericDeclarationNode::Method(1),
+                    GenericDeclarationEdgeKind::DirectCall,
+                ),
+                edge(
+                    GenericDeclarationNode::Method(2),
+                    GenericDeclarationNode::Method(2),
+                    GenericDeclarationEdgeKind::DirectCall,
+                ),
+            ],
+            &mut budget(u64::MAX),
+        )
+        .unwrap();
+        assert_eq!(stated, noisy);
+        assert_eq!(
+            stated,
+            vec![vec![
+                GenericDeclarationNode::Method(1),
+                GenericDeclarationNode::Method(2)
+            ]]
+        );
+    }
+
+    #[test]
+    fn the_partition_is_metered_and_cancellable() {
+        let nodes = [
+            GenericDeclarationNode::Method(0),
+            GenericDeclarationNode::Method(1),
+        ];
+        let edges = [edge(
+            GenericDeclarationNode::Method(0),
+            GenericDeclarationNode::Method(1),
+            GenericDeclarationEdgeKind::DirectCall,
+        )];
+        assert!(matches!(
+            generic_declaration_components(&nodes, &edges, &mut budget(0)),
+            Err(Error::BudgetExceeded {
+                dimension: BudgetDimension::AnalysisSteps,
+                ..
+            })
+        ));
+        generic_declaration_components(&nodes, &edges, &mut budget(100))
+            .expect("a partition this small always finishes inside a funded budget");
+        let mut cancelled = budget(100);
+        cancelled.cancellation_token().cancel();
+        assert!(matches!(
+            generic_declaration_components(&nodes, &edges, &mut cancelled),
+            Err(Error::Cancelled { .. })
+        ));
+    }
+}
+
 #[cfg(test)]
 mod signature_source_name_tests {
     use super::*;
@@ -6357,11 +7846,13 @@ pub fn generic_method_declaration(
             if !bound.arguments.is_empty() {
                 return Err(refused("parameterized bounds are unsupported"));
             }
-            bounds.push(if first_bound_spelling.is_some() && variables.is_empty() {
-                first_bound_spelling.expect("checked above").to_owned()
-            } else {
-                simple_generic_class_name(&bound.binary_name)?
-            });
+            bounds.push(
+                if let Some(spelling) = first_bound_spelling.filter(|_| variables.is_empty()) {
+                    spelling.to_owned()
+                } else {
+                    simple_generic_class_name(&bound.binary_name)?
+                },
+            );
         }
         let variable = source_type_parameter_name(&parameter.name)
             .ok_or_else(|| refused("type variable name has no faithful MUTF-8 Java spelling"))?;
@@ -7426,6 +8917,67 @@ pub fn generic_method_body_declaration(
     ))
 }
 
+/// Refuse an ordinary method `Signature` that applies the current class with type arguments
+/// while the emitted class header publishes a different number of class type parameters. A raw
+/// `H` stays spellable; every array element, type argument and wildcard bound belongs to the same
+/// application, and every other class keeps its own arguments.
+fn prove_ordinary_signature_matches_class_header(
+    ty: &SignatureType,
+    class_internal: &[u8],
+    class_scope: &[TypeParameterErasure],
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<()> {
+    budget.poll()?;
+    budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+    if depth > 128 {
+        return Err(Error::unsupported(
+            "ordinary_generic_source_unproved",
+            "type nesting exceeds source projection depth",
+        ));
+    }
+    match ty {
+        SignatureType::Base(_) | SignatureType::TypeVariable(_) => Ok(()),
+        SignatureType::Array(element) => prove_ordinary_signature_matches_class_header(
+            element,
+            class_internal,
+            class_scope,
+            budget,
+            depth + 1,
+        ),
+        SignatureType::Class(class) => {
+            for segment in &class.segments {
+                budget.poll()?;
+                budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                if segment.binary_name.as_slice() == class_internal
+                    && !segment.arguments.is_empty()
+                    && segment.arguments.len() != class_scope.len()
+                {
+                    return Err(Error::unsupported(
+                        "ordinary_generic_source_unproved",
+                        "current class type application does not match the published class header",
+                    ));
+                }
+                for argument in &segment.arguments {
+                    match argument {
+                        TypeArgument::Any => {}
+                        TypeArgument::Exact(ty)
+                        | TypeArgument::Extends(ty)
+                        | TypeArgument::Super(ty) => prove_ordinary_signature_matches_class_header(
+                            ty,
+                            class_internal,
+                            class_scope,
+                            budget,
+                            depth + 1,
+                        )?,
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Spell ordinary parameterized declarations from reader-validated erasure and same-run facts.
 /// Physical proof identity is compared by the caller; its fact is consumed at the original guard.
 pub fn ordinary_parameterized_declaration(
@@ -7492,6 +9044,24 @@ pub fn ordinary_parameterized_declaration(
     .ok_or_else(|| refused("physical method descriptor cannot be spelled"))?;
     if signature.parameters.len() != parsed.parameters.len() {
         return Err(refused("generic and physical parameter positions differ"));
+    }
+    for parameter in &parsed.parameters {
+        prove_ordinary_signature_matches_class_header(
+            parameter,
+            class_internal,
+            class_scope,
+            budget,
+            0,
+        )?;
+    }
+    if let Some(result) = &parsed.result {
+        prove_ordinary_signature_matches_class_header(
+            result,
+            class_internal,
+            class_scope,
+            budget,
+            0,
+        )?;
     }
     let source_type_path = match candidate.map(|candidate| &candidate.value) {
         Some(GenericReturnValue::MemberCreation { target, .. }) => {

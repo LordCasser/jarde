@@ -1681,7 +1681,7 @@ fn patch_one_byte_utf8(bytes: &[u8], original: u8, replacement: u8) -> Vec<u8> {
                 index += 1;
             }
             3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => {
-                cursor += if matches!(tag, 3 | 4) { 4 } else { 4 };
+                cursor += 4;
                 index += 1;
             }
             5 | 6 => {
@@ -3703,9 +3703,7 @@ fn anonymous_superclass_refuses_a_different_parent_constructor_overload() {
                 class_names[index] = Some(test_u16(&child, cursor));
                 cursor += 2;
             }
-            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => {
-                cursor += if matches!(tag, 3 | 4) { 4 } else { 4 }
-            }
+            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => cursor += 4,
             5 | 6 => {
                 cursor += 8;
                 index += 1;
@@ -6757,6 +6755,37 @@ fn bridge_admission_needs_the_same_run_shape_source_and_resolved_parent_contract
 }
 
 #[test]
+fn covariant_bridge_stays_declared_when_another_snapshot_is_open() {
+    let jar = open(zip_of(&[
+        (b"BridgeApi.class", BRIDGE_API),
+        (b"BridgeProbe.class", BRIDGE_PROBE),
+    ]));
+    let other = open(include_bytes!("fixtures/p3-stated-rows/v8/Stated.class").to_vec());
+    let snapshots = [jar, other];
+    let outcome = Engine::new().class_source_with_evidence(
+        &snapshots,
+        &request(
+            &snapshots[0],
+            ClassRef::Name {
+                class: ClassNameQuery::internal("BridgeProbe"),
+            },
+            EnvironmentPolicy::PlainJar,
+        ),
+        &RecoveryEvidenceRequest::all(),
+        &mut budget(),
+    );
+    let report = match outcome {
+        Ok(OperationOutcome::Performed(report)) => report,
+        other => panic!("expected Performed, got {other:?}"),
+    };
+    assert!(
+        report.text.contains("Object get()"),
+        "the covariant bridge was not left declared:\n{}",
+        report.text
+    );
+}
+
+#[test]
 fn an_admitted_bridge_is_rebuilt_from_the_complete_projected_source() {
     let jar = open(zip_of(&[
         (b"BridgeApi.class", BRIDGE_API),
@@ -6834,6 +6863,223 @@ fn an_admitted_bridge_is_rebuilt_from_the_complete_projected_source() {
     assert!(
         bridge.contains("// Method get:()Ljava/lang/String;"),
         "the regenerated erased bridge must target the source override:\n{bridge}"
+    );
+}
+
+/// Byte offset just after the constant pool. Long and Double each consume an extra index slot.
+fn constant_pool_end(class_bytes: &[u8]) -> (u16, usize) {
+    assert!(
+        class_bytes.len() >= 10,
+        "class file is shorter than its header"
+    );
+    let count = u16::from_be_bytes([class_bytes[8], class_bytes[9]]);
+    let mut offset = 10usize;
+    let mut index = 1u16;
+    while index < count {
+        let tag = class_bytes[offset];
+        offset += 1;
+        match tag {
+            1 => {
+                let length = usize::from(u16::from_be_bytes([
+                    class_bytes[offset],
+                    class_bytes[offset + 1],
+                ]));
+                offset += 2 + length;
+            }
+            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => offset += 4,
+            7 | 8 | 16 | 19 | 20 => offset += 2,
+            15 => offset += 3,
+            5 | 6 => {
+                offset += 8;
+                index += 1;
+            }
+            other => panic!("unsupported constant-pool tag {other} at index {index}"),
+        }
+        index += 1;
+    }
+    assert_eq!(
+        index, count,
+        "the walker did not finish on constant_pool_count"
+    );
+    (count, offset)
+}
+
+/// Append an unreferenced `CONSTANT_Class` for `com/missing/Type` at the pool end.
+///
+/// Later class-file bytes, including `this_class`, the superclass, and members, shift as a block.
+fn class_with_unused_missing_type(class_bytes: &[u8]) -> Vec<u8> {
+    let (count, pool_end) = constant_pool_end(class_bytes);
+    let utf8_index = count;
+    let name = b"com/missing/Type";
+    let mut inserted = Vec::with_capacity(name.len() + 6);
+    inserted.push(1);
+    inserted.extend_from_slice(&(u16::try_from(name.len()).unwrap()).to_be_bytes());
+    inserted.extend_from_slice(name);
+    inserted.push(7);
+    inserted.extend_from_slice(&utf8_index.to_be_bytes());
+    let new_count = count
+        .checked_add(2)
+        .expect("the constant pool has room for the unused class");
+    let mut patched = Vec::with_capacity(class_bytes.len() + inserted.len());
+    patched.extend_from_slice(&class_bytes[..8]);
+    patched.extend_from_slice(&new_count.to_be_bytes());
+    patched.extend_from_slice(&class_bytes[10..pool_end]);
+    patched.extend_from_slice(&inserted);
+    patched.extend_from_slice(&class_bytes[pool_end..]);
+    patched
+}
+
+/// A closed jar whose `BridgeProbe.class` only gains an unused missing class still states
+/// `Object get()`. The missing class blocks projection after the bridge is already admitted.
+#[test]
+fn an_unused_missing_class_keeps_the_covariant_bridge() {
+    let probe = class_with_unused_missing_type(BRIDGE_PROBE);
+    let jar = open(zip_of(&[
+        (b"BridgeApi.class", BRIDGE_API),
+        (b"BridgeProbe.class", &probe),
+    ]));
+    let report = bridge_class_source(
+        &jar,
+        "BridgeProbe",
+        EnvironmentPolicy::PlainJar,
+        &RecoveryEvidenceRequest::all(),
+    );
+    assert!(
+        report.text.contains("Object get()"),
+        "the covariant bridge was replaced by a projection comment:\n{}",
+        report.text
+    );
+    let proof = report
+        .bridge_proofs
+        .iter()
+        .find(|proof| proof.member.descriptor.0.as_slice() == b"()Ljava/lang/Object;")
+        .unwrap_or_else(|| panic!("no Object bridge proof: {:?}", report.bridge_proofs));
+    assert!(
+        proof.admitted,
+        "the missing class refused admission instead of blocking projection: {:?}",
+        proof.refusal
+    );
+    assert!(!proof.projected, "{proof:?}");
+}
+
+/// Build a minimal valid Java 8 class with one static method invoking `owner.get()Ljava/lang/Object;`.
+fn external_bridge_caller_class(
+    class_name: &[u8],
+    target_owner: &[u8],
+    invoke_interface: bool,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let push_utf8 = |buf: &mut Vec<u8>, bytes: &[u8]| {
+        buf.push(1);
+        buf.extend_from_slice(&u16::try_from(bytes.len()).unwrap().to_be_bytes());
+        buf.extend_from_slice(bytes);
+    };
+    let mut method_desc = Vec::new();
+    method_desc.extend_from_slice(b"(L");
+    method_desc.extend_from_slice(target_owner);
+    method_desc.extend_from_slice(b";)Ljava/lang/Object;");
+
+    out.extend_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x34]); // Java 8 (52.0)
+    out.extend_from_slice(&14_u16.to_be_bytes()); // constant_pool_count = 14 (1..=13)
+    push_utf8(&mut out, class_name); // #1
+    out.extend_from_slice(&[7, 0, 1]); // #2 Class(#1)
+    push_utf8(&mut out, b"java/lang/Object"); // #3
+    out.extend_from_slice(&[7, 0, 3]); // #4 Class(#3)
+    push_utf8(&mut out, target_owner); // #5
+    out.extend_from_slice(&[7, 0, 5]); // #6 Class(#5)
+    push_utf8(&mut out, b"get"); // #7
+    push_utf8(&mut out, b"()Ljava/lang/Object;"); // #8
+    out.extend_from_slice(&[12, 0, 7, 0, 8]); // #9 NameAndType(#7, #8)
+    out.extend_from_slice(&[if invoke_interface { 11 } else { 10 }, 0, 6, 0, 9]); // #10 (Interface)Methodref
+    push_utf8(&mut out, b"callBridge"); // #11
+    push_utf8(&mut out, &method_desc); // #12
+    push_utf8(&mut out, b"Code"); // #13
+
+    out.extend_from_slice(&0x0021_u16.to_be_bytes()); // ACC_PUBLIC | ACC_SUPER
+    out.extend_from_slice(&2_u16.to_be_bytes()); // this_class = #2
+    out.extend_from_slice(&4_u16.to_be_bytes()); // super_class = #4
+    out.extend_from_slice(&0_u16.to_be_bytes()); // interfaces_count
+    out.extend_from_slice(&0_u16.to_be_bytes()); // fields_count
+    out.extend_from_slice(&1_u16.to_be_bytes()); // methods_count
+
+    out.extend_from_slice(&0x0009_u16.to_be_bytes()); // ACC_PUBLIC | ACC_STATIC
+    out.extend_from_slice(&11_u16.to_be_bytes()); // name = callBridge
+    out.extend_from_slice(&12_u16.to_be_bytes()); // descriptor
+    out.extend_from_slice(&1_u16.to_be_bytes()); // attributes_count = 1 (Code)
+    out.extend_from_slice(&13_u16.to_be_bytes()); // attribute_name = Code
+    let code: Vec<u8> = if invoke_interface {
+        vec![0x2A, 0xB9, 0x00, 0x0A, 0x01, 0x00, 0xB0] // aload_0; invokeinterface #10 1 0; areturn
+    } else {
+        vec![0x2A, 0xB6, 0x00, 0x0A, 0xB0] // aload_0; invokevirtual #10; areturn
+    };
+    let attr_len = u32::try_from(12 + code.len()).unwrap();
+    out.extend_from_slice(&attr_len.to_be_bytes());
+    out.extend_from_slice(&1_u16.to_be_bytes()); // max_stack
+    out.extend_from_slice(&1_u16.to_be_bytes()); // max_locals
+    out.extend_from_slice(&u32::try_from(code.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(&code);
+    out.extend_from_slice(&0_u16.to_be_bytes()); // exception_table_length
+    out.extend_from_slice(&0_u16.to_be_bytes()); // code attributes_count
+    out.extend_from_slice(&0_u16.to_be_bytes()); // class attributes_count
+    out
+}
+
+/// Another class in the same closed jar invoking `BridgeProbe.get:()Ljava/lang/Object;` directly
+/// blocks hiding the non-private covariant bridge, while normal `BridgeApi.get:()Ljava/lang/Object;`
+/// polymorphic dispatch still allows hiding.
+#[test]
+fn an_external_direct_bridge_caller_keeps_the_covariant_bridge() {
+    let direct_caller =
+        external_bridge_caller_class(b"ExternalBridgeCaller", b"BridgeProbe", false);
+    let direct_jar = open(zip_of(&[
+        (b"BridgeApi.class", BRIDGE_API),
+        (b"BridgeProbe.class", BRIDGE_PROBE),
+        (b"ExternalBridgeCaller.class", &direct_caller),
+    ]));
+    let direct_report = bridge_class_source(
+        &direct_jar,
+        "BridgeProbe",
+        EnvironmentPolicy::PlainJar,
+        &RecoveryEvidenceRequest::all(),
+    );
+    assert!(
+        direct_report.text.contains("Object get()"),
+        "a cross-class direct caller of BridgeProbe.get()Ljava/lang/Object; must keep the bridge:\n{}",
+        direct_report.text
+    );
+    let direct_proof = direct_report
+        .bridge_proofs
+        .iter()
+        .find(|proof| proof.member.descriptor.0.as_slice() == b"()Ljava/lang/Object;")
+        .expect("bridge proof present");
+    assert!(direct_proof.admitted, "{direct_proof:?}");
+    assert!(!direct_proof.projected, "{direct_proof:?}");
+
+    let interface_caller = external_bridge_caller_class(b"ExternalApiCaller", b"BridgeApi", true);
+    let control_jar = open(zip_of(&[
+        (b"BridgeApi.class", BRIDGE_API),
+        (b"BridgeProbe.class", BRIDGE_PROBE),
+        (b"ExternalApiCaller.class", &interface_caller),
+    ]));
+    let control_report = bridge_class_source(
+        &control_jar,
+        "BridgeProbe",
+        EnvironmentPolicy::PlainJar,
+        &RecoveryEvidenceRequest::all(),
+    );
+    assert!(
+        !control_report.text.contains("Object get()"),
+        "normal polymorphic BridgeApi.get() dispatch should still allow bridge projection:\n{}",
+        control_report.text
+    );
+    let control_proof = control_report
+        .bridge_proofs
+        .iter()
+        .find(|proof| proof.member.descriptor.0.as_slice() == b"()Ljava/lang/Object;")
+        .expect("control bridge proof present");
+    assert!(
+        control_proof.admitted && control_proof.projected,
+        "{control_proof:?}"
     );
 }
 
@@ -8284,11 +8530,10 @@ fn br_family_recovered_source_recompiles_and_runs_like_the_original() {
     // source call both reach the same member and print `0`. (The recovered `BR` itself is not
     // part of this leg: its nested source names collide with the top-level sibling spellings,
     // which is the documented cost of binary-name recovery and not a bridge question.)
-    for name in ["BR$Impl"] {
-        let report = class_source_of(&jar, name, EnvironmentPolicy::PlainJar);
-        fs::write(recovered.join(format!("{name}.java")), report.text)
-            .expect("write the recovered class source");
-    }
+    let name = "BR$Impl";
+    let report = class_source_of(&jar, name, EnvironmentPolicy::PlainJar);
+    fs::write(recovered.join(format!("{name}.java")), report.text)
+        .expect("write the recovered class source");
     fs::write(recovered.join("ImplRunner.java"), IMPL_RUNNER_SOURCE)
         .expect("write the recovered runner");
     compile_bridge_runner(

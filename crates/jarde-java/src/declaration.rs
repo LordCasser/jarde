@@ -43,6 +43,7 @@
 //! it fell short of and the run writes no declaration line — it does not write a weaker one.
 
 use serde::Serialize;
+use std::ops::Range;
 
 use crate::evidence::Publication;
 use crate::facts::{ACC_ABSTRACT, ACC_STATIC, DeclaringClass, MethodFacts};
@@ -54,7 +55,7 @@ use crate::facts::{ACC_ANNOTATION, ACC_INTERFACE, ACC_PRIVATE, ACC_PUBLIC};
 use crate::names::SourceClassNames;
 use crate::{LocalVariable, NameTable, RecoveryFacts, SlotEvidence, type_of_component};
 use jarde_reader::classfile::{AttributeShell, DescriptorKind, MemberHeader, descriptor_facts};
-use jarde_reader::model::{JvmBytes, JvmString};
+use jarde_reader::model::{JvmBytes, JvmString, PhysicalMethodId};
 const ACC_PROTECTED: u16 = 0x0004;
 const ACC_FINAL: u16 = 0x0010;
 const ACC_NATIVE: u16 = 0x0100;
@@ -489,6 +490,79 @@ mod tests {
         );
         assert!(!record(&without_class).is_some_and(|record| record.presented()));
     }
+
+    #[test]
+    fn a_folded_members_lexical_static_is_spelled_and_a_physical_class_flag_is_not() {
+        let this_class = jarde_reader::model::JvmString::from_unicode("p/Outer$Inner");
+        let spell = |flags: u16, lexical_static: bool| {
+            class_declaration_with_lexical_static(
+                "Inner",
+                &this_class,
+                flags,
+                lexical_static,
+                None,
+                &[],
+                None,
+                None,
+                None,
+            )
+        };
+        // The physical entry never reads the class's own flag as a modifier, malformed or not.
+        assert_eq!(
+            class_declaration_with_types(
+                "Inner",
+                &this_class,
+                ACC_STATIC,
+                None,
+                &[],
+                None,
+                None,
+                None
+            )
+            .as_deref(),
+            Some("class Inner")
+        );
+        // The same bytes at two folded lexical states: only the row that states `static` spells
+        // it, and it takes the grammar's place after the visibility and before the rest.
+        let physical = ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_STRICT;
+        assert_eq!(
+            spell(physical, false).as_deref(),
+            Some("public final strictfp class Inner")
+        );
+        assert_eq!(
+            spell(physical, true).as_deref(),
+            Some("public static final strictfp class Inner")
+        );
+    }
+
+    #[test]
+    fn return_type_span_follows_the_modifier_prefix_and_not_a_later_copy() {
+        let declaration = "public static p.Outer$Leaf make(p.Outer$Leaf value)";
+        let span = method_declaration_return_type_span(
+            declaration,
+            ACC_PUBLIC | ACC_STATIC,
+            true,
+            0,
+            "p.Outer$Leaf",
+        )
+        .unwrap();
+        assert_eq!(&declaration[span.clone()], "p.Outer$Leaf");
+        assert_eq!(span.start, "public static ".len());
+        assert!(
+            method_declaration_return_type_span(declaration, ACC_PUBLIC, true, 0, "p.Outer$Leaf",)
+                .is_none()
+        );
+        assert!(
+            method_declaration_return_type_span(
+                "public default p.Leaf run()",
+                ACC_PUBLIC,
+                true,
+                ACC_INTERFACE,
+                "p.Leaf",
+            )
+            .is_some()
+        );
+    }
 }
 
 /// One method descriptor as this presentation writes its declaration.
@@ -764,6 +838,66 @@ fn throws_clause(throws: &[String]) -> String {
     format!(" throws {}", throws.join(", "))
 }
 
+/// The modifier words [`spell_method_declaration`] writes before a return type, each followed by
+/// one space: visibility, `static`, `final`, `abstract`, `native`, `synchronized`, `strictfp`,
+/// then `default` under [`is_default_method`].
+fn append_method_modifiers(out: &mut String, flags: u16, has_code: bool, class_flags: u16) {
+    let mut write = |word: &str| {
+        out.push_str(word);
+        out.push(' ');
+    };
+    if let Some(word) = visibility(flags) {
+        write(word);
+    }
+    if flags & ACC_STATIC != 0 {
+        write("static");
+    }
+    if flags & ACC_FINAL != 0 {
+        write("final");
+    }
+    if flags & ACC_ABSTRACT != 0 {
+        write("abstract");
+    }
+    if flags & ACC_NATIVE != 0 {
+        write("native");
+    }
+    if flags & ACC_SYNCHRONIZED != 0 {
+        write("synchronized");
+    }
+    if flags & ACC_STRICT != 0 {
+        write("strictfp");
+    }
+    if is_default_method(class_flags, flags, has_code) {
+        write("default");
+    }
+}
+
+/// The return type's half-open byte range in a declaration [`spell_method_declaration`] already
+/// wrote. The start is the modifier prefix above; the following bytes must be `type_name` and one
+/// space. A later copy of the name is not a return type.
+pub fn method_declaration_return_type_span(
+    declaration: &str,
+    flags: u16,
+    has_code: bool,
+    class_flags: u16,
+    type_name: &str,
+) -> Option<Range<usize>> {
+    let mut prefix = String::new();
+    append_method_modifiers(&mut prefix, flags, has_code, class_flags);
+    let start = prefix.len();
+    let end = start.checked_add(type_name.len())?;
+    if !declaration.starts_with(&prefix) {
+        return None;
+    }
+    if declaration.as_bytes().get(start..end) != Some(type_name.as_bytes()) {
+        return None;
+    }
+    if declaration.as_bytes().get(end) != Some(&b' ') {
+        return None;
+    }
+    Some(start..end)
+}
+
 /// Whether an interface's selected physical member is spelled with `default`.
 pub fn is_default_method(class_flags: u16, flags: u16, has_code: bool) -> bool {
     class_flags & ACC_INTERFACE != 0
@@ -868,50 +1002,216 @@ pub fn method_arguments(
                     })
         })
     });
-    let written: Vec<String> = signature
-        .parameters
-        .iter()
-        .enumerate()
-        .map(|(position, (ty, slot))| {
-            let name = names
-                .get(usize::from(*slot))
-                .cloned()
-                .unwrap_or_else(|| format!("arg{slot}"));
-            let varargs = signature.varargs && position + 1 == signature.parameters.len();
-            let ty = source_names.reference(ty).unwrap_or_else(|| ty.to_owned());
-            let ty = type_annotations
+    let mut written = String::from("(");
+    for (position, (ty, slot)) in signature.parameters.iter().enumerate() {
+        if position > 0 {
+            written.push_str(", ");
+        }
+        let name = names
+            .get(usize::from(*slot))
+            .cloned()
+            .unwrap_or_else(|| format!("arg{slot}"));
+        let varargs = signature.varargs && position + 1 == signature.parameters.len();
+        let ty = source_names.reference(ty).unwrap_or_else(|| ty.to_owned());
+        // A variable-arity parameter is an array, which has no slot for an annotation.
+        let varargs = varargs_type(&ty, varargs);
+        let ty = AnnotatedType::qualified(
+            &ty,
+            type_annotations
                 .get(position)
-                .filter(|items| !items.is_empty())
-                .and_then(|items| decorate_qualified_type(&ty, items))
-                .unwrap_or(ty);
-            let ty = varargs_type(&ty, varargs);
-            let annotations = parameter_annotations
-                .get(position)
-                .into_iter()
-                .flatten()
-                .map(|annotation| format!("{annotation} "))
-                .collect::<String>();
-            let final_word = if proved
-                .and_then(|parameters| parameters.get(position))
-                .is_some_and(|parameter| parameter.slot == *slot && parameter.is_final)
-            {
-                "final "
-            } else {
-                ""
-            };
-            format!("{annotations}{final_word}{ty} {name}")
+                .map_or(&[][..], Vec::as_slice),
+        )
+        .unwrap_or(AnnotatedType::Plain(&varargs));
+        let annotations = parameter_annotations
+            .get(position)
+            .into_iter()
+            .flatten()
+            .map(|annotation| format!("{annotation} "))
+            .collect::<String>();
+        let final_word = if proved
+            .and_then(|parameters| parameters.get(position))
+            .is_some_and(|parameter| parameter.slot == *slot && parameter.is_final)
+        {
+            "final "
+        } else {
+            ""
+        };
+        written.push_str(&annotations);
+        written.push_str(final_word);
+        ty.append_to(&mut written);
+        written.push(' ');
+        written.push_str(&name);
+    }
+    written.push(')');
+    written
+}
+
+/// One declaration's type with the type-use annotations it carries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AnnotatedType<'a> {
+    /// The type exactly as supplied; no annotation is inserted into it.
+    Plain(&'a str),
+    /// A qualified, non-array, non-nested source type with its annotations after the qualifier.
+    Qualified {
+        qualifier: &'a str,
+        simple: &'a str,
+        uses: &'a [String],
+    },
+}
+
+impl<'a> AnnotatedType<'a> {
+    /// The `qualify_type_descriptor` admission in source spelling: the same qualified, non-array,
+    /// no-`$` rule, and only for a type that has an annotation to write. Any other spelling has
+    /// no slot for an annotation and stays plain.
+    pub(crate) fn qualified(ty: &'a str, uses: &'a [String]) -> Option<Self> {
+        if uses.is_empty() {
+            return None;
+        }
+        let (package, simple) = ty.rsplit_once('.')?;
+        if package.is_empty() || simple.contains('$') || ty.contains("[]") {
+            return None;
+        }
+        Some(Self::Qualified {
+            qualifier: package,
+            simple,
+            uses,
         })
-        .collect();
-    format!("({})", written.join(", "))
+    }
+
+    /// Write this type into `out`, the one place a declaration writes it.
+    pub(crate) fn append_to(&self, out: &mut String) {
+        match self {
+            Self::Plain(ty) => out.push_str(ty),
+            Self::Qualified {
+                qualifier,
+                simple,
+                uses,
+            } => {
+                out.push_str(qualifier);
+                out.push('.');
+                out.push_str(&uses.join(" "));
+                out.push(' ');
+                out.push_str(simple);
+            }
+        }
+    }
 }
 
 /// Decorate the selected qualified, non-array source type with its type-use annotations.
 pub fn decorate_qualified_type(ty: &str, annotations: &[String]) -> Option<String> {
-    let (package, simple) = ty.rsplit_once('.')?;
-    if package.is_empty() || simple.contains('$') || ty.contains("[]") {
+    let mut text = String::new();
+    AnnotatedType::qualified(ty, annotations)?.append_to(&mut text);
+    Some(text)
+}
+
+/// The proved capture constructor of one member family, emitted over borrowed physical facts: the
+/// annotated declaration line, the fixed `super(); return;` body its exact instruction template
+/// states, and the byte range of the declaration's own line in that text — from before its
+/// indentation (after any declaration annotation line) through the opening brace, excluding the
+/// newline.
+///
+/// The capture certificate's template has no source-level constructor work beyond the direct
+/// zero-argument super call. Its implicit first parameter and field write are omitted together;
+/// ordinary parameters and their annotations retain descriptor positions. The declaration and
+/// its annotations are written directly into one buffer, and the range is recorded at that
+/// writer's cursor: before the declaration's indentation and after its opening brace, so the
+/// caller records the header's spans without searching the finished text.
+///
+/// `None` refuses a constructor whose source facts this writer cannot state: a member that is not
+/// `<init>`, a declaration that does not end at the parameter list, any marker or annotation
+/// refusal, a type-use position this fixed body cannot own, flags beyond a visibility, a
+/// descriptor that is not a void constructor with at least the captured formal, annotation
+/// cardinalities that do not match the descriptor's positions, or an annotation on the captured
+/// position. A failed type-use spelling refuses rather than falling back.
+#[allow(clippy::too_many_arguments)]
+pub fn member_capture_constructor_text(
+    identity: &PhysicalMethodId,
+    access_flags: u16,
+    declaration: Option<&str>,
+    markers: &[String],
+    member_annotations: &crate::report::MemberAnnotationUses,
+    parameter_annotations: &crate::report::ParameterAnnotationUses,
+    type_annotations: &crate::report::TypeAnnotationUses,
+    simple_name: &str,
+) -> Option<(String, Range<usize>)> {
+    if identity.name.0 != b"<init>"
+        || !declaration.is_some_and(|declaration| declaration.ends_with(')'))
+        || !markers.is_empty()
+        || !member_annotations.refusals.is_empty()
+        || !parameter_annotations.refusals.is_empty()
+        || !type_annotations.refusals.is_empty()
+        || !type_annotations.field_uses.is_empty()
+        || !type_annotations.return_uses.is_empty()
+        || access_flags & !(ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED) != 0
+    {
         return None;
     }
-    Some(format!("{package}.{} {simple}", annotations.join(" ")))
+    let signature = method_descriptor(&identity.descriptor.0, false, false)?;
+    if signature.returns.is_some() || signature.parameters.is_empty() {
+        return None;
+    }
+    if parameter_annotations.uses_by_position.len() != signature.parameters.len()
+        || type_annotations.parameter_uses.len() != signature.parameters.len()
+    {
+        return None;
+    }
+    if parameter_annotations
+        .uses_by_position
+        .first()
+        .is_some_and(|uses| !uses.is_empty())
+        || type_annotations
+            .parameter_uses
+            .first()
+            .is_some_and(|uses| !uses.is_empty())
+    {
+        return None;
+    }
+    let mut text = String::new();
+    for annotation in &member_annotations.uses {
+        text.push_str("    ");
+        text.push_str(annotation);
+        text.push('\n');
+    }
+    let header_start = text.len();
+    text.push_str("    ");
+    if let Some(word) = visibility(access_flags) {
+        text.push_str(word);
+        text.push(' ');
+    }
+    text.push_str(simple_name);
+    text.push('(');
+    for (ordinary_index, (ty, _)) in signature.parameters.iter().skip(1).enumerate() {
+        if ordinary_index != 0 {
+            text.push_str(", ");
+        }
+        let position = ordinary_index + 1;
+        for annotation in parameter_annotations
+            .uses_by_position
+            .get(position)
+            .into_iter()
+            .flatten()
+        {
+            text.push_str(annotation);
+            text.push(' ');
+        }
+        let type_uses = type_annotations
+            .parameter_uses
+            .get(position)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let ty = if type_uses.is_empty() {
+            AnnotatedType::Plain(ty)
+        } else {
+            AnnotatedType::qualified(ty, type_uses)?
+        };
+        ty.append_to(&mut text);
+        text.push_str(&format!(" arg{ordinary_index}"));
+    }
+    text.push(')');
+    text.push_str(" {");
+    let header_end = text.len();
+    text.push_str("\n        super();\n        return;\n    }\n");
+    Some((text, header_start..header_end))
 }
 
 /// Complete ordinary member declaration policy over supplied same-run facts.
@@ -982,44 +1282,15 @@ pub fn spell_method_declaration(
             return (Some(declaration), None);
         }
         let (name, aliased) = crate::names::method_declaration_name(raw_name.raw());
-        let mut words: Vec<&str> = Vec::new();
-        words.extend(visibility(flags));
-        if flags & ACC_STATIC != 0 {
-            words.push("static");
-        }
-        if flags & ACC_FINAL != 0 {
-            words.push("final");
-        }
-        if flags & ACC_ABSTRACT != 0 {
-            words.push("abstract");
-        }
-        if flags & ACC_NATIVE != 0 {
-            words.push("native");
-        }
-        if flags & ACC_SYNCHRONIZED != 0 {
-            words.push("synchronized");
-        }
-        if flags & ACC_STRICT != 0 {
-            words.push("strictfp");
-        }
-        if is_default_method(class_flags, flags, has_code) {
-            words.push("default");
-        }
         let returns = signature.returns.as_deref().unwrap_or("void");
         let returns = source_names
             .reference(returns)
             .unwrap_or_else(|| returns.to_owned());
-        let returns = if return_type_annotations.is_empty() {
-            returns
-        } else {
-            decorate_qualified_type(&returns, return_type_annotations).unwrap_or(returns)
-        };
+        let returns = AnnotatedType::qualified(&returns, return_type_annotations)
+            .unwrap_or(AnnotatedType::Plain(&returns));
         let mut declaration = String::new();
-        for word in words {
-            declaration.push_str(word);
-            declaration.push(' ');
-        }
-        declaration.push_str(&returns);
+        append_method_modifiers(&mut declaration, flags, has_code, class_flags);
+        returns.append_to(&mut declaration);
         declaration.push(' ');
         declaration.push_str(&name);
         declaration.push_str(&method_arguments(
@@ -1126,11 +1397,44 @@ pub fn nested_member_class_header(
 }
 
 /// Complete class/interface/enum/annotation declaration spelling; no physical read or publication.
+///
+/// The physical class's own `ACC_STATIC` is not a fact of this declaration: the flag says that a
+/// nested row declares a static member, not how the class's source spells itself, so the root and
+/// ordinary spellings ignore it even when malformed bytes carry it. A folded member whose lexical
+/// row states it passes that fact to the shared grammar instead.
 #[allow(clippy::too_many_arguments)]
 pub fn class_declaration_with_types(
     name: &str,
     this_class: &JvmString,
     flags: u16,
+    super_class: Option<&JvmString>,
+    interfaces: &[JvmString],
+    parameters: Option<&str>,
+    generic_superclass: Option<&str>,
+    generic_interfaces: Option<&[String]>,
+) -> Option<String> {
+    class_declaration_with_lexical_static(
+        name,
+        this_class,
+        flags,
+        false,
+        super_class,
+        interfaces,
+        parameters,
+        generic_superclass,
+        generic_interfaces,
+    )
+}
+
+/// The one declaration grammar, with the `static` a folded child's lexical nested row states about
+/// the declaration's scope: `static` is a modifier and takes its place after the visibility and
+/// before the other modifiers and the kind. The physical flags never contribute it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn class_declaration_with_lexical_static(
+    name: &str,
+    this_class: &JvmString,
+    flags: u16,
+    lexical_static: bool,
     super_class: Option<&JvmString>,
     interfaces: &[JvmString],
     parameters: Option<&str>,
@@ -1153,6 +1457,9 @@ pub fn class_declaration_with_types(
     let enumeration = !interface && flags & ACC_ENUM != 0;
     let mut words: Vec<&str> = Vec::new();
     words.extend(visibility(flags));
+    if lexical_static {
+        words.push("static");
+    }
     if !interface {
         if flags & ACC_ABSTRACT != 0 && !enumeration {
             words.push("abstract");
@@ -1225,16 +1532,25 @@ pub fn field_type(descriptor: &[u8]) -> Option<String> {
     Some(type_of_component(facts.single()?)?.spell().to_owned())
 }
 
-/// Complete field declaration and its existing alias/descriptor marker.
+/// Complete field declaration policy and its existing alias/descriptor marker. The proved type
+/// uses are written in the type's own slot; declaration annotations are refused when no
+/// declaration is spelled. Consumes only supplied facts; the caller owns the physical field and
+/// report transaction.
 pub fn spell_field_declaration(
     raw_name: &JvmString,
     descriptor: &JvmString,
     flags: u16,
     source_names: SourceClassNames<'_>,
     constant: Option<&crate::metadata_literal::MemberDefault>,
+    type_annotations: &[String],
+    member_annotations: &mut crate::report::MemberAnnotationUses,
 ) -> (Option<String>, Option<String>) {
     let Some(ty) = field_type(&descriptor.raw().0).and_then(|ty| source_names.reference(&ty))
     else {
+        crate::metadata_literal::refuse_uses(
+            member_annotations,
+            "field descriptor cannot be spelled as a Java declaration",
+        );
         return (
             None,
             Some(format!(
@@ -1245,7 +1561,8 @@ pub fn spell_field_declaration(
         );
     };
     let (name, aliased) = crate::names::written_name(&raw_name.raw().0);
-    let declaration = field_declaration_with_type(raw_name, flags, &ty, constant);
+    let ty = AnnotatedType::qualified(&ty, type_annotations).unwrap_or(AnnotatedType::Plain(&ty));
+    let declaration = field_declaration(raw_name, flags, ty, constant);
     (Some(declaration), aliased.then(|| format!(
         "// jarde: the field's raw name `{}` is not a Java identifier; it is written as `{name}`",
         crate::comment_text(&raw_name.escaped())
@@ -1257,6 +1574,16 @@ pub fn field_declaration_with_type(
     raw_name: &JvmString,
     flags: u16,
     ty: &str,
+    constant: Option<&crate::metadata_literal::MemberDefault>,
+) -> String {
+    field_declaration(raw_name, flags, AnnotatedType::Plain(ty), constant)
+}
+
+/// The field's type is written once, in its own slot, with its annotations when it has a slot.
+fn field_declaration(
+    raw_name: &JvmString,
+    flags: u16,
+    ty: AnnotatedType<'_>,
     constant: Option<&crate::metadata_literal::MemberDefault>,
 ) -> String {
     let (name, _) = crate::names::written_name(&raw_name.raw().0);
@@ -1279,7 +1606,7 @@ pub fn field_declaration_with_type(
         declaration.push_str(word);
         declaration.push(' ');
     }
-    declaration.push_str(ty);
+    ty.append_to(&mut declaration);
     declaration.push(' ');
     declaration.push_str(&name);
     if let Some(constant) = constant {
@@ -1287,39 +1614,4 @@ pub fn field_declaration_with_type(
         declaration.push_str(&constant.spelling());
     }
     declaration
-}
-
-/// Place field type annotations and refuse declaration annotations without a source position.
-/// Consumes only supplied facts; the caller owns the physical field and report transaction.
-pub fn place_field_annotations(
-    declaration: &mut Option<String>,
-    descriptor: &[u8],
-    source_names: SourceClassNames<'_>,
-    type_annotations: &[String],
-    member_annotations: &mut crate::report::MemberAnnotationUses,
-) {
-    if let Some(text) = declaration.as_ref()
-        && let (Some(ty), Some(decorated)) = (
-            field_type(descriptor).map(|ty| source_names.reference(&ty).unwrap_or(ty)),
-            field_type(descriptor).and_then(|ty| {
-                decorate_qualified_type(source_names.reference(&ty)?.as_str(), type_annotations)
-            }),
-        )
-        && !type_annotations.is_empty()
-    {
-        *declaration = Some(replace_first(text, &ty, &decorated));
-    }
-    if declaration.is_none() {
-        crate::metadata_literal::refuse_uses(
-            member_annotations,
-            "field descriptor cannot be spelled as a Java declaration",
-        );
-    }
-}
-
-fn replace_first(text: &str, from: &str, to: &str) -> String {
-    text.find(from).map_or_else(
-        || text.to_owned(),
-        |at| format!("{}{}{}", &text[..at], to, &text[at + from.len()..]),
-    )
 }

@@ -2,7 +2,7 @@
 //! This is a crate-private module connected by `facade.rs` under cfg(test).
 
 use super::*;
-use jarde_java::source_proof::RecoveryHeaders;
+use jarde_java::class_unit::channels::source_proof::RecoveryHeaders;
 
 const PARENT_OWNED: &[u8] = include_bytes!(
     "../crates/jarde-java/tests/fixtures/s2b-member-loader-r1/classes/parent/owned/ParentOwned.class"
@@ -94,34 +94,29 @@ fn parent_probe(
 ) -> (
     DependencyProofResult<DependencyResult<ResolvedMemberRef>>,
     Vec<ArtifactDependency>,
-    ExecutionReport,
+    Option<ExecutionReport>,
     UsageSnapshot,
 ) {
     let mut limits = test_limits();
     limits.method_bodies = 0;
     let mut budget = Budget::new(limits);
-    let mut execution = ExecutionReport::Complete {
-        usage: budget.usage(),
-    };
-    let mut inputs = Vec::new();
-    let mut cache = std::collections::BTreeMap::new();
-    let mut reads = RecoveryHeaderReads {
+    // The port one method proof runs on: the same-run IR is its known class header.
+    let mut port = crate::fact_port::FactPortImpl::open(
         content,
-        environment: &request.environment,
-        enclosing: Some(&request.method),
-        ir: Some(ir),
-        cache: &mut cache,
-        execution: &mut execution,
-        inputs: &mut inputs,
-    };
+        &request.environment,
+        Some(&request.method),
+        Some(crate::fact_port::FactPortClass::Driver { ir, read: None }),
+    )
+    .expect("the parent-domain header scope opens");
     let symbol = jarde_reader::model::SymbolRef::Method {
         owner: JvmBytes(b"identity/Foo".to_vec()),
         name: JvmBytes(b"label".to_vec()),
         descriptor: JvmBytes(b"()Ljava/lang/String;".to_vec()),
     };
-    let result = reads.resolve_member(&symbol, ReferenceUse::InvokeStatic, &mut budget);
+    let result = port.resolve_member(&symbol, ReferenceUse::InvokeStatic, &mut budget);
     let usage = budget.usage();
-    (result, inputs, execution, usage)
+    let effects = port.take_effects();
+    (result, effects.dependencies, effects.execution, usage)
 }
 
 #[test]
@@ -264,7 +259,9 @@ fn parent_method_ir_and_member_resolution_keep_the_parent_definition_loader() {
             .any(|input| input.definition == unexpected_child_foo)
     );
     assert_eq!(usage.method_bodies, 0);
-    assert!(matches!(&execution, ExecutionReport::Complete { usage } if usage.method_bodies == 0));
+    assert!(
+        matches!(&execution, Some(ExecutionReport::Complete { usage }) if usage.method_bodies == 0)
+    );
     println!(
         "parent method CP resolution: binding={binding:?}, dependencies={inputs:?}, execution={execution:?}, resolver_budget_usage={usage:?}"
     );

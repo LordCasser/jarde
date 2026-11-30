@@ -634,3 +634,59 @@ fn budget_and_cancellation_stop_the_whole_fold_atomically() {
         other => panic!("a cancelled run still answers: {other:?}"),
     }
 }
+
+/// The five direct nests appear together, and only once `output_bytes` covers the unlimited
+/// run. One byte under that usage still stops, and the published body is the pre-fold pool
+/// spelling — nonempty, and not a prefix of the nested declarations. An empty stop is a
+/// different, lower cap (the skeleton charge); this limit is the highest one that still stops
+/// with a body.
+#[test]
+fn a_stopped_five_member_fold_publishes_no_nested_prefix() {
+    let (jar, _) = compile_family("five-stop", M1_SOURCE);
+    let full = source_of(&jar, "M1");
+    let mut low = task_limits();
+    low.output_bytes = full.usage.output_bytes - 1;
+    let stopped = source_with(&jar, "M1", low);
+    assert!(
+        matches!(
+            stopped.execution,
+            ExecutionReport::Partial { .. } | ExecutionReport::Failed { .. }
+        ),
+        "the byte under the unlimited output still stops: {:?}",
+        stopped.execution
+    );
+    let body: String = stopped
+        .text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!body.trim().is_empty(), "this stop keeps the pre-fold body");
+    let nests = [
+        "static class Base",
+        "static interface Ctrl",
+        "static class Deep",
+        "static class Err",
+        "static class Inner",
+    ];
+    let present: Vec<_> = nests
+        .into_iter()
+        .filter(|nest| body.contains(nest))
+        .collect();
+    assert!(
+        present.is_empty() || present.len() == nests.len(),
+        "a stopped five-member fold published only some nests: {present:?}\n{body}"
+    );
+    assert!(
+        !(body.contains("static class Base") && !body.contains("static class Err")),
+        "half fold: static class Base without static class Err\n{body}"
+    );
+    assert!(
+        present.is_empty(),
+        "one byte under the fold's output publishes no nested declaration\n{body}"
+    );
+    assert!(
+        body.contains("M1$"),
+        "the stopped root keeps the pool spelling\n{body}"
+    );
+}

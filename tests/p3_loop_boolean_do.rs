@@ -264,11 +264,7 @@ fn body_continue_and_break_edges_recover_with_original_trace_and_sources() {
         "the nested-switch source reproduces its audited class"
     );
     assert_eq!(
-        run_java_named(
-            &scratch.path().to_path_buf(),
-            "DoWhileCoreRunner",
-            "original"
-        ),
+        run_java_named(scratch.path(), "DoWhileCoreRunner", "original"),
         "basic:0=1:trace=1\nbasic:1=1:trace=1\nbasic:4=1234:trace=1234\ncontinue:1=1:trace=1\ncontinue:4=134:trace=134\nbreak:1=1:trace=1\nbreak:5=12:trace=12\nswitch:2=199:trace=0\nswitch:3=19939:trace=0\n",
         "the original class fixes each transfer's return value and visible trace"
     );

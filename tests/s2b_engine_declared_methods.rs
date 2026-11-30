@@ -1402,6 +1402,198 @@ fn engine_constructor_only_mid_closes_declared_header_and_prologue_atomically() 
     }
 }
 
+/// A late-refused class header leaves the class raw, so no ordinary method `Signature` may
+/// project `H<Value>`: the current class has no published type parameter to apply. Arrays,
+/// nested arguments and wildcard bounds are part of the same application, while another class's
+/// arguments and a raw `H` still project. A published header keeps its self-applying method.
+#[test]
+fn ordinary_signature_does_not_apply_the_current_class_without_a_published_header() {
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "jarde-s2b-self-application-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock is after the epoch")
+            .as_nanos()
+    )));
+    let sources = scratch.0.join("src");
+    let classes = scratch.0.join("classes");
+    std::fs::create_dir_all(&sources).expect("the source directory is created");
+    std::fs::create_dir_all(&classes).expect("the class directory is created");
+    for (name, text) in [
+        (
+            "Parent.java",
+            "package flow;\n\npublic class Parent<T> implements java.io.Serializable {\n    public Parent() {}\n}\n",
+        ),
+        ("Value.java", "package flow;\n\npublic class Value {}\n"),
+        (
+            "TypeTag.java",
+            "package flow;\n\nimport java.lang.annotation.ElementType;\nimport java.lang.annotation.Retention;\nimport java.lang.annotation.RetentionPolicy;\nimport java.lang.annotation.Target;\n\n@Target(ElementType.TYPE_USE)\n@Retention(RetentionPolicy.RUNTIME)\n@interface TypeTag {}\n",
+        ),
+        (
+            "H.java",
+            "package flow;\n\npublic class H<T> extends Parent<T> {\n    public @TypeTag T blocked;\n\n    public static H<Value> identity(H<Value> x) {\n        return x;\n    }\n\n    public static H<Value>[] array(H<Value>[] x) {\n        return x;\n    }\n\n    public static java.util.List<H<Value>> nested(java.util.List<H<Value>> x) {\n        return x;\n    }\n\n    public static H<? extends Value> wildcard(H<? extends Value> x) {\n        return x;\n    }\n\n    public static java.util.List<String> other(java.util.List<String> x) {\n        return x;\n    }\n\n    public static H raw(H x) {\n        return x;\n    }\n\n    public H() {\n        super();\n    }\n}\n",
+        ),
+        (
+            "Published.java",
+            "package flow;\n\npublic class Published<T> extends Parent<T> {\n    public T value;\n\n    public static Published<Value> self(Published<Value> x) {\n        return x;\n    }\n\n    public Published() {\n        super();\n    }\n}\n",
+        ),
+    ] {
+        std::fs::write(sources.join(name), text).expect("the source is written");
+    }
+    let compiled = std::process::Command::new("javac")
+        .args(["--release", "8", "-g", "-d"])
+        .arg(&classes)
+        .arg(sources.join("Parent.java"))
+        .arg(sources.join("Value.java"))
+        .arg(sources.join("TypeTag.java"))
+        .arg(sources.join("H.java"))
+        .arg(sources.join("Published.java"))
+        .output()
+        .expect("javac runs");
+    assert!(
+        compiled.status.success(),
+        "javac failed\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let compiled_classes: Vec<(Vec<u8>, Vec<u8>)> = [
+        "flow/Parent.class",
+        "flow/Value.class",
+        "flow/TypeTag.class",
+        "flow/H.class",
+        "flow/Published.class",
+    ]
+    .into_iter()
+    .map(|name| {
+        (
+            name.as_bytes().to_vec(),
+            std::fs::read(classes.join(name)).expect("the compiled class exists"),
+        )
+    })
+    .collect();
+    let mut entries: Vec<(&[u8], &[u8])> = PLATFORM_CLASSES.to_vec();
+    entries.extend(
+        compiled_classes
+            .iter()
+            .map(|(name, bytes)| (name.as_slice(), bytes.as_slice())),
+    );
+    let engine = Engine::new();
+    let mut open_budget = task_budget(&[]).expect("default open budget");
+    let app = engine
+        .open(ArtifactInput::bytes(jar(&entries)), &mut open_budget)
+        .expect("the application fixture opens");
+    let platform = engine
+        .open(
+            ArtifactInput::bytes(jar(PLATFORM_CLASSES)),
+            &mut open_budget,
+        )
+        .expect("the frozen platform fixture opens");
+    let request = class_request(&app, &platform, "flow/H");
+    let OperationOutcome::Performed(report) = engine
+        .class_source(
+            &[app.clone(), platform.clone()],
+            &request,
+            &mut task_budget(&[]).expect("default class-source budget"),
+        )
+        .expect("the H class-source request is valid")
+    else {
+        panic!("the compiled class resolves uniquely")
+    };
+    println!(
+        "SELF_APPLICATION_REPORT={}",
+        serde_json::to_string(&report).unwrap()
+    );
+    assert!(
+        report.text.contains("class H extends flow.Parent"),
+        "the refused class header stays raw: {}",
+        report.text
+    );
+    assert!(
+        !report.text.contains("class H<T> extends"),
+        "no class type parameter is published: {}",
+        report.text
+    );
+    for erased in [
+        "public static flow.H identity(flow.H x)",
+        "public static flow.H[] array(flow.H[] x)",
+        "public static java.util.List nested(java.util.List x)",
+        "public static flow.H wildcard(flow.H x)",
+    ] {
+        assert!(
+            report.text.contains(erased),
+            "the self-applying method keeps its erased declaration `{erased}`: {}",
+            report.text
+        );
+    }
+    for projected in [
+        "public static java.util.List<java.lang.String> other(java.util.List<java.lang.String> x)",
+        "public static flow.H raw(flow.H x)",
+    ] {
+        assert!(
+            report.text.contains(projected),
+            "a method with no current-class application still projects `{projected}`: {}",
+            report.text
+        );
+    }
+    assert!(
+        !report.text.contains("H<Value>") && !report.text.contains("H<? extends Value>"),
+        "the raw class H is not applied with type arguments: {}",
+        report.text
+    );
+    assert_eq!(
+        report
+            .text
+            .matches("unsupported (ordinary_generic_source_unproved): current class type application does not match the published class header")
+            .count(),
+        4,
+        "every self-applying parameter, result, array element, nested argument and wildcard bound refuses: {}",
+        report.text
+    );
+
+    let published_request = class_request(&app, &platform, "flow/Published");
+    let OperationOutcome::Performed(published) = engine
+        .class_source(
+            &[app.clone(), platform.clone()],
+            &published_request,
+            &mut task_budget(&[]).expect("default published-header budget"),
+        )
+        .expect("the Published class-source request is valid")
+    else {
+        panic!("the compiled control class resolves uniquely")
+    };
+    println!(
+        "PUBLISHED_HEADER_REPORT={}",
+        serde_json::to_string(&published).unwrap()
+    );
+    assert!(
+        published
+            .text
+            .contains("class Published<T extends java.lang.Object> extends flow.Parent<T>"),
+        "the control class publishes its generic header: {}",
+        published.text
+    );
+    assert!(
+        published.text.contains(
+            "public static flow.Published<flow.Value> self(flow.Published<flow.Value> x)"
+        ),
+        "a published header keeps the self-applying method: {}",
+        published.text
+    );
+    assert!(
+        !published
+            .text
+            .contains("generic Signature projection refused for `self("),
+        "the control method commits without the refusal: {}",
+        published.text
+    );
+}
+
 #[test]
 #[ignore = "requires python3 and S2B_CORRETTO8_HOME pointing to the pinned Corretto 8.432.06.1 JDK"]
 fn engine_inherited_generics_complete_family_matches_original_runtime() {

@@ -780,12 +780,10 @@ fn the_boundary_keeps_the_independent_members_and_quotes_only_the_dependent_slic
 
         // The class text carries both answers: the refused members keep their sentences and the
         // independent members their statements, in one presentation.
-        for sentence in [CROSSES_FALLBACK] {
-            assert!(
-                report.text.contains(sentence),
-                "{leg}: the class text keeps the refusal `{sentence}`"
-            );
-        }
+        assert!(
+            report.text.contains(CROSSES_FALLBACK),
+            "{leg}: the class text keeps the refusal `{CROSSES_FALLBACK}`"
+        );
         assert_nested_handler_presented(&report, leg);
         assert!(
             report.text.contains("return local1;") && report.text.contains("local1 = -1;"),

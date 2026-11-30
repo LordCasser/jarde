@@ -323,3 +323,166 @@ fn malformed_relation_scope_and_bridge_keep_the_root_physical() {
         assert!(!report.text.contains("class A<T>"), "{name}");
     }
 }
+
+#[test]
+fn unicode_owner_class_map_keeps_the_scalar_whole() {
+    let owner = "em01/𐐀Generic";
+    let root = renamed_owner(ROOT, owner);
+    let child = renamed_owner(CHILD, owner);
+    let report = class_report_named(&root, &child, owner, task_limits(&[]).unwrap());
+    assert!(is_projected(&report), "{:?}", report.member_family);
+    assert!(report.text.contains('𐐀'));
+    assert_eq!(
+        report.class_map.digest(),
+        *blake3::hash(report.text.as_bytes()).as_bytes()
+    );
+    for record in report.class_map.records() {
+        assert!(record.start <= record.end);
+        assert!(
+            report.text.get(record.start..record.end).is_some(),
+            "class_map span is not a text slice: {}..{}",
+            record.start,
+            record.end
+        );
+    }
+    let scalar = "𐐀".as_bytes();
+    let bytes = report.text.as_bytes();
+    let mut index = 0;
+    while index + scalar.len() <= bytes.len() {
+        if &bytes[index..index + scalar.len()] == scalar {
+            let interior = index + 1..index + scalar.len();
+            for record in report.class_map.records() {
+                assert!(
+                    !interior.contains(&record.start) && !interior.contains(&record.end),
+                    "class_map endpoint splits 𐐀 at [{index}, {}): {}..{}",
+                    index + scalar.len(),
+                    record.start,
+                    record.end
+                );
+            }
+            index += scalar.len();
+        } else {
+            index += 1;
+        }
+    }
+    let ClassSourceMemberFamily::Prepared {
+        projection: ClassSourceMemberProjection::Projected { derived },
+        ..
+    } = &report.member_family
+    else {
+        panic!(
+            "projected family has no derived ledger: {:?}",
+            report.member_family
+        );
+    };
+    assert!(
+        !derived.is_empty(),
+        "Projected.derived is empty; no ranges were invented"
+    );
+    let derived_are_slices = derived
+        .iter()
+        .all(|entry| entry.start <= entry.end && report.text.get(entry.start..entry.end).is_some());
+    if derived_are_slices {
+        assert_eq!(
+            report.class_map.records().len(),
+            derived.len(),
+            "class_map dropped live derived spans"
+        );
+        for (record, entry) in report.class_map.records().iter().zip(derived.iter()) {
+            assert_eq!(record.kind, entry.kind);
+            assert_eq!(record.start, entry.start);
+            assert_eq!(record.end, entry.end);
+            assert_eq!(record.anchors, entry.anchors);
+        }
+    }
+}
+
+#[test]
+fn class_map_keeps_the_compare_to_method_point() {
+    let report = class_report(ROOT, CHILD, task_limits(&[]).unwrap());
+    assert!(is_projected(&report), "{:?}", report.member_family);
+    assert_eq!(
+        report.class_map.digest(),
+        *blake3::hash(report.text.as_bytes()).as_bytes()
+    );
+    let ClassSourceMemberFamily::Prepared {
+        projection: ClassSourceMemberProjection::Projected { derived },
+        ..
+    } = &report.member_family
+    else {
+        panic!("{:?}", report.member_family);
+    };
+    let bridge_points: Vec<_> = derived
+        .iter()
+        .filter_map(|entry| {
+            entry.anchors.iter().find_map(|anchor| match anchor {
+                MemberFamilyPhysicalAnchor::MethodPoint { method, bci }
+                    if method.name.0 == b"compareTo"
+                        && method.descriptor.0 == b"(Ljava/lang/Object;)I" =>
+                {
+                    Some((entry, method, *bci))
+                }
+                _ => None,
+            })
+        })
+        .collect();
+    assert_eq!(bridge_points.len(), 1, "{derived:?}");
+    let (entry, method, bci) = bridge_points[0];
+    assert!(report.text.get(entry.start..entry.end).is_some());
+    let mapped = report.class_map.records().iter().find(|record| {
+        record.kind == entry.kind
+            && record.start == entry.start
+            && record.end == entry.end
+            && record.anchors.iter().any(|anchor| {
+                matches!(
+                    anchor,
+                    MemberFamilyPhysicalAnchor::MethodPoint {
+                        method: mapped,
+                        bci: mapped_bci,
+                    } if mapped == method && *mapped_bci == bci
+                )
+            })
+    });
+    assert!(
+        mapped.is_some(),
+        "class_map dropped the placed compareTo method point"
+    );
+}
+
+#[test]
+fn class_map_keeps_the_placed_generic_signatures() {
+    let report = class_report(ROOT, CHILD, task_limits(&[]).unwrap());
+    assert!(is_projected(&report), "{:?}", report.member_family);
+    assert_eq!(
+        report.class_map.digest(),
+        *blake3::hash(report.text.as_bytes()).as_bytes()
+    );
+    let ClassSourceMemberFamily::Prepared {
+        projection: ClassSourceMemberProjection::Projected { derived },
+        ..
+    } = &report.member_family
+    else {
+        panic!("{:?}", report.member_family);
+    };
+    let signatures: Vec<_> = derived
+        .iter()
+        .filter(|entry| entry.kind == MemberFamilyDerivedKind::MemberGenericSignature)
+        .collect();
+    assert!(!signatures.is_empty(), "{derived:?}");
+    for entry in signatures {
+        assert!(
+            report.text.get(entry.start..entry.end).is_some(),
+            "{}..{}",
+            entry.start,
+            entry.end
+        );
+        assert!(
+            report
+                .class_map
+                .records()
+                .iter()
+                .any(|record| record == entry),
+            "class_map dropped a placed generic signature: {entry:?}"
+        );
+    }
+}

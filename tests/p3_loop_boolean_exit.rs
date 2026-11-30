@@ -153,16 +153,15 @@ fn proved_header_test_chains_become_short_circuit_loop_conditions() {
         recovery(or_while).text
     );
 
-    for name in ["mixedWhile"] {
-        let refused = method(&report, name);
-        let text = &refused.text;
-        assert!(text.contains("@bytecode"), "`{name}` stays quoted:\n{text}");
-        assert_eq!(
-            recovery(refused).quality,
-            jarde_jvm::ir::Quality::Fallback,
-            "{name}"
-        );
-    }
+    let name = "mixedWhile";
+    let refused = method(&report, name);
+    let text = &refused.text;
+    assert!(text.contains("@bytecode"), "`{name}` stays quoted:\n{text}");
+    assert_eq!(
+        recovery(refused).quality,
+        jarde_jvm::ir::Quality::Fallback,
+        "{name}"
+    );
 }
 
 #[test]

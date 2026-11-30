@@ -4,11 +4,13 @@ mod task;
 use clap::Parser;
 use jarde::{
     AnalysisStage, ArtifactInput, ArtifactTreeReport, Budget, CalleeReadReport, ClassTarget,
-    ConsumerSchema, CountedBudgetDimension, Engine, EngineBytecodeReport, EngineHeaderReport,
-    EnumerationReport, Error, InspectionMode, JvmBytes, Limits, MethodAnalysisReport,
-    MethodAnalysisRequest, MethodSelector, PhysicalEntry, PhysicalMethodId, PhysicalScope,
-    PhysicalView, QueryCursor, QueryRelation, QueryReport, QueryRequest, QueryTarget,
-    RecoveryEvidenceRequest, RecoveryReport, ResolutionEnvironment, UsageSnapshot,
+    CompositeQueryCursor, CompositeQueryReport, CompositeQueryRequest, CompositeRecoveryStage,
+    CompositeResolutionStage, ConsumerSchema, CountedBudgetDimension, Engine, EngineBytecodeReport,
+    EngineHeaderReport, EnumerationReport, EnvironmentRequest, Error, InspectionMode, JvmBytes,
+    Limits, MethodAnalysisReport, MethodAnalysisRequest, MethodSelector, PhysicalEntry,
+    PhysicalMethodId, PhysicalScope, PhysicalView, QueryCursor, QueryRelation, QueryReport,
+    QueryRequest, QueryTarget, RecoveryEvidenceRequest, RecoveryReport, ResolutionEnvironment,
+    SourceTarget, SourceTreeManifest, SourceTreePathPolicy, SourceTreeRequest, UsageSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
@@ -182,6 +184,37 @@ enum Operation {
         #[serde(default)]
         evidence: Box<RecoveryEvidenceRequest>,
     },
+    /// Explicit three-stage composite query, declaration/dispatch resolution, and on-demand source
+    /// delivery request (S6). Thin pass-through to [`Engine::composite_query`].
+    CompositeQuery {
+        relation: QueryRelation,
+        target: QueryTarget,
+        physical: PhysicalScope,
+        consumers: ConsumerSchema,
+        /// `0` means "no page limit"; the scan still obeys `limits`.
+        max_items: u64,
+        #[serde(default)]
+        stage1_limits: Option<Box<RequestLimits>>,
+        #[serde(default)]
+        environment: Option<Box<EnvironmentRequest>>,
+        #[serde(default)]
+        resolution: Option<Box<CompositeResolutionStage>>,
+        #[serde(default)]
+        recovery: Option<Box<CompositeRecoveryStage>>,
+        #[serde(default)]
+        cursor: Option<Box<CompositeQueryCursor>>,
+    },
+    /// Artifact-level `.java` source tree and machine-readable manifest delivery (JV-B).
+    /// Thin pass-through to [`Engine::export_source_tree`].
+    SourceTree {
+        source_target: SourceTarget,
+        environment: Box<EnvironmentRequest>,
+        output_dir: PathBuf,
+        #[serde(default)]
+        copy_resources: bool,
+        #[serde(default)]
+        path_policy: SourceTreePathPolicy,
+    },
 }
 
 #[derive(Deserialize)]
@@ -270,6 +303,14 @@ enum OperationResult {
         report: Box<RecoveryReport>,
         /// Boxed for the same reason, and `None` exactly when no callee was read.
         callees: Option<Box<CalleeReadReport>>,
+    },
+    /// The library's own composite query report, unchanged.
+    CompositeQuery {
+        report: Box<CompositeQueryReport>,
+    },
+    /// The library's own source-tree delivery manifest, unchanged.
+    SourceTree {
+        manifest: Box<SourceTreeManifest>,
     },
 }
 
@@ -505,6 +546,61 @@ fn execute(
                         report: Box::new(report),
                         callees: callees.map(Box::new),
                     }
+                })
+        }
+        Operation::CompositeQuery {
+            relation,
+            target,
+            physical,
+            consumers,
+            max_items,
+            stage1_limits,
+            environment,
+            resolution,
+            recovery,
+            cursor,
+        } => {
+            let request = CompositeQueryRequest {
+                query: QueryRequest {
+                    relation,
+                    target,
+                    physical: PhysicalView {
+                        snapshot: snapshot.id().clone(),
+                        scope: physical,
+                    },
+                    consumers,
+                    max_items,
+                    cursor: None,
+                },
+                stage1_limits: stage1_limits.map(|l| (*l).into()),
+                environment: environment.map(|e| *e),
+                resolution: resolution.map(|r| *r),
+                recovery: recovery.map(|r| *r),
+                cursor: cursor.map(|c| *c),
+            };
+            engine
+                .composite_query(slice::from_ref(&snapshot), &request, budget)
+                .map(|report| OperationResult::CompositeQuery {
+                    report: Box::new(report),
+                })
+        }
+        Operation::SourceTree {
+            source_target,
+            environment,
+            output_dir,
+            copy_resources,
+            path_policy,
+        } => {
+            let request = SourceTreeRequest {
+                source_target,
+                environment: *environment,
+                copy_resources,
+                path_policy,
+            };
+            engine
+                .export_source_tree(slice::from_ref(&snapshot), &request, &output_dir, budget)
+                .map(|manifest| OperationResult::SourceTree {
+                    manifest: Box::new(manifest),
                 })
         }
     }

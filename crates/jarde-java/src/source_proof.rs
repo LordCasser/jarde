@@ -7,6 +7,7 @@
 use crate as jarde_java;
 use crate::StopReason;
 use crate::ast::{Expr, ExprKind, Type as JavaType};
+use crate::class_unit::model::{ClassSourceEnumConstructorText, ClassSourceEnumProjectionTexts};
 use crate::facts::{ACC_ABSTRACT, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, ACC_SYNTHETIC};
 use crate::names::source_class_name;
 use jarde_jvm::ir::MethodAnalysisRequest;
@@ -189,7 +190,6 @@ fn is_enum_candidate_name(name: &[u8]) -> bool {
 }
 
 /// Fact adapter only; does not establish method membership or trusted artifact provenance.
-#[doc(hidden)]
 pub fn enum_instruction(
     instruction: &InstructionFact,
     operands: Option<&InstructionOperands>,
@@ -1237,7 +1237,6 @@ fn proved_object_static_field(instruction: &EnumCodeInstruction) -> Option<Prove
 /// carry an explicit cast, `I` spells the bare value, `Z` spells the bare boolean keywords, and
 /// `C` spells a char literal for the values a char literal denotes (the compile-and-fold-equivalent
 /// `(char) v` cast covers the rest).
-#[doc(hidden)]
 pub fn narrowed_int_user_text(parameter: EnumIntUserParameter, value: i32) -> Option<String> {
     match parameter {
         EnumIntUserParameter::Byte => Some(format!("(byte) {value}")),
@@ -2547,7 +2546,9 @@ pub struct InitializerPrefixProof {
     pub constructor_bcis: Vec<u32>,
     pub source_arguments: Vec<Option<ProvedEnumSourceArgument>>,
     pub prefix_end_bci: u32,
-    pub factory_call_bci: u32,
+    /// BCI of `invokestatic $values()` (JDK 15+/23 `--release 8`), or `None` when JDK 8 `javac`
+    /// builds the `$VALUES` array inline inside `<clinit>`.
+    pub factory_call_bci: Option<u32>,
 }
 
 pub fn prove_initializer_prefix(
@@ -2797,8 +2798,8 @@ pub fn prove_initializer_prefix(
     }
     let factory_call = instructions
         .get(cursor)
-        .ok_or_else(|| "the `$values()` call is absent".to_owned())?;
-    if !method_reference(
+        .ok_or_else(|| "the `$VALUES` array builder or `$values()` call is absent".to_owned())?;
+    let factory_call_bci = if method_reference(
         factory_call,
         0xb8,
         owner,
@@ -2806,10 +2807,49 @@ pub fn prove_initializer_prefix(
         &values_descriptor(owner),
         false,
     ) {
+        unique_method(methods, b"$values", &values_descriptor(owner))?;
+        cursor += 1;
+        Some(factory_call.bci)
+    } else if !methods
+        .iter()
+        .any(|method| method.name.raw().0 == b"$values")
+    {
+        // Real JDK 8 javac builds `$VALUES` inline in `<clinit>`:
+        // `iconst/bipush/sipush/ldc N; anewarray Enum; (dup; iconst/.. i; getstatic Enum.C_i; aastore)*N`
+        let array_len = 2usize.saturating_add(constants.len().saturating_mul(4));
+        let Some(slice) = instructions.get(cursor..cursor + array_len) else {
+            return Err("the inline `$VALUES` array builder is truncated".to_owned());
+        };
+        if !int_constant(
+            &slice[0],
+            i32::try_from(constants.len()).unwrap_or(i32::MAX),
+        ) || !class_reference(&slice[1], 0xbd, owner)
+        {
+            return Err(
+                "the constant prefix neither calls `$values()` nor builds the exact `$VALUES` array"
+                    .to_owned(),
+            );
+        }
+        for (ordinal, (name, _)) in constants.iter().enumerate() {
+            let Ok(ordinal_i32) = i32::try_from(ordinal) else {
+                return Err("enum constant ordinal exceeds i32".to_owned());
+            };
+            let start = 2 + ordinal * 4;
+            if slice[start].opcode != 0x59
+                || !int_constant(&slice[start + 1], ordinal_i32)
+                || !field_reference(&slice[start + 2], 0xb2, owner, name, enum_descriptor)
+                || slice[start + 3].opcode != 0x53
+            {
+                return Err(format!(
+                    "inline `$VALUES` array element {ordinal} does not store the proved constant in order"
+                ));
+            }
+        }
+        cursor += array_len;
+        None
+    } else {
         return Err("the constant prefix does not call the unique `$values()` factory".to_owned());
-    }
-    unique_method(methods, b"$values", &values_descriptor(owner))?;
-    cursor += 1;
+    };
     if !field_reference(
         instructions
             .get(cursor)
@@ -2848,7 +2888,7 @@ pub fn prove_initializer_prefix(
         constructor_bcis,
         source_arguments,
         prefix_end_bci: prefix_end,
-        factory_call_bci: factory_call.bci,
+        factory_call_bci,
     })
 }
 
@@ -2930,7 +2970,7 @@ pub struct ProvedOrdinaryEnumConstantGroup {
     pub initializer_method_index: u64,
     pub values_method_index: u64,
     pub value_of_method_index: u64,
-    pub values_factory_method_index: u64,
+    pub values_factory_method_index: Option<u64>,
     /// The first BCI after the complete constants and `$VALUES` setup prefix.
     pub initializer_prefix_end_bci: u32,
     /// Number of same-run structured initializer statements in the prefix.
@@ -3130,9 +3170,16 @@ pub fn prove_ordinary_enum_group<'c, 'm>(
         Err(reason) => return Ok(refuse(&reason)),
     };
     let factory_descriptor = values_descriptor.clone();
-    let factory_index = match unique_method(method_headers, b"$values", &factory_descriptor) {
-        Ok(index) => index,
-        Err(reason) => return Ok(refuse(&reason)),
+    let factory_index = if method_headers
+        .iter()
+        .any(|method| method.name.raw().0 == b"$values")
+    {
+        match unique_method(method_headers, b"$values", &factory_descriptor) {
+            Ok(index) => Some(index),
+            Err(reason) => return Ok(refuse(&reason)),
+        }
+    } else {
+        None
     };
 
     let clinit = match selected_code(clinit_index) {
@@ -3151,9 +3198,12 @@ pub fn prove_ordinary_enum_group<'c, 'm>(
         Ok(code) => code,
         Err(reason) => return Ok(refuse(&reason)),
     };
-    let factory = match selected_code(factory_index) {
-        Ok(code) => code,
-        Err(reason) => return Ok(refuse(&reason)),
+    let factory = match factory_index {
+        Some(index) => match selected_code(index) {
+            Ok(code) => Some(code),
+            Err(reason) => return Ok(refuse(&reason)),
+        },
+        None => None,
     };
 
     let constructor_flags_valid =
@@ -3169,10 +3219,12 @@ pub fn prove_ordinary_enum_group<'c, 'm>(
         || !constructor_flags_valid
         || !exact_method_flags(&method_headers[values_index], ACC_PUBLIC | ACC_STATIC)
         || !exact_method_flags(&method_headers[value_of_index], ACC_PUBLIC | ACC_STATIC)
-        || !exact_method_flags(
-            &method_headers[factory_index],
-            ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC,
-        )
+        || factory_index.is_some_and(|index| {
+            !exact_method_flags(
+                &method_headers[index],
+                ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC,
+            )
+        })
     {
         return Ok(refuse(
             "a standard enum method has non-standard access flags",
@@ -3188,7 +3240,8 @@ pub fn prove_ordinary_enum_group<'c, 'm>(
             &method_headers[value_of_index],
             &[b"Code", b"MethodParameters"],
         )
-        || !allowed_method_attributes(&method_headers[factory_index], &[b"Code"])
+        || factory_index
+            .is_some_and(|index| !allowed_method_attributes(&method_headers[index], &[b"Code"]))
     {
         return Ok(refuse(
             "a standard enum method declares extra or duplicate attributes",
@@ -3214,8 +3267,10 @@ pub fn prove_ordinary_enum_group<'c, 'm>(
         constructor_index,
         values_index,
         value_of_index,
-        factory_index,
     ];
+    if let Some(index) = factory_index {
+        projected_methods.push(index);
+    }
     if let Some(index) = delegating_constructor_index {
         projected_methods.push(index);
     }
@@ -3364,7 +3419,9 @@ pub fn prove_ordinary_enum_group<'c, 'm>(
             "valueOf(String) does not preserve the standard Enum.valueOf behavior",
         ));
     }
-    if !prove_values_factory(factory, owner, &constants, field_headers) {
+    if let Some(factory) = factory
+        && !prove_values_factory(factory, owner, &constants, field_headers)
+    {
         return Ok(refuse(
             "$values() does not build the proved constants in field-table order",
         ));
@@ -3477,6 +3534,11 @@ pub fn prove_ordinary_enum_group<'c, 'm>(
             Err(reason) => return Ok(refuse(&reason)),
         }
     };
+    if factory_index.is_some() != prefix.factory_call_bci.is_some() {
+        return Ok(refuse(
+            "the `$values()` factory presence disagrees with the `<clinit>` `$VALUES` prefix",
+        ));
+    }
     if clinit.member_uses.iter().any(|use_site| {
         refers_to_projected_enum_member(
             &use_site.reference,
@@ -3563,7 +3625,8 @@ pub fn prove_ordinary_enum_group<'c, 'm>(
         initializer_method_index: u64::try_from(clinit_index).unwrap_or(u64::MAX),
         values_method_index: u64::try_from(values_index).unwrap_or(u64::MAX),
         value_of_method_index: u64::try_from(value_of_index).unwrap_or(u64::MAX),
-        values_factory_method_index: u64::try_from(factory_index).unwrap_or(u64::MAX),
+        values_factory_method_index: factory_index
+            .map(|index| u64::try_from(index).unwrap_or(u64::MAX)),
         initializer_prefix_end_bci: prefix.prefix_end_bci,
         initializer_prefix_statement_count: expected_write_bcis.len(),
     })))
@@ -3607,7 +3670,7 @@ fn expected_initializer_use(
     owner: &[u8],
     backing_name: &[u8],
     backing_store_bci: u32,
-    factory_call_bci: u32,
+    factory_call_bci: Option<u32>,
     constructor_bcis: &[u32],
     constructor_calls: &[InitializerConstructorCall],
 ) -> bool {
@@ -3628,7 +3691,7 @@ fn expected_initializer_use(
             descriptor,
             ..
         } => {
-            (use_site.bci == factory_call_bci
+            (factory_call_bci == Some(use_site.bci)
                 && target_owner == owner
                 && name.as_slice() == b"$values"
                 && descriptor.as_slice() == values_descriptor(owner).as_slice())
@@ -5629,6 +5692,31 @@ impl ReferenceClassHeader {
         })
     }
 
+    /// Assemble the selected declaration's complete header. The caller supplies a selected
+    /// header whose demand read completed; this maps the class-level facts as-is and models
+    /// Signature absence with the same scan every complete header uses.
+    pub fn from_selected_header(selected: &jarde_jvm::engine::SelectedHeader) -> Self {
+        let facts = &selected.facts;
+        Self {
+            loader: selected.defining_loader.clone(),
+            definition: selected.definition.clone(),
+            flags: facts.access_flags,
+            super_name: facts.super_class.as_ref().map(|name| name.raw().0.clone()),
+            interfaces: facts
+                .interfaces
+                .iter()
+                .map(|name| name.raw().0.clone())
+                .collect(),
+            methods: facts.methods.clone(),
+            fields: facts.fields.clone(),
+            generic_signatures: Self::signature_absence(
+                &facts.attributes,
+                &facts.fields,
+                &facts.methods,
+            ),
+        }
+    }
+
     /// Read only Signature and its erasure evidence from this header's own selected bytes.
     /// The caller retains definition/loader selection and shares the resulting bundle on clones.
     pub fn with_generic_signatures(
@@ -5817,11 +5905,6 @@ pub struct SnapshotReferenceShape {
     /// Zero for a scalar class, otherwise the number of reference-array dimensions.
     pub rank: u32,
 }
-pub struct SelectedInterfaceNode {
-    pub loader: LoaderId,
-    pub definition: PhysicalDefinitionId,
-    pub facts: ClassMemberFacts,
-}
 pub const SNAPSHOT_HIERARCHY_WALK_DEPTH: u64 = 8;
 
 /// A single relation walk supplies ordinary calls, local declarations and array stores. Real
@@ -5961,7 +6044,7 @@ fn reference_relation<H: RecoveryHeaders>(
                 // authority for positive edges; a missing nonterminal row stays Missing (the
                 // single-sided platform refusal stands).
                 let consult_platform = platform_allowed
-                    && (platform || depth == 0 || &loader != &runtime.load_domain.loader);
+                    && (platform || depth == 0 || loader != runtime.load_domain.loader);
                 let parents = if platform_allowed {
                     crate::assignability::platform_parents(runtime.profile.java_release, &name)
                         .filter(|parents| {
@@ -7333,32 +7416,291 @@ fn append_local_reference_relations<H: RecoveryHeaders>(
     Ok(())
 }
 
-pub fn interface_reaches(
-    start: &usize,
-    target: &usize,
-    graph: &std::collections::BTreeMap<usize, Vec<usize>>,
+/// Prove legal Java qualifiers and unique default targets for the IR's interface-special calls.
+/// An unresolved header declines its candidate. A request stop leaves through the header port's
+/// error type, including stops observed by the proof's own budget.
+pub fn prove_interface_super_calls<H: RecoveryHeaders>(
+    ir: &MethodIr,
+    headers: &mut H,
     budget: &mut Budget,
-) -> Result<Option<bool>> {
-    let mut pending = vec![*start];
+) -> std::result::Result<Vec<crate::report::InterfaceSuperCallInput>, H::Error> {
+    use std::collections::BTreeSet;
+
+    let Some(code) = ir.code() else {
+        return Ok(Vec::new());
+    };
+    let direct_interfaces = ir.direct_interfaces();
+    let mut candidates = BTreeSet::new();
+    for instruction in &code.instructions {
+        budget.poll()?;
+        budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+        if instruction.opcode != 0xb7 {
+            continue;
+        }
+        let Some(index) = instruction.constant_pool_index else {
+            continue;
+        };
+        let Ok(entry) = cp_entry(ir.constant_pool(), index) else {
+            continue;
+        };
+        let CpEntryKind::InterfaceMethodRef {
+            owner,
+            name,
+            descriptor,
+            ..
+        } = &entry.kind
+        else {
+            continue;
+        };
+        if direct_interfaces
+            .iter()
+            .filter(|interface| interface.raw() == owner)
+            .count()
+            != 1
+        {
+            continue;
+        }
+        candidates.insert((owner.0.clone(), name.0.clone(), descriptor.0.clone()));
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(declaration) = ir.declaration() else {
+        return Ok(Vec::new());
+    };
+    let current_class = declaration.class_name().0.as_slice();
+    let class_is_interface = declaration.class_access_flags() & ACC_INTERFACE != 0;
+    let distinct_interfaces: BTreeSet<_> = direct_interfaces
+        .iter()
+        .map(|name| name.raw().0.as_slice())
+        .collect();
+    if distinct_interfaces.len() != direct_interfaces.len() {
+        return Ok(Vec::new());
+    }
+    let caller = headers.caller_loader().clone();
+    let mut graph = SelectedInterfaceGraph::default();
+    let mut proved = Vec::new();
+    'candidate: for (owner, name, descriptor) in candidates {
+        let Some(header) = interface_super_header(headers, &caller, &owner, 0, budget)? else {
+            continue;
+        };
+        if !interface_source_type_accessible(current_class, &owner, header.flags) {
+            continue;
+        }
+        let Some(owner_index) = graph.ensure_interface_node(header, 0, headers, budget)? else {
+            continue;
+        };
+        for direct in direct_interfaces {
+            budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+            if direct.raw().0 == owner {
+                continue;
+            }
+            let Some(header) =
+                interface_super_header(headers, &caller, &direct.raw().0, 0, budget)?
+            else {
+                continue 'candidate;
+            };
+            let Some(direct_index) = graph.ensure_interface_node(header, 0, headers, budget)?
+            else {
+                continue 'candidate;
+            };
+            if interface_reaches(direct_index, owner_index, &graph.nodes, budget)? {
+                continue 'candidate;
+            }
+        }
+        if !class_is_interface
+            && !graph.superclass_path_clear(ir, current_class, owner_index, headers, budget)?
+        {
+            continue;
+        }
+        if unique_source_default(owner_index, &name, &descriptor, &graph.nodes, budget)? {
+            let (owner, name, descriptor) = (JvmBytes(owner), JvmBytes(name), JvmBytes(descriptor));
+            if source_method_target_is_spellable(&owner, &name, &descriptor) {
+                proved.push(crate::report::InterfaceSuperCallInput {
+                    owner,
+                    name,
+                    descriptor,
+                });
+            }
+        }
+    }
+    Ok(proved)
+}
+
+fn interface_super_header<H: RecoveryHeaders>(
+    headers: &mut H,
+    loader: &LoaderId,
+    name: &[u8],
+    depth: u64,
+    budget: &mut Budget,
+) -> std::result::Result<Option<ReferenceClassHeader>, H::Error> {
+    budget.observe_dependency_depth(depth)?;
+    Ok(headers.selected_from(loader, name, budget)?.found())
+}
+
+#[derive(Default)]
+struct SelectedInterfaceGraph {
+    bindings: std::collections::HashMap<(LoaderId, PhysicalDefinitionId), InterfaceVisit>,
+    nodes: Vec<SelectedInterfaceNode>,
+}
+
+enum InterfaceVisit {
+    Active,
+    Complete(usize),
+}
+
+struct SelectedInterfaceNode {
+    parents: Vec<usize>,
+    height: u64,
+    methods: Vec<MemberHeader>,
+}
+
+impl SelectedInterfaceGraph {
+    fn ensure_interface_node<H: RecoveryHeaders>(
+        &mut self,
+        header: ReferenceClassHeader,
+        depth: u64,
+        headers: &mut H,
+        budget: &mut Budget,
+    ) -> std::result::Result<Option<usize>, H::Error> {
+        budget.poll()?;
+        if header.flags & ACC_INTERFACE == 0 {
+            return Ok(None);
+        }
+        let binding = (header.loader, header.definition);
+        match self.bindings.get(&binding) {
+            Some(InterfaceVisit::Active) => return Ok(None),
+            Some(&InterfaceVisit::Complete(index)) => {
+                // A shared ancestor can be reached again along a deeper path in the diamond.
+                budget.observe_dependency_depth(depth.saturating_add(self.nodes[index].height))?;
+                return Ok(Some(index));
+            }
+            None => {}
+        }
+        self.bindings
+            .insert(binding.clone(), InterfaceVisit::Active);
+        let node = (|| -> std::result::Result<_, H::Error> {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut parents = Vec::with_capacity(header.interfaces.len());
+            let mut height = 0_u64;
+            let child_depth = depth.saturating_add(1);
+            for name in &header.interfaces {
+                budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                if !seen.insert(name) {
+                    return Ok(None);
+                }
+                let Some(parent) =
+                    interface_super_header(headers, &binding.0, name, child_depth, budget)?
+                else {
+                    return Ok(None);
+                };
+                let Some(index) =
+                    self.ensure_interface_node(parent, child_depth, headers, budget)?
+                else {
+                    return Ok(None);
+                };
+                height = height.max(self.nodes[index].height.saturating_add(1));
+                parents.push(index);
+            }
+            budget.observe_dependency_depth(depth.saturating_add(height))?;
+            Ok(Some(SelectedInterfaceNode {
+                parents,
+                height,
+                methods: header.methods,
+            }))
+        })();
+        self.bindings.remove(&binding);
+        let Some(node) = node? else {
+            return Ok(None);
+        };
+        let index = self.nodes.len();
+        self.nodes.push(node);
+        self.bindings
+            .insert(binding, InterfaceVisit::Complete(index));
+        Ok(Some(index))
+    }
+
+    fn superclass_path_clear<H: RecoveryHeaders>(
+        &mut self,
+        ir: &MethodIr,
+        current_class: &[u8],
+        owner_index: usize,
+        headers: &mut H,
+        budget: &mut Budget,
+    ) -> std::result::Result<bool, H::Error> {
+        let Some(mut class_name) = ir.direct_super_class().map(|name| name.0.clone()) else {
+            return Ok(current_class == b"java/lang/Object");
+        };
+        let mut loader = headers.caller_loader().clone();
+        let mut seen_classes = std::collections::HashSet::new();
+        let mut depth = 0_u64;
+        loop {
+            budget.poll()?;
+            if class_name == b"java/lang/Object" {
+                // The JVM's fixed root needs no host JDK header.
+                return Ok(true);
+            }
+            depth = depth.saturating_add(1);
+            let Some(class) = interface_super_header(headers, &loader, &class_name, depth, budget)?
+            else {
+                return Ok(false);
+            };
+            if class.flags & ACC_INTERFACE != 0
+                || !seen_classes.insert((class.loader.clone(), class.definition))
+            {
+                return Ok(false);
+            }
+            loader = class.loader;
+            let mut seen_interfaces = std::collections::BTreeSet::new();
+            for interface in &class.interfaces {
+                budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                let Some(header) =
+                    interface_super_header(headers, &loader, interface, depth, budget)?
+                else {
+                    return Ok(false);
+                };
+                if !seen_interfaces.insert(interface) {
+                    return Ok(false);
+                }
+                let Some(interface_index) =
+                    self.ensure_interface_node(header, depth, headers, budget)?
+                else {
+                    return Ok(false);
+                };
+                if interface_reaches(interface_index, owner_index, &self.nodes, budget)? {
+                    return Ok(false);
+                }
+            }
+            let Some(parent) = class.super_name else {
+                return Ok(false);
+            };
+            class_name = parent;
+        }
+    }
+}
+
+fn interface_reaches(
+    start: usize,
+    target: usize,
+    nodes: &[SelectedInterfaceNode],
+    budget: &mut Budget,
+) -> Result<bool> {
+    let mut pending = vec![start];
     let mut visited = std::collections::BTreeSet::new();
     while let Some(owner) = pending.pop() {
         budget.poll()?;
         budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
-        if &owner == target {
-            return Ok(Some(true));
+        if owner == target {
+            return Ok(true);
         }
-        if !visited.insert(owner) {
-            continue;
+        if visited.insert(owner) {
+            pending.extend(nodes[owner].parents.iter().copied());
         }
-        let Some(parents) = graph.get(&owner) else {
-            return Ok(None);
-        };
-        pending.extend(parents.iter().cloned());
     }
-    Ok(Some(false))
+    Ok(false)
 }
 
-pub fn interface_source_type_accessible(current: &[u8], owner: &[u8], flags: u16) -> bool {
+fn interface_source_type_accessible(current: &[u8], owner: &[u8], flags: u16) -> bool {
     // A nested interface qualifier is spelled by the binary name the bytes carry — the same name
     // the class-source header writes in its own `implements` clause (`implements F1$A`), because
     // that presentation keeps `$` as an identifier character rather than inventing a nesting
@@ -7375,12 +7717,11 @@ pub fn package_name(owner: &[u8]) -> &[u8] {
         .map_or(&[], |slash| &owner[..slash])
 }
 
-pub fn unique_source_default(
+fn unique_source_default(
     root: usize,
     name: &[u8],
     descriptor: &[u8],
     nodes: &[SelectedInterfaceNode],
-    graph: &std::collections::BTreeMap<usize, Vec<usize>>,
     budget: &mut Budget,
 ) -> Result<bool> {
     const ACC_PUBLIC: u16 = 0x0001;
@@ -7399,19 +7740,13 @@ pub fn unique_source_default(
         if !closure.insert(owner) {
             continue;
         }
-        let Some(parents) = graph.get(&owner) else {
-            return Ok(false);
-        };
-        pending.extend(parents.iter().cloned());
+        pending.extend(nodes[owner].parents.iter().copied());
     }
     let mut declarations: Vec<(usize, &MemberHeader)> = Vec::new();
-    for owner in &closure {
+    for owner in closure {
         budget.poll()?;
-        let Some(node) = nodes.get(*owner) else {
-            return Ok(false);
-        };
         let mut exact = 0_u32;
-        for method in &node.facts.methods {
+        for method in &nodes[owner].methods {
             budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
             if method.name.raw().0.as_slice() != name {
                 continue;
@@ -7430,7 +7765,7 @@ pub fn unique_source_default(
             {
                 return Ok(false);
             }
-            declarations.push((*owner, method));
+            declarations.push((owner, method));
         }
     }
     if declarations.is_empty() {
@@ -7442,7 +7777,7 @@ pub fn unique_source_default(
             if owner == other_owner {
                 continue;
             }
-            if interface_reaches(other_owner, owner, graph, budget)? != Some(false) {
+            if interface_reaches(*other_owner, *owner, nodes, budget)? {
                 continue 'candidate;
             }
         }
@@ -8857,6 +9192,50 @@ pub fn family_recovery_token_span(
     needle: &str,
     budget: &mut Budget,
 ) -> Result<Option<(usize, usize)>> {
+    // `.{needle}(...)` closing at the end of `source`, with at least one qualifier byte before the
+    // dot. Respects nested parentheses and quoted literals in the argument list and returns the
+    // byte offset of `needle` (excluding the dot and argument list).
+    fn qualified_allocation_offset(source: &str, needle: &str) -> Option<usize> {
+        let bytes = source.as_bytes();
+        if bytes.last() != Some(&b')') {
+            return None;
+        }
+        let mut depth = 0usize;
+        let mut literal: Option<u8> = None;
+        let mut escaped = false;
+        let mut top_open: Option<usize> = None;
+        for (index, &byte) in bytes.iter().enumerate() {
+            if let Some(quote) = literal {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == quote {
+                    literal = None;
+                }
+            } else if byte == b'"' || byte == b'\'' {
+                literal = Some(byte);
+            } else if byte == b'(' {
+                if depth == 0 {
+                    top_open = Some(index);
+                }
+                depth += 1;
+            } else if byte == b')' {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 && index + 1 == bytes.len() {
+                    let open = top_open?;
+                    let token_start = open.checked_sub(needle.len())?;
+                    let dot = token_start.checked_sub(1)?;
+                    return (dot > 0
+                        && bytes.get(dot) == Some(&b'.')
+                        && source.get(token_start..open) == Some(needle))
+                    .then_some(token_start);
+                }
+            }
+        }
+        None
+    }
+
     let mut candidates = Vec::new();
     for segment in recovery
         .projection_origins()
@@ -8876,18 +9255,30 @@ pub fn family_recovery_token_span(
             continue;
         }
         let source = segment.text(&recovery.text);
-        let mut matches = source.match_indices(needle);
-        let Some((at, _)) = matches.next() else {
+        // Whole text, or a writer prefix at the first byte. Leading ASCII spaces may sit in
+        // front of that prefix. A qualified allocation is only `.{needle}()` at the end, and
+        // the dot is not the first byte. The same spelling elsewhere is not a candidate.
+        let at_boundary = |text: &str| {
+            text.starts_with(needle)
+                && !text.as_bytes().get(needle.len()).is_some_and(|byte| {
+                    byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'$'
+                })
+        };
+        let leading = source.bytes().take_while(|byte| *byte == b' ').count();
+        let (token_start, token_end) = if source == needle {
+            (segment.start(), segment.end())
+        } else if at_boundary(source) {
+            (segment.start(), segment.start() + needle.len())
+        } else if leading > 0 && at_boundary(&source[leading..]) {
+            let token_start = segment.start() + leading;
+            (token_start, token_start + needle.len())
+        } else if let Some(offset) = qualified_allocation_offset(source, needle) {
+            let token_start = segment.start() + offset;
+            (token_start, token_start + needle.len())
+        } else {
             continue;
         };
-        if matches.next().is_some() {
-            continue;
-        }
-        candidates.push((
-            segment.len(),
-            segment.start() + at,
-            segment.start() + at + needle.len(),
-        ));
+        candidates.push((segment.len(), token_start, token_end));
     }
     candidates.sort_unstable();
     let Some((shortest, start, end)) = candidates.first().copied() else {
@@ -10788,6 +11179,50 @@ pub fn indent(text: &str, depth: usize) -> String {
     out
 }
 
+/// Method-text bytes of one placed recovery slice.
+///
+/// A slice that starts on a fresh line is indented on every non-blank line. A slice that
+/// starts after text already on its line keeps that first line and indents only the lines
+/// that follow. Blank lines stay bare. `None` when the range is not inside one artifact region.
+#[cfg(test)]
+pub fn placed_slice_expected(body: &str, start: usize, end: usize) -> Option<String> {
+    let (source, depth, at_line_start) = placed_newline_layout(body, start, end)?;
+    Some(if at_line_start {
+        indent(source, depth)
+    } else {
+        indent_after_first_line(source, depth)
+    })
+}
+
+fn placed_newline_layout(body: &str, start: usize, end: usize) -> Option<(&str, usize, bool)> {
+    let source = body.get(start..end)?;
+    let placed = artifact(body)?;
+    let envelope_end = placed.envelope.len();
+    let (part, local_start, depth) = if end <= envelope_end {
+        (placed.envelope, start, 2)
+    } else {
+        let statement_start = envelope_end + 2;
+        if start < statement_start || end > statement_start + placed.statements.len() {
+            return None;
+        }
+        (placed.statements, start - statement_start, 1)
+    };
+    let at_line_start = local_start == 0
+        || part
+            .get(..local_start)
+            .is_some_and(|prefix| prefix.ends_with('\n'));
+    Some((source, depth, at_line_start))
+}
+
+fn indent_after_first_line(source: &str, depth: usize) -> String {
+    let Some(split) = source.find('\n').map(|index| index + 1) else {
+        return source.to_owned();
+    };
+    let mut expected = String::from(&source[..split]);
+    expected.push_str(&indent(&source[split..], depth));
+    expected
+}
+
 /// The source text of one arbitrary user-tail enum constructor: the folded declaration spells
 /// the user parameters only, in argument order, each assigned to its own stored field. One
 /// spelling shared by the ordinary constant list and the constant-body projection.
@@ -10845,7 +11280,7 @@ pub fn prepare_enum_constant_body_source_projection<F, M, C>(
         Option<&[M]>,
     ),
     budget: &mut Budget,
-) -> Result<Option<(Vec<u64>, u64, Vec<u64>, String, Vec<(u64, String)>)>> {
+) -> Result<Option<crate::class_unit::model::ClassSourceEnumProjectionTexts>> {
     if constants.is_empty()
         || shape.constants.len() != constants.len()
         || shape.implicit_members.len() != 6
@@ -10989,7 +11424,10 @@ pub fn prepare_enum_constant_body_source_projection<F, M, C>(
             CountedBudgetDimension::OutputBytes,
             u64::try_from(text.len()).unwrap_or(u64::MAX),
         )?;
-        constructor_texts.push((constructor.table_index, text.clone()));
+        constructor_texts.push(ClassSourceEnumConstructorText {
+            member: constructor.table_index,
+            text: text.clone(),
+        });
     } else if let Some(tail) = constructor_user_tail {
         // The arbitrary tail spells through the one shared user-tail constructor text.
         let constructors: Vec<_> = shape
@@ -11015,7 +11453,10 @@ pub fn prepare_enum_constant_body_source_projection<F, M, C>(
             CountedBudgetDimension::OutputBytes,
             u64::try_from(text.len()).unwrap_or(u64::MAX),
         )?;
-        constructor_texts.push((constructor.table_index, text));
+        constructor_texts.push(ClassSourceEnumConstructorText {
+            member: constructor.table_index,
+            text,
+        });
     } else if constants
         .iter()
         .any(|constant| !constant_facts(constant).2.is_empty())
@@ -11026,13 +11467,14 @@ pub fn prepare_enum_constant_body_source_projection<F, M, C>(
         CountedBudgetDimension::OutputBytes,
         u64::try_from(constants_text.len()).unwrap_or(u64::MAX),
     )?;
-    Ok(Some((
+    Ok(Some(ClassSourceEnumProjectionTexts {
         constant_field_indices,
         backing_field_index,
         implicit_method_indices,
         constants_text,
         constructor_texts,
-    )))
+        initializer_text: None,
+    }))
 }
 
 pub fn prefix_method_annotations(
@@ -11085,16 +11527,7 @@ pub fn prepare_enum_constant_source_projection<F, M>(
         &crate::report::TypeAnnotationUses,
     ),
     budget: &mut Budget,
-) -> Result<
-    Option<(
-        Vec<u64>,
-        u64,
-        Vec<u64>,
-        String,
-        Vec<(u64, String)>,
-        Option<String>,
-    )>,
-> {
+) -> Result<Option<ClassSourceEnumProjectionTexts>> {
     let Ok(constructor_index) = usize::try_from(group.constructor_method_index) else {
         return Ok(None);
     };
@@ -11269,10 +11702,10 @@ pub fn prepare_enum_constant_source_projection<F, M>(
         delegating_declaration.push_str("()");
         let delegating_body =
             format!("    {delegating_declaration} {{\n        this(0);\n    }}\n");
-        constructor_texts.push((
-            delegating_index,
-            prefix_method_annotations(delegating_body, &delegating_annotations),
-        ));
+        constructor_texts.push(ClassSourceEnumConstructorText {
+            member: delegating_index,
+            text: prefix_method_annotations(delegating_body, &delegating_annotations),
+        });
 
         let source_parameter_type_uses = constructor_type_annotations
             .parameter_uses
@@ -11309,10 +11742,10 @@ pub fn prepare_enum_constant_source_projection<F, M>(
             return Ok(None);
         };
         let terminal_body = format!("    {terminal_declaration} {{\n{statements}    }}\n");
-        constructor_texts.push((
-            group.constructor_method_index,
-            prefix_method_annotations(terminal_body, &constructor_annotations),
-        ));
+        constructor_texts.push(ClassSourceEnumConstructorText {
+            member: group.constructor_method_index,
+            text: prefix_method_annotations(terminal_body, &constructor_annotations),
+        });
     } else {
         if terminal_constructor_body.is_some() {
             return Ok(None);
@@ -11320,9 +11753,9 @@ pub fn prepare_enum_constant_source_projection<F, M>(
         if let Some(tail) = user_tail {
             // The arbitrary tail's proof carries each parameter's type text and its own stored
             // field; the folded declaration spells the user parameters only, in argument order.
-            constructor_texts.push((
-                group.constructor_method_index,
-                prefix_method_annotations(
+            constructor_texts.push(ClassSourceEnumConstructorText {
+                member: group.constructor_method_index,
+                text: prefix_method_annotations(
                     spell_user_tail_constructor_text(
                         declaration_name,
                         constructor_access_flags,
@@ -11330,7 +11763,7 @@ pub fn prepare_enum_constant_source_projection<F, M>(
                     ),
                     &constructor_annotations,
                 ),
-            ));
+            });
         } else if !no_source_constructor {
             let Some(field_name) = field_name.as_deref() else {
                 return Ok(None);
@@ -11396,10 +11829,10 @@ pub fn prepare_enum_constant_source_projection<F, M>(
             // The one known marker comes from the JVM-only name/ordinal parameters making the physical
             // descriptor longer than the already parsed source Signature. The enum proof checks that
             // source tail independently; no other constructor marker is absorbed by this projection.
-            constructor_texts.push((
-                group.constructor_method_index,
-                prefix_method_annotations(constructor_body, &constructor_annotations),
-            ));
+            constructor_texts.push(ClassSourceEnumConstructorText {
+                member: group.constructor_method_index,
+                text: prefix_method_annotations(constructor_body, &constructor_annotations),
+            });
         }
     }
 
@@ -11478,9 +11911,11 @@ pub fn prepare_enum_constant_source_projection<F, M>(
         group.initializer_method_index,
         group.values_method_index,
         group.value_of_method_index,
-        group.values_factory_method_index,
     ]
     .into();
+    if let Some(factory_index) = group.values_factory_method_index {
+        implicit_method_indices.push(factory_index);
+    }
     if no_source_constructor {
         implicit_method_indices.push(group.constructor_method_index);
     }
@@ -11501,7 +11936,7 @@ pub fn prepare_enum_constant_source_projection<F, M>(
             !hidden.contains(&index)
                 && !constructor_texts
                     .iter()
-                    .any(|(constructor_index, _)| *constructor_index == index)
+                    .any(|constructor| constructor.member == index)
                 && name != b"<clinit>"
         }) || initializer_text.is_some();
         if has_user_member {
@@ -11510,8 +11945,8 @@ pub fn prepare_enum_constant_source_projection<F, M>(
     }
     let output_bytes = u64::try_from(constants_text.len())
         .unwrap_or(u64::MAX)
-        .saturating_add(constructor_texts.iter().fold(0u64, |total, (_, text)| {
-            total.saturating_add(u64::try_from(text.len()).unwrap_or(u64::MAX))
+        .saturating_add(constructor_texts.iter().fold(0u64, |total, constructor| {
+            total.saturating_add(u64::try_from(constructor.text.len()).unwrap_or(u64::MAX))
         }))
         .saturating_add(
             initializer_text
@@ -11520,18 +11955,18 @@ pub fn prepare_enum_constant_source_projection<F, M>(
         );
     budget.charge(CountedBudgetDimension::OutputBytes, output_bytes)?;
 
-    Ok(Some((
-        group
+    Ok(Some(ClassSourceEnumProjectionTexts {
+        constant_field_indices: group
             .constants
             .iter()
             .map(|constant| constant.field_index)
             .collect(),
-        group.backing_field_index,
+        backing_field_index: group.backing_field_index,
         implicit_method_indices,
         constants_text,
         constructor_texts,
         initializer_text,
-    )))
+    }))
 }
 
 fn nested_enum_reference_spelling(own_prefix: &str, source_name: &str) -> String {
@@ -12361,6 +12796,7 @@ pub fn render_static_fold_method<B, P>(
     body_text: &str,
     has_projected_emission: bool,
     rewritten_declaration: Option<&str>,
+    physical_declaration: Option<&str>,
     mut replacements: Vec<(
         usize,
         usize,
@@ -12653,9 +13089,20 @@ pub fn render_static_fold_method<B, P>(
     };
     if let Some((_, _, write_bci)) = write_edit {
         // The hidden capture write keeps its record on the constructor's declaration line —
-        // the position its parameter's own elision is stated beside.
-        let line_end = text.find('\n').unwrap_or(text.len());
-        adjusted.push(write_projection(line_end, write_bci));
+        // the position its parameter's own elision is stated beside. That line is the one the
+        // writer emits, not whatever newline happens to come first.
+        let Some(declaration) = rewritten_declaration.or(physical_declaration) else {
+            return Ok(Err(
+                "hidden capture write has no declaration line".to_owned()
+            ));
+        };
+        let line = format!("    {declaration} {{");
+        if !text.starts_with(&line) {
+            return Ok(Err(
+                "hidden capture write is not on the declaration line".to_owned()
+            ));
+        }
+        adjusted.push(write_projection(line.len(), write_bci));
     }
     Ok(Ok((text, adjusted)))
 }
@@ -12666,7 +13113,8 @@ pub fn qualify_member_fold_sources<M, D, R>(
     root_execution: &ExecutionReport,
     members: &[M],
     child: impl Fn(&M) -> (&ExecutionReport, Option<&D>),
-    signature: impl Fn(&D) -> (Option<&JvmBytes>, Option<&str>, Option<&str>),
+    signature: impl Fn(&D) -> (Option<&JvmBytes>, Option<&str>),
+    has_type_parameters: impl Fn(&D) -> bool,
     has_enum_projection: impl Fn(&M) -> bool,
     initializer_order: impl Fn(&M) -> Option<Vec<usize>>,
     methods: impl Fn(&M) -> &[R],
@@ -12689,7 +13137,7 @@ pub fn qualify_member_fold_sources<M, D, R>(
     if members.iter().any(|member| {
         child(member).1.is_some_and(|declaration| {
             signature(declaration).0.is_some()
-                && !(signature(declaration).1.is_some() && signature(declaration).2.is_none())
+                && !(has_type_parameters(declaration) && signature(declaration).1.is_none())
         })
     }) {
         return Err(
@@ -12802,355 +13250,6 @@ pub fn member_fold_bridge_owner(root_binary: &JvmBytes) -> std::result::Result<S
     Ok(bridge_owner.replace('/', "."))
 }
 
-/// Spell a nested member header from the caller's original cloned physical declaration facts.
-fn nested_static_member_header(
-    simple_name: &str,
-    access_flags: u16,
-    this_class: &jarde_reader::model::JvmString,
-    physical_flags: u16,
-    super_class: Option<&jarde_reader::model::JvmString>,
-    interfaces: &[jarde_reader::model::JvmString],
-    generic_type_parameters: Option<&str>,
-    fold_targets: &[(&str, &str)],
-) -> Option<String> {
-    const ACC_PROTECTED: u16 = 0x0004;
-    const ACC_STRICT: u16 = 0x0800;
-    const SOURCE_CLASS_FLAGS: u16 = ACC_PUBLIC
-        | ACC_PRIVATE
-        | ACC_PROTECTED
-        | ACC_ABSTRACT
-        | ACC_FINAL
-        | ACC_STRICT
-        | ACC_STATIC;
-    let rewrite = |name: &str| -> String {
-        fold_targets
-            .iter()
-            .find_map(|(pool, spelling)| (name == *pool).then(|| (*spelling).to_owned()))
-            .unwrap_or_else(|| name.to_owned())
-    };
-    let flags = (physical_flags & !SOURCE_CLASS_FLAGS) | (access_flags & SOURCE_CLASS_FLAGS);
-    let superclass = match super_class {
-        Some(super_class) => Some(rewrite(&source_class_name(&JvmBytes(
-            super_class.raw().0.to_vec(),
-        ))?)),
-        None => None,
-    };
-    let rewritten_interfaces = interfaces
-        .iter()
-        .map(|interface| {
-            source_class_name(&JvmBytes(interface.raw().0.to_vec())).map(|name| rewrite(&name))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    // A child whose own run projected its type-parameter header carries it verbatim: that
-    // projection is the one Signature position this nested rebuild already spells every other
-    // part of (row flags, physical parents), so the two spellings cannot diverge.
-    let mut class_header_declaration = crate::declaration::class_declaration_with_types(
-        simple_name,
-        this_class,
-        flags,
-        super_class,
-        interfaces,
-        generic_type_parameters,
-        superclass.as_deref(),
-        Some(&rewritten_interfaces),
-    )?;
-    if access_flags & ACC_STATIC != 0 {
-        let visibility_len = ["public ", "protected ", "private "]
-            .iter()
-            .find(|prefix| class_header_declaration.starts_with(**prefix))
-            .map_or(0, |prefix| prefix.len());
-        class_header_declaration.insert_str(visibility_len, "static ");
-    }
-    Some(class_header_declaration)
-}
-
-/// Render the complete nested member unit using the existing staged objects and source spans.
-/// Accessors must be pure borrowed-field projections; factories only construct the caller's
-/// original report/anchor objects. No reader, resolver, recovery, or publication runs here.
-pub fn nested_static_member_source_text<F, M, T: Clone, R, D: Clone>(
-    simple_name: &str,
-    access_flags: u16,
-    header_facts: (
-        &jarde_reader::model::JvmString,
-        u16,
-        Option<&jarde_reader::model::JvmString>,
-        &[jarde_reader::model::JvmString],
-    ),
-    generic_type_parameters: Option<&str>,
-    old_name: &str,
-    annotation_uses: &[String],
-    annotation_refusals: &[String],
-    fields: &[F],
-    field_texts: &[T],
-    methods: &[M],
-    method_texts: &[T],
-    fold_targets: &[(&str, &str)],
-    capture_field_index: Option<u64>,
-    retained: (&[u64], &[String], &[R], &[u64]),
-    field_facts: impl Fn(&F) -> (u64, &[String], Option<&String>, &[String]),
-    method_facts: impl Fn(&M) -> (u64, &PhysicalMethodId, &String),
-    staged_facts: impl Fn(&T) -> (u64, &String, &[D]),
-    staged_mut: impl Fn(&mut T) -> (&mut String, &mut Vec<D>),
-    retained_facts: impl Fn(&R) -> (u64, &String),
-    make_staged: impl Fn(u64, String) -> T,
-    range: impl Fn(&D) -> (usize, usize, bool),
-    set_range: impl Fn(&mut D, usize, usize),
-    class_projection: impl Fn(usize, usize) -> D,
-    field_projection: impl Fn(usize, usize, &F, bool) -> D,
-    constructor_projection: impl Fn(usize, usize, &PhysicalMethodId, bool) -> D,
-) -> Option<(String, Vec<D>)> {
-    let class_header_declaration = nested_static_member_header(
-        simple_name,
-        access_flags,
-        header_facts.0,
-        header_facts.1,
-        header_facts.2,
-        header_facts.3,
-        generic_type_parameters,
-        fold_targets,
-    )?;
-    let (omitted_methods, retained_markers, retained_member_texts, hidden_fields) = retained;
-    let mut text = String::new();
-    let mut derived = Vec::new();
-    for annotation in annotation_uses {
-        text.push_str(&indent(&format!("{annotation}\n"), 1));
-    }
-    for refusal in annotation_refusals {
-        text.push_str(&indent(
-            &format!("// jarde: class annotation refused: {refusal}\n"),
-            1,
-        ));
-    }
-    let header_line = indent(&format!("{class_header_declaration} {{\n"), 1);
-    let own_start = text.len() + "    ".len();
-    text.push_str(&header_line);
-    derived.push(class_projection(own_start, text.len() - 1));
-    let hidden_span = (own_start, text.len() - 1);
-    // The first pass's own marker lines — omitted helper and projection notes — sit directly
-    // under the header, before any member, exactly where the flat unit placed them.
-    for marker in retained_markers {
-        text.push_str(&indent(&format!("{marker}\n"), 2));
-    }
-    let mut first = true;
-    for field in fields {
-        let (field_index, annotations, field_declaration, field_markers) = field_facts(field);
-        if capture_field_index == Some(field_index) {
-            // The synthetic capture field's declaration is hidden with its constructor
-            // parameter: the fold's own text never names it, and the derived record keeps
-            // the physical field it removed, anchored on the declaration it hides beside.
-            derived.push(field_projection(hidden_span.0, hidden_span.1, field, true));
-            continue;
-        }
-        if hidden_fields.contains(&field_index) {
-            // The child's own assert projection proved its switch field rewritten; the fold's
-            // nested rendering keeps that hiding, anchored beside the header as its flat text
-            // was.
-            derived.push(field_projection(hidden_span.0, hidden_span.1, field, false));
-            continue;
-        }
-        if !first {
-            text.push('\n');
-        }
-        first = false;
-        for annotation in annotations {
-            text.push_str(&indent(&format!("{annotation}\n"), 2));
-        }
-        if let Some(projected) = field_texts
-            .iter()
-            .find(|projected| staged_facts(projected).0 == field_index)
-        {
-            let offset = text.len();
-            text.push_str(&indent(staged_facts(projected).1, 1));
-            for entry in staged_facts(projected).2 {
-                let source_span = staged_facts(projected)
-                    .1
-                    .get(range(entry).0..range(entry).1)?;
-                let start = indented_offset(staged_facts(projected).1, range(entry).0, 1, false)?;
-                let end = indented_offset(staged_facts(projected).1, range(entry).1, 1, true)?;
-                let mut translated = entry.clone();
-                set_range(&mut translated, offset + start, offset + end);
-                if text.get(range(&translated).0..range(&translated).1) != Some(source_span) {
-                    return None;
-                }
-                derived.push(translated);
-            }
-        } else {
-            let member = match field_declaration {
-                Some(declaration) => declaration_member(declaration, field_markers),
-                None => comment_member(field_markers),
-            };
-            text.push_str(&indent(&member, 1));
-        }
-    }
-    for method in methods {
-        let (method_index, method_identity, physical_text) = method_facts(method);
-        // A member the first pass's projection omitted carries no declaration here either: its
-        // uses were rewritten in the retained member texts, and the physical record stays in the
-        // child's own report.
-        if omitted_methods.contains(&method_index) {
-            continue;
-        }
-        if !first {
-            text.push('\n');
-        }
-        first = false;
-        // A member whose body the first pass projected keeps that projected text here — the
-        // fold's own staged texts (method_texts) still win, because those are the ones carrying
-        // the fold's re-spelled references.
-        let mut staged = method_texts
-            .iter()
-            .find(|projected| staged_facts(projected).0 == method_index)
-            .cloned()
-            .or_else(|| {
-                retained_member_texts
-                    .iter()
-                    .find(|projected| retained_facts(projected).0 == method_index)
-                    .map(|projected| make_staged(method_index, retained_facts(projected).1.clone()))
-            })
-            .unwrap_or_else(|| make_staged(method_index, physical_text.clone()));
-        let (staged_text, staged_derived) = staged_mut(&mut staged);
-        if method_identity.name.0 == b"<init>" {
-            let old_token = format!("{old_name}(");
-            let Some(local_start) = staged_text.find(&old_token) else {
-                return None;
-            };
-            let local_end = local_start + old_name.len();
-            staged_text.replace_range(local_start..local_end, simple_name);
-            staged_derived.push(constructor_projection(
-                local_start,
-                local_start + simple_name.len(),
-                method_identity,
-                false,
-            ));
-            if capture_field_index.is_some() {
-                // The synthetic first parameter leaves the constructor's source list: the
-                // descriptor's first parameter is the proved Outer capture, and the capture
-                // write that consumed it is already gone from the staged body. Derived ranges
-                // the facade staged after this list move by exactly the bytes dropped, plus
-                // the rename's own delta.
-                let list_start = local_start + simple_name.len() + "(".len();
-                let Some(drop) = top_level_parameter_end(&staged_text, list_start) else {
-                    return None;
-                };
-                let name_delta = simple_name.len() as isize - old_name.len() as isize;
-                staged_text.replace_range(list_start..drop, "");
-                shift_derived_ranges(
-                    staged_derived,
-                    local_start + old_name.len(),
-                    name_delta - (drop - list_start) as isize,
-                    &range,
-                    &set_range,
-                );
-                // The hidden capture write's record keeps the declaration line as its span: the
-                // line itself just changed length, so the range is re-clamped to it.
-                let line_end = staged_text.find('\n').unwrap_or(staged_text.len());
-                for entry in staged_derived.iter_mut() {
-                    if range(entry).2 {
-                        let start = range(entry).0.min(line_end);
-                        set_range(entry, start, line_end);
-                    }
-                }
-                staged_derived.push(constructor_projection(
-                    local_start,
-                    local_start + simple_name.len() + "()".len(),
-                    method_identity,
-                    true,
-                ));
-            }
-        }
-        let offset = text.len();
-        text.push_str(&indent(&staged_text, 1));
-        for entry in &*staged_derived {
-            let Some(source_span) = staged_text.get(range(entry).0..range(entry).1) else {
-                return None;
-            };
-            let Some(start) = indented_offset(&staged_text, range(entry).0, 1, false) else {
-                return None;
-            };
-            let Some(end) = indented_offset(&staged_text, range(entry).1, 1, true) else {
-                return None;
-            };
-            let mut translated = entry.clone();
-            set_range(&mut translated, offset + start, offset + end);
-            if text.get(range(&translated).0..range(&translated).1) != Some(source_span) {
-                return None;
-            }
-            derived.push(translated);
-        }
-    }
-    text.push_str("    }\n");
-    Some((text, derived))
-}
-
-/// The end of a constructor's first source parameter: just past the first top-level separator,
-/// or at the closing parenthesis when the list holds only that parameter. The list begins just
-/// after its opening parenthesis; generic angle brackets, annotations, nested parentheses and
-/// literals never separate parameters.
-fn top_level_parameter_end(text: &str, open: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut depth = 1isize;
-    let mut angles = 0isize;
-    let mut index = open;
-    let mut literal: Option<u8> = None;
-    let mut escaped = false;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if let Some(quote) = literal {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == quote {
-                literal = None;
-            }
-        } else if byte == b'"' || byte == b'\'' {
-            literal = Some(byte);
-        } else {
-            match byte {
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(index);
-                    }
-                }
-                b'<' => angles += 1,
-                b'>' => angles -= 1,
-                b',' if depth == 1 && angles == 0 => {
-                    let mut end = index + 1;
-                    if bytes.get(end) == Some(&b' ') {
-                        end += 1;
-                    }
-                    return Some(end);
-                }
-                _ => {}
-            }
-        }
-        index += 1;
-    }
-    None
-}
-
-/// Move every derived range that begins at or after `from` by `delta` byte positions.
-fn shift_derived_ranges<D>(
-    derived: &mut [D],
-    from: usize,
-    delta: isize,
-    range: &impl Fn(&D) -> (usize, usize, bool),
-    set_range: &impl Fn(&mut D, usize, usize),
-) {
-    for entry in derived.iter_mut() {
-        if range(entry).0 >= from {
-            let (start, end, _) = range(entry);
-            set_range(
-                entry,
-                (start as isize + delta).max(0) as usize,
-                (end as isize + delta).max(0) as usize,
-            );
-        }
-    }
-}
-
 pub fn declaration_member(declaration: &str, markers: &[String]) -> String {
     let mut out = String::new();
     for marker in markers {
@@ -13195,157 +13294,6 @@ pub fn indented_offset(
         source += line.len();
     }
     (offset == source).then_some(written)
-}
-
-/// Render an already-proved enum unit; method spans keep byte equality while descendant
-/// spans retain the original nonempty/UTF-8-boundary contract. Accessors are pure borrows.
-pub fn nested_enum_source_text<F, M, T, N, D: Clone>(
-    simple_name: &str,
-    access_flags: u16,
-    header_facts: (
-        &jarde_reader::model::JvmString,
-        u16,
-        Option<&jarde_reader::model::JvmString>,
-        &[jarde_reader::model::JvmString],
-    ),
-    fields: &[F],
-    methods: &[M],
-    projection: (&str, u64, &[u64], &[(u64, String)], &[u64], Option<&str>),
-    method_texts: &[T],
-    descendant: Option<&N>,
-    field_facts: impl Fn(&F) -> (u64, &[String], Option<&String>, &[String]),
-    method_facts: impl Fn(&M) -> (u64, &PhysicalMethodId, &String),
-    staged_facts: impl Fn(&T) -> (u64, &String, &[D]),
-    descendant_facts: impl Fn(&N) -> (&String, &[D]),
-    range: impl Fn(&D) -> (usize, usize),
-    set_range: impl Fn(&mut D, usize, usize),
-    declaration_projection: impl FnOnce(usize, usize) -> D,
-) -> Option<(String, Vec<D>)> {
-    const ACC_PROTECTED: u16 = 0x0004;
-    const ACC_STRICT: u16 = 0x0800;
-    const SOURCE_CLASS_FLAGS: u16 =
-        ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED | ACC_ABSTRACT | ACC_FINAL | ACC_STRICT;
-    let flags = (header_facts.1 & !SOURCE_CLASS_FLAGS) | (access_flags & SOURCE_CLASS_FLAGS);
-    let header = crate::declaration::nested_member_class_header(
-        simple_name,
-        header_facts.0,
-        flags,
-        header_facts.2,
-        header_facts.3,
-    )?;
-    let (
-        constants_text,
-        backing_field_index,
-        constant_field_indices,
-        constructor_texts,
-        implicit_method_indices,
-        initializer_text,
-    ) = projection;
-    let mut text = format!("    {header} {{\n");
-    let own_start = "    ".len();
-    let mut derived = Vec::new();
-    let mut first = true;
-    text.push_str(&indent(constants_text, 1));
-    if !constants_text.is_empty() {
-        first = false;
-    }
-    for field in fields {
-        let (field_index, annotations, declaration, markers) = field_facts(field);
-        if field_index == backing_field_index || constant_field_indices.contains(&field_index) {
-            continue;
-        }
-        if !first {
-            text.push('\n');
-        }
-        first = false;
-        for annotation in annotations {
-            text.push_str(&indent(&format!("{annotation}\n"), 2));
-        }
-        let member = match declaration {
-            Some(declaration) => declaration_member(declaration, markers),
-            None => comment_member(markers),
-        };
-        text.push_str(&indent(&member, 1));
-    }
-    if let Some(initializer) = &initializer_text {
-        if !first {
-            text.push('\n');
-        }
-        first = false;
-        text.push_str(&indent(initializer, 1));
-    }
-    for method in methods {
-        let (method_index, identity, physical_text) = method_facts(method);
-        if let Some((_, replacement)) = constructor_texts
-            .iter()
-            .find(|(index, _)| *index == method_index)
-        {
-            if !first {
-                text.push('\n');
-            }
-            first = false;
-            text.push_str(&indent(replacement, 1));
-            continue;
-        }
-        if implicit_method_indices.contains(&method_index)
-            || (initializer_text.is_some()
-                && identity.name.0 == b"<clinit>"
-                && identity.descriptor.0 == b"()V")
-        {
-            continue;
-        }
-        if !first {
-            text.push('\n');
-        }
-        first = false;
-        let Some(replacement) = method_texts
-            .iter()
-            .find(|replacement| staged_facts(replacement).0 == method_index)
-        else {
-            text.push_str(&indent(physical_text, 1));
-            continue;
-        };
-        let offset = text.len();
-        text.push_str(&indent(staged_facts(replacement).1, 1));
-        for entry in staged_facts(replacement).2 {
-            let source_span = staged_facts(replacement)
-                .1
-                .get(range(entry).0..range(entry).1)?;
-            let start = indented_offset(staged_facts(replacement).1, range(entry).0, 1, false)?;
-            let end = indented_offset(staged_facts(replacement).1, range(entry).1, 1, true)?;
-            let mut translated = entry.clone();
-            set_range(&mut translated, offset + start, offset + end);
-            if text.get(range(&translated).0..range(&translated).1) != Some(source_span) {
-                return None;
-            }
-            derived.push(translated);
-        }
-    }
-    if let Some(descendant) = descendant {
-        if !first {
-            text.push('\n');
-        }
-        let (descendant_source, descendant_derived) = descendant_facts(descendant);
-        let offset = text.len();
-        let descendant_text = indent(descendant_source, 1);
-        text.push_str(&descendant_text);
-        for entry in descendant_derived {
-            let start = indented_offset(descendant_source, range(entry).0, 1, false)?;
-            let end = indented_offset(descendant_source, range(entry).1, 1, true)?;
-            let mut translated = entry.clone();
-            set_range(&mut translated, offset + start, offset + end);
-            if range(&translated).0 >= range(&translated).1
-                || !text.is_char_boundary(range(&translated).0)
-                || !text.is_char_boundary(range(&translated).1)
-            {
-                return None;
-            }
-            derived.push(translated);
-        }
-    }
-    text.push_str("    }\n");
-    derived.push(declaration_projection(own_start, text.len() - 1));
-    Some((text, derived))
 }
 
 /// Qualify the original one-element annotation source subset over raw member fields.
@@ -13394,8 +13342,9 @@ pub fn qualify_nested_annotation_owner_references<'a>(
     Ok(())
 }
 
-/// Spell only the annotation block: root retains physical facts, polling, anchors and commit.
-pub fn nested_annotation_source_text(
+/// Spell only the bare header of one nested annotation, as the root's access flags and its
+/// own physical header facts determine it; the root writer indents the block and anchors it.
+pub fn nested_annotation_header(
     simple_name: &str,
     access_flags: u16,
     header_facts: (
@@ -13404,247 +13353,18 @@ pub fn nested_annotation_source_text(
         Option<&jarde_reader::model::JvmString>,
         &[jarde_reader::model::JvmString],
     ),
-    method_text: &str,
-) -> std::result::Result<(String, usize), String> {
+) -> std::result::Result<String, String> {
     const VISIBILITY_AND_STATIC: u16 = 0x0001 | 0x0002 | 0x0004 | 0x0008;
     let flags =
         (header_facts.1 & !VISIBILITY_AND_STATIC) | (access_flags & (0x0001 | 0x0002 | 0x0004));
-    let Some(header) = crate::declaration::nested_member_class_header(
+    crate::declaration::nested_member_class_header(
         simple_name,
         header_facts.0,
         flags,
         header_facts.2,
         header_facts.3,
-    ) else {
-        return Err("nested annotation header has no faithful source name".to_owned());
-    };
-    let mut nested_text = String::new();
-    let header_text = format!("    {header} {{\n");
-    nested_text.push_str(&header_text);
-    for line in method_text.split_inclusive('\n') {
-        nested_text.push_str("    ");
-        nested_text.push_str(line);
-    }
-    nested_text.push_str("    }\n");
-    let nested_end = nested_text.len().saturating_sub(1);
-    Ok((nested_text, nested_end))
-}
-
-/// Render the complete narrow/generic/capture member family from already-proved facts.
-/// Accessors are pure borrows; factories construct only the caller's original physical anchors.
-pub fn render_member_class<F, M, T: Clone, D: Clone>(
-    simple_name: &str,
-    access_flags: u16,
-    header_facts: (
-        &jarde_reader::model::JvmString,
-        u16,
-        Option<&jarde_reader::model::JvmString>,
-        &[jarde_reader::model::JvmString],
-    ),
-    old_name: &str,
-    annotation_uses: &[String],
-    capture_field_index: Option<u64>,
-    generic_static: Option<(&String, u64, &String, &PhysicalMethodId, u32)>,
-    fields: &[F],
-    methods: &[M],
-    hidden_fields: &[u64],
-    omitted_methods: &[u64],
-    method_texts: &[T],
-    field_facts: impl Fn(&F) -> (u64, &[String], Option<&String>, &[String]),
-    method_facts: impl Fn(&M) -> (u64, &PhysicalMethodId, &String),
-    staged_facts: impl Fn(&T) -> (u64, &String, &[D]),
-    staged_mut: impl Fn(&mut T) -> (&mut String, &mut Vec<D>),
-    range: impl Fn(&D) -> (usize, usize),
-    set_range: impl Fn(&mut D, usize, usize),
-    capture_projection: impl Fn(usize, usize, u64) -> D,
-    class_projection: impl Fn(usize, usize) -> D,
-    generic_projection: impl Fn(usize, usize, &PhysicalMethodId, u32, bool) -> D,
-    field_projection: impl Fn(usize, usize, &F, bool) -> D,
-    constructor_projection: impl Fn(usize, usize, &PhysicalMethodId) -> D,
-) -> Option<(String, Vec<D>)> {
-    const ACC_PROTECTED: u16 = 0x0004;
-    const ACC_STRICT: u16 = 0x0800;
-    const SOURCE_CLASS_FLAGS: u16 = ACC_PUBLIC
-        | ACC_PRIVATE
-        | ACC_PROTECTED
-        | ACC_ABSTRACT
-        | ACC_FINAL
-        | ACC_STRICT
-        | ACC_STATIC;
-    let flags = (header_facts.1 & !SOURCE_CLASS_FLAGS) | (access_flags & SOURCE_CLASS_FLAGS);
-    let mut out = String::new();
-    let mut derived = Vec::new();
-    for annotation in annotation_uses {
-        out.push_str(&indent(&format!("{annotation}\n"), 1));
-    }
-    let mut class_header_declaration = generic_static.map_or_else(
-        || {
-            crate::declaration::class_declaration_with_types(
-                simple_name,
-                header_facts.0,
-                flags,
-                header_facts.2,
-                header_facts.3,
-                None,
-                None,
-                None,
-            )
-        },
-        |generic| Some(generic.0.clone()),
-    )?;
-    if access_flags & ACC_STATIC != 0 {
-        let visibility_len = ["public ", "protected ", "private "]
-            .iter()
-            .find(|prefix| class_header_declaration.starts_with(**prefix))
-            .map_or(0, |prefix| prefix.len());
-        class_header_declaration.insert_str(visibility_len, "static ");
-    }
-    let class_header = indent(&format!("{class_header_declaration} {{\n"), 1);
-    let header_start = out.len();
-    out.push_str(&class_header);
-    if let Some(capture_field_index) = capture_field_index {
-        derived.push(capture_projection(
-            header_start,
-            out.len() - 1,
-            capture_field_index,
-        ));
-    } else {
-        derived.push(class_projection(header_start, out.len() - 1));
-    }
-    if let Some(generic) = generic_static {
-        derived.push(generic_projection(
-            header_start,
-            out.len() - 1,
-            generic.3,
-            generic.4,
-            false,
-        ));
-        derived.push(generic_projection(
-            header_start,
-            out.len() - 1,
-            generic.3,
-            generic.4,
-            true,
-        ));
-    }
-    let mut first = true;
-    for field in fields {
-        let (field_index, annotations, declaration, markers) = field_facts(field);
-        if capture_field_index == Some(field_index) {
-            continue;
-        }
-        if hidden_fields.contains(&field_index) {
-            // The child's own assert projection hid this field; the nested rendering hides it
-            // too, anchored beside the header its flat text anchored it on.
-            derived.push(field_projection(header_start, out.len() - 1, field, false));
-            continue;
-        }
-        if !first {
-            out.push('\n');
-        }
-        first = false;
-        for annotation in annotations {
-            out.push_str(&indent(&format!("{annotation}\n"), 2));
-        }
-        let text = match declaration {
-            Some(_) if generic_static.is_some_and(|generic| generic.1 == field_index) => {
-                declaration_member(generic_static.unwrap().2, &[])
-            }
-            Some(declaration) => declaration_member(declaration, markers),
-            None => comment_member(markers),
-        };
-        let field_start = out.len();
-        out.push_str(&indent(&text, 1));
-        if generic_static.is_some_and(|generic| generic.1 == field_index) {
-            derived.push(field_projection(field_start, out.len() - 1, field, true));
-        }
-    }
-    for method in methods {
-        let (method_index, identity, physical_text) = method_facts(method);
-        if generic_static.is_some_and(|generic| generic.3 == identity) {
-            continue;
-        }
-        // A member the child's own assert projection omitted (its switch line was all its
-        // `<clinit>` held) carries no declaration here either, exactly as the child's flat text
-        // omits it. Other first passes keep their members here as before: this channel reaches
-        // the nested writer only beside the child's hidden fields.
-        if !hidden_fields.is_empty() && omitted_methods.contains(&method_index) {
-            continue;
-        }
-        if !first {
-            out.push('\n');
-        }
-        first = false;
-        if let Some(projected) = method_texts
-            .iter()
-            .find(|projected| staged_facts(projected).0 == method_index)
-        {
-            let mut projected = projected.clone();
-            let (projected_text, projected_derived) = staged_mut(&mut projected);
-            if identity.name.0 == b"<init>" && capture_field_index.is_none() {
-                let old_token = format!("{old_name}(");
-                let Some(local_start) = projected_text.find(&old_token) else {
-                    return None;
-                };
-                let local_end = local_start + old_name.len();
-                projected_text.replace_range(local_start..local_end, simple_name);
-                projected_derived.push(constructor_projection(
-                    local_start,
-                    local_start + simple_name.len(),
-                    identity,
-                ));
-            }
-            append_family_method(
-                &mut out,
-                projected_text,
-                projected_derived,
-                true,
-                &mut derived,
-                &range,
-                &set_range,
-            )?;
-        } else {
-            out.push_str(&indent(physical_text, 1));
-        }
-    }
-    out.push_str("    }\n");
-    Some((out, derived))
-}
-
-/// Append one original staged method. Flat placement only adds its offset; nested placement
-/// preserves the original indentation and source-span equality checks, including clone order.
-pub fn append_family_method<D: Clone>(
-    out: &mut String,
-    method_text: &str,
-    method_derived: &[D],
-    nested: bool,
-    derived: &mut Vec<D>,
-    range: impl Fn(&D) -> (usize, usize),
-    set_range: impl Fn(&mut D, usize, usize),
-) -> Option<()> {
-    let offset = out.len();
-    if nested {
-        out.push_str(&indent(method_text, 1));
-    } else {
-        out.push_str(method_text);
-    }
-    for entry in method_derived {
-        let mut entry = entry.clone();
-        if nested {
-            let source_span = method_text.get(range(&entry).0..range(&entry).1)?;
-            let start = indented_offset(method_text, range(&entry).0, 1, false)?;
-            let end = indented_offset(method_text, range(&entry).1, 1, true)?;
-            set_range(&mut entry, offset + start, offset + end);
-            if out.get(range(&entry).0..range(&entry).1) != Some(source_span) {
-                return None;
-            }
-        } else {
-            let (start, end) = range(&entry);
-            set_range(&mut entry, start + offset, end + offset);
-        }
-        derived.push(entry);
-    }
-    Some(())
+    )
+    .ok_or_else(|| "nested annotation header has no faithful source name".to_owned())
 }
 
 // Ordinary class/interface static-initializer policy over selected same-run facts.
@@ -14122,7 +13842,6 @@ pub fn prove_static_initializer_group<'a, F: 'a, M: 'a>(
     })
 }
 
-#[doc(hidden)]
 pub enum InitializerProjectionFailure {
     Refused(String),
     Stopped(StopReason),
@@ -14567,7 +14286,6 @@ fn record_initializer_effect(
 /// The enum Code proof retains the original symbolic owner/name/descriptor; this boundary only
 /// establishes that emitting that access as Java source is legal and does not turn a constant
 /// variable read into compile-time inlining.
-#[doc(hidden)]
 pub fn certify_enum_int_static_fields<R>(
     enum_owner: &[u8],
     constants: &[ProvedEnumConstant],
@@ -14727,7 +14445,6 @@ pub fn certify_enum_int_static_fields<R>(
     Ok(None)
 }
 
-#[doc(hidden)]
 pub fn enum_int_static_field_owner_refusal(
     enum_owner: &[u8],
     owner: &[u8],
@@ -14758,7 +14475,6 @@ pub fn enum_int_static_field_owner_refusal(
     None
 }
 
-#[doc(hidden)]
 pub fn enum_owner_has_type_name_shadow(
     enum_owner: &[u8],
     field_owner: &[u8],
@@ -14785,7 +14501,6 @@ pub fn enum_owner_has_type_name_shadow(
 /// Stage the whole common primitive-array constructor group over same-run borrowed records.
 /// Root owns reads and publication. Member writer facts are borrowed metadata; Java applies the
 /// shared current-body and placement policy at the original qualification/staging points.
-#[doc(hidden)]
 pub fn stage_instance_array_initializer_group<'a, F: 'a, M: 'a, A: 'a>(
     class_flags: u16,
     class_name: &[u8],
@@ -15296,8 +15011,7 @@ fn primitive_array_descriptor(element: &JavaType, descriptor: &[u8]) -> bool {
     descriptor == format!("[{suffix}").as_bytes()
 }
 
-#[doc(hidden)]
-pub fn lines_match(artifact_text: &str, emitted_statements: &str) -> bool {
+pub(crate) fn lines_match(artifact_text: &str, emitted_statements: &str) -> bool {
     let artifact_statements = artifact_text
         .split_once("\n{\n")
         .and_then(|(_, rest)| rest.rsplit_once("\n}"))
@@ -15319,7 +15033,6 @@ pub fn lines_match(artifact_text: &str, emitted_statements: &str) -> bool {
 }
 
 /// Borrowed source envelope/statements only; construction grants no artifact binding.
-#[doc(hidden)]
 pub struct Artifact<'a> {
     /// The envelope: the `//` lines the artifact opens with (`@method`, `@declaration`, the
     /// statement that the presentation is not claimed to compile).
@@ -15337,7 +15050,6 @@ pub struct Artifact<'a> {
 /// can only be its closing one. Anything else is not placed at all — the caller quotes it line by
 /// line instead of guessing where a statement starts — because placing a statement outside the
 /// member it belongs to would be worse than not placing it.
-#[doc(hidden)]
 pub fn artifact(text: &str) -> Option<Artifact<'_>> {
     let mut open: Option<usize> = None;
     let mut close: Option<usize> = None;
@@ -15380,7 +15092,6 @@ fn quote(text: &str) -> String {
 }
 
 /// What one member's block holds.
-#[doc(hidden)]
 pub enum Placed<'a> {
     /// The artifact's own envelope and statements, as the recovery layer wrote them.
     Block(Artifact<'a>),
@@ -15391,7 +15102,6 @@ pub enum Placed<'a> {
 }
 
 /// One member written as a declaration and a block, at one level of indentation.
-#[doc(hidden)]
 pub fn block_member(declaration: &str, placed: Placed<'_>, markers: &[String]) -> String {
     let mut out = format!("    {declaration} {{\n");
     for marker in markers {
@@ -15428,7 +15138,6 @@ fn indented_text_bytes(text: &str, depth: usize) -> u64 {
     })
 }
 
-#[doc(hidden)]
 pub fn block_member_text_bytes(
     declaration: &str,
     envelope: &str,
@@ -15456,7 +15165,6 @@ pub fn block_member_text_bytes(
         .saturating_add(annotation_bytes)
 }
 
-#[doc(hidden)]
 pub fn declaration_member_text_bytes(
     declaration: &str,
     markers: &[String],
@@ -15480,12 +15188,10 @@ pub fn declaration_member_text_bytes(
         .saturating_add(annotation_bytes)
 }
 
-#[doc(hidden)]
 pub fn comment_name(value: &jarde_reader::model::JvmString) -> String {
     crate::comment_text(&value.escaped())
 }
 
-#[doc(hidden)]
 pub fn member_label(
     name: &jarde_reader::model::JvmString,
     descriptor: &jarde_reader::model::JvmString,
@@ -15493,7 +15199,6 @@ pub fn member_label(
     format!("{}{}", comment_name(name), comment_name(descriptor))
 }
 
-#[doc(hidden)]
 pub fn assert_projection_text(
     declaration: Option<&str>,
     recovery: Option<&crate::RecoveryReport>,
@@ -15514,7 +15219,6 @@ pub fn assert_projection_text(
     ))
 }
 
-#[doc(hidden)]
 pub fn has_only_explanation_marker(
     recovery: Option<&crate::RecoveryReport>,
     markers: &[String],
@@ -15532,7 +15236,6 @@ pub fn has_only_explanation_marker(
             )]
 }
 
-#[doc(hidden)]
 pub fn matches_current_text(
     declaration: Option<&str>,
     current_text: &str,
@@ -15573,7 +15276,6 @@ pub fn matches_current_text(
 /// Keep this separate from `matches_current_text`: other projection owners retain its stricter
 /// contract. Existing projection facts select the additional replay; exact member placement
 /// still rejects changed statements, envelopes, annotations, or marker placement.
-#[doc(hidden)]
 pub fn matches_declared_projection_input(
     declaration: Option<&str>,
     current_text: &str,
@@ -15673,7 +15375,6 @@ fn current_body_region<'a>(current_text: &'a str, declaration: &str) -> Option<V
     )
 }
 
-#[doc(hidden)]
 pub fn placed_artifact_span(
     body: &Artifact<'_>,
     start: usize,
@@ -15703,7 +15404,6 @@ pub fn placed_artifact_span(
 
 /// A class's own typed row is only a candidate until the selected child's row agrees.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[doc(hidden)]
 pub struct FamilyRootCandidate {
     pub child_name: Vec<u8>,
     pub simple_name: String,
@@ -15711,7 +15411,6 @@ pub struct FamilyRootCandidate {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[doc(hidden)]
 pub enum FamilyRootScan {
     Absent,
     Refused(String),
@@ -15892,7 +15591,6 @@ pub fn scan_nested_annotation_root(
 
 /// Qualify and stage the complete assert group from same-run borrowed records.
 /// No artifact reads or root writer callbacks occur here. The supplier publishes only a full plan.
-#[doc(hidden)]
 pub fn stage_class_source_assert_statements<'a, F: 'a, M: 'a>(
     class_flags: u16,
     this_class: &[u8],
@@ -16301,10 +15999,44 @@ mod assert_outermost_tests {
             Err(Error::Cancelled { .. })
         ));
     }
+
+    #[test]
+    fn placed_slice_starting_mid_line_indents_only_later_lines() {
+        let body = "// envelope\n{\nprefix return 1;\nreturn 2;\n}\n";
+        assert!(artifact(body).is_some());
+        let marker = "prefix ";
+        let statements = body
+            .split_once("{\n")
+            .expect("artifact brace")
+            .1
+            .strip_suffix("}\n")
+            .expect("closing brace");
+        let local = statements.find(marker).expect("mid-line marker") + marker.len();
+        let statement_start = body.find("{\n").expect("open") + 2;
+        let start = statement_start + local;
+        let end = body.len() - 2;
+        assert!(body.as_bytes()[start - 1] != b'\n');
+        assert!(body[start..end].contains('\n'));
+        let placed = placed_slice_expected(body, start, end).expect("placed slice");
+        let mut lines = placed.split_inclusive('\n');
+        let first = lines.next().expect("first line");
+        assert!(!first.starts_with("    "), "{first:?}");
+        assert_eq!(first, "return 1;\n");
+        let mut saw_indented = false;
+        for line in lines {
+            if line.trim_end_matches('\n').is_empty() {
+                assert!(!line.starts_with(' '));
+                continue;
+            }
+            assert!(line.starts_with("    "), "{line:?}");
+            assert!(!line.starts_with("        "));
+            saw_indented = true;
+        }
+        assert!(saw_indented);
+    }
 }
 
 /// Compose an admitted integer-name body in its original physical method placement.
-#[doc(hidden)]
 pub fn integer_constant_projection_text(
     declaration: Option<&str>,
     recovery: Option<&crate::RecoveryReport>,
@@ -16329,8 +16061,7 @@ pub fn integer_constant_projection_text(
 }
 
 /// Translate one body-only integer-name span through that exact same placement.
-#[doc(hidden)]
-pub fn integer_constant_projection_span(
+pub(crate) fn integer_constant_projection_span(
     declaration: Option<&str>,
     recovery: Option<&crate::RecoveryReport>,
     markers: &[String],
@@ -16368,7 +16099,6 @@ pub fn integer_constant_projection_span(
 }
 
 /// Stage same-run integer-name method replacements without reading artifacts or publishing text.
-#[doc(hidden)]
 pub fn stage_integer_constant_method_group<'a, C: 'a, M: 'a, A: 'a, S: 'a, D, P>(
     execution: &ExecutionReport,
     constant_fields: &'a [C],
@@ -16529,18 +16259,27 @@ pub fn stage_integer_constant_method_group<'a, C: 'a, M: 'a, A: 'a, S: 'a, D, P>
                 } else {
                     ("return ", ";")
                 };
-                let needle = format!("{prefix}{}{suffix}", use_site.name);
-                let mut matches = text.match_indices(&needle);
-                let Some((at, _)) = matches.next() else {
-                    unique = false;
-                    break;
-                };
-                if matches.next().is_some() {
-                    unique = false;
-                    break;
+                let expected = format!("{prefix}{}{suffix}", use_site.name);
+                let mut name_span = None;
+                let mut line_start = 0usize;
+                for line in text.split_inclusive('\n') {
+                    let spaces = line.bytes().take_while(|byte| *byte == b' ').count();
+                    let stripped = &line[spaces..];
+                    let content = match stripped.as_bytes() {
+                        [head @ .., b'\n'] => &stripped[..head.len()],
+                        _ => stripped,
+                    };
+                    if content == expected {
+                        if name_span.is_some() {
+                            name_span = None;
+                            break;
+                        }
+                        let start = line_start + spaces + prefix.len();
+                        name_span = Some((start, start + use_site.name.len()));
+                    }
+                    line_start += line.len();
                 }
-                let start = at + prefix.len();
-                Some((start, start + use_site.name.len()))
+                name_span
             };
             let Some((start, end)) = span else {
                 unique = false;
@@ -16586,39 +16325,37 @@ pub fn stage_integer_constant_method_group<'a, C: 'a, M: 'a, A: 'a, S: 'a, D, P>
     Ok((!projected.is_empty()).then_some(projected))
 }
 
-/// Qualify a whole ordinary root replay, then verify every assembled derived range.
-/// The closure supplies only the existing physical class assembly. Source eligibility lives here.
-#[doc(hidden)]
-pub fn assemble_method_projection_root<P, D>(
-    original: String,
-    current: &str,
-    projected: &[P],
-    derived_count: impl Fn(&P) -> usize,
-    assemble: impl FnOnce() -> Option<(String, Vec<D>)>,
-    derived_facts: impl Fn(&D) -> (usize, usize, bool),
-) -> Option<(String, Vec<D>)> {
-    if original != current {
-        return None;
+/// The whole byte count of the integer-name publication's root. The local edits replacing its
+/// staged method rows each name an old range in the original root's coordinates and the text that
+/// stands there, so only the widths are summed and the whole text is never materialized.
+///
+/// Every derived span is checked in its own edit's text — the coordinates its evidence was read
+/// in — exactly as the retired root assembly checked the assembled spans: it must be nonempty,
+/// fall on that text's character boundaries, and carry anchors. `None` refuses the publication.
+/// The edits arrive matched and disjoint; the plan owns their coordinates when it places them,
+/// and baseline equality plus the one-to-one physical row placement belong to the root adapter.
+pub fn integer_constant_publication_len<'a>(
+    root_len: usize,
+    edits: impl IntoIterator<Item = &'a crate::class_unit::plan::LocalSourceEdit>,
+) -> Option<usize> {
+    let mut published = root_len;
+    for edit in edits {
+        if edit.derived.iter().any(|projection| {
+            projection.start >= projection.end
+                || edit.text.get(projection.start..projection.end).is_none()
+                || projection.anchors.is_empty()
+        }) {
+            return None;
+        }
+        published = published - (edit.old.end - edit.old.start) + edit.text.len();
     }
-    // The old comparison temporary died before assembly; do not retain both full root strings.
-    drop(original);
-    let (text, derived) = assemble()?;
-    let expected = projected.iter().map(derived_count).sum::<usize>();
-    if derived.len() != expected
-        || derived.iter().any(|entry| {
-            let (start, end, has_anchors) = derived_facts(entry);
-            start >= end || text.get(start..end).is_none() || !has_anchors
-        })
-    {
-        return None;
-    }
-    Some((text, derived))
+    Some(published)
 }
 
 /// Reserve and stage the whole integer-name publication before its supplier mutates any record.
-#[doc(hidden)]
+/// `text_len` is that publication's whole byte count, which the caller states without building it.
 pub fn stage_integer_constant_publication<'a, M: 'a, P: 'a>(
-    text: &str,
+    text_len: usize,
     methods: &'a [M],
     projected: &'a [P],
     method_index: impl Fn(&'a M) -> u64,
@@ -16627,7 +16364,7 @@ pub fn stage_integer_constant_publication<'a, M: 'a, P: 'a>(
 ) -> Result<Option<Vec<Option<String>>>> {
     budget.charge(
         CountedBudgetDimension::OutputBytes,
-        u64::try_from(text.len()).unwrap_or(u64::MAX),
+        u64::try_from(text_len).unwrap_or(u64::MAX),
     )?;
     budget.charge(
         CountedBudgetDimension::IrItems,
@@ -16654,11 +16391,10 @@ pub fn stage_integer_constant_publication<'a, M: 'a, P: 'a>(
     Ok(Some(staged_method_texts))
 }
 
-#[doc(hidden)]
 #[derive(Clone)]
 pub struct ProvedEnumSwitchMap {
     pub labels: std::collections::BTreeMap<i64, String>,
-    pub stores: Vec<crate::enumswitch::EnumSwitchMapEntry>,
+    pub(crate) stores: Vec<crate::enumswitch::EnumSwitchMapEntry>,
     pub helper: PhysicalDefinitionId,
     pub enum_definition: PhysicalDefinitionId,
 }
@@ -16693,8 +16429,7 @@ pub struct ClassSourceEnumSwitchProof {
     pub refusal: Option<String>,
 }
 
-#[doc(hidden)]
-pub fn materialize_proved_enum_switch_map(
+pub(crate) fn materialize_proved_enum_switch_map(
     proof: crate::enumswitch::EnumSwitchMapProof,
     helper: &PhysicalDefinitionId,
     enum_definition: &PhysicalDefinitionId,
@@ -16725,8 +16460,7 @@ pub fn materialize_proved_enum_switch_map(
 }
 
 /// Compose one proved enum-switch body and all its site markers without mutating physical records.
-#[doc(hidden)]
-pub fn place_enum_switch_method(
+pub(crate) fn place_enum_switch_method(
     declaration: Option<&str>,
     existing_markers: &[String],
     annotations: &crate::report::MemberAnnotationUses,
@@ -16744,7 +16478,6 @@ pub fn place_enum_switch_method(
 
 /// Stage a complete class's enum-switch method groups from same-run candidates and physical map facts.
 /// The supplier retains reads/IR and stop reporting; no report is bound or published here.
-#[doc(hidden)]
 pub fn stage_class_source_enum_switch_groups<
     'a,
     M: Clone + 'a,
@@ -17118,7 +16851,6 @@ pub fn stage_class_source_enum_switch_groups<
     None
 }
 
-#[doc(hidden)]
 #[derive(Clone)]
 pub struct PreparedEnumSwitchMap {
     pub helper: PhysicalDefinitionId,
@@ -17132,7 +16864,6 @@ pub struct PreparedEnumSwitchMap {
 
 /// Prepare the complete enum-switch source input from selected same-run physical facts.
 /// Reads and analyses stay with the request supplier, including its original execution merging.
-#[doc(hidden)]
 pub fn prepare_class_source_enum_switch<R, F: From<Error>>(
     dependency_scope: bool,
     target: &PhysicalDefinitionId,
@@ -17508,7 +17239,6 @@ pub fn prepare_class_source_enum_switch<R, F: From<Error>>(
 
 /// Prove a prepared helper's complete selected table set and expand its per-site results.
 /// The analysis callback only supplies the selected physical helper IR; no report is published.
-#[doc(hidden)]
 pub fn prove_prepared_enum_switch_maps<F: From<Error>>(
     candidates: &[crate::enumswitch::ClassSourceEnumSwitchCandidate],
     prepared: Vec<(usize, PreparedEnumSwitchMap)>,
@@ -17749,6 +17479,190 @@ pub fn projected_body_method_text(
     ))
 }
 
+struct IndentedLineRow {
+    src_start: usize,
+    src_end: usize,
+    written_start: usize,
+    padding: usize,
+}
+
+struct IndentedLineIndex {
+    src_len: usize,
+    total_written: usize,
+    rows: Vec<IndentedLineRow>,
+}
+
+impl IndentedLineIndex {
+    fn new(text: &str, depth: usize) -> Self {
+        let mut rows = Vec::new();
+        let mut source = 0usize;
+        let mut written = 0usize;
+        for line in text.split_inclusive('\n') {
+            let padding = if line.trim_end_matches('\n').is_empty() {
+                0
+            } else {
+                4 * depth
+            };
+            let src_end = source + line.len();
+            rows.push(IndentedLineRow {
+                src_start: source,
+                src_end,
+                written_start: written,
+                padding,
+            });
+            written += padding + line.len();
+            source = src_end;
+        }
+        Self {
+            src_len: text.len(),
+            total_written: written,
+            rows,
+        }
+    }
+
+    fn map(&self, text: &str, offset: usize, end_boundary: bool) -> Option<usize> {
+        if offset > self.src_len || !text.is_char_boundary(offset) {
+            return None;
+        }
+        if offset == self.src_len {
+            return Some(self.total_written);
+        }
+        let idx = self.rows.partition_point(|row| row.src_end <= offset);
+        let row = self.rows.get(idx)?;
+        if end_boundary && offset == row.src_start {
+            return Some(row.written_start);
+        }
+        Some(row.written_start + row.padding + (offset - row.src_start))
+    }
+}
+
+/// Precomputed $O(L)$ offset index for placing all `SourceMap` segments of one method body in
+/// $O(\log L)$ per segment instead of re-scanning and re-indenting the full method text per span.
+pub struct ProjectedBodySpanIndex<'a> {
+    body: &'a str,
+    envelope: &'a str,
+    statements: &'a str,
+    envelope_prefix: usize,
+    statements_prefix: usize,
+    envelope_lines: IndentedLineIndex,
+    statements_lines: IndentedLineIndex,
+    placed_text: String,
+}
+
+impl<'a> ProjectedBodySpanIndex<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        declaration: Option<&str>,
+        recovery: Option<&crate::RecoveryReport>,
+        markers: &[String],
+        name: &jarde_reader::model::JvmString,
+        descriptor: &jarde_reader::model::JvmString,
+        annotations: &crate::report::MemberAnnotationUses,
+        body: &'a str,
+        declaration_override: Option<&str>,
+        extra_markers: &[String],
+    ) -> Option<Self> {
+        let declaration = declaration_override.unwrap_or(declaration?);
+        let placed = artifact(body)?;
+        let annotation_len = annotations
+            .uses
+            .iter()
+            .map(|annotation| 4 + annotation.len() + 1)
+            .sum::<usize>();
+        let own_markers = if has_only_explanation_marker(recovery, markers, name, descriptor) {
+            &[][..]
+        } else {
+            markers
+        };
+        let marker_len = own_markers
+            .iter()
+            .chain(extra_markers)
+            .map(|marker| indent(&format!("{marker}\n"), 2).len())
+            .sum::<usize>();
+        let envelope_prefix = annotation_len + format!("    {declaration} {{\n").len() + marker_len;
+        let envelope_lines = IndentedLineIndex::new(placed.envelope, 2);
+        let statements_prefix = envelope_prefix + envelope_lines.total_written;
+        let statements_lines = IndentedLineIndex::new(placed.statements, 1);
+        let placed_text = projected_body_method_text(
+            Some(declaration),
+            recovery,
+            markers,
+            name,
+            descriptor,
+            annotations,
+            body,
+            declaration_override,
+            extra_markers,
+        )?;
+        Some(Self {
+            body,
+            envelope: placed.envelope,
+            statements: placed.statements,
+            envelope_prefix,
+            statements_prefix,
+            envelope_lines,
+            statements_lines,
+            placed_text,
+        })
+    }
+
+    pub fn map_span(&self, method_text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+        let source = self.body.get(start..end)?;
+        if source.is_empty() {
+            return None;
+        }
+        let envelope_end = self.envelope.len();
+        let (part, local_start, local_end, depth, prefix, index) = if end <= envelope_end {
+            (
+                self.envelope,
+                start,
+                end,
+                2usize,
+                self.envelope_prefix,
+                &self.envelope_lines,
+            )
+        } else {
+            let statement_start = envelope_end + 2;
+            if start < statement_start || end > statement_start + self.statements.len() {
+                return None;
+            }
+            (
+                self.statements,
+                start - statement_start,
+                end - statement_start,
+                1usize,
+                self.statements_prefix,
+                &self.statements_lines,
+            )
+        };
+        let mut mapped_start = prefix + index.map(part, local_start, false)?;
+        let mapped_end = prefix + index.map(part, local_end, true)?;
+        if !source.contains('\n') {
+            return (self.placed_text.get(mapped_start..mapped_end)? == source
+                && method_text.get(mapped_start..mapped_end) == Some(source))
+            .then_some((mapped_start, mapped_end));
+        }
+        let at_line_start = local_start == 0
+            || part
+                .get(..local_start)
+                .is_some_and(|prefix_str| prefix_str.ends_with('\n'));
+        if at_line_start {
+            let line = source.split_inclusive('\n').next().unwrap_or("");
+            if !line.trim_end_matches('\n').is_empty() {
+                mapped_start = mapped_start.checked_sub(depth * 4)?;
+            }
+        }
+        let expected = if at_line_start {
+            indent(source, depth)
+        } else {
+            indent_after_first_line(source, depth)
+        };
+        (self.placed_text.get(mapped_start..mapped_end)? == expected
+            && method_text.get(mapped_start..mapped_end) == Some(expected.as_str()))
+        .then_some((mapped_start, mapped_end))
+    }
+}
+
 /// Same-run member placement policy; caller retains physical identities and publication.
 pub fn projected_body_span(
     declaration: Option<&str>,
@@ -17766,7 +17680,7 @@ pub fn projected_body_span(
     let declaration = declaration_override.unwrap_or(declaration?);
     let placed = artifact(body)?;
     let source = body.get(start..end)?;
-    if source.is_empty() || source.contains('\n') {
+    if source.is_empty() {
         return None;
     }
     let annotation_len = annotations
@@ -17785,7 +17699,7 @@ pub fn projected_body_span(
         .map(|marker| indent(&format!("{marker}\n"), 2).len())
         .sum::<usize>();
     let block_prefix = annotation_len + format!("    {declaration} {{\n").len() + marker_len;
-    let mapped = placed_artifact_span(&placed, start, end, block_prefix)?;
+    let (mut mapped_start, mapped_end) = placed_artifact_span(&placed, start, end, block_prefix)?;
     let text = projected_body_method_text(
         Some(declaration),
         recovery,
@@ -17797,7 +17711,26 @@ pub fn projected_body_span(
         declaration_override,
         extra_markers,
     )?;
-    (text.get(mapped.0..mapped.1)? == source).then_some(mapped)
+    if !source.contains('\n') {
+        return (text.get(mapped_start..mapped_end)? == source)
+            .then_some((mapped_start, mapped_end));
+    }
+    // Same region split `placed_artifact_span` uses. A line-start slice begins after the
+    // indent that placement already wrote, so the range steps back over it. A slice that
+    // starts later on the line already sits past that indent; only later lines carry it.
+    let (_, depth, at_line_start) = placed_newline_layout(body, start, end)?;
+    if at_line_start {
+        let line = source.split_inclusive('\n').next().unwrap_or("");
+        if !line.trim_end_matches('\n').is_empty() {
+            mapped_start = mapped_start.checked_sub(depth * 4)?;
+        }
+    }
+    let expected = if at_line_start {
+        indent(source, depth)
+    } else {
+        indent_after_first_line(source, depth)
+    };
+    (text.get(mapped_start..mapped_end)? == expected).then_some((mapped_start, mapped_end))
 }
 
 /// Same-run member placement policy; caller retains physical identities and publication.
@@ -17921,9 +17854,16 @@ pub fn anonymous_return_projection<P>(
 }
 
 /// Same-run member placement policy; caller retains physical identities and publication.
+///
+/// The retained prefix is the annotation lines the writer already emitted, then either each
+/// marker at one level of indentation and the declaration line, or the declaration line alone
+/// when those markers were written inside the block. The method text must begin with that
+/// prefix; a later copy of the declaration line does not change the match.
 pub fn projected_statements_method_text<P>(
     declaration: Option<&str>,
     recovered: bool,
+    markers: &[String],
+    annotations: &crate::report::MemberAnnotationUses,
     current_text: &str,
     body: &crate::report::ClassSourceAnonymousReturn,
     make: impl FnOnce(String, usize, usize) -> P,
@@ -17932,12 +17872,7 @@ pub fn projected_statements_method_text<P>(
     if !recovered {
         return None;
     }
-    let declaration_line = format!("    {declaration} {{\n");
-    if current_text.match_indices(&declaration_line).count() != 1 {
-        return None;
-    }
-    let at = current_text.find(&declaration_line)?;
-    let prefix = current_text.get(..at + declaration_line.len())?;
+    let prefix = retained_statement_prefix(declaration, markers, annotations, current_text)?;
     let mut text = String::with_capacity(prefix.len() + body.text.len() + "    }\n".len());
     text.push_str(prefix);
     let body_start = text.len();
@@ -17949,6 +17884,30 @@ pub fn projected_statements_method_text<P>(
         return None;
     }
     Some(make(text, start, end))
+}
+
+fn retained_statement_prefix<'a>(
+    declaration: &str,
+    markers: &[String],
+    annotations: &crate::report::MemberAnnotationUses,
+    current_text: &'a str,
+) -> Option<&'a str> {
+    let declaration_line = format!("    {declaration} {{\n");
+    let annotation_lines = prefix_method_annotations(String::new(), annotations);
+    let mut with_markers = annotation_lines.clone();
+    for marker in markers {
+        with_markers.push_str(&indent(&format!("{marker}\n"), 1));
+    }
+    with_markers.push_str(&declaration_line);
+    if current_text.starts_with(&with_markers) {
+        return current_text.get(..with_markers.len());
+    }
+    let mut declaration_only = annotation_lines;
+    declaration_only.push_str(&declaration_line);
+    if current_text.starts_with(&declaration_only) {
+        return current_text.get(..declaration_only.len());
+    }
+    None
 }
 
 /// Same-run member placement policy; caller retains physical identities and publication.

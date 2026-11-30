@@ -201,29 +201,28 @@ fn assert_source_map(input: &Input, member: &ClassSourceMethod, name: &str, desc
             mapped.contains(&123),
             "Loop5 source map retains terminal return BCI 123"
         );
-        // The one physical instruction the quote map leaves out is exactly the `goto` the
-        // presented text omits — the same single-BCI gap on every frozen leg.
+        // Every physical instruction in Loop5's `test` — including the `try`-enclosed loop
+        // back-edge `goto` at BCI 103 reaching header BCI 14 — is accounted for in the source map.
         let gap = physical
             .difference(&mapped)
             .copied()
             .collect::<BTreeSet<_>>();
-        assert_eq!(
-            gap,
-            BTreeSet::from([103]),
-            "{}: Loop5 test's unmapped physical origins",
+        assert!(
+            gap.is_empty(),
+            "{}: Loop5 test's unmapped physical origins: {gap:?}",
             input.label
         );
-        // The omitted instruction is the loop's own jump: a `goto` whose signed 16-bit offset
-        // reaches the physical loop header at BCI 14.
+        assert!(
+            mapped.contains(&103),
+            "{}: Loop5 source map retains loop back-edge `goto` at BCI 103",
+            input.label
+        );
+        // Confirm BCI 103 really is the loop's physical back-edge `goto` jumping to header BCI 14.
         let jump = physical_facts(input.target_class, name, descriptor)
             .into_iter()
             .find(|instruction| instruction.bci == 103)
             .expect("BCI 103 is a physical instruction");
-        assert_eq!(
-            jump.opcode, 0xa7,
-            "{}: the omitted instruction is a `goto`",
-            input.label
-        );
+        assert_eq!(jump.opcode, 0xa7, "{}: BCI 103 is a `goto`", input.label);
         assert_eq!(
             jump.width, 3,
             "{}: the `goto` spans its two operand bytes",
@@ -547,4 +546,181 @@ fn assert_precancel(input: &Input, all: bool) {
         }
         OperationOutcome::Ambiguous(_) => panic!("{}: frozen class is unique", input.label),
     }
+}
+
+#[test]
+fn metamorphic_shifted_try_enclosed_for_loop_retains_latch_goto_and_runtime_parity() {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let temp = TempDir(std::env::temp_dir().join(format!(
+        "jarde-e6-loop5-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    )));
+    let orig_dir = temp.0.join("orig");
+    let recomp_dir = temp.0.join("recomp");
+    fs::create_dir_all(&orig_dir).expect("create orig dir");
+    fs::create_dir_all(&recomp_dir).expect("create recomp dir");
+
+    let source_java = r#"public class TryLoopLatchVariant {
+    public long parseScale(String raw, int bias) {
+        int offset = bias + 5;
+        try {
+            double factor = 2.0;
+            StringBuffer buf = new StringBuffer();
+            for (int idx = 0; idx < raw.length(); idx++) {
+                char ch = raw.charAt(idx);
+                if (!Character.isDigit(ch) && ch != '.') {
+                    if (ch == 'k' || ch == 'K') {
+                        factor = 512.0;
+                    } else if (ch == 'x' || ch == 'X') {
+                        factor = 4096.0;
+                    }
+                    break;
+                }
+                buf.append(raw.charAt(idx));
+            }
+            return (long) Math.ceil(Double.valueOf(buf.toString()).doubleValue() * factor) + offset;
+        } catch (Exception ex) {
+            return -7L - offset;
+        }
+    }
+
+    public static void main(String[] args) {
+        TryLoopLatchVariant probe = new TryLoopLatchVariant();
+        for (String input : new String[] { "12", "3.5k", "2X", "9z", "bad" }) {
+            System.out.println(input + "=" + probe.parseScale(input, 11));
+        }
+    }
+}
+"#;
+    let src_file = orig_dir.join("TryLoopLatchVariant.java");
+    fs::write(&src_file, source_java).expect("write TryLoopLatchVariant.java");
+    let compile = Command::new("javac")
+        .args(["--release", "8", "-g:none", "-d"])
+        .arg(&orig_dir)
+        .arg(&src_file)
+        .output()
+        .expect("invoke javac");
+    assert!(
+        compile.status.success(),
+        "javac failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let class_bytes = fs::read(orig_dir.join("TryLoopLatchVariant.class")).expect("read class");
+    let facts = physical_facts(&class_bytes, "parseScale", "(Ljava/lang/String;I)J");
+    let back_edge_bcis: Vec<u32> = facts
+        .iter()
+        .filter_map(|ins| {
+            if ins.opcode != 0xa7 {
+                return None;
+            }
+            let ops = &class_bytes[ins.operands_span.start as usize
+                ..(ins.operands_span.start + ins.operands_span.length) as usize];
+            let delta = i16::from_be_bytes([ops[0], ops[1]]);
+            (delta < 0).then_some(ins.bci)
+        })
+        .collect();
+    assert!(
+        back_edge_bcis.len() == 1 && back_edge_bcis[0] != 103,
+        "expected shifted back-edge goto at BCI != 103, got {back_edge_bcis:?}"
+    );
+
+    let mut budget = task_budget(&[]).expect("bounded request budget");
+    let engine = Engine::new();
+    let snapshot = engine
+        .open(ArtifactInput::bytes(class_bytes.clone()), &mut budget)
+        .expect("open TryLoopLatchVariant");
+    let req = ClassSourceRequest {
+        source_target: jarde::SourceTarget::JAVA_8,
+        class: ClassRef::Name {
+            class: ClassNameQuery::internal("TryLoopLatchVariant"),
+        },
+        environment: EnvironmentRequest {
+            snapshot: snapshot.id().clone(),
+            scope: PhysicalScope::SnapshotAll,
+            policy: EnvironmentPolicy::SingleClass,
+            profile: RuntimeProfile {
+                java_release: 8,
+                multi_release: MultiReleasePolicy::Disabled,
+                layout: LayoutMode::Generic,
+            },
+            loader: LoaderId("app".to_owned()),
+        },
+    };
+    let OperationOutcome::Performed(report) = engine
+        .class_source_with_evidence(
+            slice::from_ref(&snapshot),
+            &req,
+            &RecoveryEvidenceRequest::all(),
+            &mut budget,
+        )
+        .expect("class_source_with_evidence")
+    else {
+        panic!("expected Performed class source");
+    };
+    let member = method(&report, "parseScale", "(Ljava/lang/String;I)J");
+    let ClassSourceOutcome::Recovered { report: body, .. } = &member.outcome else {
+        panic!("expected recovered parseScale");
+    };
+    assert_eq!(body.quality, Quality::Structured, "{}", body.text);
+    let physical = physical_bcis(&class_bytes, "parseScale", "(Ljava/lang/String;I)J");
+    let mapped: BTreeSet<u32> = body
+        .source_map
+        .segments()
+        .iter()
+        .flat_map(|seg| {
+            std::iter::once(seg.origin().primary())
+                .chain(seg.origin().derived())
+                .map(|a| a.bci())
+        })
+        .collect();
+    let gap: BTreeSet<u32> = physical.difference(&mapped).copied().collect();
+    assert!(gap.is_empty(), "shifted variant unmapped BCIs: {gap:?}");
+    assert!(
+        mapped.contains(&back_edge_bcis[0]),
+        "shifted latch goto BCI {} must be mapped",
+        back_edge_bcis[0]
+    );
+
+    let recovered_java = recomp_dir.join("TryLoopLatchVariant.java");
+    fs::write(&recovered_java, &report.text).expect("write recovered TryLoopLatchVariant.java");
+    let recompile = Command::new("javac")
+        .args(["--release", "8", "-d"])
+        .arg(&recomp_dir)
+        .arg(&recovered_java)
+        .output()
+        .expect("recompile recovered TryLoopLatchVariant");
+    assert!(
+        recompile.status.success(),
+        "recovered TryLoopLatchVariant failed javac:\n{}\n--- source ---\n{}",
+        String::from_utf8_lossy(&recompile.stderr),
+        report.text
+    );
+    let orig_run = Command::new("java")
+        .args(["-cp"])
+        .arg(&orig_dir)
+        .arg("TryLoopLatchVariant")
+        .output()
+        .expect("run original TryLoopLatchVariant");
+    let recomp_run = Command::new("java")
+        .args(["-cp"])
+        .arg(&recomp_dir)
+        .arg("TryLoopLatchVariant")
+        .output()
+        .expect("run recompiled TryLoopLatchVariant");
+    assert!(orig_run.status.success() && recomp_run.status.success());
+    assert_eq!(orig_run.stdout, recomp_run.stdout);
 }

@@ -18,15 +18,20 @@
 
 use jarde::{
     AnalysisStage, ArchiveNameBytes, ArtifactInput, ArtifactKind, ArtifactSnapshot,
-    ArtifactTreeReport, Budget, ClassHeader, ClassSource, ClassTarget, CompileStatus, ConsumerKind,
-    ConsumerSchema, ContainerId, ContainerOrigin, CountedBudgetDimension, CoverageState,
-    DelegationPolicy, Engine, ExecutionReport, InspectionMode, JvmBytes, LayoutMode, Limits,
-    LiteralValue, LoadDomain, LoadRoot, LoaderId, MethodAnalysisReport, MethodAnalysisRequest,
-    MethodBodyState, ModuleMode, MultiReleasePolicy, MultiReleaseViewReport, PhysicalClassLocation,
+    ArtifactTreeReport, Budget, CancellationToken, ClassHeader, ClassRef, ClassSource,
+    ClassSourceAnonymousInterfaceProjection, ClassSourceInitializerProof, ClassSourceMapState,
+    ClassSourceMemberFamily, ClassSourceNestedAnnotationFamily, ClassSourceNestedEnumFamily,
+    ClassSourceOutcome, ClassSourceReport, ClassSourceRequest, ClassTarget, CompileStatus,
+    ConsumerKind, ConsumerSchema, ContainerId, ContainerOrigin, CountedBudgetDimension,
+    CoverageState, DelegationPolicy, Engine, EnvironmentPolicy, EnvironmentRequest,
+    ExecutionReport, InspectionMode, JvmBytes, LayoutMode, Limits, LiteralValue, LoadDomain,
+    LoadRoot, LoaderId, MethodAnalysisReport, MethodAnalysisRequest, MethodBodyState, ModuleMode,
+    MultiReleasePolicy, MultiReleaseViewReport, OperationOutcome, PhysicalClassLocation,
     PhysicalDefinitionId, PhysicalMethodId, PhysicalScope, PhysicalVariant, PhysicalView, Quality,
     QueryRelation, QueryReport, QueryRequest, QueryResolution, QueryTarget, ReadReason,
-    Representation, ResolutionEnvironment, RuntimeProfile, RuntimeUncertainty, RuntimeView,
-    SemanticValidation, StageState, SymbolRef, SyntaxStatus, TerminationReason, UsageSnapshot,
+    RecoveryContent, RecoveryEvidenceKind, RecoveryEvidenceRequest, Representation,
+    ResolutionEnvironment, RuntimeProfile, RuntimeUncertainty, RuntimeView, SemanticValidation,
+    SourceTarget, StageState, SymbolRef, SyntaxStatus, TerminationReason, UsageSnapshot,
     VerificationStatus, physical_variant_for_path,
 };
 
@@ -1100,6 +1105,394 @@ pub fn assert_analysis_contract(report: &MethodAnalysisReport, limits: &Limits) 
     assert_usage(execution_usage, limits);
 }
 
+// ---------------------------------------------------------------------------
+// S5 class-level recovery & projection fuzz driver (tasks.md 6.8 / A5.3–A5.4)
+// ---------------------------------------------------------------------------
+
+/// Number of fixed class-source shapes exercised per derived target class.
+///
+/// Shapes 0..=2 exercise `essential`, `SourceMap`, and `all` under bounded class limits and
+/// assert byte-for-byte text invariance when both complete; shapes 3..=6 inject deterministic
+/// input-seeded tight stop budgets (`OutputBytes`, `IrItems`, `MethodBodies`, `Cancelled` /
+/// `ElapsedMillis`) to probe atomic rollback, zero over-budget usage, zero fake `Complete`,
+/// and valid UTF-8 `ClassSourceMap` bindings.
+pub const CLASS_PROJECTION_SHAPES: u8 = 7;
+
+/// Bounded limits allowing full class-level recovery & multi-class family projection on small
+/// fuzz inputs while capping work tightly enough to keep every stop path reachable.
+pub fn class_projection_limits() -> Limits {
+    Limits {
+        input_bytes: 256 * 1024,
+        archive_entries: 64,
+        entry_bytes: 128 * 1024,
+        read_bytes: 512 * 1024,
+        class_bytes: 256 * 1024,
+        attribute_bytes: 128 * 1024,
+        code_bytes: 128 * 1024,
+        result_items: 256,
+        output_bytes: 128 * 1024,
+        class_headers: 32,
+        method_bodies: 32,
+        ir_items: 128 * 1024,
+        ir_edges: 128 * 1024,
+        analysis_steps: 256 * 1024,
+        normalization_clones: 4 * 1024,
+        nested_depth: 8,
+        dependency_depth: 6,
+        elapsed_millis: 5_000,
+    }
+}
+
+/// Derives one target class definition from an opened fuzz artifact: the standalone root for a
+/// `.class` input, or the first non-nested `Base` `.class` entry (falling back to the first
+/// `Base` `.class` entry) within `PROBED_ENTRIES` for a ZIP/JAR input.
+pub fn find_driver_class(
+    snapshot: &ArtifactSnapshot,
+    limits: &Limits,
+) -> Option<PhysicalDefinitionId> {
+    if let Some(def) = driver_class_of(snapshot, ClassTarget::Root, limits) {
+        return Some(def);
+    }
+    let mut budget = Budget::new(limits.clone());
+    let entries = Engine::new().enumerate(snapshot, &mut budget).ok()?;
+    let candidates: Vec<_> = entries
+        .entries
+        .iter()
+        .filter(|entry| entry.id.raw_name.0.ends_with(b".class"))
+        .filter(|entry| {
+            physical_variant_for_path(&entry.id.raw_name.0) == PhysicalVariant::Base
+        })
+        .take(PROBED_ENTRIES)
+        .collect();
+    // Prefer an outer root class (no `$` in the entry path) so nested/anonymous/enum family
+    // projections actually enter from the enclosing host class.
+    candidates
+        .iter()
+        .find(|entry| !entry.id.raw_name.0.contains(&b'$'))
+        .and_then(|entry| driver_class_of(snapshot, ClassTarget::Entry(entry), limits))
+        .or_else(|| {
+            candidates
+                .into_iter()
+                .find_map(|entry| driver_class_of(snapshot, ClassTarget::Entry(entry), limits))
+        })
+}
+
+fn driver_class_of(
+    snapshot: &ArtifactSnapshot,
+    target: ClassTarget<'_>,
+    limits: &Limits,
+) -> Option<PhysicalDefinitionId> {
+    let mut budget = Budget::new(limits.clone());
+    let report = Engine::new()
+        .inspect_header(snapshot, target, &mut budget, InspectionMode::Strict)
+        .ok()?;
+    Some(definition_of(&report.source))
+}
+
+/// Whether `report` actually entered and exercised a class-level projection or mapping channel
+/// (distinct from inputs rejected at open/header parsing).
+pub fn class_projection_entered(report: &ClassSourceReport) -> bool {
+    !report.bridge_proofs.is_empty()
+        || !report.enum_switch_proofs.is_empty()
+        || !matches!(
+            report.initializer_proof,
+            ClassSourceInitializerProof::NotApplicable
+        )
+        || !matches!(report.member_family, ClassSourceMemberFamily::Absent)
+        || !matches!(
+            report.nested_enum_family,
+            ClassSourceNestedEnumFamily::Absent
+        )
+        || !matches!(
+            report.nested_annotation_family,
+            ClassSourceNestedAnnotationFamily::Absent
+        )
+        || !matches!(
+            report.anonymous_interface_projection,
+            ClassSourceAnonymousInterfaceProjection::Absent
+        )
+        || !report.direct_override_proofs.is_empty()
+        || !report.integer_constant_projections.is_empty()
+        || !report.projection_inputs.is_empty()
+        || !report.class_map.records().is_empty()
+        || !report.class_map.metadata().is_empty()
+}
+
+/// Public-contract assertions for every `Engine::class_source_with_evidence` outcome under fuzzing:
+/// zero over-budget usage, zero out-of-bounds or mid-scalar UTF-8 `ClassSourceMap` ranges, exact
+/// BLAKE3 digest binding, explicit `ClassSourceMapState`, zero conflict half-commit claiming
+/// `Complete`, and zero fake `Complete` after any stop or truncation.
+pub fn assert_class_source_contract(
+    report: &ClassSourceReport,
+    limits: &Limits,
+    evidence: &RecoveryEvidenceRequest,
+) {
+    assert_usage(&report.usage, limits);
+    assert_usage(usage_of(&report.execution), limits);
+
+    // 1. ClassSourceMap BLAKE3 digest and UTF-8 scalar boundary validation.
+    let expected_digest = jarde::ClassSourceMap::bind(&report.text, Vec::new())
+        .expect("empty class source map always binds")
+        .digest();
+    assert_eq!(
+        report.class_map.digest(),
+        expected_digest,
+        "class_map digest must match published text"
+    );
+    for record in report.class_map.records() {
+        assert!(
+            record.start <= record.end,
+            "reversed class_map record span {}..{}",
+            record.start,
+            record.end
+        );
+        assert!(
+            report.text.get(record.start..record.end).is_some(),
+            "class_map record {:?} span {}..{} is out-of-bounds or mid-UTF-8 (len={})",
+            record.kind,
+            record.start,
+            record.end,
+            report.text.len()
+        );
+    }
+    for meta in report.class_map.metadata() {
+        assert!(
+            meta.start <= meta.end,
+            "reversed class_map metadata span {}..{}",
+            meta.start,
+            meta.end
+        );
+        assert!(
+            report.text.get(meta.start..meta.end).is_some(),
+            "class_map metadata {:?} span {}..{} is out-of-bounds or mid-UTF-8 (len={})",
+            meta.kind,
+            meta.start,
+            meta.end,
+            report.text.len()
+        );
+    }
+    for gap in report.class_map.gaps() {
+        if let Some(range) = &gap.range {
+            assert!(
+                range.start <= range.end,
+                "reversed class_map gap span {}..{}",
+                range.start,
+                range.end
+            );
+            assert!(
+                report.text.get(range.start..range.end).is_some(),
+                "class_map gap {:?} span {}..{} is out-of-bounds or mid-UTF-8 (len={})",
+                gap.kind,
+                range.start,
+                range.end,
+                report.text.len()
+            );
+        }
+    }
+
+    // 2. ClassSourceMapState agrees with requested evidence.
+    if !evidence.requests(RecoveryEvidenceKind::SourceMap) {
+        assert_eq!(
+            report.class_map.state(),
+            &ClassSourceMapState::NotRequested,
+            "unrequested SourceMap must keep NotRequested state"
+        );
+        assert!(
+            report.class_map.metadata().is_empty() && report.class_map.gaps().is_empty(),
+            "unrequested SourceMap must not materialize optional metadata or gaps"
+        );
+    } else {
+        assert_ne!(
+            report.class_map.state(),
+            &ClassSourceMapState::NotRequested,
+            "requested SourceMap must report Complete or Partial"
+        );
+    }
+
+    // 3. Zero fake Complete after any stop, member truncation, refused method, or map truncation.
+    let has_skipped_bodies = report
+        .coverage
+        .artifact_structural
+        .skipped
+        .iter()
+        .any(|range| range.label == "class_source_bodies");
+    let has_member_table_stop = report
+        .declaration
+        .as_ref()
+        .is_some_and(|decl| decl.item.member_table.is_some());
+    let has_stopped_method = report.methods.iter().any(|method| match &method.outcome {
+        ClassSourceOutcome::Refused { .. } => true,
+        ClassSourceOutcome::Recovered { report: m, analysis } => {
+            m.content == RecoveryContent::NotProduced
+                || !matches!(m.execution, ExecutionReport::Complete { .. })
+                || !matches!(analysis.execution, ExecutionReport::Complete { .. })
+        }
+        ClassSourceOutcome::NoBody | ClassSourceOutcome::Unspelled => false,
+    });
+    let has_stop_diagnostic = report.diagnostics.iter().any(|diag| {
+        diag.code.starts_with("budget_exceeded_") || diag.code == "cancelled"
+    });
+    let has_partial_map = matches!(report.class_map.state(), ClassSourceMapState::Partial { .. });
+    if has_skipped_bodies
+        || has_member_table_stop
+        || has_stopped_method
+        || has_stop_diagnostic
+        || has_partial_map
+        || report.declaration.is_none()
+    {
+        assert!(
+            !matches!(report.execution, ExecutionReport::Complete { .. }),
+            "report claimed Complete despite degraded/stopped state (skipped={has_skipped_bodies}, member_stop={has_member_table_stop}, stopped_method={has_stopped_method}, stop_diag={has_stop_diagnostic}, partial_map={has_partial_map})"
+        );
+    }
+}
+
+/// Complete bounded class-level recovery & projection fuzz driver. Never compiles or executes
+/// mutated targets.
+pub fn exercise_class_source_projection(
+    input: &[u8],
+    mut observe: impl FnMut(u8, Option<&ClassSourceReport>, bool),
+) {
+    let base_limits = class_projection_limits();
+    let Some(snapshot) = open(input, &base_limits) else {
+        return;
+    };
+    let Some(definition) = find_driver_class(&snapshot, &base_limits) else {
+        return;
+    };
+    let policy = match snapshot.kind() {
+        ArtifactKind::StandaloneClass => EnvironmentPolicy::SingleClass,
+        ArtifactKind::Zip => EnvironmentPolicy::PlainJar,
+    };
+    let request = ClassSourceRequest {
+        source_target: SourceTarget::JAVA_8,
+        class: ClassRef::Definition { definition },
+        environment: EnvironmentRequest {
+            snapshot: snapshot.id().clone(),
+            scope: PhysicalScope::SnapshotAll,
+            policy,
+            profile: RuntimeProfile {
+                java_release: 8,
+                multi_release: MultiReleasePolicy::Disabled,
+                layout: LayoutMode::Generic,
+            },
+            loader: LoaderId("fuzz".into()),
+        },
+    };
+
+    // Derive deterministic tight stop limits from the fuzz input itself.
+    let seed = input
+        .iter()
+        .fold(0u64, |acc, &b| acc.wrapping_mul(131).wrapping_add(u64::from(b)));
+    let mut baseline_essential_text: Option<Vec<u8>> = None;
+
+    for shape in 0..CLASS_PROJECTION_SHAPES {
+        let (evidence, shape_limits, pre_cancel) = match shape {
+            0 => (RecoveryEvidenceRequest::essential(), base_limits.clone(), false),
+            1 => (
+                RecoveryEvidenceRequest::essential().with_kind(RecoveryEvidenceKind::SourceMap),
+                base_limits.clone(),
+                false,
+            ),
+            2 => (RecoveryEvidenceRequest::all(), base_limits.clone(), false),
+            3 => (
+                RecoveryEvidenceRequest::essential().with_kind(RecoveryEvidenceKind::SourceMap),
+                Limits {
+                    output_bytes: 64 + (seed % 1024),
+                    ..base_limits.clone()
+                },
+                false,
+            ),
+            4 => (
+                RecoveryEvidenceRequest::essential().with_kind(RecoveryEvidenceKind::SourceMap),
+                Limits {
+                    ir_items: 32 + (seed % 512),
+                    ..base_limits.clone()
+                },
+                false,
+            ),
+            5 => (
+                RecoveryEvidenceRequest::essential().with_kind(RecoveryEvidenceKind::SourceMap),
+                Limits {
+                    method_bodies: 1,
+                    ..base_limits.clone()
+                },
+                false,
+            ),
+            _ => {
+                if seed & 1 == 0 {
+                    (
+                        RecoveryEvidenceRequest::essential()
+                            .with_kind(RecoveryEvidenceKind::SourceMap),
+                        base_limits.clone(),
+                        true,
+                    )
+                } else {
+                    (
+                        RecoveryEvidenceRequest::essential()
+                            .with_kind(RecoveryEvidenceKind::SourceMap),
+                        Limits {
+                            elapsed_millis: 0,
+                            ..base_limits.clone()
+                        },
+                        false,
+                    )
+                }
+            }
+        };
+
+        let mut budget = if pre_cancel {
+            let token = CancellationToken::new();
+            token.cancel();
+            Budget::with_cancellation_token(shape_limits.clone(), token)
+        } else {
+            Budget::new(shape_limits.clone())
+        };
+
+        let outcome = Engine::new().class_source_with_evidence(
+            std::slice::from_ref(&snapshot),
+            &request,
+            &evidence,
+            &mut budget,
+        );
+        assert_usage(&budget.usage(), &shape_limits);
+
+        match outcome {
+            Ok(OperationOutcome::Performed(report)) => {
+                assert_class_source_contract(&report, &shape_limits, &evidence);
+                if shape == 0 && matches!(report.execution, ExecutionReport::Complete { .. }) {
+                    baseline_essential_text = Some(report.text.as_bytes().to_vec());
+                } else if (shape == 1 || shape == 2)
+                    && matches!(report.execution, ExecutionReport::Complete { .. })
+                    && let Some(expected) = &baseline_essential_text
+                {
+                    assert_eq!(
+                        report.text.as_bytes(),
+                        expected.as_slice(),
+                        "toggling SourceMap/all evidence must not change class text bytes"
+                    );
+                }
+                if shape == 6 {
+                    assert!(
+                        !matches!(report.execution, ExecutionReport::Complete { .. }),
+                        "cancelled/zero-elapsed run must never report Complete"
+                    );
+                    assert_eq!(
+                        budget.usage().method_bodies,
+                        0,
+                        "pre-stopped run must decode zero method bodies"
+                    );
+                }
+                let entered = class_projection_entered(&report);
+                observe(shape, Some(&report), entered);
+            }
+            Ok(OperationOutcome::Incomplete(_)) | Ok(OperationOutcome::Ambiguous(_)) | Err(_) => {
+                observe(shape, None, false);
+            }
+        }
+    }
+}
+
 /// Stable code of one termination reason, the code a `Failed` phase states.
 fn termination_code(reason: &TerminationReason) -> String {
     match reason {
@@ -1834,5 +2227,121 @@ mod corpus {
         // only for the first phase leaves the schedule longer than the request can explain.
         report.requested_stages = vec![AnalysisStage::RawFacts];
         assert_analysis_contract(&report, &analysis_limits());
+    }
+
+    #[test]
+    fn the_class_source_projection_driver_reaches_all_shapes_and_counts_entered_projections() {
+        let mut reached = 0usize;
+        let mut entered = 0usize;
+        for (target, seed) in [
+            ("query", "minimal-class"),
+            ("query", "minimal-jar"),
+            ("method_analysis", "wide-switch.class"),
+            ("method_analysis", "wide-switch.jar"),
+            ("method_analysis", "jsr-ret.class"),
+            ("query", "damaged-candidate.jar"),
+            ("query", "truncated-class"),
+        ] {
+            let bytes = read(target, seed);
+            let mut visited = Vec::new();
+            exercise_class_source_projection(&bytes, |shape, report, proj_entered| {
+                visited.push(shape);
+                if report.is_some() {
+                    reached += 1;
+                }
+                if proj_entered {
+                    entered += 1;
+                }
+            });
+            if !seed.contains("truncated") && !seed.contains("damaged") {
+                assert_eq!(visited, (0..CLASS_PROJECTION_SHAPES).collect::<Vec<_>>());
+            }
+        }
+        assert!(reached > 0, "expected valid seeds to reach class_source");
+        assert!(
+            entered > 0,
+            "expected valid seeds to enter class-level projection/mapping stages"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "claimed Complete despite degraded/stopped state")]
+    fn the_class_source_check_rejects_fake_complete_after_stop() {
+        let bytes = read("method_analysis", "wide-switch.class");
+        let limits = class_projection_limits();
+        let snapshot = open(&bytes, &limits).expect("valid class seed");
+        let def = find_driver_class(&snapshot, &limits).expect("driver class");
+        let request = ClassSourceRequest {
+            source_target: SourceTarget::JAVA_8,
+            class: ClassRef::Definition { definition: def },
+            environment: EnvironmentRequest {
+                snapshot: snapshot.id().clone(),
+                scope: PhysicalScope::SnapshotAll,
+                policy: EnvironmentPolicy::SingleClass,
+                profile: RuntimeProfile {
+                    java_release: 8,
+                    multi_release: MultiReleasePolicy::Disabled,
+                    layout: LayoutMode::Generic,
+                },
+                loader: LoaderId("fuzz".into()),
+            },
+        };
+        let evidence =
+            RecoveryEvidenceRequest::essential().with_kind(RecoveryEvidenceKind::SourceMap);
+        let tight = Limits {
+            method_bodies: 0,
+            ..limits
+        };
+        let mut budget = Budget::new(tight.clone());
+        let Ok(OperationOutcome::Performed(mut report)) = Engine::new().class_source_with_evidence(
+            std::slice::from_ref(&snapshot),
+            &request,
+            &evidence,
+            &mut budget,
+        ) else {
+            panic!("expected performed report");
+        };
+        assert!(!matches!(report.execution, ExecutionReport::Complete { .. }));
+        report.execution = ExecutionReport::Complete {
+            usage: report.usage.clone(),
+        };
+        assert_class_source_contract(&report, &tight, &evidence);
+    }
+
+    #[test]
+    #[should_panic(expected = "class_map digest must match published text")]
+    fn the_class_source_check_rejects_unbound_class_map_digest() {
+        let bytes = read("query", "minimal-class");
+        let limits = class_projection_limits();
+        let snapshot = open(&bytes, &limits).expect("valid class seed");
+        let def = find_driver_class(&snapshot, &limits).expect("driver class");
+        let request = ClassSourceRequest {
+            source_target: SourceTarget::JAVA_8,
+            class: ClassRef::Definition { definition: def },
+            environment: EnvironmentRequest {
+                snapshot: snapshot.id().clone(),
+                scope: PhysicalScope::SnapshotAll,
+                policy: EnvironmentPolicy::SingleClass,
+                profile: RuntimeProfile {
+                    java_release: 8,
+                    multi_release: MultiReleasePolicy::Disabled,
+                    layout: LayoutMode::Generic,
+                },
+                loader: LoaderId("fuzz".into()),
+            },
+        };
+        let evidence =
+            RecoveryEvidenceRequest::essential().with_kind(RecoveryEvidenceKind::SourceMap);
+        let mut budget = Budget::new(limits.clone());
+        let Ok(OperationOutcome::Performed(mut report)) = Engine::new().class_source_with_evidence(
+            std::slice::from_ref(&snapshot),
+            &request,
+            &evidence,
+            &mut budget,
+        ) else {
+            panic!("expected performed report");
+        };
+        report.text.push_str("// mutated after map binding\n");
+        assert_class_source_contract(&report, &limits, &evidence);
     }
 }

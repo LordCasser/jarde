@@ -33,7 +33,7 @@ use crate::environment::{
     EnvironmentIdentity, EnvironmentProblem, ResolutionEnvironment, environment_diagnostics,
     require_content_snapshot, unavailable_diagnostic,
 };
-use crate::resolver::HeaderRead;
+use crate::resolver::{HeaderRead, ReadReason};
 use jarde_reader::artifact::ArtifactSnapshot;
 use jarde_reader::budget::{Budget, UsageSnapshot};
 use jarde_reader::classfile::VerificationStatus;
@@ -294,17 +294,53 @@ pub struct MethodAnalysisReport {
     /// A method-analysis request reads the driver method's own class definition by identity,
     /// recorded under [`crate::resolver::ReadReason::DriverMethodBody`] — the one reason that
     /// may name a body read, and the one that lets `reads` differ from the header-only
-    /// closure. A refused charge and a rejected environment record nothing, so an empty list
-    /// is also what a run that never reached its first read reports.
+    /// closure. A demand stated through a closure a wider request shares (`MemberIrDemand`)
+    /// publishes the records that demand added to it, under the reason it stated. A refused
+    /// charge and a rejected environment record nothing, so an empty list is also what a run
+    /// that never reached its first read reports.
     pub reads: Vec<HeaderRead>,
     pub coverage: Coverage,
     pub execution: ExecutionReport,
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// One member IR demand as the driver and the report read it: borrowed.
+///
+/// [`MethodAnalysisRequest`] is the owned public form, environment included. A consumer that
+/// already runs under one environment — a request-scoped header closure that holds it, with the
+/// environment decision the consumer reached once — states one member's demand through this value
+/// instead of cloning that environment into a request: the member and the stages are borrowed, and
+/// the two facts a legacy request leaves to its entry are stated outright. `defining_loader` is
+/// the loader that defines the member's class: the one the driver read is bound to and the anchor
+/// of the frames' named references. `reason` is why that class is read, and the read record
+/// publishes it as given.
+///
+/// Nothing is validated here; [`validate_stages`] and the engine's driver read one value.
+pub(crate) struct MemberIrDemand<'a> {
+    pub(crate) method: &'a PhysicalMethodId,
+    pub(crate) stages: &'a [AnalysisStage],
+    pub(crate) defining_loader: &'a LoaderId,
+    pub(crate) reason: ReadReason,
+}
+
 impl MethodAnalysisRequest {
+    /// The demand of the legacy entries: the request's own member and stages, bound to the
+    /// runtime load domain's loader as the defining loader and read for the driver method's body.
+    /// Those are the only loader and the only reason a request states; a demand-driven consumer
+    /// names both itself.
+    pub(crate) fn demand(&self) -> MemberIrDemand<'_> {
+        MemberIrDemand {
+            method: &self.method,
+            stages: &self.stages,
+            defining_loader: &self.environment.runtime.load_domain.loader,
+            reason: ReadReason::DriverMethodBody,
+        }
+    }
+}
+
+impl MemberIrDemand<'_> {
     /// Requested stages in fixed phase order, without duplicates.
-    pub(crate) fn normalized_stages(&self) -> Vec<AnalysisStage> {
+    fn normalized_stages(&self) -> Vec<AnalysisStage> {
         AnalysisStage::ALL
             .into_iter()
             .filter(|stage| self.stages.contains(stage))
@@ -318,7 +354,16 @@ pub(crate) fn validate_request(
     request: &MethodAnalysisRequest,
 ) -> Result<()> {
     require_content_snapshot(content, &request.environment.runtime.physical.snapshot)?;
-    if request.stages.is_empty() {
+    validate_stages(&request.stages)
+}
+
+/// The stages one demand states: at least one, or there is nothing to run.
+///
+/// The one shape check a demand states on its own, shared by the legacy request and by a
+/// borrowed demand: the environment a demand runs under is the caller's — a request has it
+/// checked against its content, a scope checked it once when it opened.
+pub(crate) fn validate_stages(stages: &[AnalysisStage]) -> Result<()> {
+    if stages.is_empty() {
         return Err(Error::invalid_input(
             "analysis_no_stages",
             "a method-analysis request must ask for at least one stage",
@@ -447,7 +492,7 @@ pub(crate) fn terminal(error: &Error, usage: UsageSnapshot) -> (ExecutionReport,
 /// [`crate::engine::analyze_method_ir`] and [`crate::method_ir`] (P3 1.1) — never through a field
 /// of this summary, and never by re-deriving one from it.
 pub(crate) fn analysis_report(
-    request: &MethodAnalysisRequest,
+    demand: &MemberIrDemand<'_>,
     problems: Vec<EnvironmentProblem>,
     environment_identity: EnvironmentIdentity,
     run: AnalysisRun,
@@ -458,10 +503,12 @@ pub(crate) fn analysis_report(
     MethodAnalysisReport {
         environment_identity,
         environment_problems: problems,
-        method: request.method.clone(),
-        // The request binds one caller domain; the defining loader of the method is a
-        // resolution result and is therefore not claimed here.
-        loader: request.environment.runtime.load_domain.loader.clone(),
+        method: demand.method.clone(),
+        // The loader the driver read is bound to: the one that defines the member's class when
+        // the run performed its read. A legacy request states its caller domain and binds that
+        // loader (`MethodAnalysisRequest::demand`); a demand-driven consumer names the defining
+        // loader itself. A refused binding reports this same loader as the one that refused.
+        loader: demand.defining_loader.clone(),
         body: run.body,
         representation: Representation::Bytecode,
         quality: run.quality,
@@ -469,7 +516,7 @@ pub(crate) fn analysis_report(
         compile_status: CompileStatus::NotAttempted,
         semantic_validation,
         verification: VerificationStatus::NotPerformed,
-        requested_stages: request.normalized_stages(),
+        requested_stages: demand.normalized_stages(),
         stages: run.stages,
         origin: OriginSet::default(),
         reads: run.reads,

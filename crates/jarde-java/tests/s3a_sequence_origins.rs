@@ -574,7 +574,7 @@ fn assert_producer_descriptor_anchor(
             | CpEntryKind::InterfaceMethodRef { descriptor: found, .. }
             if found.0 == descriptor
     ));
-    let anchor = jarde_java::source_proof::static_fold_stored_type_anchor(
+    let anchor = jarde_java::class_unit::channels::source_proof::static_fold_stored_type_anchor(
         Some(ssa),
         code,
         ir.constant_pool(),

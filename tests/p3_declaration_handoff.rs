@@ -1265,9 +1265,9 @@ fn the_class_facts_are_taken_from_the_read_that_was_already_there() {
         .expect("the pass ends where the next helper begins");
     let pass = &rest[..end];
     assert_eq!(
-        pass.matches("HeaderDemand::DriverMethodBody").count(),
+        pass.matches("read_own_definition(").count(),
         1,
-        "the pass performs exactly one header read"
+        "the pass performs exactly one header read, through the closure the demand runs under"
     );
     assert_eq!(
         pass.matches("method_code_facts(").count(),
@@ -1280,8 +1280,7 @@ fn the_class_facts_are_taken_from_the_read_that_was_already_there() {
         "it parses no second header of its own"
     );
     assert!(
-        pass.contains("read.header.facts.this_class.raw().clone(),")
-            && pass.contains("read.header.facts.access_flags,"),
+        pass.contains("facts.this_class.raw().clone(),") && pass.contains("facts.access_flags,"),
         "the class's name and flags are read off the header facts this pass already holds"
     );
     assert!(
@@ -1349,12 +1348,18 @@ fn the_prepared_driver_read_consumes_the_class_the_caller_already_read() {
     // And the prepared lifecycle stays the caller's: the crate that consumes a prepared class never
     // prepares one and never reaches the reader's own prepared accessors, so no prepared class is
     // built, stored, memoized or handed on inside the consuming layer — it can only be borrowed from
-    // its caller for the duration of the call.
+    // its caller for the duration of the call. The driver's own unit tests are the caller here: they
+    // prepare fixture classes to hand the prepared path, which is exactly the role under test, so
+    // the consuming code is everything above them.
     for path in [
         "crates/jarde-jvm/src/engine.rs",
         "crates/jarde-jvm/src/callee.rs",
     ] {
         let consuming = read_repository_file(path);
+        let consuming = consuming
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("a source file has a first line");
         assert_eq!(
             consuming.matches("PreparedClass::prepare").count()
                 + consuming.matches("prepared_root_class").count()

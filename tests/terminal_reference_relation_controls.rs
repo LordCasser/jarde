@@ -424,7 +424,7 @@ fn terminal_branch_does_not_erase_an_ambiguous_sibling() {
 // The public Engine tests above separately cover input selection, reads, and stop presentation.
 #[test]
 fn terminal_negative_loader_search_propagates_budget_and_cancellation() {
-    use jarde_java::source_proof::{
+    use jarde_java::class_unit::channels::source_proof::{
         DependencyResult, RecoveryHeaders, ReferenceClassHeader, proved_reference_widening,
     };
     use jarde_reader::{budget::CountedBudgetDimension, error::Error};

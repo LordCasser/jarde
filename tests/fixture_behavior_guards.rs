@@ -298,10 +298,14 @@ fn anonymous_member_base_runs_and_its_text_stays_uncompilable() {
         .iter()
         .map(|(file, text)| (*file, text.as_str()))
         .collect();
+    // The standalone children reference both the nested Outer name and an unavailable refusal helper.
     recompile_must_fail(
         "member-base",
         &sources,
-        &["missing return statement", "cannot find symbol"],
+        &[
+            "symbol:   class Outer",
+            "symbol:   method jarde_refused_body()",
+        ],
     );
 }
 

@@ -24,8 +24,8 @@
 use jarde::budget::Budget;
 use jarde::{
     ArtifactInput, ClassNameQuery, ClassRef, ClassSourceReport, ClassSourceRequest, Engine,
-    EnvironmentPolicy, EnvironmentRequest, LayoutMode, LoaderId, MultiReleasePolicy,
-    OperationOutcome, PhysicalScope, RuntimeProfile, task_budget,
+    EnvironmentPolicy, EnvironmentRequest, ExecutionReport, LayoutMode, Limits, LoaderId,
+    MultiReleasePolicy, OperationOutcome, PhysicalScope, RuntimeProfile, task_budget,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -90,6 +90,26 @@ fn source_of(jar: &[u8], class: &str) -> ClassSourceReport {
 }
 
 fn source_with(jar: &[u8], class: &str, policy: EnvironmentPolicy) -> ClassSourceReport {
+    source_under(jar, class, policy, budget())
+}
+
+/// Same request and evidence as [`source_with`]: `class_source` asks for essential evidence plus
+/// the source map. Only the budget differs.
+fn source_with_limits(
+    jar: &[u8],
+    class: &str,
+    policy: EnvironmentPolicy,
+    limits: Limits,
+) -> ClassSourceReport {
+    source_under(jar, class, policy, Budget::new(limits))
+}
+
+fn source_under(
+    jar: &[u8],
+    class: &str,
+    policy: EnvironmentPolicy,
+    mut class_budget: Budget,
+) -> ClassSourceReport {
     let snapshot = Engine::new()
         .open(ArtifactInput::bytes(jar.to_vec()), &mut budget())
         .expect("the frozen family JAR opens");
@@ -110,7 +130,7 @@ fn source_with(jar: &[u8], class: &str, policy: EnvironmentPolicy) -> ClassSourc
             loader: LoaderId("app".to_owned()),
         },
     };
-    match Engine::new().class_source(slice::from_ref(&snapshot), &request, &mut budget()) {
+    match Engine::new().class_source(slice::from_ref(&snapshot), &request, &mut class_budget) {
         Ok(OperationOutcome::Performed(report)) => report,
         Ok(OperationOutcome::Ambiguous(candidates)) => panic!(
             "one frozen family answers one definition, got {} candidates",
@@ -404,4 +424,166 @@ fn a_refused_fold_keeps_the_pool_spelling_of_the_member() {
         "no enum declaration is rendered without the child definition:\n{}",
         report.text
     );
+}
+
+fn output_limited(output_bytes: u64) -> Limits {
+    let mut limits = budget().limits().clone();
+    limits.output_bytes = output_bytes;
+    limits
+}
+
+/// Drops `//` and `/* */` comments so a pool name that survives only in an envelope comment is
+/// not treated as a source declaration.
+fn non_comment_body(text: &str) -> String {
+    let mut body = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '/' {
+            match chars.peek().copied() {
+                Some('/') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next == '\n' {
+                            body.push('\n');
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Some('*') => {
+                    chars.next();
+                    let mut previous = ' ';
+                    for next in chars.by_ref() {
+                        if previous == '*' && next == '/' {
+                            break;
+                        }
+                        previous = next;
+                    }
+                    body.push(' ');
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        body.push(ch);
+    }
+    body
+}
+
+fn contains_term(body: &str, term: &str) -> bool {
+    body.match_indices(term).any(|(at, _)| {
+        let before = at == 0
+            || body[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '$');
+        let after = body[at + term.len()..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '$');
+        before && after
+    })
+}
+
+fn publishes_nested_enum(body: &str) -> bool {
+    contains_term(body, "enum Op")
+}
+
+fn publishes_source_constants(body: &str) -> bool {
+    contains_term(body, "Op.MUL") && contains_term(body, "Op.ADD")
+}
+
+fn stopped_execution(execution: &ExecutionReport) -> bool {
+    matches!(
+        execution,
+        ExecutionReport::Partial { .. } | ExecutionReport::Failed { .. }
+    )
+}
+
+fn relevant_lines(body: &str) -> String {
+    body.lines()
+        .filter(|line| {
+            line.contains("enum")
+                || line.contains("MUL")
+                || line.contains("ADD")
+                || line.contains("V1$Op")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Highest `OutputBytes` at or below `ceiling` whose run stops with a non-empty body.
+/// `ceiling` itself is already known to be a completed projection.
+fn highest_stopped_output(ceiling: u64) -> Option<(u64, ClassSourceReport)> {
+    let mut low = 0;
+    let mut high = ceiling;
+    let mut found = None;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let report = source_with_limits(
+            V1_JAR,
+            "V1",
+            EnvironmentPolicy::PlainJar,
+            output_limited(mid),
+        );
+        if stopped_execution(&report.execution) && !report.text.is_empty() {
+            found = Some((mid, report));
+            low = mid + 1;
+        } else if stopped_execution(&report.execution) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    found
+}
+
+#[test]
+fn a_stopped_nested_enum_publishes_no_partial_declaration() {
+    let complete = source_of(V1_JAR, "V1");
+    let unlimited = complete.usage.output_bytes;
+    let near = unlimited - 1;
+    let mut limit = near;
+    let mut stopped = source_with_limits(
+        V1_JAR,
+        "V1",
+        EnvironmentPolicy::PlainJar,
+        output_limited(near),
+    );
+    let near_body = non_comment_body(&stopped.text);
+    if matches!(stopped.execution, ExecutionReport::Complete { .. })
+        && publishes_nested_enum(&near_body)
+        && publishes_source_constants(&near_body)
+    {
+        let Some((found, report)) = highest_stopped_output(near) else {
+            panic!(
+                "OutputBytes 0..={near} never stopped with a non-empty body; unlimited output_bytes={unlimited}"
+            );
+        };
+        limit = found;
+        stopped = report;
+    }
+    assert!(
+        stopped_execution(&stopped.execution),
+        "output_bytes={limit} (unlimited {unlimited}) is not a stop: {:?}",
+        stopped.execution
+    );
+    assert!(
+        !stopped.text.is_empty(),
+        "output_bytes={limit} published an empty body"
+    );
+    let body = non_comment_body(&stopped.text);
+    if publishes_nested_enum(&body) {
+        assert!(
+            publishes_source_constants(&body),
+            "output_bytes={limit} published `enum Op` without the source constants Op.MUL and Op.ADD:\n{}",
+            relevant_lines(&body)
+        );
+    } else {
+        assert!(
+            contains_term(&body, "V1$Op"),
+            "output_bytes={limit} dropped `enum Op` but left no pool spelling at a parameter or call:\n{}",
+            relevant_lines(&body)
+        );
+    }
 }

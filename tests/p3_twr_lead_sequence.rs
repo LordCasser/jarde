@@ -212,7 +212,7 @@ fn swapped_close_guard_targets_keep_the_refusal() {
     // The two `ifnull`s of the normal path's close group, with their targets exchanged: the
     // resource's guard jumps to the plain close and the lead's guard to the exit, so neither arm
     // rejoins the exit the proof read.
-    let bytes = swap_guard_targets(&REAL_JAVAC8.to_vec(), 17, 21, 46, 42);
+    let bytes = swap_guard_targets(REAL_JAVAC8, 17, 21, 46, 42);
     let report = class_source(&bytes);
     assert!(
         is_refused(&report, "one"),

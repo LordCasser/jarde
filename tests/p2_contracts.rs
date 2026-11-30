@@ -29,6 +29,15 @@
 //!    source: a variant left out of `ALL` is either a compile error (the exhaustive matches)
 //!    or a failing comparison, and for `AnalysisStage` it would be a silently dropped request,
 //! 7. the existing P1 physical query keeps its result identity, coordinates and billing.
+//! 8. the recovery guard modules carry no fixed sample fingerprint tables (A.2): the production
+//!    text of `crates/jarde-java/src/guard.rs`, of every `*.rs` below `crates/jarde-java/src/guard/`
+//!    and of `crates/jarde-java/src/build/loop_transfer.rs` is scanned for literal BCI/opcode
+//!    sample arrays and the traditional `*_BCIS`/`*_OPCODES` names. `#[cfg(test)]` items are
+//!    excluded line-for-line per item — a raw Java fixture's column-0 braces never end an
+//!    item, and production continues after `guard.rs`'s test modules — and the one
+//!    certificate consumer in `build.rs` keeps its fixture-use arrays banned inside the
+//!    window its shape marker anchors. The single confirmed non-table pair, the relative
+//!    step indices `conditional_cleanup_copy` walks, is exempt on its verified line only.
 //!
 //! Environment negatives are exercised through **all three** entry points, because the
 //! rejected environment has to reach the report of each one under the same codes; a single
@@ -4205,4 +4214,609 @@ fn engine_query_keeps_its_p1_identity_coordinates_and_billing() {
     // The physical path still reads and bills bytes; the P2 entries did not take that away.
     assert!(budget.usage().class_bytes > 0);
     assert!(!counted_usage_is_zero(&budget.usage()));
+}
+
+// ---------------------------------------------------------------------------
+// A.2: the recovery guards carry no sample fingerprint tables
+// ---------------------------------------------------------------------------
+
+/// The recovery guard module itself. Its `guard/` modules are the directory below.
+///
+/// A.2 replaces — or deletes outright — the seven admission paths that compared decoded facts
+/// against fixed-length `BCIS`/`OPCODES` tables: tables that only ever match the one fixture
+/// they were transcribed from. Production admission must not depend on such a fingerprint, so
+/// the module must exist and stay scanned: a missing file is a layout change nobody brought
+/// this guard along for, exactly like [`resolve_layout`] reports.
+const A2_GUARD_SOURCE: GuardedModule = GuardedModule {
+    identity: "region/guard/mod.rs",
+    candidates: &[
+        "crates/jarde-java/src/region/guard/mod.rs",
+        "crates/jarde-java/src/guard.rs",
+    ],
+};
+
+/// The directory walked for the guard modules: every `*.rs` below it is scanned as soon as it
+/// exists, so a new module cannot carry sample tables unguarded.
+const A2_GUARD_DIRECTORY: GuardedModule = GuardedModule {
+    identity: "region/guard/",
+    candidates: &[
+        "crates/jarde-java/src/region/guard",
+        "crates/jarde-java/src/guard",
+    ],
+};
+
+/// The builder module the first certificate pairs with `guard/loop_transfer.rs` — fixed-BCI
+/// certificate branches and the `LOOP_TRANSFER_BCIS` set comparison that exist only to admit
+/// that certificate. Optional, unlike the two above: deleting the file is a legitimate shape
+/// of the A.2 cleanup, and while it exists its production text is scanned like every other
+/// source.
+const A2_BUILDER_SOURCE_PATH: &str = "crates/jarde-java/src/method_build/loop_transfer.rs";
+
+/// The one certificate consumer that lives outside the scanned sources, and the fixture-use
+/// arrays it still reads.
+///
+/// `build.rs` is far too large to scan whole — it legitimately holds data tables of its own —
+/// so only the window this marker anchors is checked: the declaration-hoist consumer of
+/// `prove_nested_cleanup_finally` compares a use-coordinate list against the certificate's
+/// fixture positions. When the cleanup removes the certificate its consumer goes with it, the
+/// marker disappears, and the window drops out of the guard by itself.
+const A2_NESTED_CLEANUP_CONSUMER: (&str, &[&str; 2]) = (
+    "guard::Shape::NestedCleanupFinally",
+    &["[7, 12, 26, 44]", "[16, 17, 22, 40]"],
+);
+
+/// The one confirmed allowance, verified at its use: `conditional_cleanup_copy` in `guard.rs`
+/// walks `steps[0]` and `steps[3]` — two *relative step indices* into the semantic tuple the
+/// `copy` argument carries, not bytecode positions — so the two-element list on that exact
+/// line stays legal. The allowance is bound to the anchor line itself: the same pair on any
+/// other line, or in any other scanned file, is refused like every other numeric list.
+const A2_CONFIRMED_RELATIVE_STEP_INDICES: (&str, &str, &str) = (
+    "crates/jarde-java/src/region/guard/finally.rs",
+    "for index in [0, 3] {",
+    "0, 3",
+);
+
+/// The lines of one source this guard scans: every `#[cfg(test)]` item removed, then the
+/// full-line comments emptied — line-for-line, so a hit reports the line an editor opens.
+///
+/// Both cuts follow the file's own layout convention, measured rather than assumed: a test
+/// item starts at a line holding exactly `#[cfg(test)]`, and a top-level item — test module
+/// or production function alike — closes at a column-0 `}`. A column-0 brace closes the item
+/// only while no raw fixture string is open: the Java fixtures ride in one-hash `r#"…"#`
+/// strings whose braces sit at column 0 — a bare in-string close, and the class close fused
+/// with the terminator as `}"#,` — so the `r#"` opener and `"#` closer decide whether a
+/// column-0 brace is fixture text or Rust. The cut ends at the first such close and scanning
+/// resumes on the next line: `guard.rs` carries production functions
+/// *after* its two test modules (`prove_dead_loop_transfer_handler` and the monitor guards
+/// below them), which is exactly what a cut-once split would stop guarding. A `mod name;`
+/// file module has no inline body, so only its header is skipped.
+fn production_lines(source: &str) -> String {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut production: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut index = 0;
+    while index < lines.len() {
+        if lines[index].trim() == "#[cfg(test)]" {
+            let start = index;
+            index += 1;
+            let mut body = false;
+            while index < lines.len() {
+                let closed = lines[index].trim_end().ends_with(';');
+                body = lines[index].contains('{');
+                index += 1;
+                if body || closed {
+                    break;
+                }
+            }
+            if body {
+                // Re-examine the opening line too: a fixture opener can fuse with it
+                // (`const JAVA: &str = r#"class T {`). From there on, while a `r#"…"#`
+                // fixture string is open, no brace closes the item — the `"#` terminator
+                // leaves the fixture, and only then can a column-0 `}` close it.
+                index -= 1;
+                let mut raw = false;
+                while index < lines.len() {
+                    if !raw && lines[index].starts_with('}') {
+                        break;
+                    }
+                    raw = if raw {
+                        !lines[index].contains("\"#")
+                    } else {
+                        lines[index].contains("r#\"")
+                    };
+                    index += 1;
+                }
+                assert!(
+                    index < lines.len(),
+                    "the `#[cfg(test)]` item at line {} never reaches a column-0 close brace: the \
+                     layout convention this cut relies on changed",
+                    start + 1
+                );
+                index += 1;
+            }
+            while production.len() < index {
+                production.push("");
+            }
+            continue;
+        }
+        let line = if lines[index].trim_start().starts_with("//") {
+            ""
+        } else {
+            lines[index]
+        };
+        production.push(line);
+        index += 1;
+    }
+    production.join("\n")
+}
+
+/// Whether `text` is one pure integer literal: optional sign, digits in some radix with `_`
+/// separators, optional integer type suffix. `0xa7`, `42u32` and `-3` are; `9..12` is not.
+fn is_integer_literal(text: &str) -> bool {
+    let body = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (digits, radix) = if let Some(rest) = body.strip_prefix("0x") {
+        (rest, "0123456789abcdefABCDEF_")
+    } else if let Some(rest) = body.strip_prefix("0o") {
+        (rest, "01234567_")
+    } else if let Some(rest) = body.strip_prefix("0b") {
+        (rest, "01_")
+    } else {
+        (body, "0123456789_")
+    };
+    let (digits, suffix) = match digits.find(|character: char| !radix.contains(character)) {
+        Some(at) => (&digits[..at], Some(&digits[at..])),
+        None => (digits, None),
+    };
+    !digits.is_empty()
+        && !digits.chars().all(|character| character == '_')
+        && suffix.is_none_or(|suffix| {
+            matches!(
+                suffix,
+                "u8" | "u16"
+                    | "u32"
+                    | "u64"
+                    | "u128"
+                    | "usize"
+                    | "i8"
+                    | "i16"
+                    | "i32"
+                    | "i64"
+                    | "i128"
+                    | "isize"
+            )
+        })
+}
+
+/// Every bracket group of `text` that is a fixed numeric sample table: at least two
+/// comma-separated pure integer literals, as `(1-based line, excerpt)`.
+///
+/// This is the name-change-proof half of the guard: the banned thing is the *literal list* of
+/// a fixture's byte offsets or opcodes, whatever identifier it is bound to — `const`,
+/// `vec![]`, a tuple element, hex or decimal, one line or wrapped. Everything the structural
+/// replacement needs stays outside the rule by construction: `[u32; 60]` and `[0; 60]` carry
+/// `;`, a single position `[42]` has one element, and the dynamic ranges —
+/// `&facts.order[start..end]`, `&bcis[..9]` — contain `..`, so no slice of decoded facts can
+/// ever match. A group holding parens or nested brackets (the `block_specs` tuple shape) is
+/// skipped as a whole; its inner lists sit at their own `[` and are caught there.
+fn sample_table_hits(text: &str) -> Vec<(usize, String)> {
+    let characters: Vec<char> = text.chars().collect();
+    let mut hits = Vec::new();
+    let mut index = 0;
+    while index < characters.len() {
+        if characters[index] != '[' {
+            index += 1;
+            continue;
+        }
+        let open = index;
+        let mut depth = 1usize;
+        let mut cursor = open + 1;
+        while cursor < characters.len() && depth > 0 {
+            match characters[cursor] {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+            cursor += 1;
+        }
+        if depth != 0 {
+            break; // unbalanced brackets are not valid Rust; stop rather than drift
+        }
+        let trimmed = characters[open + 1..cursor - 1]
+            .iter()
+            .collect::<String>()
+            .trim()
+            .to_string();
+        let elements: Vec<&str> = trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|element| !element.is_empty())
+            .collect();
+        if !trimmed.contains(';')
+            && elements.len() >= 2
+            && elements.iter().all(|element| is_integer_literal(element))
+        {
+            let excerpt = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+            let line = 1 + characters[..open].iter().filter(|c| **c == '\n').count();
+            hits.push((line, excerpt));
+        }
+        index += 1;
+    }
+    hits
+}
+
+/// The traditional table names: every identifier ending in `BCIS` or `OPCODES`.
+///
+/// Case matters on purpose. The banned form is the SCREAMING_CASE table — a `const`, a local
+/// alias of one, or a re-export naming it (`BCIS as LOOP_TRANSFER_BCIS` is a reach without a
+/// single literal in sight). Lowercase `bcis`/`opcodes` locals that collect positions or
+/// opcodes from decoded facts are exactly what the structural replacement builds and stay
+/// allowed, and a renamed *literal* table escapes nothing anyway: the numeric rule catches it.
+fn fingerprint_name_hits(text: &str) -> Vec<(usize, String)> {
+    let characters: Vec<char> = text.chars().collect();
+    let mut hits = Vec::new();
+    let mut index = 0;
+    while index < characters.len() {
+        if !characters[index].is_ascii_alphabetic() && characters[index] != '_' {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < characters.len()
+            && (characters[index].is_ascii_alphanumeric() || characters[index] == '_')
+        {
+            index += 1;
+        }
+        let name: String = characters[start..index].iter().collect();
+        if name.ends_with("BCIS") || name.ends_with("OPCODES") {
+            let line = 1 + characters[..start].iter().filter(|c| **c == '\n').count();
+            hits.push((line, name));
+        }
+    }
+    hits
+}
+
+/// Every fingerprint hit of one production text, minus what [`A2_CONFIRMED_RELATIVE_STEP_
+/// INDICES`] covers: the excerpt on the line that still holds the verified anchor, and
+/// nothing else. A rewritten consumer drops the anchor and with it the allowance — a sample
+/// table replacing the loop is refused again.
+fn fingerprint_violations(label: &str, production: &str) -> Vec<(usize, String)> {
+    let confirmed = confirmed_relative_step_indices(label, production);
+    sample_table_hits(production)
+        .into_iter()
+        .chain(fingerprint_name_hits(production))
+        .filter(|hit| Some(hit) != confirmed.as_ref())
+        .collect()
+}
+
+/// The `(1-based line, excerpt)` the confirmed allowance covers in one production text, or
+/// `None` when the label is not the confirmed consumer's file or the anchor is gone.
+fn confirmed_relative_step_indices(label: &str, production: &str) -> Option<(usize, String)> {
+    let (source, anchor, excerpt) = A2_CONFIRMED_RELATIVE_STEP_INDICES;
+    if label != source {
+        return None;
+    }
+    let at = production.find(anchor)?;
+    let line = 1 + production[..at].matches('\n').count();
+    Some((line, excerpt.to_string()))
+}
+
+/// The `(label, production text)` pairs the guard scans: the mandatory guard module, every
+/// `guard/` module, and the optional builder file.
+fn a2_production_sources(root: &Path) -> Vec<(String, String)> {
+    let mut sources = Vec::new();
+    let guard = resolve_guarded_file(root, &A2_GUARD_SOURCE);
+    sources.push((
+        guard.to_string(),
+        production_lines(&read_repository_file(root, guard)),
+    ));
+    sources.extend(
+        directory_sources(root, &A2_GUARD_DIRECTORY)
+            .into_iter()
+            .map(|source| (source.label, production_lines(&source.source))),
+    );
+    if root.join(A2_BUILDER_SOURCE_PATH).is_file() {
+        sources.push((
+            A2_BUILDER_SOURCE_PATH.to_string(),
+            production_lines(&read_repository_file(root, A2_BUILDER_SOURCE_PATH)),
+        ));
+    }
+    sources
+}
+
+/// A.2: production admission in the recovery guards may not depend on fixed-length BCI/opcode
+/// sample tables.
+///
+/// The seven certificate paths (`prove_call_return_loop_finally`, `prove_local_increment_loop_
+/// finally`, `prove_conditional_return_finally`, `prove_nested_cleanup_finally`,
+/// `prove_void_loop_finally`, `prove_loop_finally`, and the loop-transfer certificate beside
+/// them) read decoded facts against transcribed fixture tables — offsets, opcodes, block
+/// shapes, certificate transfers — and their builder consumers match fixture use-coordinate
+/// lists. No shape that matches a specific fixture's byte positions can stand in for a
+/// structural proof, so the production text of `guard.rs`, of every module below `guard/` and
+/// of `build/loop_transfer.rs` must hold no such table: any bracket group of at least two
+/// pure integer literals, any identifier in the traditional `*_BCIS`/`*_OPCODES` form, and —
+/// inside the anchored window of [`A2_NESTED_CLEANUP_CONSUMER`] in `build.rs` — the fixture
+/// arrays that consumer compares. Opcode semantics and widths are answered by decoding the
+/// actual instruction or by the `jarde-jvm` opcode lookups; single-position checks
+/// (`bci == 45`) and dynamic position slices (`&facts.order[start..end]`) stay legal; the
+/// one confirmed non-table pair stays legal on its verified line only
+/// ([`A2_CONFIRMED_RELATIVE_STEP_INDICES`]); and `#[cfg(test)]` fixtures are excluded per
+/// item — raw fixture strings never end one — never by cutting a file once, because
+/// production continues after `guard.rs`'s test modules.
+#[test]
+fn recovery_guards_hold_no_fixed_sample_fingerprints() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut violations = Vec::new();
+    for (label, production) in a2_production_sources(root) {
+        let hits = fingerprint_violations(&label, &production)
+            .into_iter()
+            .map(|(line, detail)| format!("{label}:{line}: {detail}"));
+        violations.extend(hits);
+        // Non-vacuity: a cut that removed a whole file would make the scan pass on nothing.
+        // `guard.rs` keeps its production bulk behind its two test modules; every other scanned
+        // file must still hold real production text.
+        let significant = production.chars().filter(|c| !c.is_whitespace()).count();
+        let floor = if label == "crates/jarde-java/src/region/guard/finally.rs" {
+            20_000
+        } else {
+            300
+        };
+        assert!(
+            significant >= floor,
+            "{label} keeps only {significant} production characters after the cuts (floor \
+             {floor}): the scan would be reading nothing real"
+        );
+    }
+    // The certificate consumer that lives outside the scanned sources: while its marker
+    // survives in `method_build/lower.rs`, the fixture arrays it reads are banned in the window
+    // the marker anchors. When the cleanup removes the certificate the consumer goes with it and
+    // the window drops out.
+    let build = code_lines(&read_repository_file(
+        root,
+        "crates/jarde-java/src/method_build/lower.rs",
+    ));
+    if let Some(at) = build.find(A2_NESTED_CLEANUP_CONSUMER.0) {
+        let window: String = build[at..].chars().take(4_000).collect();
+        for table in A2_NESTED_CLEANUP_CONSUMER.1 {
+            if window.contains(table) {
+                violations.push(format!(
+                    "crates/jarde-java/src/method_build/lower.rs: the \
+                     `guard::Shape::NestedCleanupFinally` consumer still reads the fixed table \
+                     `{table}`"
+                ));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "the recovery guards still carry fixed sample fingerprints — every line below is \
+         production code (`#[cfg(test)]` fixtures excluded):\n  {}",
+        violations.join("\n  ")
+    );
+}
+
+/// Detector controls on synthetic sources: the shapes the patterns must and must not catch.
+///
+/// These stay green whatever the tree does — [`recovery_guards_hold_no_fixed_sample_
+/// fingerprints`] pins the tree, this test pins the detector. The positive controls are the
+/// escapes the guard exists for (the renamed table, the hex and wrapped spellings, the
+/// traditional names without a literal); the negative controls are the allowances the
+/// structural replacement needs (dynamic position slices, single positions, lowercase dynamic
+/// collections, `#[cfg(test)]` fixtures — raw Java fixture strings never end one, and
+/// production continues after the module — and the confirmed relative-step pair on its
+/// verified line only).
+#[test]
+fn the_sample_fingerprint_detector_controls() {
+    // Renamed, hex, wrapped, `vec![]`: the numeric rule reads literals, not names or spellings.
+    let hits = sample_table_hits(&production_lines(
+        "const STEPS: [u32; 3] = [5, 12, 30];\n// the old [0, 2, 5] table is gone\nconst T: [u8; 4] = [\n    0xa7,\n    0x00,\n    0xc1,\n];\nlet v = vec![9, 8];\n",
+    ));
+    assert_eq!(
+        hits,
+        vec![
+            (1, "5, 12, 30".to_string()),
+            (3, "0xa7, 0x00, 0xc1,".to_string()),
+            (8, "9, 8".to_string()),
+        ]
+    );
+
+    // Dynamic position slices, single positions and lowercase dynamic collections stay legal.
+    let legal = production_lines(
+        "let head = &positions[start..end];\nlet lead = &bcis[..9];\nlet window = &facts.order[9..12];\nlet tail = &facts.order[anchor..];\nlet first = [42][0];\nlet bcis: Vec<u32> = facts.order.clone();\n",
+    );
+    assert!(sample_table_hits(&legal).is_empty());
+    assert!(fingerprint_name_hits(&legal).is_empty());
+
+    // The traditional names are flagged even without a single literal in sight.
+    let names = fingerprint_name_hits(&production_lines(
+        "use loop_transfer::{BCIS as LOOP_TRANSFER_BCIS, Handler};\n",
+    ));
+    assert_eq!(
+        names,
+        vec![
+            (1, "BCIS".to_string()),
+            (1, "LOOP_TRANSFER_BCIS".to_string()),
+        ]
+    );
+
+    // `#[cfg(test)]` fixtures are excluded per item, and production *after* a test module is
+    // still scanned — the shape a cut-once split would lose.
+    let split = production_lines(
+        "#[cfg(test)]\nmod fixtures {\n    const FIXTURE_BCIS: [u32; 3] = [1, 2, 3];\n}\n\nconst LIVE: [u32; 2] = [7, 9];\n",
+    );
+    assert_eq!(sample_table_hits(&split), vec![(6, "7, 9".to_string())]);
+    assert!(fingerprint_name_hits(&split).is_empty());
+
+    // Raw Java fixtures ride in `r#"…"#`: their braces sit at column 0 inside the string — a
+    // bare in-string close, and the class close fused with the terminator as `}"#,` — and
+    // none of them ends the module. The module content after the in-string brace stays
+    // excluded, the module's own column-0 `}` ends the cut, and production after it is still
+    // scanned. An early close at the in-string brace would leak `AFTER_FIXTURE_BCIS` into
+    // the scan and fail these assertions.
+    let raw = production_lines(concat!(
+        "#[cfg(test)]\n",
+        "mod fixtures {\n",
+        "    const FIXTURE_BCIS: &[u32] = &[0, 2, 5];\n",
+        "    const JAVA: &str = r#\"public class T {\n",
+        "    void m() {\n",
+        "    }\n",
+        "}\n",
+        "const AFTER_FIXTURE_BCIS: &[u32] = &[1, 7];\n",
+        "}\"#;\n",
+        "}\n",
+        "\n",
+        "const LIVE: [u32; 2] = [7, 9];\n",
+    ));
+    assert_eq!(sample_table_hits(&raw), vec![(12, "7, 9".to_string())]);
+    assert!(fingerprint_name_hits(&raw).is_empty());
+
+    // The confirmed relative-step pair stays legal on its verified anchor line only: the
+    // identical pair on an unanchored line is refused, and the same text carries no
+    // allowance under any other scanned file's label.
+    let consumer = "fn consumer() {\n    for index in [0, 3] {\n        let _ = steps[index];\n    }\n}\nlet stray = [0, 3];\n";
+    let hits = fingerprint_violations("crates/jarde-java/src/region/guard/finally.rs", consumer);
+    assert_eq!(hits, vec![(6, "0, 3".to_string())]);
+    let unanchored = fingerprint_violations(
+        "crates/jarde-java/src/region/guard/loop_transfer.rs",
+        consumer,
+    );
+    assert_eq!(
+        unanchored,
+        vec![(2, "0, 3".to_string()), (6, "0, 3".to_string())]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// S5 / E7: class-unit ownership, zero string splicing, and visibility ratchet
+// ---------------------------------------------------------------------------
+
+#[test]
+fn e7_deleted_legacy_files_stay_absent() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for retired in [
+        "src/member_inner.rs",
+        "src/enum_constants.rs",
+        "src/bulk.rs",
+        "crates/jarde-java/src/class_source_plan.rs",
+        "crates/jarde-java/src/emit.rs",
+        "crates/jarde-java/src/guard.rs",
+        "crates/jarde-java/src/build.rs",
+    ] {
+        assert!(
+            !root.join(retired).exists(),
+            "retired file `{retired}` must stay deleted; ownership belongs under crates/jarde-java/src/{{class_unit,emit}}/"
+        );
+    }
+}
+
+#[test]
+fn e7_no_legacy_string_splicing_and_closed_jarde_java_modules() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    // 1. Legacy string-splicing primitives stay banned in production code of root `src/` and `jarde-java`.
+    let mut prod_files = Vec::new();
+    for dir in [root.join("src"), root.join("crates/jarde-java/src")] {
+        let mut stack = vec![dir];
+        while let Some(next) = stack.pop() {
+            for entry in std::fs::read_dir(&next).expect("read source dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    let rel = path
+                        .strip_prefix(root)
+                        .expect("strip repo root")
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if rel.ends_with("_tests.rs")
+                        || rel.contains("/generic_types_tests/")
+                        || rel.contains("/tests/")
+                    {
+                        continue;
+                    }
+                    prod_files.push(rel);
+                }
+            }
+        }
+    }
+    prod_files.sort();
+    assert!(
+        prod_files.len() >= 20,
+        "expected production Rust sources across src/ and crates/jarde-java/src/"
+    );
+
+    let mut violations = Vec::new();
+    let mut hidden_attr_count = 0usize;
+    for rel in &prod_files {
+        let raw = read_repository_file(root, rel);
+        let prod = production_lines(&raw);
+        for banned in [
+            "Placement::Assembly",
+            "Placement::Splices",
+            "replace_first(",
+        ] {
+            if prod.contains(banned) {
+                violations.push(format!("{rel}: contains banned legacy splice `{banned}`"));
+            }
+        }
+        if rel.starts_with("src/") {
+            for closed in [
+                "jarde_java::member_capture",
+                "jarde_java::metadata_literal",
+                "jarde_java::generic_types",
+                "jarde_java::generic_source_proof",
+                "jarde_java::source_proof",
+            ] {
+                if prod.contains(closed) {
+                    violations.push(format!(
+                        "{rel}: imports closed jarde-java module `{closed}`"
+                    ));
+                }
+            }
+        }
+        if rel == "src/fact_port.rs" {
+            for direct in [
+                "jarde_java::source_proof",
+                "jarde_java::generic_source_proof",
+            ] {
+                if prod.contains(direct) {
+                    violations.push(format!(
+                        "src/fact_port.rs: must import through jarde_java::port, not `{direct}`"
+                    ));
+                }
+            }
+        }
+        if rel.starts_with("crates/jarde-java/src/") {
+            hidden_attr_count += raw.matches("#[doc(hidden)]").count();
+        }
+    }
+
+    // 2. The five closed internal proof modules in `crates/jarde-java/src/lib.rs` must remain `pub(crate) mod`.
+    let java_lib = production_lines(&read_repository_file(root, "crates/jarde-java/src/lib.rs"));
+    for module in [
+        "generic_source_proof",
+        "generic_types",
+        "member_capture",
+        "metadata_literal",
+        "source_proof",
+    ] {
+        assert!(
+            java_lib.contains(&format!("pub(crate) mod {module};")),
+            "crates/jarde-java/src/lib.rs must keep `pub(crate) mod {module};`"
+        );
+        assert!(
+            !java_lib.contains(&format!("pub mod {module};")),
+            "crates/jarde-java/src/lib.rs must not reopen `pub mod {module};`"
+        );
+    }
+
+    // 3. Visibility ratchet: hidden `pub` items in `jarde-java` must never grow past the E7.2c baseline.
+    assert!(
+        hidden_attr_count <= 113,
+        "crates/jarde-java/src/ #[doc(hidden)] count grew to {hidden_attr_count} (ratchet <= 113)"
+    );
+    assert!(
+        violations.is_empty(),
+        "E7 layering/splicing violations:\n  {}",
+        violations.join("\n  ")
+    );
 }

@@ -204,6 +204,13 @@ impl<'de> Deserialize<'de> for JvmString {
 #[serde(transparent)]
 pub struct Digest(pub String);
 
+impl Digest {
+    /// Computes the canonical BLAKE3 hex digest of `bytes`.
+    pub fn of_bytes(bytes: &[u8]) -> Self {
+        Self(blake3::hash(bytes).to_hex().to_string())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct ByteSpan {
     pub start: u64,

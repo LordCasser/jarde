@@ -201,9 +201,11 @@ impl DeclaredTypesCause {
 ///
 /// This public structure does not authenticate facts, subject labels or source-edit claims.
 /// Public Java entries return `CallerSupplied` reports without a trusted artifact binding;
-/// the Engine supplies and checks its own handoff in private read orchestration.
+/// the Engine supplies and checks its own handoff in private read orchestration. The
+/// environment-verified entry is [`VerifiedRecoveryRequest`], which checks this request against
+/// the analysis whose payload it presents before it may recover anything.
 #[derive(Clone, Debug)]
-pub struct RecoveryRequest<'a> {
+pub struct CallerPreviewRequest<'a> {
     /// The IR payload of the method-analysis run whose body is being presented.
     pub ir: &'a MethodIr,
     /// The two facts the payload does not carry: the method's identity and its debug names. The
@@ -269,6 +271,11 @@ pub struct RecoveryRequest<'a> {
     /// Necessary origins for a selected class projection; independent of optional publication.
     pub projection_types: &'a [&'a [u8]],
 }
+
+/// The repository's own name for [`CallerPreviewRequest`]: the same caller-supplied preview
+/// request under the spelling its existing callers, tests and entries already use. It is a
+/// re-export of that one type, not a second request model.
+pub use self::CallerPreviewRequest as RecoveryRequest;
 
 /// Member target assertion supplied by a caller or the Engine's private family assembly.
 /// Its construction authenticates no declaration; allocation and effect checks remain site work.
@@ -424,9 +431,9 @@ pub struct DeclaredGenericTypes {
         jarde_jvm::method_ir::CanonicalBlockId,
         DeclaredGenericMemberTypes,
     )>,
-    /// Calls whose actual declaring application has a complete, unambiguous source overload
-    /// set for the substituted formal types. This does not prove argument conversions.
-    pub unique_calls: Vec<(jarde_jvm::method_ir::CanonicalBlockId, u32)>,
+    /// Calls whose proposed source argument types and casts select the physical declaration.
+    /// The builder still checks the rendered arguments and original runtime bounds.
+    pub unique_calls: Vec<DeclaredCallBinding>,
     /// A physical checkcast may retain already-proved arguments at the same selected erasure.
     /// Its original operation is still emitted; this supplies no new runtime cast.
     pub casts: Vec<(jarde_jvm::method_ir::CanonicalBlockId, u32, usize)>,
@@ -435,6 +442,35 @@ pub struct DeclaredGenericTypes {
     /// hierarchy. The published parameterized class header would not compile beside the
     /// degraded body, so the class head must drop the parameterization for coherence.
     pub raw_header_fallback: bool,
+}
+
+/// A physical call site whose original target is retained in the bound `types.members`
+/// declaration. Argument order is invoke source order.
+#[doc(hidden)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct DeclaredCallBinding {
+    pub block: jarde_jvm::method_ir::CanonicalBlockId,
+    pub bci: u32,
+    /// Bound receiver application for source overload lookup. For virtual and interface calls
+    /// its selected erasure is the original constant-pool owner.
+    pub lookup_application: usize,
+    pub arguments: Vec<DeclaredCallArgument>,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct DeclaredCallArgument {
+    pub source: DeclaredCallArgumentSource,
+    /// True means a cast only to the matching bound `Member::Method.parameters[i]`;
+    /// never a descriptor guess or a runtime check.
+    pub cast_to_formal: bool,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+pub enum DeclaredCallArgumentSource {
+    Type(usize),
+    NullLiteral,
 }
 
 /// A source type's identity precedes its spelling. Reference nodes bind to selected definitions;
@@ -1644,9 +1680,8 @@ pub struct ClassSourceInvokeKey {
 }
 
 /// One physical anchor from a retained AST expression.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClassSourceAstAnchor {
+pub(crate) struct ClassSourceAstAnchor {
     pub bci: u32,
     pub method: Option<PhysicalMethodId>,
     pub provenance: crate::source_map::Provenance,
@@ -1654,9 +1689,8 @@ pub struct ClassSourceAstAnchor {
 
 /// The small amount of AST information needed to join an expression with its physical value.
 /// This is a site descriptor, not a second AST or a source-type proof.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClassSourceInvokeAstExpression {
+pub(crate) struct ClassSourceInvokeAstExpression {
     pub primary: ClassSourceAstAnchor,
     pub derived: Vec<ClassSourceAstAnchor>,
     pub direct_local_name: Option<String>,
@@ -1674,17 +1708,15 @@ pub struct ClassSourceInvokeAstExpression {
 }
 
 /// The source-only argument wrapper produced for an invocation's erased reference parameter.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClassSourceAstPresentationWrapper {
+pub(crate) struct ClassSourceAstPresentationWrapper {
     pub ty: crate::ast::Type,
     pub child: Box<ClassSourceInvokeAstExpression>,
 }
 
 /// One requested invocation that has a unique matching node in a complete retained method AST.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClassSourceInvokeAstSite {
+pub(crate) struct ClassSourceInvokeAstSite {
     pub caller: PhysicalMethodId,
     pub key: ClassSourceInvokeKey,
     pub ast_name: String,
@@ -1693,9 +1725,8 @@ pub struct ClassSourceInvokeAstSite {
 }
 
 /// An AST field write target supplied by the same-run physical field census.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClassSourceInvokeFieldTarget {
+pub(crate) struct ClassSourceInvokeFieldTarget {
     pub write_bci: u32,
     pub owner: JvmBytes,
     pub name: JvmBytes,
@@ -1703,9 +1734,8 @@ pub struct ClassSourceInvokeFieldTarget {
 }
 
 /// A finite classification of one direct AST use of an invocation result.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ClassSourceInvokeResultUseKind {
+pub(crate) enum ClassSourceInvokeResultUseKind {
     DirectReturn {
         consumer_bci: u32,
     },
@@ -1726,9 +1756,8 @@ pub enum ClassSourceInvokeResultUseKind {
 }
 
 /// One result expression and the direct source position that consumes it.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClassSourceInvokeResultUse {
+pub(crate) struct ClassSourceInvokeResultUse {
     pub producer: ClassSourceInvokeKey,
     pub kind: ClassSourceInvokeResultUseKind,
     pub expression: ClassSourceInvokeAstExpression,
@@ -1756,9 +1785,8 @@ pub struct ClassSourceInvokeArgumentPresentationCast {
 }
 
 /// One declaration the retained AST actually emits for a local variable.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClassSourceAstLocalDeclaration {
+pub(crate) struct ClassSourceAstLocalDeclaration {
     pub bci: u32,
     pub name: String,
     pub ty: crate::ast::Type,
@@ -1776,9 +1804,8 @@ pub struct ClassSourceMethodFormalName {
 }
 
 /// The intentionally small set of expression forms a caller can classify without another AST.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ClassSourceAstExpressionShape {
+pub(crate) enum ClassSourceAstExpressionShape {
     Local,
     Null,
     New {
@@ -1803,27 +1830,24 @@ pub enum ClassSourceAstExpressionShape {
 }
 
 /// One catch scope that can shadow an emitted formal name.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClassSourceAstCatchScope {
+pub(crate) struct ClassSourceAstCatchScope {
     pub try_bci: u32,
     pub exception_type: String,
     pub local_name: String,
 }
 
 /// One actual expression consumer in a complete supported method body.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClassSourceAstBodyConsumer {
+pub(crate) struct ClassSourceAstBodyConsumer {
     pub bci: u32,
     pub expression: ClassSourceInvokeAstExpression,
     pub catch_scopes: Vec<ClassSourceAstCatchScope>,
 }
 
 /// One actual field assignment statement's expressions, with its exact AST field spelling.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClassSourceAstFieldWriteConsumer {
+pub(crate) struct ClassSourceAstFieldWriteConsumer {
     pub bci: u32,
     pub name: String,
     pub op: crate::ast::AssignOp,
@@ -1833,9 +1857,8 @@ pub struct ClassSourceAstFieldWriteConsumer {
 }
 
 /// One actual constructor invocation statement retained from the constructor body.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClassSourceAstConstructorCallConsumer {
+pub(crate) struct ClassSourceAstConstructorCallConsumer {
     pub bci: u32,
     pub target: crate::ast::ConstructorTarget,
     pub arguments: Vec<ClassSourceInvokeAstExpression>,
@@ -1848,14 +1871,14 @@ pub struct ClassSourceMethodBodyConsumers {
     /// The constructor prologue decided by this same method run, retained independently of the
     /// selected public rule-detail report. `None` means the run had no verified prologue.
     pub init_record: Option<crate::init::InitRecord>,
-    pub returns: Vec<ClassSourceAstBodyConsumer>,
-    pub conditions: Vec<ClassSourceAstBodyConsumer>,
-    pub throws: Vec<ClassSourceAstBodyConsumer>,
+    pub(crate) returns: Vec<ClassSourceAstBodyConsumer>,
+    pub(crate) conditions: Vec<ClassSourceAstBodyConsumer>,
+    pub(crate) throws: Vec<ClassSourceAstBodyConsumer>,
     /// Ordinary invocation expression statements admitted only when their AST call exactly joins
     /// this method's unique same-run invocation target at the expression BCI.
-    pub invocation_statements: Vec<ClassSourceAstBodyConsumer>,
-    pub field_writes: Vec<ClassSourceAstFieldWriteConsumer>,
-    pub constructor_calls: Vec<ClassSourceAstConstructorCallConsumer>,
+    pub(crate) invocation_statements: Vec<ClassSourceAstBodyConsumer>,
+    pub(crate) field_writes: Vec<ClassSourceAstFieldWriteConsumer>,
+    pub(crate) constructor_calls: Vec<ClassSourceAstConstructorCallConsumer>,
     pub return_void_bcis: Vec<u32>,
 }
 
@@ -1917,8 +1940,9 @@ pub fn class_source_anonymous_outer_argument_bci(ast: &ClassSourceMethodAst) -> 
 
 /// The exact BCI of a direct-return site's sole constructor argument, regardless of its source
 /// expression. The facade may erase it only after a physical capture proof closes that value.
-#[doc(hidden)]
-pub fn class_source_anonymous_single_argument_bci(ast: &ClassSourceMethodAst) -> Option<u32> {
+pub(crate) fn class_source_anonymous_single_argument_bci(
+    ast: &ClassSourceMethodAst,
+) -> Option<u32> {
     let (_, _, args) = class_source_direct_return_new(&ast.projection.program)?;
     let [argument] = args else { return None };
     Some(argument.origin.primary().bci())
@@ -2190,8 +2214,7 @@ pub fn class_source_method_first_instruction_bci(ast: &ClassSourceMethodAst) -> 
 }
 
 /// Returns the uniquely retained opcode for one physical instruction BCI.
-#[doc(hidden)]
-pub fn class_source_instruction_opcode(
+pub(crate) fn class_source_instruction_opcode(
     ast: &ClassSourceMethodAst,
     bci: u32,
     budget: &mut Budget,
@@ -2223,8 +2246,7 @@ pub fn class_source_instruction_opcode(
 /// `owner` is the class-file internal name (for example `sample/Box`). A key's caller is implicit
 /// in `ast`, while every key target must name `owner`. Unknown opcodes, duplicate physical BCIs,
 /// incomplete Code, and any missing or additional same-owner call are ordinary refusals (`None`).
-#[doc(hidden)]
-pub fn class_source_same_class_invoke_inventory_matches(
+pub(crate) fn class_source_same_class_invoke_inventory_matches(
     ast: &ClassSourceMethodAst,
     owner: &[u8],
     expected_sites: &[ClassSourceInvokeKey],
@@ -2331,8 +2353,7 @@ fn class_source_invoke_opcode_matches_target(
 /// Resolves only the requested physical call sites against this retained AST. The full call census
 /// remains the caller's responsibility; a missing, duplicate, folded, or textually mismatched site
 /// is an ordinary refusal (`None`).
-#[doc(hidden)]
-pub fn class_source_invoke_ast_sites(
+pub(crate) fn class_source_invoke_ast_sites(
     ast: &ClassSourceMethodAst,
     required_sites: &[ClassSourceInvokeKey],
     budget: &mut Budget,
@@ -2482,8 +2503,7 @@ pub fn class_source_invoke_ast_sites(
 /// Lists every direct AST consumer of a selected call result. Callers join the returned positions
 /// with their same-run SSA use census; this function never infers a generic source type from that
 /// census or from `Expr::presented`.
-#[doc(hidden)]
-pub fn class_source_invoke_result_uses(
+pub(crate) fn class_source_invoke_result_uses(
     ast: &ClassSourceMethodAst,
     producer: &ClassSourceInvokeKey,
     field_targets: &[ClassSourceInvokeFieldTarget],
@@ -3257,23 +3277,17 @@ pub fn class_source_method_body_consumers(
     Ok(Some(result))
 }
 
-/// Applies caller-selected casts at matching invocation/argument positions; this helper does
-/// not authenticate the caller's source-type or overload claim. The
-/// outer cast presents its source target type; the original child keeps its own `presented` type
-/// and origins. This is a source-level upcast for overload selection, not a physical checkcast.
-#[doc(hidden)]
-pub fn project_class_source_invoke_argument_casts(
+#[cfg(test)]
+fn project_class_source_invoke_argument_casts(
     ast: &ClassSourceMethodAst,
     edits: &[ClassSourceInvokeArgumentCast],
     budget: &mut Budget,
 ) -> Result<Option<ClassSourceMethodAst>, crate::stop::StopReason> {
-    project_class_source_invoke_argument_edits(ast, &[], edits, budget)
+    project_class_source_generic_edits(ast, &[], edits, budget)
 }
 
-/// Removes only explicitly selected descriptor-erasure reference presentation wrappers, then
-/// applies the caller's source upcast assertions in one AST clone and traversal.
-#[doc(hidden)]
-pub fn project_class_source_invoke_argument_edits(
+#[cfg(test)]
+fn project_class_source_invoke_argument_edits(
     ast: &ClassSourceMethodAst,
     removals: &[ClassSourceInvokeArgumentPresentationCast],
     edits: &[ClassSourceInvokeArgumentCast],
@@ -3510,8 +3524,7 @@ pub fn project_class_source_generic_edits(
 
 /// Lists real declarations from the retained AST, with the container anchors that distinguish
 /// same-named locals in different lexical scopes.
-#[doc(hidden)]
-pub fn class_source_local_declarations(
+pub(crate) fn class_source_local_declarations(
     ast: &ClassSourceMethodAst,
     budget: &mut Budget,
 ) -> Result<Option<Vec<ClassSourceAstLocalDeclaration>>, crate::stop::StopReason> {
@@ -4059,8 +4072,7 @@ pub fn class_source_declared_types(ast: &ClassSourceMethodAst) -> Option<&Declar
 
 /// A positive binding fact alone does not prove the emitted call consumed its final source
 /// declaration. Reuse the ordinary AST walk to require one actually adapted call at this BCI.
-#[doc(hidden)]
-pub fn class_source_declared_call_consumed(
+pub(crate) fn class_source_declared_call_consumed(
     ast: &ClassSourceMethodAst,
     bci: u32,
     budget: &mut Budget,
@@ -4091,8 +4103,7 @@ pub fn class_source_declared_call_consumed(
 /// A bound field fact alone does not prove that the final typed AST consumed it. Reads must be
 /// represented by the exact declared Field expression; writes carry a builder marker only after
 /// the typed field-write path succeeds.
-#[doc(hidden)]
-pub fn class_source_declared_field_consumed(
+pub(crate) fn class_source_declared_field_consumed(
     ast: &ClassSourceMethodAst,
     bci: u32,
     write: bool,
@@ -4215,10 +4226,128 @@ fn for_each_statement<'a>(
     }
 }
 
+fn declared_class_receiver(
+    expression: &Expr,
+    types: &DeclaredGenericTypes,
+    class_name: Option<&str>,
+) -> bool {
+    matches!(&expression.kind, ExprKind::Local(name) if name == "this")
+        || matches!(&expression.kind, ExprKind::Super { .. })
+        || matches!(&expression.presented, Some(Type::Reference(name)) if Some(name.as_str()) == class_name)
+        || expression.declared_type.is_some_and(|node| {
+            let is_class = |node| matches!(types.types.get(node),
+                Some(DeclaredGenericType::Reference { declaration, .. })
+                    if types.declaration.as_ref().is_some_and(|owner| {
+                        declaration.definition == owner.definition && declaration.loader == owner.loader
+                    }));
+            is_class(node) || types.relations.iter().any(|(from, to)| *from == node && is_class(*to))
+        })
+}
+
+/// Check the emitted uses of the selected class's scope and receiver. A direct `this` used
+/// only to access an exact own field is stable across the two header spellings; its field type
+/// and consumers are checked by the field component. Other receiver uses can depend on the
+/// substituted parents, including receivers of static methods' bytecode sites.
+pub(crate) fn class_source_declared_uses_header(
+    ast: &ClassSourceMethodAst,
+    class_internal: &[u8],
+    own_fields: &[(&[u8], &[u8])],
+    field_uses: &[crate::generic_source_proof::SameClassFieldUse],
+    budget: &mut Budget,
+) -> Result<bool, StopReason> {
+    let Some(types) = class_source_declared_types(ast) else {
+        return Ok(true);
+    };
+    if types.raw_header_fallback {
+        return Ok(true);
+    }
+    let class_name = crate::names::source_class_name(&JvmBytes(class_internal.to_vec()));
+    let scope = |node, budget: &mut Budget| {
+        crate::generic_types::declared_type_uses_class_header(types, node, budget)
+            .map_err(|error| crate::stop::stop_from_error(budget, error, None))
+    };
+    for node in types
+        .parameters
+        .iter()
+        .map(|(_, node)| *node)
+        .chain(types.result)
+        .chain(
+            types
+                .bounds
+                .iter()
+                .filter(|(variable, _)| types.method_parameters.contains(variable))
+                .flat_map(|(_, bounds)| bounds.iter().copied()),
+        )
+    {
+        if scope(node, budget)? {
+            return Ok(true);
+        }
+    }
+
+    charge_class_source_ast(&ast.projection, budget)?;
+    use std::collections::BTreeSet;
+    let mut own_field_points = BTreeSet::new();
+    for site in field_uses {
+        charge_class_source_metadata(budget, own_fields.len().saturating_add(1), Some(site.bci))?;
+        if site.physical_method == ast.projection.member
+            && site.owner == class_internal
+            && own_fields.contains(&(site.name.as_slice(), site.descriptor.as_slice()))
+        {
+            own_field_points.insert(site.bci);
+        }
+    }
+    // Exempt the receiver occurrence, even when another expression shares its physical BCI.
+    let mut own_field_receivers = BTreeSet::new();
+    let mut remember_receiver = |receiver: &Expr, bci| {
+        if own_field_points.contains(&bci)
+            && matches!(&receiver.kind, ExprKind::Local(name) if name == "this")
+        {
+            own_field_receivers.insert(std::ptr::from_ref(receiver));
+        }
+    };
+    let statements = &ast.projection.program.stmts;
+    for_each_statement(statements, &mut |statement| {
+        if let StmtKind::FieldAssign {
+            receiver: Some(receiver),
+            ..
+        } = &statement.kind
+        {
+            remember_receiver(receiver, statement.origin.primary().bci());
+        }
+    });
+    for_each_statement_expression(statements, &mut |expression| {
+        if let ExprKind::Field { receiver, .. } = &expression.kind {
+            remember_receiver(receiver, expression.origin.primary().bci());
+        }
+    });
+    let mut dependent = Ok(false);
+    for_each_statement_expression(statements, &mut |expression| {
+        if !matches!(dependent, Ok(false))
+            || own_field_receivers.contains(&std::ptr::from_ref(expression))
+        {
+            return;
+        }
+        dependent = (|| {
+            charge_class_source_metadata(
+                budget,
+                types.relations.len().saturating_add(1),
+                Some(expression.origin.primary().bci()),
+            )?;
+            if declared_class_receiver(expression, types, class_name.as_deref()) {
+                return Ok(true);
+            }
+            match expression.declared_type {
+                Some(node) => scope(node, budget),
+                None => Ok(false),
+            }
+        })();
+    });
+    dependent
+}
+
 /// Check affected inherited consumers against this same typed AST before a class transaction
 /// changes its Header. This supplies no publication decision and performs no dependency reads.
-#[doc(hidden)]
-pub fn class_source_declared_header_consumers(
+pub(crate) fn class_source_declared_header_consumers(
     ast: &ClassSourceMethodAst,
     parent: &crate::source_proof::ReferenceClassHeader,
     class_internal: &[u8],
@@ -4329,32 +4458,373 @@ pub fn class_source_declared_header_consumers(
             return Ok(false);
         }
     }
+    let class_name = crate::names::source_class_name(&JvmBytes(class_internal.to_vec()));
+    let mut class_invocations = std::collections::BTreeSet::new();
+    let mut walked = Ok(());
+    for_each_statement_expression(&ast.projection.program.stmts, &mut |expression| {
+        if let ExprKind::Call {
+            receiver: Some(receiver),
+            ..
+        } = &expression.kind
+            && walked.is_ok()
+        {
+            let bci = expression.origin.primary().bci();
+            walked = charge_class_source_metadata(
+                budget,
+                types.relations.len().saturating_add(1),
+                Some(bci),
+            );
+            if walked.is_ok() && declared_class_receiver(receiver, types, class_name.as_deref()) {
+                class_invocations.insert(bci);
+            }
+        }
+    });
+    walked?;
     for invoke in invokes {
         charge_class_source_metadata(
             budget,
             types.members.len().saturating_add(1),
             Some(invoke.bci),
         )?;
-        if invoke.name == b"<init>" {
+        if invoke.name == b"<init>" || invoke.opcode == 0xb8 {
             continue;
         }
-        if invoke.receiver_value_fact.as_ref().is_some_and(|fact| {
-            matches!(
-                fact.definition,
-                jarde_jvm::method_ir::Definition::Entry {
-                    slot: jarde_jvm::method_ir::Slot::Local(0),
-                    ..
-                }
-            )
-        }) && !types
+        if !class_invocations.contains(&invoke.bci)
+            && !invoke.receiver_value_fact.as_ref().is_some_and(|fact| {
+                types.receiver.is_some()
+                    && matches!(
+                        fact.definition,
+                        jarde_jvm::method_ir::Definition::Entry {
+                            slot: jarde_jvm::method_ir::Slot::Local(0),
+                            ..
+                        }
+                    )
+            })
+        {
+            continue;
+        }
+        let Some((block, Member::Method { application, .. })) = types
             .members
             .iter()
-            .any(|(_, member)| matches!(member, Member::Method { bci, .. } if *bci == invoke.bci))
+            .find(|(_, member)| matches!(member, Member::Method { bci, .. } if *bci == invoke.bci))
+        else {
+            return Ok(false);
+        };
+        if crate::generic_types::has_source_arguments(types, *application, budget)
+            .map_err(|error| crate::stop::stop_from_error(budget, error, Some(invoke.bci)))?
+            && (!types
+                .unique_calls
+                .iter()
+                .any(|call| call.bci == invoke.bci && &call.block == block)
+                || !class_source_declared_call_consumed(ast, invoke.bci, budget)?)
         {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// The same guard as [`class_source_declared_header_consumers`], for the inherited field
+/// accesses of this same typed AST. A `getfield`/`putfield` on `this` that names an inherited
+/// owner must stay bound to its declared member and be consumed by the typed source write or
+/// read; an unbound access would silently fall back to the erased spelling once the Header
+/// transaction parameterizes the parent, so it refuses.
+pub(crate) fn class_source_declared_header_field_consumers(
+    ast: &ClassSourceMethodAst,
+    own_fields: &[(&[u8], &[u8])],
+    field_uses: &[crate::generic_source_proof::SameClassFieldUse],
+    budget: &mut Budget,
+) -> Result<bool, StopReason> {
+    use DeclaredGenericMemberTypes as Member;
+    let Some(types) = class_source_declared_types(ast) else {
+        return Ok(false);
+    };
+    let Some(actual) = &types.declaration else {
+        return Ok(false);
+    };
+    if actual.definition != ast.projection.member.owner {
+        return Ok(false);
+    }
+    let jarde_reader::model::SymbolRef::Method {
+        owner: class_internal,
+        ..
+    } = &actual.member
+    else {
+        return Ok(false);
+    };
+    charge_class_source_ast(&ast.projection, budget)?;
+    let class_name = crate::names::source_class_name(class_internal);
+    let mut class_fields = std::collections::BTreeSet::new();
+    let mut walked = Ok(());
+    let mut record_receiver = |receiver: &Expr, bci| {
+        if walked.is_ok() {
+            walked = charge_class_source_metadata(
+                budget,
+                types.relations.len().saturating_add(1),
+                Some(bci),
+            );
+            if walked.is_ok() && declared_class_receiver(receiver, types, class_name.as_deref()) {
+                class_fields.insert(bci);
+            }
+        }
+    };
+    let statements = &ast.projection.program.stmts;
+    for_each_statement(statements, &mut |statement| {
+        if let StmtKind::FieldAssign {
+            receiver: Some(receiver),
+            ..
+        } = &statement.kind
+        {
+            record_receiver(receiver, statement.origin.primary().bci());
+        }
+    });
+    for_each_statement_expression(statements, &mut |expression| {
+        if let ExprKind::Field { receiver, .. } = &expression.kind {
+            record_receiver(receiver, expression.origin.primary().bci());
+        }
+    });
+    walked?;
+    for use_site in field_uses {
+        let own_declared_field = use_site.owner.as_slice() == class_internal.0
+            && own_fields.iter().any(|(name, descriptor)| {
+                *name == use_site.name.as_slice() && *descriptor == use_site.descriptor.as_slice()
+            });
+        if use_site.physical_method != ast.projection.member
+            || !matches!(use_site.opcode, 0xb4 | 0xb5)
+            || own_declared_field
+            || !(class_fields.contains(&use_site.bci)
+                || matches!(
+                    use_site.receiver_source,
+                    Some(crate::generic_source_proof::SameClassFieldReceiverSource::This)
+                ))
+        {
+            continue;
+        }
+        charge_class_source_metadata(
+            budget,
+            types.members.len().saturating_add(1),
+            Some(use_site.bci),
+        )?;
+        if !types
+            .members
+            .iter()
+            .any(|(_, member)| matches!(member, Member::Field { bci, .. } if *bci == use_site.bci))
+        {
+            return Ok(false);
+        }
+        if !class_source_declared_field_consumed(
+            ast,
+            use_site.bci,
+            use_site.opcode == 0xb5,
+            budget,
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod declared_header_field_consumers_tests {
+    use super::*;
+    use crate::ast::{Stmt, StmtKind};
+    use jarde_jvm::resolver::ResolvedMemberRef;
+    use jarde_reader::budget::Limits;
+    use jarde_reader::model::{
+        ClassBytesId, Digest, PhysicalClassLocation, PhysicalVariant, SnapshotId, SymbolRef,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    fn limits() -> Limits {
+        Limits {
+            ir_items: 1 << 18,
+            analysis_steps: 1 << 18,
+            output_bytes: 1 << 20,
+            elapsed_millis: u64::MAX,
+            ..Limits::default()
+        }
+    }
+
+    fn definition(name: &str) -> PhysicalDefinitionId {
+        PhysicalDefinitionId {
+            location: PhysicalClassLocation::StandaloneRoot {
+                snapshot: SnapshotId(name.to_owned()),
+            },
+            class_bytes: ClassBytesId {
+                digest: Digest(name.to_owned()),
+                length: 1,
+            },
+            variant: PhysicalVariant::Base,
+        }
+    }
+
+    /// `BoxChild.run()V` staged for the declared-type domain with the supplied types.
+    fn ast(declared_types: DeclaredGenericTypes) -> ClassSourceMethodAst {
+        let owner = definition("child");
+        let member = PhysicalMethodId {
+            owner: owner.clone(),
+            name: JvmBytes(b"run".to_vec()),
+            descriptor: JvmBytes(b"()V".to_vec()),
+        };
+        let source = ClassSourceMethodAstSource {
+            program: build::Program {
+                stmts: vec![Stmt::new(
+                    StmtKind::Return { value: None },
+                    OriginSet::new(crate::source_map::Origin::direct(7)),
+                )],
+                field_increments: BTreeMap::new(),
+                statements: 1,
+                ragged: false,
+                lambdas: Vec::new(),
+                accessors: Vec::new(),
+                accessor_refusals: Vec::new(),
+                array_constructor_sites: Vec::new(),
+                lambda_refusals: Vec::new(),
+                lambdas_presented: 0,
+                accessors_presented: 0,
+            },
+            declared_types: Some(Arc::new(declared_types)),
+            declared_types_cause: None,
+            member,
+            declaring_class: None,
+            parameter_names: Vec::new(),
+            parameter_slots: Vec::new(),
+            complete_code: true,
+            has_exception_handlers: false,
+            instruction_count: 8,
+            instruction_bcis: (0..8).collect(),
+            instruction_opcodes: (0..8).map(|bci| (bci, 0)).collect(),
+            call_targets: Vec::new(),
+            anonymous_constructor_initializer_bci: None,
+            generic_call_init: None,
+            instance_field_write_evidence: None,
+            #[cfg(any(test, feature = "test-support"))]
+            observation: crate::observation::Token::new(crate::observation::Kind::MethodAstSource),
+        };
+        ClassSourceMethodAst {
+            projection: Arc::new(source),
+        }
+    }
+
+    /// `BoxChild`'s own bound declaration; its member set stays empty, so every inherited
+    /// access is unbound and every own-class access is out of scope for this check.
+    fn child_types() -> DeclaredGenericTypes {
+        DeclaredGenericTypes {
+            declaration: Some(ResolvedMemberRef {
+                loader: LoaderId("test-loader".to_owned()),
+                definition: definition("child"),
+                member: SymbolRef::Method {
+                    owner: JvmBytes(b"sample/BoxChild".to_vec()),
+                    name: JvmBytes(b"run".to_vec()),
+                    descriptor: JvmBytes(b"()V".to_vec()),
+                },
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn field_use(
+        member: &PhysicalMethodId,
+        bci: u32,
+        opcode: u8,
+        owner: &[u8],
+        receiver: Option<crate::generic_source_proof::SameClassFieldReceiverSource>,
+    ) -> crate::generic_source_proof::SameClassFieldUse {
+        crate::generic_source_proof::SameClassFieldUse {
+            caller: "run".to_owned(),
+            physical_method: member.clone(),
+            bci,
+            opcode,
+            owner: owner.to_vec(),
+            name: b"tag".to_vec(),
+            descriptor: b"Ljava/lang/Object;".to_vec(),
+            read_expressible: None,
+            write_source: None,
+            receiver_source: receiver,
+            source_complete: true,
+        }
+    }
+
+    #[test]
+    fn refuses_unbound_this_receiver_inherited_field_access() {
+        let ast = ast(child_types());
+        let mut budget = Budget::new(limits());
+        let member = ast.projection.member.clone();
+        let uses = [field_use(
+            &member,
+            6,
+            0xb5,
+            b"sample/BoxParent",
+            Some(crate::generic_source_proof::SameClassFieldReceiverSource::This),
+        )];
+        assert!(matches!(
+            class_source_declared_header_field_consumers(&ast, &[], &uses, &mut budget),
+            Ok(false)
+        ));
+        // An inherited field accessed through the subclass's own symbolic owner (`this.tag`) is
+        // still inherited when the subclass declares no matching physical field.
+        let subclass_symbolic = [field_use(
+            &member,
+            6,
+            0xb4,
+            b"sample/BoxChild",
+            Some(crate::generic_source_proof::SameClassFieldReceiverSource::This),
+        )];
+        assert!(matches!(
+            class_source_declared_header_field_consumers(
+                &ast,
+                &[],
+                &subclass_symbolic,
+                &mut budget
+            ),
+            Ok(false)
+        ));
+    }
+
+    #[test]
+    fn skips_own_fields_and_non_this_receivers() {
+        let ast = ast(child_types());
+        let mut budget = Budget::new(limits());
+        let member = ast.projection.member.clone();
+        let own_fields: &[(&[u8], &[u8])] = &[(b"tag", b"Ljava/lang/Object;")];
+        let uses = [
+            field_use(
+                &member,
+                2,
+                0xb5,
+                b"sample/BoxChild",
+                Some(crate::generic_source_proof::SameClassFieldReceiverSource::This),
+            ),
+            field_use(
+                &member,
+                6,
+                0xb4,
+                b"sample/BoxParent",
+                Some(
+                    crate::generic_source_proof::SameClassFieldReceiverSource::Parameter {
+                        slot: 1,
+                    },
+                ),
+            ),
+        ];
+        assert!(matches!(
+            class_source_declared_header_field_consumers(&ast, own_fields, &uses, &mut budget),
+            Ok(true)
+        ));
+    }
+
+    #[test]
+    fn refuses_without_a_bound_declaration() {
+        let ast = ast(DeclaredGenericTypes::default());
+        let mut budget = Budget::new(limits());
+        let member = ast.projection.member.clone();
+        let uses = [field_use(&member, 6, 0xb4, b"sample/BoxParent", None)];
+        assert!(matches!(
+            class_source_declared_header_field_consumers(&ast, &[], &uses, &mut budget),
+            Ok(false)
+        ));
+    }
 }
 
 /// Re-emit a retained program through the ordinary artifact writer and its exact replay. The
@@ -4414,17 +4884,15 @@ pub fn emit_class_source_method_artifact(
 }
 
 /// One direct-super constructor's same-run contiguous primitive-array write prefix.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClassSourceInstanceArrayConstructorProjection {
+pub(crate) struct ClassSourceInstanceArrayConstructorProjection {
     pub member: PhysicalMethodId,
     pub writes: Vec<ClassSourceInstanceArrayFieldWrite>,
 }
 
 /// Field identity and BCI only; its RHS remains in the retained physical AST.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClassSourceInstanceArrayFieldWrite {
+pub(crate) struct ClassSourceInstanceArrayFieldWrite {
     pub bci: u32,
     pub owner: JvmBytes,
     pub name: JvmBytes,
@@ -4432,16 +4900,14 @@ pub struct ClassSourceInstanceArrayFieldWrite {
     pub element: Type,
 }
 
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClassSourceInstanceArrayCall {
+pub(crate) struct ClassSourceInstanceArrayCall {
     pub target: crate::facts::CallTarget,
     pub presented: Option<Type>,
     pub arguments: Vec<Option<Type>>,
 }
 
-#[doc(hidden)]
-pub fn class_source_instance_array_constructor_projection(
+pub(crate) fn class_source_instance_array_constructor_projection(
     ast: &ClassSourceMethodAst,
     budget: &mut Budget,
 ) -> Result<Option<ClassSourceInstanceArrayConstructorProjection>, crate::stop::StopReason> {
@@ -4638,23 +5104,18 @@ fn primitive_array_value(
             | ExprKind::Float(_)
             | ExprKind::Double(_) => return Ok(true),
             ExprKind::Cast {
-                ty,
-                value,
-                source_type_name: None,
-            } if matches!(
-                ty,
-                Type::Boolean
+                ty:
+                    Type::Boolean
                     | Type::Byte
                     | Type::Char
                     | Type::Short
                     | Type::Int
                     | Type::Long
                     | Type::Float
-                    | Type::Double
-            ) =>
-            {
-                current = value
-            }
+                    | Type::Double,
+                value,
+                source_type_name: None,
+            } => current = value,
             ExprKind::Call {
                 receiver: None,
                 args,
@@ -4692,23 +5153,18 @@ fn primitive_array_literal(
             | ExprKind::Float(_)
             | ExprKind::Double(_) => return Ok(true),
             ExprKind::Cast {
-                ty,
-                value,
-                source_type_name: None,
-            } if matches!(
-                ty,
-                Type::Boolean
+                ty:
+                    Type::Boolean
                     | Type::Byte
                     | Type::Char
                     | Type::Short
                     | Type::Int
                     | Type::Long
                     | Type::Float
-                    | Type::Double
-            ) =>
-            {
-                current = value
-            }
+                    | Type::Double,
+                value,
+                source_type_name: None,
+            } => current = value,
             _ => return Ok(false),
         }
     }
@@ -4737,8 +5193,7 @@ fn field_write_value<'a>(
     Ok(None)
 }
 
-#[doc(hidden)]
-pub fn class_source_instance_array_rhs_equal(
+pub(crate) fn class_source_instance_array_rhs_equal(
     a: &ClassSourceMethodAst,
     ab: u32,
     b: &ClassSourceMethodAst,
@@ -4919,8 +5374,7 @@ fn array_call_target(
     Ok(found)
 }
 
-#[doc(hidden)]
-pub fn class_source_instance_array_calls(
+pub(crate) fn class_source_instance_array_calls(
     ast: &ClassSourceMethodAst,
     bci: u32,
     budget: &mut Budget,
@@ -5005,8 +5459,7 @@ pub fn class_source_instance_array_calls(
     Ok(Some(calls))
 }
 
-#[doc(hidden)]
-pub fn emit_class_source_instance_array_initializer(
+pub(crate) fn emit_class_source_instance_array_initializer(
     ast: &ClassSourceMethodAst,
     bci: u32,
     budget: &mut Budget,
@@ -5022,8 +5475,7 @@ pub fn emit_class_source_instance_array_initializer(
     )?))
 }
 
-#[doc(hidden)]
-pub fn emit_class_source_instance_array_constructor_body(
+pub(crate) fn emit_class_source_instance_array_constructor_body(
     ast: &ClassSourceMethodAst,
     removed_bcis: &[u32],
     budget: &mut Budget,
@@ -5412,20 +5864,17 @@ pub const ASSERT_SWITCH_FIELD_NAME: &str = crate::asserts::SWITCH_FIELD_NAME;
 
 /// One member's guard sites folded to `assert` statements, as the class-source projection
 /// consumes them: the folded statements, and the `getstatic` BCIs the fold consumed.
-#[doc(hidden)]
-pub type ClassSourceAssertMemberFold = crate::asserts::AssertMemberFold;
+pub(crate) type ClassSourceAssertMemberFold = crate::asserts::AssertMemberFold;
 
 /// The proved switch-initialization line of one `<clinit>` body: the class literal its
 /// `desiredAssertionStatus()` call reads, the write's BCI, and the statement's position.
-#[doc(hidden)]
-pub type ClassSourceAssertSwitchLine = crate::asserts::AssertSwitchLine;
+pub(crate) type ClassSourceAssertSwitchLine = crate::asserts::AssertSwitchLine;
 
 /// Folds one retained member's javac assert guards into `assert` statements.
 ///
 /// `None` keeps the member verbatim: the body reads the switch field somewhere this fold cannot
 /// rewrite. The walk charges the budget per statement and expression node it touches.
-#[doc(hidden)]
-pub fn class_source_assert_member_fold(
+pub(crate) fn class_source_assert_member_fold(
     ast: &ClassSourceMethodAst,
     field: &str,
     budget: &mut Budget,
@@ -5435,8 +5884,7 @@ pub fn class_source_assert_member_fold(
 
 /// Reads one retained `<clinit>` program's switch-initialization line, when it holds exactly the
 /// one javac shape.
-#[doc(hidden)]
-pub fn class_source_assert_switch_line(
+pub(crate) fn class_source_assert_switch_line(
     ast: &ClassSourceMethodAst,
     field: &str,
     budget: &mut Budget,
@@ -5446,8 +5894,7 @@ pub fn class_source_assert_switch_line(
 
 /// Emits one projected statement list of a member the assert projection rewrote, under the same
 /// member context its own artifact was written in.
-#[doc(hidden)]
-pub fn emit_class_source_assert_statements(
+pub(crate) fn emit_class_source_assert_statements(
     ast: &ClassSourceMethodAst,
     statements: &[crate::ast::Stmt],
     budget: &mut Budget,
@@ -5481,8 +5928,7 @@ pub fn class_source_assert_member_current(
 /// The `<clinit>` program with its one switch-initialization line removed, when the program
 /// holds exactly the one line shape. An empty remainder is the caller's signal that the whole
 /// member goes.
-#[doc(hidden)]
-pub fn class_source_assert_clinit_without_line(
+pub(crate) fn class_source_assert_clinit_without_line(
     ast: &ClassSourceMethodAst,
     field: &str,
     budget: &mut Budget,
@@ -6422,8 +6868,7 @@ fn instance_block_findings(
 
 /// Projects only the exact field-read expressions certified by a class-source capture proof.
 /// The AST is the same-run sidecar: this pass does not reanalyze or recover the method again.
-#[doc(hidden)]
-pub fn project_class_source_captured_outer_reads(
+pub(crate) fn project_class_source_captured_outer_reads(
     ast: &ClassSourceMethodAst,
     reads: &[CapturedOuterReadInput],
     budget: &mut Budget,
@@ -6453,8 +6898,7 @@ pub fn project_class_source_captured_parameter_reads(
 /// the reading the double-brace allocation point states (change
 /// `recover-double-brace-allocation-site`), whose reads sit in the companion constructor's block
 /// statements — mostly argument positions the build converts explicitly.
-#[doc(hidden)]
-pub fn project_class_source_converted_parameter_reads(
+pub(crate) fn project_class_source_converted_parameter_reads(
     ast: &ClassSourceMethodAst,
     reads: &[CapturedParameterReadInput],
     budget: &mut Budget,
@@ -7370,119 +7814,8 @@ pub fn emit_class_enum_constructor_body(
         .map(Some)
 }
 
-/// Re-emits one same-run method AST with a proved enum selector and constant labels.
-#[doc(hidden)]
-pub fn emit_class_source_enum_switch(
-    candidate: &ClassSourceEnumSwitchCandidate,
-    labels: &std::collections::BTreeMap<i64, String>,
-    budget: &mut Budget,
-) -> Result<Option<String>, crate::stop::StopReason> {
-    let Some(source) = &candidate.projection else {
-        return Ok(None);
-    };
-    let mut program = source.program.clone();
-    let mut changed = false;
-    fn visit(
-        statements: &mut [crate::ast::Stmt],
-        candidate: &ClassSourceEnumSwitchCandidate,
-        labels: &std::collections::BTreeMap<i64, String>,
-        changed: &mut bool,
-    ) -> bool {
-        use crate::ast::{ExprKind, StmtKind};
-        for statement in statements {
-            match &mut statement.kind {
-                StmtKind::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    if visit(then_body, candidate, labels, changed)
-                        || visit(else_body, candidate, labels, changed)
-                    {
-                        return true;
-                    }
-                }
-                StmtKind::While { body, .. }
-                | StmtKind::For { body, .. }
-                | StmtKind::DoWhile { body, .. }
-                | StmtKind::Synchronized { body, .. } => {
-                    if visit(body, candidate, labels, changed) {
-                        return true;
-                    }
-                }
-                StmtKind::Try {
-                    body, finally_body, ..
-                } => {
-                    if visit(body, candidate, labels, changed)
-                        || finally_body
-                            .as_mut()
-                            .is_some_and(|body| visit(body, candidate, labels, changed))
-                    {
-                        return true;
-                    }
-                }
-                StmtKind::Switch { value, arms } => {
-                    if statement.origin.primary().bci() == candidate.switch_bci {
-                        let receiver = match &value.kind {
-                            ExprKind::Index { index, .. } => match &index.kind {
-                                ExprKind::Call {
-                                    receiver: Some(receiver),
-                                    name,
-                                    args,
-                                } if name == "ordinal" && args.is_empty() => {
-                                    Some((**receiver).clone())
-                                }
-                                _ => None,
-                            },
-                            _ => None,
-                        };
-                        let Some(receiver) = receiver else {
-                            return true;
-                        };
-                        for arm in arms {
-                            let mut projected = Vec::with_capacity(arm.keys.len());
-                            for key in &arm.keys {
-                                let Some(label) = labels.get(key) else {
-                                    return true;
-                                };
-                                projected.push(label.clone());
-                            }
-                            arm.labels = Some(crate::ast::SwitchLabels::Enum(projected));
-                        }
-                        *value = receiver;
-                        *changed = true;
-                        return true;
-                    }
-                    for arm in arms {
-                        if visit(&mut arm.body, candidate, labels, changed) {
-                            return true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-    visit(&mut program.stmts, candidate, labels, &mut changed);
-    if !changed {
-        return Ok(None);
-    }
-    let emitted = emit_for_projection(
-        &program.stmts,
-        &source.facts,
-        source.declaration.as_ref(),
-        source.member.as_ref(),
-        &[],
-        source.declared_types_cause,
-        budget,
-    )?;
-    Ok(Some(emitted.text))
-}
-
 /// Re-emits one same-run method AST after replacing every independently proved enum switch site.
-#[doc(hidden)]
-pub fn emit_class_source_enum_switch_group(
+pub(crate) fn emit_class_source_enum_switch_group(
     candidates: &[(
         &ClassSourceEnumSwitchCandidate,
         &std::collections::BTreeMap<i64, String>,
@@ -8998,7 +9331,7 @@ fn apply_lambda_site_edit(
                 ..
             } => {
                 *params = new_params.clone();
-                *body = Box::new(new_body.clone());
+                **body = new_body.clone();
                 applied = true;
             }
             ClassSourceLambdaSiteEdit::RenameCall { to, .. } => {
@@ -9458,7 +9791,7 @@ fn lambda_helper_instruction_coverage(helper: &ClassSourceMethodAstSource) -> bo
         && helper.instruction_bcis.len() == helper.instruction_count
 }
 
-impl<'a> RecoveryRequest<'a> {
+impl<'a> CallerPreviewRequest<'a> {
     /// One request over one payload, one fact set and one profile, with no member table.
     ///
     /// The evidence selection is [`RecoveryEvidenceRequest::essential`]: the ordinary recovery, which
@@ -9603,6 +9936,116 @@ impl<'a> RecoveryRequest<'a> {
     pub fn with_subject(mut self, subject: ArtifactSubject) -> Self {
         self.subject = Some(subject);
         self
+    }
+}
+
+/// A [`CallerPreviewRequest`] checked against the immutable analysis whose payload it presents.
+///
+/// [`Self::try_from_analysis`] is the only constructor. It states that the request's payload is
+/// that analysis' own, that its runtime profile is the analyzed environment's, that a stated
+/// subject names the same physical method and environment, that a supplied member table belongs
+/// to the same physical class, and that the declaration facts agree with the same-read method and
+/// class declaration. A disagreement is the typed refusal `jre_recovery_inputs_inconsistent`.
+///
+/// The check states consistency and nothing more. It reads no class, proves no fact and issues no
+/// artifact binding: a report recovered through this wrapper still states
+/// [`RecoveryInputOrigin::CallerSupplied`], and only the read-owning Engine adapter states
+/// `SelectedReads` for the facts it read itself.
+#[derive(Clone, Debug)]
+pub struct VerifiedRecoveryRequest<'a> {
+    request: CallerPreviewRequest<'a>,
+}
+
+impl<'a> VerifiedRecoveryRequest<'a> {
+    /// Check a caller preview request against the analysis it claims to present, and take it over
+    /// as the verified request. No class is read: the check compares the request with the
+    /// analysis' own report, payload identity and declaration facts.
+    pub fn try_from_analysis(
+        analysis: &jarde_jvm::method_ir::MethodIrAnalysis,
+        request: CallerPreviewRequest<'a>,
+    ) -> Result<Self, jarde_reader::error::Error> {
+        let report = analysis.report();
+        let contradiction = if !std::ptr::eq(request.ir, analysis.ir()) {
+            Some("the payload belongs to another analysis")
+        } else if request.runtime_profile != report.environment_identity.runtime.profile {
+            Some("the recovery runtime differs from the analyzed environment")
+        } else if request.subject.as_ref().is_some_and(|subject| {
+            subject.method() != &report.method
+                || subject.environment() != &report.environment_identity
+        }) {
+            Some("the subject differs from the physical analysis and environment")
+        } else if request.members.is_some_and(|members| {
+            request.ir.declaration().is_none_or(|declaration| {
+                members.raw_owner() != declaration.class_name()
+                    || members.members().iter().any(|member| {
+                        member.identity().owner != report.method.owner
+                            || member.raw_owner() != members.raw_owner()
+                    })
+            })
+        }) {
+            Some("the supplied member table has no matching physical class declaration")
+        } else if let Some(declaration) = request.ir.declaration() {
+            let method = request.facts.method();
+            let class = method.declaring_class();
+            if declaration.identity() != &report.method
+                || method.raw_name() != declaration.name()
+                || method.raw_descriptor() != declaration.descriptor()
+                || method.parameters() != declaration.parameter_slots()
+                || method.access_flags() != Some(declaration.access_flags())
+                || class.is_none_or(|class| {
+                    class.raw_name() != declaration.class_name()
+                        || class.access_flags() != declaration.class_access_flags()
+                        || class.inner_classes() != declaration.inner_classes()
+                })
+            {
+                Some(
+                    "the recovery declaration facts differ from the same-read method/class declaration",
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match contradiction {
+            Some(message) => Err(jarde_reader::error::Error::unsupported(
+                "jre_recovery_inputs_inconsistent",
+                message,
+            )),
+            None => Ok(Self { request }),
+        }
+    }
+
+    /// The checked request, exactly as its caller supplied it.
+    pub fn preview(&self) -> &CallerPreviewRequest<'a> {
+        &self.request
+    }
+
+    /// Recover the method body under the checked request.
+    ///
+    /// The run is the ordinary recovery kernel over the checked request. A publication gate, when
+    /// supplied, decides only whether the committed text is published: this entry attaches no
+    /// binding of its own, and the report states `CallerSupplied` whatever the gate answers.
+    pub fn recover_method_verified(
+        &self,
+        budget: &mut Budget,
+        gate: Option<&mut dyn FnMut(&str, crate::ArtifactConfiguration) -> bool>,
+    ) -> RecoveryReport {
+        recover_inner(&self.request, budget, None, gate)
+    }
+
+    /// The same recovery for the class-source assembler, with same-run class-source sidecars.
+    ///
+    /// The class-candidate counterpart of [`Self::recover_method_verified`]: one kernel, one
+    /// checked request, and the candidates the collector proved for the class consumer.
+    #[doc(hidden)]
+    pub fn recover_class(
+        &self,
+        budget: &mut Budget,
+        options: ClassSourceOptions,
+        gate: Option<&mut dyn FnMut(&str, crate::ArtifactConfiguration) -> bool>,
+    ) -> ClassSourceRecovery {
+        recover_class_source_inner(&self.request, budget, options, gate)
     }
 }
 
@@ -9834,8 +10277,7 @@ impl RecoveryReport {
             .as_ref()
             .map_or(&[], |proof| &proof.allocations)
     }
-    #[doc(hidden)]
-    pub fn projection_declaration_presented(&self) -> bool {
+    pub(crate) fn projection_declaration_presented(&self) -> bool {
         self.projection_proof
             .as_ref()
             .is_some_and(|proof| proof.declaration_presented)
@@ -10714,10 +11156,7 @@ fn generic_return_candidate(
         } else {
             false
         };
-        let exact_operations = operations
-            .iter()
-            .map(|(bci, operation)| (bci, operation))
-            .collect::<Vec<_>>();
+        let exact_operations = operations.iter().collect::<Vec<_>>();
         let exact_operations = exact_operations.len() == instructions.len()
             && exact_operations.iter().zip(instructions).all(|((bci, operation), raw)| {
                 **bci == raw.bci && match raw.opcode {
@@ -10772,7 +11211,7 @@ fn generic_return_candidate(
         let [push, returned] = &code.instructions[..] else {
             unreachable!("instruction count checked above")
         };
-        let [ssa_push, ssa_return] = &ssa.blocks()[0].instructions()[..] else {
+        let [ssa_push, ssa_return] = ssa.blocks()[0].instructions() else {
             unreachable!("SSA instruction count checked above")
         };
         let Some((Slot::Stack(pushed_slot), pushed_value)) = ssa_push.writes().first() else {
@@ -12324,6 +12763,18 @@ fn receiver_text(expression: &Expr) -> Option<String> {
 /// Ordinary method recovery uses the same kernel without a class-source collector.
 #[doc(hidden)]
 pub fn recover_for_class_source(
+    request: &RecoveryRequest<'_>,
+    budget: &mut Budget,
+    options: ClassSourceOptions,
+    gate: Option<&mut dyn FnMut(&str, crate::ArtifactConfiguration) -> bool>,
+) -> ClassSourceRecovery {
+    recover_class_source_inner(request, budget, options, gate)
+}
+
+/// The kernel behind both class-source entries: one collector, one recovery run, and the
+/// candidates that run proved. Whether the request was checked against its analysis is the
+/// caller's distinction — the preview entry above, or [`VerifiedRecoveryRequest::recover_class`].
+fn recover_class_source_inner(
     request: &RecoveryRequest<'_>,
     budget: &mut Budget,
     options: ClassSourceOptions,
@@ -14078,7 +14529,7 @@ fn recover_inner(
             );
         }
     };
-    if let Some(source) = class_source.as_deref_mut() {
+    if let Some(source) = class_source {
         // A non-constructor holds only the empty NotThisRule record. It has no owning
         // initialization facts to copy, so it does not pay for this constructor-only handoff.
         if prologues.answered() {
@@ -15744,6 +16195,107 @@ fn content_of(emitted: &Emitted) -> RecoveryContent {
 }
 
 #[cfg(test)]
+mod verified_recovery_request_tests {
+    use super::generic_void_parameter_census_tests::limits;
+    use super::*;
+    use crate::facts::{DeclaringClass, MethodFacts};
+    use jarde_reader::view::{LayoutMode, MultiReleasePolicy, RuntimeProfile};
+
+    const CLASS: &[u8] = include_bytes!(
+        "../../../tests/fixtures/recover-loop-transfer-finally-handler/v8/LoopTransferFinally.class"
+    );
+
+    fn java_8() -> RuntimeProfile {
+        RuntimeProfile {
+            java_release: 8,
+            multi_release: MultiReleasePolicy::Disabled,
+            layout: LayoutMode::Generic,
+        }
+    }
+
+    /// The same-run request over the analyzed fixture body: the payload is the analysis' own, and
+    /// the facts and profile state what that analysis read.
+    fn request<'a>(
+        analysis: &'a jarde_jvm::method_ir::MethodIrAnalysis,
+        facts: &'a RecoveryFacts,
+    ) -> CallerPreviewRequest<'a> {
+        CallerPreviewRequest::new(analysis.ir(), facts, crate::pass::JAVA_8, java_8())
+    }
+
+    #[test]
+    fn a_verified_request_recovers_through_the_kernel_and_never_states_read_provenance() {
+        let (analysis, _) =
+            super::generic_void_parameter_census_tests::analyzed(CLASS, "finContinue", "([I)I", 1);
+        let facts = RecoveryFacts::new(
+            MethodFacts::new("finContinue", "([I)I", 1)
+                .with_access_flags(8)
+                .with_declaring_class(DeclaringClass::new("LoopTransferFinally", 0x21)),
+        );
+        let verified =
+            VerifiedRecoveryRequest::try_from_analysis(&analysis, request(&analysis, &facts))
+                .expect("the same-run request verifies");
+        // A gate that publishes everything: publication is the gate's decision, and neither the
+        // gate nor the check can turn this entry's report into a read-owning one.
+        let mut gate = |_: &str, _: crate::ArtifactConfiguration| true;
+        let method = verified.recover_method_verified(&mut Budget::new(limits()), Some(&mut gate));
+        assert!(method.produced(), "{:?}", method.stop());
+        assert_eq!(method.input_origin, RecoveryInputOrigin::CallerSupplied);
+        assert!(method.artifact.binding().is_none());
+        // The class-candidate entry is the same kernel over the same checked request.
+        let class = verified.recover_class(
+            &mut Budget::new(limits()),
+            ClassSourceOptions::default(),
+            Some(&mut gate),
+        );
+        assert!(class.report.produced(), "{:?}", class.report.stop());
+        assert_eq!(
+            class.report.input_origin,
+            RecoveryInputOrigin::CallerSupplied
+        );
+        assert!(class.report.artifact.binding().is_none());
+        // Both entries recover exactly what their preview counterparts recover from the same
+        // request: the check decides who may ask, never what the kernel writes.
+        let preview = recover(verified.preview(), &mut Budget::new(limits()));
+        assert_eq!(preview.text, method.text);
+        let preview_class = recover_for_class_source(
+            verified.preview(),
+            &mut Budget::new(limits()),
+            ClassSourceOptions::default(),
+            None,
+        );
+        assert_eq!(preview_class.report.text, class.report.text);
+        assert_eq!(preview.input_origin, RecoveryInputOrigin::CallerSupplied);
+        assert_eq!(
+            preview_class.report.input_origin,
+            RecoveryInputOrigin::CallerSupplied
+        );
+    }
+
+    #[test]
+    fn a_request_from_another_run_is_refused_with_the_typed_code() {
+        let (first, _) =
+            super::generic_void_parameter_census_tests::analyzed(CLASS, "finContinue", "([I)I", 1);
+        let (second, _) =
+            super::generic_void_parameter_census_tests::analyzed(CLASS, "finContinue", "([I)I", 1);
+        let facts = RecoveryFacts::new(
+            MethodFacts::new("finContinue", "([I)I", 1)
+                .with_access_flags(8)
+                .with_declaring_class(DeclaringClass::new("LoopTransferFinally", 0x21)),
+        );
+        let error = VerifiedRecoveryRequest::try_from_analysis(&first, request(&second, &facts))
+            .expect_err("a payload of another analysis must be refused");
+        assert!(
+            matches!(
+                &error,
+                jarde_reader::error::Error::Unsupported { code, .. }
+                    if code == "jre_recovery_inputs_inconsistent"
+            ),
+            "unexpected refusal: {error:?}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod generic_void_parameter_census_tests {
     use super::*;
     use jarde_jvm::engine::analyze_method_ir;
@@ -15812,7 +16364,7 @@ mod generic_void_parameter_census_tests {
         "../../../tests/fixtures/java8/indexed-list-parameters/debug/NestedLoops2GenericControls.class"
     );
 
-    fn limits() -> Limits {
+    pub(super) fn limits() -> Limits {
         Limits {
             input_bytes: 1 << 20,
             archive_entries: 100,
@@ -15835,7 +16387,7 @@ mod generic_void_parameter_census_tests {
         }
     }
 
-    fn analyzed(
+    pub(super) fn analyzed(
         bytes: &[u8],
         name: &str,
         descriptor: &str,
@@ -17367,7 +17919,7 @@ mod generic_call_ast_projection_tests {
         };
         let child_origin = value.origin.clone();
         let child_presented = value.presented.clone();
-        *value = Box::new(Expr {
+        **value = Expr {
             kind: ExprKind::Local("value".to_owned()),
             origin: child_origin,
             presented: child_presented,
@@ -17375,7 +17927,7 @@ mod generic_call_ast_projection_tests {
             declared_call: false,
             #[cfg(any(test, feature = "test-support"))]
             observation: crate::observation::Token::new(crate::observation::Kind::Expr),
-        });
+        };
         (
             ClassSourceMethodAst {
                 projection: std::sync::Arc::new(source),
@@ -17587,7 +18139,7 @@ mod generic_call_ast_projection_tests {
         let ExprKind::Cast { value, .. } = &mut args[0].kind else {
             panic!("fixture argument is source-presentation cast")
         };
-        *value = Box::new(Expr::direct(ExprKind::Null, 2));
+        **value = Expr::direct(ExprKind::Null, 2);
         let null_ast = ClassSourceMethodAst {
             projection: std::sync::Arc::new(source),
         };

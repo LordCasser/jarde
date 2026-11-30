@@ -26,13 +26,20 @@ use jarde_reader::prepared::{PreparedClass, PreparedClassRead};
 use crate::environment::{EnvironmentIdentity, EnvironmentProblem};
 use crate::frame::{FrameMethod, FrameOutcome, IR_FRAME_DEFERRED, IR_FRAME_INCONSISTENT};
 use crate::ir::{
-    MethodAnalysisReport, MethodAnalysisRequest, MethodBodyState, NoBodyKind, StageResult,
-    StageState,
+    MemberIrDemand, MethodAnalysisReport, MethodAnalysisRequest, MethodBodyState, NoBodyKind,
+    StageResult, StageState,
 };
 use crate::method_ir::{MethodDeclaration, MethodIr, MethodIrAnalysis};
 use crate::passes::{FactLedger, IR_PASS_NOT_IMPLEMENTED, IrPhase, PassDescriptor, implemented};
 use crate::ssa::{IR_SSA_INCONSISTENT, SsaOutcome};
 use std::sync::Arc;
+
+#[path = "header_demand.rs"]
+mod header_demand;
+
+pub use header_demand::{
+    HeaderDemandOutcome, HeaderDemandReport, HeaderDemandScope, ResolutionGap, SelectedHeader,
+};
 
 /// Access flags that declare a member without a body: `ACC_ABSTRACT` and `ACC_NATIVE`.
 const ACC_ABSTRACT: u16 = 0x0400;
@@ -141,13 +148,7 @@ pub fn analyze_method(
     request: &MethodAnalysisRequest,
     budget: &mut Budget,
 ) -> Result<MethodAnalysisReport> {
-    let analyzed = run_request(content, request, DriverInput::Content, budget)?;
-    Ok(crate::ir::analysis_report(
-        request,
-        analyzed.problems,
-        analyzed.environment_identity,
-        analyzed.run,
-    ))
+    Ok(analyze_request(content, request, DriverInput::Content, budget)?.report)
 }
 
 /// The same analysis, handing over the IR payload of the same run (P3 1.1 entry point).
@@ -167,7 +168,7 @@ pub fn analyze_method_ir(
     request: &MethodAnalysisRequest,
     budget: &mut Budget,
 ) -> Result<MethodIrAnalysis> {
-    Ok(analyze_request(content, request, DriverInput::Content, budget)?.analysis)
+    Ok(analyze_request(content, request, DriverInput::Content, budget)?.into_analysis())
 }
 
 /// One method-analysis run, with the class read the run performed handed over beside it
@@ -218,7 +219,7 @@ pub fn analyze_method_ir_owning_the_read(
     request: &MethodAnalysisRequest,
     budget: &mut Budget,
 ) -> Result<AnalyzedMethod> {
-    analyze_request(content, request, DriverInput::Content, budget)
+    analyze_request(content, request, DriverInput::Content, budget).map(Analyzed::into_owning)
 }
 
 /// The same analysis, from a class the caller already prepared (bulk task 2.3, driver half).
@@ -268,81 +269,172 @@ pub fn analyze_prepared_method_ir(
     request: &MethodAnalysisRequest,
     budget: &mut Budget,
 ) -> Result<MethodIrAnalysis> {
-    Ok(analyze_request(content, request, DriverInput::Prepared(prepared), budget)?.analysis)
+    Ok(analyze_request(content, request, DriverInput::Prepared(prepared), budget)?.into_analysis())
 }
 
-/// One validated request and the run it performed, from whichever source its driver read comes.
+/// One member's IR demand under a closure the caller owns: the driver half of
+/// `HeaderDemandScope::analyze_member_ir`, and the one entry a scope hands that method to.
 ///
-/// The two entries above differ in one thing only — where the driver member's class is read — and
-/// this is where that difference enters the pipeline: everything behind it
-/// ([`run_request`] and [`run_method_analysis`]) is one implementation, so a prepared input cannot
-/// take a second path through the request checks, the environment check or the passes.
-fn analyze_request(
-    content: &[ArtifactSnapshot],
-    request: &MethodAnalysisRequest,
+/// The legacy entries above state a whole request and run over a closure of their own. A
+/// demand-driven consumer already holds the one environment, the one environment decision and the
+/// one header closure of its request ([`HeaderDemandScope`]) and names one member of one selected
+/// class by its exact physical identity; this entry runs exactly the run the legacy entries run —
+/// the same stage and schedule validation, the same passes under the same budget, the same stops,
+/// the same charges and the same report planes under the same environment decision — with the
+/// demand **borrowed** ([`MemberIrDemand`]) instead of an owned request that clones the
+/// environment, and with every read recorded in `closure` instead of in a closure of this entry's
+/// own. The environment is the closure's: the content it was validated against is not handed over
+/// again, because the caller validated it once ([`crate::environment::validate_environment`]) and
+/// every member demand of the same request reuses that decision.
+///
+/// What the caller states, and what the report states back:
+///
+/// * `defining_loader` is the loader that defines the member's class. The driver read is bound
+///   to it exactly as the legacy read is bound to the request's load domain — that loader's own
+///   order has to select the `(loader, definition)` pair for the name the class declares
+///   ([`crate::providers::HeaderClosure::bind_definition`]) — and it anchors the frames' named
+///   references, because JVMS 5.4.3.1 resolves the names a class file holds from that class's
+///   defining loader. The report's `loader` is this loader, which is the value the legacy entry
+///   publishes too;
+/// * `reason` reaches the read record as given. The report's `reads` holds the records this
+///   demand **added** to `closure`: a header the closure had already read under the same
+///   `(loader, definition)` binding is not recorded a second time, so the caller's own confirmed
+///   reads stay the one cumulative list;
+/// * the report's `environment_identity` is the caller's validated decision for
+///   `demand.environment` ([`crate::environment::validate_environment`]), cloned into the report
+///   exactly as a legacy request clones the decision it reached itself; `problems` is that same
+///   decision, so a rejected environment yields the `environment_problems` and the unperformed run
+///   a legacy request gets, and nothing is read. The decision is the caller's because a scope
+///   reaches it once and every member demand of the same request reuses it — nothing here
+///   validates the environment a second time;
+/// * `source` says where the driver member's class comes from ([`DriverInput`]): an identity read
+///   through `closure`, a class the caller prepared (its own shared body decode), or a header the
+///   caller already holds with the bytes it was read from.
+///
+/// A stop is never an absence: a budget stop, a cancellation, an unbound definition or a damaged
+/// body is the report's own stage state, execution and diagnostics — the same mapping the legacy
+/// entries publish. `Err` is reserved for the demand's own shape refusals, the ones the legacy
+/// entries raise too: a stage list that is empty or that the pass table cannot serve.
+pub(crate) fn analyze_member_ir_in_scope(
+    closure: &mut crate::providers::HeaderClosure<'_>,
+    demand: &MemberIrDemand<'_>,
+    problems: &[EnvironmentProblem],
+    environment_identity: &EnvironmentIdentity,
     source: DriverInput<'_>,
     budget: &mut Budget,
-) -> Result<AnalyzedMethod> {
-    let analyzed = run_request(content, request, source, budget)?;
-    Ok(AnalyzedMethod {
-        analysis: MethodIrAnalysis::new(
-            crate::ir::analysis_report(
-                request,
-                analyzed.problems,
-                analyzed.environment_identity,
-                analyzed.run,
-            ),
-            analyzed.ir,
-        ),
-        read: analyzed.read,
-    })
+) -> Result<MethodIrAnalysis> {
+    crate::ir::validate_stages(demand.stages)?;
+    run_demand(
+        closure,
+        demand,
+        problems,
+        environment_identity,
+        source,
+        budget,
+    )
+    .map(Analyzed::into_analysis)
 }
 
-/// Where the `raw_facts` pass reads the driver member's class from.
+/// The legacy entries' run: one validated request over a closure of its own.
 ///
-/// A method-analysis request reads one class: the definition it names, under the environment it
-/// declares. Read here, it is one header read by identity — the read whose bytes the body is
-/// decoded from. Read somewhere else first, it is a
-/// [`PreparedClass`], and this pass consumes that read instead of repeating it. The two are the same
-/// pass with the same facts; this names the one difference between them, and it is deliberately
-/// request-local: no value of this type outlives the call that built it, and nothing of the prepared
-/// class is stored beside it.
-#[derive(Clone, Copy)]
-enum DriverInput<'a> {
-    /// The request's own content: one header read by identity, as every single-method request does.
-    Content,
-    /// A class the caller already prepared for this request's own definition.
-    Prepared(&'a PreparedClass<'a>),
-}
-
-/// One validated request and the run it performed: everything the report and the payload need.
-///
-/// The run is constructed in one place because one request gets one run: the two entry points
-/// above differ only in what they hand back from this, never in what was performed, charged or
-/// stopped.
-struct Analyzed {
-    problems: Vec<EnvironmentProblem>,
-    environment_identity: EnvironmentIdentity,
-    run: crate::ir::AnalysisRun,
-    ir: MethodIr,
-    /// The trusted read this run's driver class was read as, when the run read one: the read the
-    /// `raw_facts` pass consumed, handed over so a consumer of the same class does not read it again.
-    read: Option<PreparedClassRead>,
-}
-
-/// Validates one method-analysis request and runs it.
-fn run_request(
+/// The legacy entries differ in one thing only — where the driver member's class is read — and
+/// everything behind that is the one driver every consumer shares ([`run_demand`]): a fresh
+/// closure over the request's own environment, the environment decision the request's entry
+/// reaches itself, the request's demand ([`MethodAnalysisRequest::demand`]) and the source. A
+/// prepared input cannot take a second path through the request checks, the environment check or
+/// the passes.
+fn analyze_request(
     content: &[ArtifactSnapshot],
     request: &MethodAnalysisRequest,
     source: DriverInput<'_>,
     budget: &mut Budget,
 ) -> Result<Analyzed> {
     crate::ir::validate_request(content, request)?;
-    let scheduled = crate::passes::validate_requested_stages(&request.stages)?;
+    let mut closure = crate::providers::HeaderClosure::new(content, &request.environment);
     let (problems, environment_identity) =
         crate::environment::validate_environment(content, &request.environment);
+    run_demand(
+        &mut closure,
+        &request.demand(),
+        &problems,
+        &environment_identity,
+        source,
+        budget,
+    )
+}
+
+/// Where the `raw_facts` pass reads the driver member's class from.
+///
+/// One member IR demand reads one class: the definition it names. Read here, it is one header
+/// read by identity through the closure the demand runs under — the read whose bytes the body is
+/// decoded from. Held by the caller already, it is a [`PreparedClass`] or a header with the bytes
+/// it was read from, and this pass consumes that evidence instead of repeating the read. All are
+/// the same pass with the same facts; this names the one difference between them, and it is
+/// deliberately demand-local: no value of this type outlives the call that built it, and nothing
+/// of the class is stored beside it.
+#[derive(Clone, Copy)]
+pub(crate) enum DriverInput<'a> {
+    /// The demand's own content: one header read by identity, as every single-method request does.
+    Content,
+    /// A class the caller already prepared for this demand's own definition.
+    Prepared(&'a PreparedClass<'a>),
+    /// The header of the definition the caller already holds, with the verified bytes it was read
+    /// from. Nothing is materialized or parsed again: the loader binding is the prepared read's
+    /// own check, and the body is decoded from these bytes as the identity read decodes its own.
+    KnownHeader {
+        facts: &'a Arc<ClassFacts>,
+        bytes: &'a [u8],
+    },
+}
+
+/// One demand's report, and what its run produced.
+struct Analyzed {
+    /// The report of the run, assembled from the validated demand and the run itself.
+    report: MethodAnalysisReport,
+    /// The read-only payload of the tables the run published ([`MethodIr`]).
+    ir: MethodIr,
+    /// The trusted read this run's driver class was read as, when the run read one itself: the read
+    /// the `raw_facts` pass consumed, handed over so a consumer of the same class does not read it
+    /// again.
+    read: Option<PreparedClassRead>,
+}
+
+impl Analyzed {
+    /// The report and the payload of the run, as [`analyze_method_ir`] publishes them.
+    fn into_analysis(self) -> MethodIrAnalysis {
+        MethodIrAnalysis::new(self.report, self.ir)
+    }
+
+    /// The same analysis, handing over the read the run performed
+    /// ([`analyze_method_ir_owning_the_read`]).
+    fn into_owning(self) -> AnalyzedMethod {
+        let Self { report, ir, read } = self;
+        AnalyzedMethod {
+            analysis: MethodIrAnalysis::new(report, ir),
+            read,
+        }
+    }
+}
+
+/// The one driver entry: validates the schedule of one member IR demand and runs it, through the
+/// closure its reads are recorded in, under the environment decision the caller already reached.
+///
+/// The run is constructed in one place because one demand gets one run: every entry above differs
+/// only in what it hands back from this, never in what was performed, charged or stopped. The
+/// environment decision is an input for the same reason the closure is: a legacy request reaches
+/// it right before this call, and a scope reaches it once for every member demand of its request,
+/// so neither path validates the environment a second time per member.
+fn run_demand(
+    closure: &mut crate::providers::HeaderClosure<'_>,
+    demand: &MemberIrDemand<'_>,
+    problems: &[EnvironmentProblem],
+    environment_identity: &EnvironmentIdentity,
+    source: DriverInput<'_>,
+    budget: &mut Budget,
+) -> Result<Analyzed> {
+    let scheduled = crate::passes::validate_requested_stages(demand.stages)?;
     let (run, ir, read) = if problems.is_empty() {
-        run_method_analysis(content, request, source, scheduled, budget)
+        run_method_analysis(closure, demand, source, scheduled, budget)
     } else {
         // A rejected environment never yields a definition and never starts a read, so the
         // pipeline is not run at all; the report names the problems and the capability that did
@@ -361,9 +453,12 @@ fn run_request(
         )
     };
     Ok(Analyzed {
-        problems,
-        environment_identity,
-        run,
+        report: crate::ir::analysis_report(
+            demand,
+            problems.to_vec(),
+            environment_identity.clone(),
+            run,
+        ),
         ir,
         read,
     })
@@ -430,8 +525,8 @@ fn report_unimplemented(
               returned together; a struct for them would be a fourth public type for one caller"
 )]
 fn run_method_analysis(
-    content: &[ArtifactSnapshot],
-    request: &crate::ir::MethodAnalysisRequest,
+    closure: &mut crate::providers::HeaderClosure<'_>,
+    request: &MemberIrDemand<'_>,
     source: DriverInput<'_>,
     scheduled: &[PassDescriptor],
     budget: &mut Budget,
@@ -500,7 +595,7 @@ fn run_method_analysis(
         }
         match pass.phase {
             IrPhase::RawFacts => {
-                let decoded = match read_driver(source, content, request, &mut run, budget) {
+                let decoded = match read_driver(closure, request, source, &mut run, budget) {
                     Ok(DriverRead::Decoded {
                         facts,
                         version: read_version,
@@ -746,7 +841,7 @@ fn run_method_analysis(
                     decoded,
                     raw,
                     contexts,
-                    &request.method,
+                    request.method,
                     budget,
                 ) {
                     Ok(crate::canonical::CanonicalOutcome::Canonical(graph)) => {
@@ -1056,8 +1151,9 @@ enum DriverRead {
         member: Option<Box<MethodDeclaration>>,
         /// The trusted read this body came from, when the pass read one itself
         /// ([`DriverInput::Content`]): the read a consumer of the same class consumes instead of
-        /// reading the definition again. `None` for [`DriverInput::Prepared`], whose read is the
-        /// caller's own and stays the caller's own.
+        /// reading the definition again. `None` for [`DriverInput::Prepared`] and
+        /// [`DriverInput::KnownHeader`], whose evidence is the caller's own and stays the caller's
+        /// own.
         class_read: Option<PreparedClassRead>,
     },
     /// The member's own declaration says it has no body: there is nothing to analyze, and that
@@ -1101,10 +1197,11 @@ struct FrameDeclaration {
 /// entry frame, the descriptor decides the parameter slots and the `invoke*` shapes, the class's
 /// own name is the type of an initialized `this` and its superclass is the one other constructor
 /// call JVMS 4.9.2 permits, the pool is where every descriptor lives, and the loader is the anchor
-/// of this request's named references. One constructor keeps the two passes reading one view
-/// instead of two copies of it.
+/// of this demand's named references: the loader that defines the member's class, which the
+/// driver read was bound to. One constructor keeps the two passes reading one view instead of two
+/// copies of it.
 fn frame_method<'a>(
-    request: &'a MethodAnalysisRequest,
+    request: &'a MemberIrDemand<'_>,
     declaration: &'a FrameDeclaration,
 ) -> FrameMethod<'a> {
     FrameMethod {
@@ -1118,69 +1215,138 @@ fn frame_method<'a>(
             .as_ref()
             .map(|name| name.raw().0.as_slice()),
         pool: &declaration.facts.constant_pool,
-        loader: &request.environment.runtime.load_domain.loader,
+        loader: request.defining_loader,
     }
 }
 
-/// Reads the driver member through the source the request runs under.
+/// Reads the driver member through the source the demand runs under.
 ///
-/// The pass below ([`read_driver_method`]) reads the class itself; [`read_prepared_driver_method`]
-/// consumes a class its caller already prepared. Both answer with the same [`DriverRead`] and both
-/// fill the same planes of `run`, so the pipeline behind this dispatch — every pass, every stop and
-/// every table — cannot tell the two apart.
+/// The passes below ([`read_driver_method`], [`read_prepared_driver_method`] and
+/// [`read_known_header_driver_method`]) differ only in where the class comes from; all answer with
+/// the same [`DriverRead`] and fill the same planes of `run`, so the pipeline behind this dispatch
+/// — every pass, every stop and every table — cannot tell them apart.
+///
+/// The reads are the closure's, whichever the source: the driver read is recorded in the closure
+/// the demand runs under, and the run's read plane publishes the records this demand **added** to
+/// it — after the read was attempted, exactly like every other header read of this engine (a
+/// refused charge records nothing), so a binding the loader refuses keeps the record of the read it
+/// was decided on. A header the closure had already read under the same `(loader, definition)`
+/// binding is not recorded a second time: the closure owns the one cumulative list, and a demand
+/// that reuses such a read states nothing it did not read.
 fn read_driver(
+    closure: &mut crate::providers::HeaderClosure<'_>,
+    request: &MemberIrDemand<'_>,
     source: DriverInput<'_>,
-    content: &[ArtifactSnapshot],
-    request: &crate::ir::MethodAnalysisRequest,
     run: &mut crate::ir::AnalysisRun,
     budget: &mut Budget,
 ) -> Result<DriverRead> {
-    match source {
-        DriverInput::Content => read_driver_method(content, request, run, budget),
+    let before = closure.reads().len();
+    let read = match source {
+        DriverInput::Content => read_driver_method(closure, request, run, budget),
         DriverInput::Prepared(prepared) => {
-            read_prepared_driver_method(content, prepared, request, run, budget)
+            read_prepared_driver_method(closure, prepared, request, run, budget)
         }
-    }
+        DriverInput::KnownHeader { facts, bytes } => {
+            read_known_header_driver_method(closure, facts, bytes, request, run, budget)
+        }
+    };
+    run.reads = crate::resolver::published_reads_since(closure, before);
+    read
 }
 
 /// Reads the driver method's class header and body, and fills the planes that follow from it.
 ///
-/// This is the work of the `raw_facts` pass: one header read by identity (which also charges
-/// `ClassHeaders` and checks that the bytes are the ones the definition names), the member
-/// lookup by raw name and descriptor, and one `MethodBodies` attempt before the decode. The
-/// member's declaration decides the body fact: a member with no `Code` attribute that declares
-/// itself abstract or native is `DeclaredWithoutBody`, and a member whose declaration
-/// contradicts the class-file format is the structured failure the reader would raise for it.
+/// This is the work of the `raw_facts` pass: one header read by identity through the closure the
+/// demand runs under (which also charges `ClassHeaders` and checks that the bytes are the ones the
+/// definition names), the member lookup by raw name and descriptor, and one `MethodBodies` attempt
+/// before the decode. The member's declaration decides the body fact: a member with no `Code`
+/// attribute that declares itself abstract or native is `DeclaredWithoutBody`, and a member whose
+/// declaration contradicts the class-file format is the structured failure the reader would raise
+/// for it.
 ///
-/// The class the request names is claimed under the declared load domain's own loader, and that
-/// claim is what the header read **binds**: the loader's own search order has to select exactly
-/// that `(loader, definition)` pair before any runtime semantics are built on it (the 0.1
-/// contract, D25). A definition the declared loader would not select — one no position of its
-/// order holds, one it cannot tell apart, one a nearer position shadows with another definition —
-/// stops the pass under [`crate::providers::UNBOUND_DEFINITION`]; the read that happened stays in
-/// `reads`, so the physical facts survive the refusal. The two snapshots involved do not have to
-/// be equal: a definition provided by a depending root is a legitimate dependency, and the check
-/// is the loader's decision, never snapshot equality.
+/// The class the demand names is claimed under its defining loader, and that claim is what the
+/// header read **binds**: the loader's own search order has to select exactly that
+/// `(loader, definition)` pair before any runtime semantics are built on it (the 0.1 contract,
+/// D25). A definition that loader would not select — one no position of its order holds, one it
+/// cannot tell apart, one a nearer position shadows with another definition — stops the pass under
+/// [`crate::providers::UNBOUND_DEFINITION`]; the read that happened stays in `reads`, so the
+/// physical facts survive the refusal. The two snapshots involved do not have to be equal: a
+/// definition provided by a depending root is a legitimate dependency, and the check is the
+/// loader's decision, never snapshot equality.
 fn read_driver_method(
-    content: &[ArtifactSnapshot],
-    request: &crate::ir::MethodAnalysisRequest,
+    closure: &mut crate::providers::HeaderClosure<'_>,
+    request: &MemberIrDemand<'_>,
     run: &mut crate::ir::AnalysisRun,
     budget: &mut Budget,
 ) -> Result<DriverRead> {
-    let mut closure = crate::providers::HeaderClosure::new(content, &request.environment);
     let read = closure.read_own_definition(
-        &request.environment.runtime.load_domain.loader,
+        request.defining_loader,
         &request.method.owner,
-        crate::providers::HeaderDemand::DriverMethodBody,
+        crate::resolver::demand_for(request.reason),
         budget,
-    );
-    // The one read a method-analysis request performs, and the demand that caused it: the
-    // driver method's body. It is published after the read was attempted, exactly like every
-    // other header read of this engine (a refused charge records nothing), and a binding the
-    // loader refuses keeps the record of the read it was decided on.
-    run.reads = crate::resolver::published_reads(&closure);
-    let read = read?;
-    let mut matching = read.header.facts.methods.iter().filter(|member| {
+    )?;
+    read_unprepared_driver_member(
+        &read.header.facts,
+        read.read.bytes(),
+        request,
+        // The read this pass performed travels out of the pass
+        // (`DriverRead::Decoded::class_read`): it is the class a consumer of the same request's
+        // operation prepares once instead of reading again (`AnalyzedMethod::read`).
+        Some(read.read.clone()),
+        run,
+        budget,
+    )
+}
+
+/// Reads the driver member out of a header the caller already holds, with the bytes it was read
+/// from ([`DriverInput::KnownHeader`]).
+///
+/// The same pass as [`read_driver_method`] with the materialization left out: the header facts and
+/// the verified bytes are the caller's own evidence — a scope that selected this definition and
+/// kept its bytes — so nothing is read or parsed again. What stays is the one decision only the
+/// declared order can answer, the loader binding of [`crate::providers::HeaderClosure::bind_definition`]
+/// — the prepared read's own check, answered without a read when the closure already decided the
+/// name — and the member half every unprepared read shares
+/// ([`read_unprepared_driver_member`]): the member is located in the held facts and its body is
+/// decoded from the held bytes, one `MethodBodies` attempt, exactly as the identity read decodes
+/// its own. No read is handed back: the bytes are the caller's and stay the caller's.
+fn read_known_header_driver_method(
+    closure: &mut crate::providers::HeaderClosure<'_>,
+    facts: &Arc<ClassFacts>,
+    bytes: &[u8],
+    request: &MemberIrDemand<'_>,
+    run: &mut crate::ir::AnalysisRun,
+    budget: &mut Budget,
+) -> Result<DriverRead> {
+    closure.bind_definition(
+        request.defining_loader,
+        &request.method.owner,
+        facts,
+        crate::resolver::demand_for(request.reason),
+        budget,
+    )?;
+    read_unprepared_driver_member(facts, bytes, request, None, run, budget)
+}
+
+/// The member half of a driver read whose class is held as facts and bytes, written once for the
+/// two sources that hold it that way.
+///
+/// The identity read ([`read_driver_method`]) and the held header
+/// ([`read_known_header_driver_method`]) differ only in where the facts and the bytes come from.
+/// From the member on, both locate the member in the header's own table, decide the body fact,
+/// charge one `MethodBodies` attempt, decode the body from the very bytes the facts were parsed
+/// from and finish through the tail every source shares ([`finish_driver_read`]). `class_read` is
+/// the trusted read the identity read performed, handed over with the statement; a held header has
+/// none to hand back.
+fn read_unprepared_driver_member(
+    facts: &Arc<ClassFacts>,
+    bytes: &[u8],
+    request: &MemberIrDemand<'_>,
+    class_read: Option<PreparedClassRead>,
+    run: &mut crate::ir::AnalysisRun,
+    budget: &mut Budget,
+) -> Result<DriverRead> {
+    let mut matching = facts.methods.iter().filter(|member| {
         member.name.raw().0 == request.method.name.0
             && member.descriptor.raw().0 == request.method.descriptor.0
     });
@@ -1196,46 +1362,41 @@ fn read_driver_method(
     ) {
         // The class was read to state this, and the read is handed over with the statement: a
         // consumer of the same class (the recovery presentation's callee read) may still need it.
-        return Ok(DriverRead::DeclaredWithoutBody(Some(read.read.clone())));
+        return Ok(DriverRead::DeclaredWithoutBody(class_read));
     }
     // One body read attempt, charged before the read; the member has a body, so the attempt is
-    // a body the request really demands. From here on the body is a located one: a decode that
+    // a body the demand really states. From here on the body is a located one: a decode that
     // fails is a failure of this pass, not a missing body.
     budget.charge(CountedBudgetDimension::MethodBodies, 1)?;
     run.body = MethodBodyState::Present;
     let decoded = Arc::new(jarde_reader::classfile::method_code_facts(
-        read.read.bytes(),
-        member,
-        budget,
+        bytes, member, budget,
     )?);
     // The facts of the very read the body came from, as the tail of the pass reads them: the
     // class file's version (the dialect of every later pass is this and nothing else, classified
     // once by the reader's own rule over the two version fields), the class's own name and flags,
     // its superclass and its attribute shells — the `BootstrapMethods` table among them — and the
-    // constant pool this request reads. The read's own bundle travels **by handle**: this request
+    // constant pool this demand reads. The read's own bundle travels **by handle**: this run
     // keeps one pool, and the pool of no other class is read for it.
     let class = DriverClass {
-        bytes: read.read.bytes(),
+        bytes,
         version: jarde_reader::classfile::version_capability(
-            read.header.facts.major_version,
-            read.header.facts.minor_version,
+            facts.major_version,
+            facts.minor_version,
         ),
-        this_class: read.header.facts.this_class.raw().clone(),
-        access_flags: read.header.facts.access_flags,
+        this_class: facts.this_class.raw().clone(),
+        access_flags: facts.access_flags,
         // The one bundle this read produced, shared with the payload, the binding check and the
         // passes: the payload no longer takes the pool out of the facts, it holds the same facts.
-        facts: Arc::clone(&read.header.facts),
+        facts: Arc::clone(facts),
     };
-    // The read this pass performed travels out of the pass (`DriverRead::Decoded::class_read`): it
-    // is the class a consumer of the same request's operation prepares once instead of reading
-    // again (`AnalyzedMethod::read`).
     finish_driver_read(
         run,
         class,
         member,
         decoded,
         request.method.clone(),
-        Some(read.read.clone()),
+        class_read,
         budget,
     )
 }
@@ -1464,7 +1625,7 @@ fn driver_member_body(
 
 /// The refusal of a driver request whose class declares no member under the requested raw name and
 /// descriptor, whichever source located nothing.
-fn driver_member_not_found(request: &crate::ir::MethodAnalysisRequest) -> Error {
+fn driver_member_not_found(request: &MemberIrDemand<'_>) -> Error {
     Error::invalid_input(
         "classfile_method_not_found",
         format!(
@@ -1483,10 +1644,11 @@ fn driver_member_not_found(request: &crate::ir::MethodAnalysisRequest) -> Error 
 /// * the prepared class's own coordinate and class-bytes identity must be the definition the request
 ///   names ([`crate::providers::require_prepared_definition`]) — the physical binding check of the
 ///   direct read, decided from the identity its read established;
-/// * the declared loader's order must select exactly that `(loader, definition)` pair, which is the
-///   same binding check the direct read performs and the same read record it publishes
-///   ([`crate::providers::HeaderClosure::bind_definition`]). Nothing is read for it: the position
-///   holding this definition is answered from the facts the preparation read;
+/// * the loader binding is the defining loader's: its declared order must select exactly that
+///   `(loader, definition)` pair, which is the same binding check the direct read performs and the
+///   same read record it publishes ([`crate::providers::HeaderClosure::bind_definition`]), under
+///   the reason the demand states. Nothing is read for it: the position holding this definition is
+///   answered from the facts the preparation read;
 /// * the member is located in the prepared member table, and one body attempt is charged before its
 ///   decode, exactly as the direct read charges it. The decode is
 ///   [`PreparedClass::method_code`], the same implementation
@@ -1511,28 +1673,25 @@ fn driver_member_not_found(request: &crate::ir::MethodAnalysisRequest) -> Error 
 /// strict structure read refuses it), and this refusal names the table position instead of guessing
 /// at the member.
 fn read_prepared_driver_method(
-    content: &[ArtifactSnapshot],
+    closure: &mut crate::providers::HeaderClosure<'_>,
     prepared: &PreparedClass<'_>,
-    request: &crate::ir::MethodAnalysisRequest,
+    request: &MemberIrDemand<'_>,
     run: &mut crate::ir::AnalysisRun,
     budget: &mut Budget,
 ) -> Result<DriverRead> {
     crate::providers::require_prepared_definition(prepared, &request.method.owner)?;
     let facts = prepared.class_facts();
-    // The read happened where the class was prepared, and this is the request that consumes it: the
-    // binding check and the record of the read are the direct read's, decided without reading a byte
-    // of the definition again. The record is published before the check is read, exactly like the
-    // direct path: a binding the declared loader refuses keeps the physical facts it was decided on.
-    let mut closure = crate::providers::HeaderClosure::new(content, &request.environment);
-    let bound = closure.bind_definition(
-        &request.environment.runtime.load_domain.loader,
+    // The read happened where the class was prepared, and this is the demand that consumes it: the
+    // binding check is the direct read's, decided without reading a byte of the definition again.
+    // The record of the read is published by the dispatch above, exactly like the direct path: a
+    // binding the loader refuses keeps the physical facts it was decided on.
+    closure.bind_definition(
+        request.defining_loader,
         &request.method.owner,
         prepared.facts_handle(),
-        crate::providers::HeaderDemand::DriverMethodBody,
+        crate::resolver::demand_for(request.reason),
         budget,
-    );
-    run.reads = crate::resolver::published_reads(&closure);
-    bound?;
+    )?;
     crate::providers::require_prepared_member_table(prepared)?;
     let located = prepared.locate_method(&request.method.name.0, &request.method.descriptor.0);
     if located.len() > 1 {
@@ -1750,5 +1909,688 @@ fn termination_code(reason: &TerminationReason) -> String {
                 jarde_reader::artifact::budget_dimension_code(*dimension)
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The borrowed member entry ([`analyze_member_ir_in_scope`]) against the legacy ones: the
+    //! same run, field by field, and the facts a demand states that a request cannot.
+
+    use super::{
+        DriverInput, MemberIrDemand, MethodAnalysisReport, MethodAnalysisRequest, MethodBodyState,
+        MethodIrAnalysis, StageState, analyze_member_ir_in_scope, analyze_method_ir,
+        analyze_prepared_method_ir,
+    };
+    use crate::environment::ResolutionEnvironment;
+    use crate::ir::AnalysisStage;
+    use crate::providers::{HeaderClosure, HeaderDemand};
+    use crate::resolver::{HeaderRead, ReadReason};
+    use jarde_reader::artifact::{ArtifactInput, ArtifactSnapshot};
+    use jarde_reader::budget::{Budget, CountedBudgetDimension, Limits};
+    use jarde_reader::classfile::{class_facts, test_class};
+    use jarde_reader::model::{
+        ClassBytesId, Digest, JvmBytes, PhysicalClassLocation, PhysicalDefinitionId,
+        PhysicalMethodId, PhysicalVariant,
+    };
+    use jarde_reader::prepared::PreparedClass;
+    use jarde_reader::view::{
+        DelegationPolicy, LayoutMode, LoadDomain, LoadRoot, LoaderId, ModuleMode,
+        MultiReleasePolicy, PhysicalScope, PhysicalView, RuntimeProfile, RuntimeUncertainty,
+        RuntimeView,
+    };
+    use std::sync::Arc;
+
+    const UNBOUND: &str = "resolution_definition_unbound";
+
+    fn limits() -> Limits {
+        Limits {
+            input_bytes: 1 << 20,
+            archive_entries: 1_000,
+            entry_bytes: 1 << 20,
+            read_bytes: 1 << 20,
+            class_bytes: 1 << 20,
+            attribute_bytes: 1 << 20,
+            code_bytes: 1 << 20,
+            result_items: 1 << 20,
+            output_bytes: 1 << 20,
+            class_headers: 32,
+            method_bodies: 8,
+            ir_items: 1 << 20,
+            ir_edges: 1 << 20,
+            analysis_steps: 1 << 20,
+            normalization_clones: 1 << 20,
+            nested_depth: 8,
+            dependency_depth: 4,
+            elapsed_millis: u64::MAX,
+        }
+    }
+
+    /// One standalone `Test` class declaring `method()V`, and the identity the engine derives.
+    struct Class {
+        bytes: Vec<u8>,
+        snapshot: ArtifactSnapshot,
+        definition: PhysicalDefinitionId,
+    }
+
+    fn class(major: u16) -> Class {
+        let bytes = test_class::single_method(major, 1, 0, &[0xb1]);
+        let snapshot = ArtifactSnapshot::open(
+            ArtifactInput::bytes(bytes.clone()),
+            &mut Budget::new(limits()),
+        )
+        .expect("the assembled class opens as a standalone CLASS");
+        let definition = PhysicalDefinitionId {
+            location: PhysicalClassLocation::StandaloneRoot {
+                snapshot: snapshot.id().clone(),
+            },
+            class_bytes: ClassBytesId {
+                digest: Digest(blake3::hash(&bytes).to_hex().to_string()),
+                length: bytes.len() as u64,
+            },
+            variant: PhysicalVariant::Base,
+        };
+        Class {
+            bytes,
+            snapshot,
+            definition,
+        }
+    }
+
+    fn domain(
+        loader: &str,
+        parent: Option<&str>,
+        delegation: DelegationPolicy,
+        roots: Vec<LoadRoot>,
+    ) -> LoadDomain {
+        LoadDomain {
+            loader: LoaderId(loader.to_string()),
+            parent_loader: parent.map(|parent| LoaderId(parent.to_string())),
+            delegation,
+            roots,
+            module_mode: ModuleMode::ClassPath,
+            external_override: RuntimeUncertainty::None,
+            runtime_transformation: RuntimeUncertainty::None,
+        }
+    }
+
+    fn standalone(snapshot: &ArtifactSnapshot) -> LoadRoot {
+        LoadRoot::StandaloneClass {
+            snapshot: snapshot.id().clone(),
+        }
+    }
+
+    fn environment(
+        snapshot: &ArtifactSnapshot,
+        caller: LoadDomain,
+        domains: Vec<LoadDomain>,
+    ) -> ResolutionEnvironment {
+        ResolutionEnvironment {
+            runtime: RuntimeView {
+                physical: PhysicalView {
+                    snapshot: snapshot.id().clone(),
+                    scope: PhysicalScope::SnapshotAll,
+                },
+                profile: RuntimeProfile {
+                    java_release: 8,
+                    multi_release: MultiReleasePolicy::Disabled,
+                    layout: LayoutMode::Generic,
+                },
+                load_domain: caller,
+            },
+            domains,
+            providers: Vec::new(),
+        }
+    }
+
+    fn app_environment(snapshot: &ArtifactSnapshot) -> ResolutionEnvironment {
+        let app = domain(
+            "app",
+            None,
+            DelegationPolicy::ParentFirst,
+            vec![standalone(snapshot)],
+        );
+        environment(snapshot, app.clone(), vec![app])
+    }
+
+    fn method(owner: &PhysicalDefinitionId) -> PhysicalMethodId {
+        PhysicalMethodId {
+            owner: owner.clone(),
+            name: JvmBytes(b"method".to_vec()),
+            descriptor: JvmBytes(b"()V".to_vec()),
+        }
+    }
+
+    fn request(class: &Class) -> MethodAnalysisRequest {
+        MethodAnalysisRequest {
+            environment: app_environment(&class.snapshot),
+            method: method(&class.definition),
+            stages: AnalysisStage::ALL.to_vec(),
+        }
+    }
+
+    /// The report as JSON with the wall clock removed: the one field two runs of the same demand
+    /// may legitimately differ in.
+    fn report_json(analysis: &MethodIrAnalysis) -> serde_json::Value {
+        fn strip(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    map.remove("elapsed_millis");
+                    for child in map.values_mut() {
+                        strip(child);
+                    }
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        let mut value = serde_json::to_value(analysis.report()).expect("a report serializes");
+        strip(&mut value);
+        value
+    }
+
+    fn stage_state(report: &MethodAnalysisReport, stage: AnalysisStage) -> StageState {
+        report
+            .stages
+            .iter()
+            .find(|result| result.stage == stage)
+            .expect("the stage is scheduled")
+            .state
+            .clone()
+    }
+
+    fn assert_same_charges(left: &Budget, right: &Budget) {
+        for dimension in CountedBudgetDimension::ALL {
+            assert_eq!(
+                left.usage().counted_usage(dimension),
+                right.usage().counted_usage(dimension),
+                "{dimension:?} is charged identically"
+            );
+        }
+    }
+
+    #[test]
+    fn a_borrowed_demand_over_a_fresh_closure_is_the_legacy_run_field_by_field() {
+        let class = class(52);
+        let content = std::slice::from_ref(&class.snapshot);
+        let request = request(&class);
+        let mut legacy_budget = Budget::new(limits());
+        let legacy =
+            analyze_method_ir(content, &request, &mut legacy_budget).expect("the legacy run");
+
+        let mut budget = Budget::new(limits());
+        let mut closure = HeaderClosure::new(content, &request.environment);
+        let (problems, identity) =
+            crate::environment::validate_environment(content, &request.environment);
+        let borrowed = analyze_member_ir_in_scope(
+            &mut closure,
+            &request.demand(),
+            &problems,
+            &identity,
+            DriverInput::Content,
+            &mut budget,
+        )
+        .expect("the borrowed run");
+
+        assert_eq!(
+            report_json(&legacy),
+            report_json(&borrowed),
+            "one run, whichever entry states it"
+        );
+        assert_same_charges(&legacy_budget, &budget);
+        let report = borrowed.report();
+        assert_eq!(
+            report.loader,
+            LoaderId("app".to_string()),
+            "the legacy entry's own loader value: the load domain's loader, bound as the defining one"
+        );
+        assert_eq!(
+            report.reads,
+            vec![HeaderRead {
+                loader: LoaderId("app".to_string()),
+                definition: class.definition.clone(),
+                reason: ReadReason::DriverMethodBody,
+            }]
+        );
+        assert_eq!(report.body, MethodBodyState::Present);
+        assert_eq!(report.environment_identity, identity);
+        assert_eq!(
+            stage_state(report, AnalysisStage::Ssa),
+            StageState::Completed
+        );
+        assert!(
+            borrowed
+                .ir()
+                .declaration()
+                .is_some_and(|member| member.identity() == &request.method),
+            "the payload's declaration is the identity the demand states"
+        );
+    }
+
+    #[test]
+    fn the_reason_a_demand_states_is_the_one_its_read_record_publishes() {
+        let class = class(52);
+        let content = std::slice::from_ref(&class.snapshot);
+        let request = request(&class);
+        let mut legacy_budget = Budget::new(limits());
+        let _ = analyze_method_ir(content, &request, &mut legacy_budget).expect("the legacy run");
+
+        let mut demand = request.demand();
+        demand.reason = ReadReason::CalleeMemberBody;
+        let mut budget = Budget::new(limits());
+        let mut closure = HeaderClosure::new(content, &request.environment);
+        let (problems, identity) =
+            crate::environment::validate_environment(content, &request.environment);
+        let analysis = analyze_member_ir_in_scope(
+            &mut closure,
+            &demand,
+            &problems,
+            &identity,
+            DriverInput::Content,
+            &mut budget,
+        )
+        .expect("the borrowed run");
+        let report = analysis.report();
+        assert_eq!(
+            report.reads,
+            vec![HeaderRead {
+                loader: LoaderId("app".to_string()),
+                definition: class.definition.clone(),
+                reason: ReadReason::CalleeMemberBody,
+            }],
+            "the read is recorded under the reason the demand states, as given"
+        );
+        assert_eq!(
+            stage_state(report, AnalysisStage::Ssa),
+            StageState::Completed,
+            "the reason changes what the record states, not what the run does"
+        );
+        assert_same_charges(&legacy_budget, &budget);
+    }
+
+    #[test]
+    fn a_prepared_class_is_consumed_through_its_own_shared_body() {
+        let class = class(52);
+        let content = std::slice::from_ref(&class.snapshot);
+        let request = request(&class);
+        let mut legacy_budget = Budget::new(limits());
+        let legacy_read =
+            crate::providers::read_definition_class(content, &class.definition, &mut legacy_budget)
+                .expect("the definition reads");
+        let legacy_prepared =
+            PreparedClass::prepare(&legacy_read, &mut legacy_budget).expect("the class prepares");
+        let legacy =
+            analyze_prepared_method_ir(content, &legacy_prepared, &request, &mut legacy_budget)
+                .expect("the legacy prepared run");
+
+        let mut budget = Budget::new(limits());
+        let read = crate::providers::read_definition_class(content, &class.definition, &mut budget)
+            .expect("the definition reads");
+        let prepared = PreparedClass::prepare(&read, &mut budget).expect("the class prepares");
+        let headers_before = budget.usage().class_headers;
+        let mut closure = HeaderClosure::new(content, &request.environment);
+        let (problems, identity) =
+            crate::environment::validate_environment(content, &request.environment);
+        let borrowed = analyze_member_ir_in_scope(
+            &mut closure,
+            &request.demand(),
+            &problems,
+            &identity,
+            DriverInput::Prepared(&prepared),
+            &mut budget,
+        )
+        .expect("the borrowed prepared run");
+
+        assert_eq!(report_json(&legacy), report_json(&borrowed));
+        assert_same_charges(&legacy_budget, &budget);
+        assert_eq!(
+            budget.usage().class_headers,
+            headers_before,
+            "the prepared definition is bound, not read again"
+        );
+        assert_eq!(
+            borrowed.report().reads,
+            vec![HeaderRead {
+                loader: LoaderId("app".to_string()),
+                definition: class.definition.clone(),
+                reason: ReadReason::DriverMethodBody,
+            }],
+            "the binding is recorded under the reason the demand states"
+        );
+        let ordinal = prepared.locate_method(b"method", b"()V")[0];
+        let shared = prepared
+            .shared_method_code(ordinal, &mut Budget::new(limits()))
+            .expect("the body is the class's own shared decode");
+        assert!(
+            Arc::ptr_eq(
+                borrowed
+                    .ir()
+                    .code_handle()
+                    .expect("the body travelled with the payload"),
+                &shared
+            ),
+            "the payload holds the prepared class's complete shared body, not a second decode"
+        );
+    }
+
+    /// A scope-like closure — the one `HeaderDemandScope` opens, which keeps the bytes of the
+    /// headers it parses — after it selected `Test` once.
+    fn scope_holding<'a>(
+        content: &'a [ArtifactSnapshot],
+        environment: &'a ResolutionEnvironment,
+        budget: &mut Budget,
+    ) -> HeaderClosure<'a> {
+        let mut closure = HeaderClosure::new(content, environment).for_header_scope();
+        let answer = closure.demand_from_caller(b"Test", HeaderDemand::RequestedDefinition, budget);
+        assert!(answer.decision.is_ok(), "the scope selects `Test` once");
+        closure
+    }
+
+    #[test]
+    fn a_header_the_scope_holds_with_its_bytes_is_neither_read_nor_parsed_again() {
+        let class = class(52);
+        let content = std::slice::from_ref(&class.snapshot);
+        let environment = app_environment(&class.snapshot);
+        let request = MethodAnalysisRequest {
+            environment: environment.clone(),
+            method: method(&class.definition),
+            stages: AnalysisStage::ALL.to_vec(),
+        };
+        let mut budget = Budget::new(limits());
+        let mut closure = scope_holding(content, &environment, &mut budget);
+        assert_eq!(budget.usage().class_headers, 1, "the scope's one read");
+        let (facts, bytes) = closure
+            .retained_header(&class.definition)
+            .expect("the scope kept the header it parsed, with its bytes");
+
+        let (problems, identity) = crate::environment::validate_environment(content, &environment);
+        let analysis = analyze_member_ir_in_scope(
+            &mut closure,
+            &request.demand(),
+            &problems,
+            &identity,
+            DriverInput::KnownHeader {
+                facts: &facts,
+                bytes: &bytes,
+            },
+            &mut budget,
+        )
+        .expect("the run over the held header");
+        let report = analysis.report();
+        assert_eq!(
+            budget.usage().class_headers,
+            1,
+            "the held header is bound from its own facts: nothing is materialized or parsed again"
+        );
+        assert_eq!(budget.usage().method_bodies, 1);
+        assert_eq!(
+            stage_state(report, AnalysisStage::Ssa),
+            StageState::Completed
+        );
+        assert_eq!(report.body, MethodBodyState::Present);
+        assert_eq!(report.loader, LoaderId("app".to_string()));
+        assert!(
+            report.reads.is_empty(),
+            "the binding was already read under this `(loader, definition)`: this demand added none"
+        );
+        assert_eq!(closure.reads().len(), 1, "and the closure agrees");
+        assert!(
+            std::ptr::eq(
+                analysis.ir().constant_pool().as_ptr(),
+                facts.constant_pool.as_ptr()
+            ),
+            "the payload reads the very facts bundle the scope handed over"
+        );
+        assert_eq!(
+            report.environment_identity, identity,
+            "the report carries the caller's environment decision"
+        );
+
+        // Control: the same demand through the identity read pays the definition's read again.
+        let mut control = Budget::new(limits());
+        let mut closure = scope_holding(content, &environment, &mut control);
+        let analysis = analyze_member_ir_in_scope(
+            &mut closure,
+            &request.demand(),
+            &problems,
+            &identity,
+            DriverInput::Content,
+            &mut control,
+        )
+        .expect("the identity read runs too");
+        assert_eq!(
+            stage_state(analysis.report(), AnalysisStage::Ssa),
+            StageState::Completed
+        );
+        assert_eq!(control.usage().class_headers, 2);
+    }
+
+    #[test]
+    fn a_held_header_the_defining_loader_does_not_select_is_a_refusal_not_an_absence() {
+        let real = class(52);
+        let shadow = class(51);
+        let content = [real.snapshot.clone(), shadow.snapshot.clone()];
+        // The `app` loader's first position holds another `Test`: the scope's search selects it.
+        let app = domain(
+            "app",
+            None,
+            DelegationPolicy::ParentFirst,
+            vec![standalone(&shadow.snapshot), standalone(&real.snapshot)],
+        );
+        let environment = environment(&real.snapshot, app.clone(), vec![app]);
+        let mut budget = Budget::new(limits());
+        let mut closure = HeaderClosure::new(&content, &environment).for_header_scope();
+        let answer =
+            closure.demand_from_caller(b"Test", HeaderDemand::RequestedDefinition, &mut budget);
+        assert!(
+            answer.decision.is_ok(),
+            "the shadowing position is selected"
+        );
+        assert_eq!(budget.usage().class_headers, 1);
+        let facts =
+            Arc::new(class_facts(&real.bytes, &mut budget).expect("the held header parses"));
+
+        let (problems, identity) = crate::environment::validate_environment(&content, &environment);
+        assert!(problems.is_empty());
+        let method = method(&real.definition);
+        let stages = [AnalysisStage::RawCfg];
+        let app_loader = LoaderId("app".to_string());
+        let analysis = analyze_member_ir_in_scope(
+            &mut closure,
+            &MemberIrDemand {
+                method: &method,
+                stages: &stages,
+                defining_loader: &app_loader,
+                reason: ReadReason::CalleeMemberBody,
+            },
+            &problems,
+            &identity,
+            DriverInput::KnownHeader {
+                facts: &facts,
+                bytes: &real.bytes,
+            },
+            &mut budget,
+        )
+        .expect("a refusal is a report, not an error");
+        let report = analysis.report();
+        assert_eq!(
+            stage_state(report, AnalysisStage::RawFacts),
+            StageState::Failed {
+                code: UNBOUND.to_string()
+            }
+        );
+        assert_eq!(
+            stage_state(report, AnalysisStage::RawCfg),
+            StageState::NotPerformed
+        );
+        assert_eq!(report.body, MethodBodyState::NotInspected);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == UNBOUND)
+        );
+        assert_eq!(
+            report.reads,
+            vec![HeaderRead {
+                loader: app_loader,
+                definition: real.definition.clone(),
+                reason: ReadReason::CalleeMemberBody,
+            }],
+            "the read the refusal was decided on stays recorded under the demand's reason"
+        );
+        assert_eq!(
+            budget.usage().class_headers,
+            1,
+            "the closure's own decision answered the binding: nothing was read for it"
+        );
+        assert_eq!(budget.usage().method_bodies, 0);
+        assert!(analysis.ir().code().is_none());
+    }
+
+    #[test]
+    fn the_defining_loader_binds_the_read_and_is_the_reported_loader_not_the_runtime_one() {
+        let class = class(52);
+        let content = std::slice::from_ref(&class.snapshot);
+        let parent = domain(
+            "parent",
+            None,
+            DelegationPolicy::ParentFirst,
+            vec![standalone(&class.snapshot)],
+        );
+        let child = domain(
+            "child",
+            Some("parent"),
+            DelegationPolicy::ChildFirst,
+            Vec::new(),
+        );
+        let environment = environment(&class.snapshot, child.clone(), vec![child, parent]);
+        let method = method(&class.definition);
+        let request = MethodAnalysisRequest {
+            environment: environment.clone(),
+            method: method.clone(),
+            stages: vec![AnalysisStage::CanonicalCfg],
+        };
+
+        // The legacy entry states one loader only — the runtime load domain's — and binds the
+        // definition to it. The child's order selects the class under the parent, so the claim
+        // is refused, and the report names the loader the request claimed.
+        let legacy = analyze_method_ir(content, &request, &mut Budget::new(limits()))
+            .expect("the legacy run is answered");
+        assert_eq!(legacy.report().loader, LoaderId("child".to_string()));
+        assert_eq!(
+            stage_state(legacy.report(), AnalysisStage::RawFacts),
+            StageState::Failed {
+                code: UNBOUND.to_string()
+            }
+        );
+
+        // The borrowed demand binds the loader that really defines the class.
+        let (problems, identity) = crate::environment::validate_environment(content, &environment);
+        assert!(problems.is_empty());
+        let parent_loader = LoaderId("parent".to_string());
+        let mut budget = Budget::new(limits());
+        let mut closure = HeaderClosure::new(content, &environment);
+        let analysis = analyze_member_ir_in_scope(
+            &mut closure,
+            &MemberIrDemand {
+                method: &method,
+                stages: &request.stages,
+                defining_loader: &parent_loader,
+                reason: ReadReason::CalleeMemberBody,
+            },
+            &problems,
+            &identity,
+            DriverInput::Content,
+            &mut budget,
+        )
+        .expect("the run under the defining loader");
+        let report = analysis.report();
+        assert_eq!(report.loader, parent_loader.clone());
+        assert_eq!(
+            report.reads,
+            vec![HeaderRead {
+                loader: parent_loader,
+                definition: class.definition.clone(),
+                reason: ReadReason::CalleeMemberBody,
+            }]
+        );
+        assert!(
+            report
+                .stages
+                .iter()
+                .all(|stage| stage.state == StageState::Completed),
+            "every scheduled phase completed under the loader that defines the class"
+        );
+        assert_eq!(report.body, MethodBodyState::Present);
+        assert_eq!(budget.usage().class_headers, 1);
+        assert_eq!(report.environment_identity, identity);
+    }
+
+    #[test]
+    fn a_rejected_environment_is_the_caller_decision_and_the_legacy_unperformed_run() {
+        let class = class(52);
+        let content = std::slice::from_ref(&class.snapshot);
+        let mut app = domain(
+            "app",
+            None,
+            DelegationPolicy::ParentFirst,
+            vec![standalone(&class.snapshot)],
+        );
+        app.module_mode = ModuleMode::ModulePath;
+        let environment = environment(&class.snapshot, app.clone(), vec![app]);
+        let method = method(&class.definition);
+        let request = MethodAnalysisRequest {
+            environment,
+            method: method.clone(),
+            stages: vec![AnalysisStage::RawCfg],
+        };
+        let legacy = analyze_method_ir(content, &request, &mut Budget::new(limits()))
+            .expect("the legacy run is answered");
+        let (problems, identity) =
+            crate::environment::validate_environment(content, &request.environment);
+        assert!(!problems.is_empty(), "the module path is not served");
+
+        let mut budget = Budget::new(limits());
+        let mut closure = HeaderClosure::new(content, &request.environment);
+        let borrowed = analyze_member_ir_in_scope(
+            &mut closure,
+            &request.demand(),
+            &problems,
+            &identity,
+            DriverInput::Content,
+            &mut budget,
+        )
+        .expect("the borrowed run is answered");
+        assert_eq!(report_json(&legacy), report_json(&borrowed));
+        assert_eq!(borrowed.report().environment_problems, problems);
+        assert!(
+            borrowed.report().reads.is_empty(),
+            "a rejected environment starts no read"
+        );
+        assert!(closure.reads().is_empty());
+        assert!(borrowed.ir().code().is_none());
+        assert_eq!(budget.usage().class_headers, 0);
+
+        // The demand's own shape refusals stay `Err`, exactly as a request's do.
+        let app_loader = LoaderId("app".to_string());
+        let error = analyze_member_ir_in_scope(
+            &mut closure,
+            &MemberIrDemand {
+                method: &method,
+                stages: &[],
+                defining_loader: &app_loader,
+                reason: ReadReason::DriverMethodBody,
+            },
+            &problems,
+            &identity,
+            DriverInput::Content,
+            &mut budget,
+        )
+        .expect_err("a demand without stages is refused before anything runs");
+        assert!(matches!(
+            error,
+            jarde_reader::error::Error::InvalidInput { ref code, .. } if code == "analysis_no_stages"
+        ));
     }
 }

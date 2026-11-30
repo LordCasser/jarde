@@ -43,25 +43,23 @@ const ASSERTION_ERROR: &str = "java.lang.AssertionError";
 /// caller holds names every physical read of the switch field, and the fold is only sound as a
 /// whole — a read the fold did not consume would reference a field the caller is about to hide,
 /// so the caller checks these against its census and keeps the member verbatim on any mismatch.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AssertMemberFold {
+pub(crate) struct AssertMemberFold {
     /// The member's statements with every foldable guard rewritten to `assert`.
-    pub statements: Vec<Stmt>,
+    pub(crate) statements: Vec<Stmt>,
     /// The `getstatic` BCI of each guard this fold rewrote, in statement order.
-    pub reads: Vec<u32>,
+    pub(crate) reads: Vec<u32>,
 }
 
 /// The proved switch-initialization line of one `<clinit>` body.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AssertSwitchLine {
+pub(crate) struct AssertSwitchLine {
     /// The source spelling of the class whose `desiredAssertionStatus()` the line reads.
-    pub class_literal: String,
+    pub(crate) class_literal: String,
     /// The `putstatic` BCI of the line's field write.
-    pub write_bci: u32,
+    pub(crate) write_bci: u32,
     /// The statement's position in the `<clinit>` program.
-    pub position: usize,
+    pub(crate) position: usize,
 }
 
 /// Folds every guard-shaped statement of one member, or reports that the member keeps a read of
@@ -585,9 +583,11 @@ fn wrap_not(condition: &Expr) -> Option<Expr> {
 /// message. Any other cast stays: a downcast is a real instruction with real failure semantics.
 fn assertion_message(argument: &Expr) -> Expr {
     match &argument.kind {
-        ExprKind::Cast { ty, value, .. } if matches!(ty, Type::Reference(name) if name == "java.lang.Object") => {
-            (**value).clone()
-        }
+        ExprKind::Cast {
+            ty: Type::Reference(name),
+            value,
+            ..
+        } if name == "java.lang.Object" => (**value).clone(),
         _ => argument.clone(),
     }
 }

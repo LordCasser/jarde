@@ -482,16 +482,14 @@ fn engine_propagates_custom_container_arguments_along_the_validated_inheritance_
     );
     assert!(relay_projection.text.contains(MARKER));
     assert!(
-        relay_projection.text.contains(
-            "java.lang.String local1 = (java.lang.String) ((Holder<java.lang.String>) this).get();"
-        ),
+        relay_projection
+            .text
+            .contains("java.lang.String local1 = (java.lang.String) this.get();"),
         "the local declaration spells the substituted get() result: {}",
         relay_projection.text
     );
     assert!(
-        relay_projection
-            .text
-            .contains("((Holder<java.lang.String>) this).put(local1);"),
+        relay_projection.text.contains("this.put(local1);"),
         "the put consumer keeps the substituted formal without an Object wrapper: {}",
         relay_projection.text
     );
@@ -543,16 +541,14 @@ fn engine_propagates_custom_container_arguments_along_the_validated_inheritance_
     );
     assert!(drive_projection.text.contains(MARKER));
     assert!(
-        drive_projection
-            .text
-            .contains("((Holder<java.lang.String>) arg0).put(arg1);"),
+        drive_projection.text.contains("arg0.put(arg1);"),
         "the call site consumes the substituted put(String) formal: {}",
         drive_projection.text
     );
     assert!(
         drive_projection
             .text
-            .contains("return (java.lang.String) ((Holder<java.lang.String>) arg0).get();"),
+            .contains("return (java.lang.String) arg0.get();"),
         "get()'s return projection is String: {}",
         drive_projection.text
     );
@@ -914,4 +910,471 @@ fn engine_refuses_method_level_type_variables_and_keeps_the_physical_call_shape(
         0,
         "a method-level variable instantiates no member consumer"
     );
+}
+
+const ALPHA_SOURCE: &str = r#"
+public class Alpha {
+    public int tag;
+    public Alpha(int tag) { this.tag = tag; }
+    public int alphaTag() { return this.tag; }
+}
+"#;
+
+const BETA_SOURCE: &str = r#"
+public class Beta {
+    public int tag;
+    public Beta(int tag) { this.tag = tag; }
+    public int betaTag() { return this.tag; }
+}
+"#;
+
+const STORE_SOURCE: &str = r#"
+public class Store<K, V> {
+    public K key;
+    public V val;
+    public void put(K key, V val) {
+        this.key = key;
+        this.val = val;
+    }
+    public K getKey() { return this.key; }
+    public V getVal() { return this.val; }
+}
+"#;
+
+const FLIP_SOURCE: &str = r#"
+public class Flip<K, V> extends Store<V, K> {
+    public V relayKey() { return this.getKey(); }
+}
+"#;
+
+const NOTE_SOURCE: &str = r#"
+public class Note extends Flip<Alpha, Beta> {
+    public Alpha readVal(Beta key, Alpha val) {
+        this.put(key, val);
+        Alpha local = this.getVal();
+        return local;
+    }
+    public Beta readKey() { return this.getKey(); }
+}
+"#;
+
+const NOTE_DRIVER_SOURCE: &str = r#"
+public class Driver {
+    public static void main(String[] args) {
+        Note note = new Note();
+        System.out.println(note.readVal(new Beta(7), new Alpha(3)).alphaTag());
+        System.out.println(note.readKey().betaTag());
+        System.out.println(note.val.alphaTag());
+        System.out.println(note.key.betaTag());
+    }
+}
+"#;
+
+const LEFT_SOURCE: &str = r#"
+public class Left {
+    public int mark;
+    public Left(int mark) { this.mark = mark; }
+    public int leftMark() { return this.mark; }
+}
+"#;
+
+const RIGHT_SOURCE: &str = r#"
+public class Right {
+    public int mark;
+    public Right(int mark) { this.mark = mark; }
+    public int rightMark() { return this.mark; }
+}
+"#;
+
+const BIN_SOURCE: &str = r#"
+public class Bin<P, Q> {
+    public P head;
+    public Q tail;
+    public void place(P head, Q tail) {
+        this.head = head;
+        this.tail = tail;
+    }
+    public P getHead() { return this.head; }
+    public Q getTail() { return this.tail; }
+}
+"#;
+
+const TURN_SOURCE: &str = r#"
+public class Turn<P, Q> extends Bin<Q, P> {
+    public Q relayHead() { return this.getHead(); }
+}
+"#;
+
+// The read is the first statement, so its checkcast sits before the inherited write.
+const CARD_SOURCE: &str = r#"
+public class Card extends Turn<Left, Right> {
+    public Left readTail(Right head, Left tail) {
+        Left local = this.getTail();
+        this.place(head, tail);
+        return local;
+    }
+    public Right readHead() { return this.getHead(); }
+}
+"#;
+
+const CARD_DRIVER_SOURCE: &str = r#"
+public class Driver {
+    public static void main(String[] args) {
+        Card card = new Card();
+        Left seen = card.readTail(new Right(11), new Left(4));
+        System.out.println(seen == null ? 0 : seen.leftMark());
+        System.out.println(card.readHead().rightMark());
+        System.out.println(card.tail.leftMark());
+        System.out.println(card.head.rightMark());
+    }
+}
+"#;
+
+struct SwapFixture {
+    label: &'static str,
+    earlier_read: bool,
+    base: &'static str,
+    mid: &'static str,
+    leaf: &'static str,
+    left: &'static str,
+    right: &'static str,
+    k: &'static str,
+    v: &'static str,
+    key_field: &'static str,
+    val_field: &'static str,
+    put: &'static str,
+    get_key: &'static str,
+    get_val: &'static str,
+    read_val: &'static str,
+    read_key: &'static str,
+    sources: &'static [(&'static str, &'static str)],
+    output: &'static str,
+}
+
+struct InvokeSite {
+    bci: u32,
+    owner: Vec<u8>,
+    name: Vec<u8>,
+    descriptor: Vec<u8>,
+}
+
+fn physical_invokes(bytes: &[u8], name: &[u8], descriptor: &[u8]) -> Vec<InvokeSite> {
+    let mut budget = task_budget(&[]).expect("the selector budget");
+    let pool = class_facts(bytes, &mut budget)
+        .expect("the original class facts")
+        .constant_pool;
+    let inspection = inspect_method_bytecode(
+        bytes,
+        MethodSelector {
+            name: JvmBytes(name.to_vec()),
+            descriptor: JvmBytes(descriptor.to_vec()),
+        },
+        &mut budget,
+    )
+    .expect("the public bytecode inspector reads the selected body");
+    let mut sites = Vec::new();
+    for instruction in &inspection.instructions {
+        if !matches!(instruction.opcode, 0xb6 | 0xb7 | 0xb8 | 0xb9) {
+            continue;
+        }
+        let index = instruction
+            .constant_pool_index
+            .expect("an invoke names a constant-pool selector");
+        let entry = cp_entry(&pool, index).expect("the invoke operand is in the original pool");
+        let (owner, name, descriptor) = match &entry.kind {
+            CpEntryKind::MethodRef {
+                owner,
+                name,
+                descriptor,
+                ..
+            }
+            | CpEntryKind::InterfaceMethodRef {
+                owner,
+                name,
+                descriptor,
+                ..
+            } => (owner, name, descriptor),
+            other => panic!("invoke operand is not a method selector: {other:?}"),
+        };
+        sites.push(InvokeSite {
+            bci: instruction.bci,
+            owner: owner.0.clone(),
+            name: name.0.clone(),
+            descriptor: descriptor.0.clone(),
+        });
+    }
+    sites
+}
+
+fn member_projection<'a>(report: &'a ClassSourceReport, name: &str) -> &'a str {
+    method(report, name.as_bytes()).text.as_str()
+}
+
+fn reference_descriptor(params: &[&str], result: &str) -> Vec<u8> {
+    let mut descriptor = vec![b'('];
+    for param in params {
+        descriptor.push(b'L');
+        descriptor.extend_from_slice(param.as_bytes());
+        descriptor.push(b';');
+    }
+    descriptor.push(b')');
+    descriptor.push(b'L');
+    descriptor.extend_from_slice(result.as_bytes());
+    descriptor.push(b';');
+    descriptor
+}
+
+fn declaration_text(report: &ClassSourceReport) -> &str {
+    report
+        .declaration
+        .as_ref()
+        .map(|declaration| declaration.declaration.as_str())
+        .unwrap_or("")
+}
+
+fn class_header_projects(report: &ClassSourceReport, expected: &str) -> bool {
+    matches!(report.execution, ExecutionReport::Complete { .. })
+        && report
+            .declaration
+            .as_ref()
+            .is_some_and(|declaration| declaration.generic_refusal.is_none())
+        && declaration_text(report).contains(expected)
+}
+
+/// One `<K,V> -> <V,K>` chain. `left` is the leaf's first argument and the base value;
+/// `right` is the leaf's second argument and the base key.
+fn assert_three_level_swap(case: &SwapFixture) {
+    let scratch = ScratchDirectory::new(case.label);
+    let compiled = compile_sources(case.sources, &scratch.0);
+    let original_output = run_driver(&scratch.0);
+    assert_eq!(
+        original_output.trim(),
+        case.output,
+        "{}: original driver",
+        case.label
+    );
+
+    let read_val_desc = reference_descriptor(&[case.right, case.left], case.left);
+    let read_key_desc = reference_descriptor(&[], case.right);
+    let leaf_bytes = compiled_class(&compiled, case.leaf);
+    let read_sites = physical_invokes(leaf_bytes, case.read_val.as_bytes(), &read_val_desc);
+    let erased_get = b"()Ljava/lang/Object;";
+    let erased_put = b"(Ljava/lang/Object;Ljava/lang/Object;)V";
+    let owner = case.leaf.as_bytes();
+    let _ = read_sites
+        .iter()
+        .find(|site| {
+            site.owner == owner
+                && site.name == case.get_val.as_bytes()
+                && site.descriptor == erased_get
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{}: original {} does not invoke erased {}",
+                case.label, case.read_val, case.get_val
+            )
+        });
+    let put_site = read_sites
+        .iter()
+        .find(|site| {
+            site.owner == owner && site.name == case.put.as_bytes() && site.descriptor == erased_put
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{}: original {} does not invoke erased {}",
+                case.label, case.read_val, case.put
+            )
+        });
+    let checkcast = single_checkcast_bci(leaf_bytes, case.read_val.as_bytes(), &read_val_desc);
+    if case.earlier_read {
+        assert!(
+            checkcast < put_site.bci,
+            "{}: the renamed read must sit before the write (checkcast {checkcast}, write {})",
+            case.label,
+            put_site.bci
+        );
+    } else {
+        assert!(
+            checkcast > put_site.bci,
+            "{}: the read follows the write (checkcast {checkcast}, write {})",
+            case.label,
+            put_site.bci
+        );
+    }
+
+    let engine = Engine::new();
+    let mut open_budget = task_budget(&[]).expect("default open budget");
+    let app = application_snapshot(
+        &engine,
+        &[
+            (case.left, compiled_class(&compiled, case.left)),
+            (case.right, compiled_class(&compiled, case.right)),
+            (case.base, compiled_class(&compiled, case.base)),
+            (case.mid, compiled_class(&compiled, case.mid)),
+            (case.leaf, compiled_class(&compiled, case.leaf)),
+        ],
+        &mut open_budget,
+    );
+    let platform = platform_snapshot(&engine, &mut open_budget);
+    let mut budget = task_budget(&[]).expect("the three-level recovery budget");
+    let leaf = recover(&engine, &app, &platform, case.leaf, &mut budget);
+    let mid = recover(&engine, &app, &platform, case.mid, &mut budget);
+    let base = recover(&engine, &app, &platform, case.base, &mut budget);
+
+    let leaf_extends = format!("extends {}<{}, {}>", case.mid, case.left, case.right);
+    let mid_extends = format!("extends {}<{}, {}>", case.base, case.v, case.k);
+    let leaf_header = class_header_projects(&leaf, &leaf_extends);
+    let mid_header = class_header_projects(&mid, &mid_extends);
+    let base_header = class_header_projects(
+        &base,
+        &format!("class {}<{}, {}>", case.base, case.k, case.v),
+    ) || class_header_projects(
+        &base,
+        &format!(
+            "class {}<{} extends java.lang.Object, {} extends java.lang.Object>",
+            case.base, case.k, case.v
+        ),
+    );
+    let read_val = member_projection(&leaf, case.read_val);
+    let read_key = member_projection(&leaf, case.read_key);
+    let leaf_body = read_val.contains(&format!("this.{}(arg1, arg2);", case.put))
+        && !read_val.contains("(java.lang.Object)")
+        && read_val.contains(MARKER)
+        && read_val.contains(&format!("{} local", case.left))
+        && read_val.contains(&format!("({}) this.{}();", case.left, case.get_val))
+        && read_key.contains(&format!("return ({}) this.{}();", case.right, case.get_key));
+    let key_decl = format!("public {} {}", case.k, case.key_field);
+    let val_decl = format!("public {} {}", case.v, case.val_field);
+    let key_field = base
+        .fields
+        .iter()
+        .find(|field| field.item.name.raw().0 == case.key_field.as_bytes());
+    let val_field = base
+        .fields
+        .iter()
+        .find(|field| field.item.name.raw().0 == case.val_field.as_bytes());
+    let fields_ok = key_field.is_some_and(|field| {
+        field.generic_signature_projected && field.declaration.as_deref() == Some(key_decl.as_str())
+    }) && val_field.is_some_and(|field| {
+        field.generic_signature_projected && field.declaration.as_deref() == Some(val_decl.as_str())
+    });
+    let put = member_projection(&base, case.put);
+    let get_key = member_projection(&base, case.get_key);
+    let get_val = member_projection(&base, case.get_val);
+    let base_members = put.contains(&format!(
+        "public void {}({} arg1, {} arg2)",
+        case.put, case.k, case.v
+    )) && put.contains(&format!("this.{} = arg1;", case.key_field))
+        && put.contains(&format!("this.{} = arg2;", case.val_field))
+        && get_key.contains(&format!("public {} {}()", case.k, case.get_key))
+        && get_key.contains(&format!("return this.{};", case.key_field))
+        && get_val.contains(&format!("public {} {}()", case.v, case.get_val))
+        && get_val.contains(&format!("return this.{};", case.val_field));
+    let family_ready =
+        leaf_header && mid_header && base_header && leaf_body && fields_ok && base_members;
+    assert!(
+        family_ready,
+        "three-level <K,V> -> <V,K> was not recovered\nleaf header {leaf_header}: {}\nmid header {mid_header}: {}\nbase header {base_header}: {}\nread body:\n{read_val}\nkey body:\n{read_key}\nput:\n{put}\ngetKey:\n{get_key}\ngetVal:\n{get_val}\nLEAF:\n{}\nMID:\n{}\nBASE:\n{}",
+        declaration_text(&leaf),
+        declaration_text(&mid),
+        declaration_text(&base),
+        leaf.text,
+        mid.text,
+        base.text
+    );
+
+    let mut recovered_sources: Vec<(&str, &str)> = case
+        .sources
+        .iter()
+        .map(|(name, source)| (*name, *source))
+        .collect();
+    for (name, text) in [
+        (case.base, base.text.as_str()),
+        (case.mid, mid.text.as_str()),
+        (case.leaf, leaf.text.as_str()),
+    ] {
+        let slot = recovered_sources
+            .iter_mut()
+            .find(|(source_name, _)| *source_name == name)
+            .expect("the family source is part of the fixture");
+        slot.1 = text;
+    }
+    let recovered_scratch = ScratchDirectory::new(&format!("{}-recompiled", case.label));
+    compile_sources(&recovered_sources, &recovered_scratch.0);
+    assert_eq!(
+        run_driver(&recovered_scratch.0),
+        original_output,
+        "recovered-family behavior diverged",
+    );
+    let read_map = recovered_body(&leaf, case.read_val.as_bytes());
+    assert!(
+        !read_map.source_map.of_bci(checkcast).is_empty(),
+        "{}: recovered source map keeps physical checkcast {checkcast}\n{read_val}",
+        case.label
+    );
+    let key_checkcast = single_checkcast_bci(leaf_bytes, case.read_key.as_bytes(), &read_key_desc);
+    let key_map = recovered_body(&leaf, case.read_key.as_bytes());
+    assert!(
+        !key_map.source_map.of_bci(key_checkcast).is_empty(),
+        "{}: recovered source map keeps physical checkcast {key_checkcast}\n{read_key}",
+        case.label
+    );
+}
+
+#[test]
+fn engine_applies_stable_kv_swap_through_three_custom_types() {
+    assert_three_level_swap(&SwapFixture {
+        label: "swap",
+        earlier_read: false,
+        base: "Store",
+        mid: "Flip",
+        leaf: "Note",
+        left: "Alpha",
+        right: "Beta",
+        k: "K",
+        v: "V",
+        key_field: "key",
+        val_field: "val",
+        put: "put",
+        get_key: "getKey",
+        get_val: "getVal",
+        read_val: "readVal",
+        read_key: "readKey",
+        sources: &[
+            ("Alpha", ALPHA_SOURCE),
+            ("Beta", BETA_SOURCE),
+            ("Store", STORE_SOURCE),
+            ("Flip", FLIP_SOURCE),
+            ("Note", NOTE_SOURCE),
+            ("Driver", NOTE_DRIVER_SOURCE),
+        ],
+        output: "3\n7\n3\n7",
+    });
+    assert_three_level_swap(&SwapFixture {
+        label: "renamed-earlier",
+        earlier_read: true,
+        base: "Bin",
+        mid: "Turn",
+        leaf: "Card",
+        left: "Left",
+        right: "Right",
+        k: "P",
+        v: "Q",
+        key_field: "head",
+        val_field: "tail",
+        put: "place",
+        get_key: "getHead",
+        get_val: "getTail",
+        read_val: "readTail",
+        read_key: "readHead",
+        sources: &[
+            ("Left", LEFT_SOURCE),
+            ("Right", RIGHT_SOURCE),
+            ("Bin", BIN_SOURCE),
+            ("Turn", TURN_SOURCE),
+            ("Card", CARD_SOURCE),
+            ("Driver", CARD_DRIVER_SOURCE),
+        ],
+        output: "0\n11\n4\n11",
+    });
 }

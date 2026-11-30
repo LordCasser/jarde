@@ -637,8 +637,13 @@ fn class_source_projects_array_constructor_atomically_with_same_named_helper() {
     );
     let array_ctor = body(&recovered, "arrayCtor");
     assert!(
-        recovered.text.contains("int[]::new"),
-        "the assembled source projects the typed non-generic SAM:\n{}",
+        !recovered.text.contains("int[]::new"),
+        "a standalone class is not a closed jar, so the call stays on the physical helper:\n{}",
+        recovered.text
+    );
+    assert!(
+        recovered.text.contains("lambda$arrayCtor$0"),
+        "the physical helper stays in the assembled text:\n{}",
         recovered.text
     );
     assert!(array_ctor.text.contains("lambda$arrayCtor$0"));

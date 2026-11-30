@@ -64,6 +64,9 @@ use self::composition::{
 /// leaves*. The walk's composition sites consume it instead of matching the variants themselves.
 mod composition;
 
+/// Guarded-region proof rules (`monitor`, `twr`, `finally`, `loop_transfer`), owned under `region`.
+pub mod guard;
+
 /// The per-candidate consolidation of the facts a recovered tree states (A4.1). Its construction
 /// and its reconciliation against the canonical CFG/SSA are production code: the recovery proves
 /// the completed tree's account before publishing it, and the composition contracts consume the
@@ -955,13 +958,22 @@ impl Region {
                 if let crate::guard::Shape::Resources { cleanup, .. } = plan.shape() {
                     out.extend(cleanup.iter().copied());
                 }
-                if matches!(plan.shape(), crate::guard::Shape::LoopFinally { .. }) {
-                    out.extend(
-                        plan.facts()
-                            .iter()
-                            .copied()
-                            .filter(|bci| (38..79).contains(bci)),
-                    );
+                // The handler copy is not rendered. Elide every fact that is not the protected
+                // call or the normal cleanup, so its iterator and element slots are not declared.
+                if let crate::guard::Shape::HandlerLoopFinally { normal_cleanup, .. } = plan.shape()
+                {
+                    let body = plan.body();
+                    let lead = plan.lead();
+                    for bci in plan.facts() {
+                        // The lead is written before the statement. Only the handler copy,
+                        // which the `finally` text does not repeat, is an elided cleanup.
+                        let rendered = (lead.0 <= *bci && *bci < lead.1)
+                            || (body.0 <= *bci && *bci < body.1)
+                            || (normal_cleanup.0 <= *bci && *bci < normal_cleanup.1);
+                        if !rendered {
+                            out.push(*bci);
+                        }
+                    }
                 }
             }
             Self::Try {
@@ -3373,7 +3385,7 @@ pub(crate) fn recover(
             Some(entry.bci()),
         )?;
         for block in [entry, prefix, header, latch, exit] {
-            poll(&mut *walker.budget, Some(block.bci()))?;
+            poll(walker.budget, Some(block.bci()))?;
             let Some(node) = walker.view.index_of(block) else {
                 return Ok(quoted_whole(
                     live,
@@ -6515,13 +6527,6 @@ impl<'a> Walker<'a> {
                     )
                 })
             });
-            let loop_call_finally_entry = frame.own_loop.is_some()
-                && crate::guard::call_return_loop_finally_entry(
-                    self.canonical,
-                    self.ssa,
-                    self.handlers,
-                    &current,
-                );
             // A one-row catch-all can own a conditional protected body even when the only
             // exceptional exit sits in one branch. Ask the existing guard proof at the row's
             // entry before walking either arm; waiting for the throw block would start the
@@ -6539,37 +6544,34 @@ impl<'a> Walker<'a> {
                         })
                         && self.view.successor_ids(&current).len() == 2
                 });
-            let mut guard_verdict = if (leaving.is_some()
-                || monitor_entry
-                || loop_call_finally_entry
-                || row_anchored_branch_finally_entry)
-                && frame.own_finally.is_none()
-                && self.own_monitor.is_none()
-                && !self.visited.contains(&node)
-                && !(frame.own_try == Some(node)
-                    && self.handlers.len() == 1
-                    && self.handlers[0].catch_type_index.is_none())
-            {
-                Some(crate::guard::examine(
-                    self.canonical,
-                    self.view,
-                    self.ssa,
-                    self.operations,
-                    self.handlers,
-                    self.sites,
-                    self.profile,
-                    &current,
-                    self.budget,
-                )?)
-            } else {
-                None
-            };
+            let mut guard_verdict =
+                if (leaving.is_some() || monitor_entry || row_anchored_branch_finally_entry)
+                    && frame.own_finally.is_none()
+                    && self.own_monitor.is_none()
+                    && !self.visited.contains(&node)
+                    && !(frame.own_try == Some(node)
+                        && self.handlers.len() == 1
+                        && self.handlers[0].catch_type_index.is_none())
+                {
+                    Some(crate::guard::examine(
+                        self.canonical,
+                        self.view,
+                        self.ssa,
+                        self.operations,
+                        self.handlers,
+                        self.sites,
+                        self.profile,
+                        &current,
+                        self.budget,
+                    )?)
+                } else {
+                    None
+                };
             // A finally certificate with control flow needs the same pre-visited recursive entry
             // as a named try. Nothing is claimed until the child has covered the exact protected
             // block set and every edge has been accounted for.
             if matches!(guard_verdict.as_ref(), Some(crate::guard::Verdict::Claimed(plan))
                 if matches!(plan.shape(), crate::guard::Shape::Finally { structured: true, .. }
-                    | crate::guard::Shape::LoopFinally { .. }
                     | crate::guard::Shape::NullableResourceFinally { .. }
                     | crate::guard::Shape::FlagConditionalFinally { .. }
                     | crate::guard::Shape::LocalNullConditionalFinally { .. }
@@ -6905,7 +6907,7 @@ impl<'a> Walker<'a> {
         frame: &Frame,
         mut verdict: Box<Option<crate::guard::Verdict>>,
     ) -> Result<Run, StopReason> {
-        self.structured_finally_region(&mut *verdict, prefix, current, frame)
+        self.structured_finally_region(&mut verdict, prefix, current, frame)
     }
 
     #[inline(never)]
@@ -6916,7 +6918,7 @@ impl<'a> Walker<'a> {
         frame: &Frame,
         mut verdict: Box<Option<crate::guard::Verdict>>,
     ) -> Result<Run, StopReason> {
-        self.monitor_nested_region(&mut *verdict, prefix, current, frame)
+        self.monitor_nested_region(&mut verdict, prefix, current, frame)
     }
 
     /// One `region_at_inner` dispatch arm — the two-successor branch — in a frame of its
@@ -7474,10 +7476,6 @@ impl<'a> Walker<'a> {
 
     /// The one-armed `if`: one successor is the join, so only the other arm is walked.
     #[inline(never)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the one-armed walk's locals stay out of the prepare frame"
-    )]
     fn two_way_one_armed(
         &mut self,
         facts: Box<TwoWayFacts>,
@@ -7717,7 +7715,7 @@ impl<'a> Walker<'a> {
             else_arm,
             join: join.clone(),
         }];
-        return Ok((run, join));
+        Ok((run, join))
     }
 
     /// A direct `continue` edge paired with one straight sibling arm.
@@ -8420,9 +8418,6 @@ impl<'a> Walker<'a> {
             unreachable!("the structured finally verdict was just matched")
         };
         let recovered = match plan.shape() {
-            crate::guard::Shape::LoopFinally { .. } => self
-                .loop_finally_regions(&current, &plan, frame)?
-                .map(|(body, cleanup)| (body, Some(cleanup))),
             crate::guard::Shape::NullableResourceFinally { .. } => self
                 .nullable_resource_finally_regions(&current, &plan, frame)?
                 .map(|(body, cleanup)| (body, Some(cleanup))),
@@ -8593,9 +8588,6 @@ impl<'a> Walker<'a> {
                     None,
                 )?
                 .map(|body| (body, None)),
-            crate::guard::Shape::LoopFinally { .. } => self
-                .loop_finally_regions(&current, &plan, frame)?
-                .map(|(body, cleanup)| (body, Some(cleanup))),
             crate::guard::Shape::ConditionalFinally { .. } => self
                 .conditional_finally_regions(&current, &plan, frame)?
                 .map(|(body, cleanup)| (body, Some(cleanup))),
@@ -8629,6 +8621,9 @@ impl<'a> Walker<'a> {
             crate::guard::Shape::ResourceGuardFinally { .. } => self
                 .resource_guard_finally_body(&current, &plan, frame)?
                 .map(|body| (body, None)),
+            crate::guard::Shape::HandlerLoopFinally { .. } => self
+                .handler_loop_finally_regions(&current, &plan, frame)?
+                .map(|(body, cleanup)| (body, Some(cleanup))),
             _ => None,
         };
         if let Some((body, finally_body)) = recovered {
@@ -8911,7 +8906,7 @@ impl<'a> Walker<'a> {
             }
             arm_source |= compound_arm_owners.contains(edge.from());
         }
-        for edge in self.outgoing(next) {
+        if let Some(edge) = self.outgoing(next).first() {
             poll(self.budget, Some(edge.from().bci()))?;
             return Ok(false);
         }
@@ -9406,6 +9401,7 @@ impl<'a> Walker<'a> {
                 body,
                 for_header.as_ref(),
                 needs_terminal_returns.then_some(&terminal_returns),
+                None,
             )? == gateway_origins.first().copied()
         } else {
             false
@@ -11559,10 +11555,10 @@ impl<'a> Walker<'a> {
             if incoming_header != 1
                 || incoming.get(&throw_block) != Some(&1)
                 || incoming.get(&retry_block) != Some(&1)
-                || incoming.get(handler_id).is_some()
+                || incoming.contains_key(handler_id)
                 || outgoing.get(handler_id) != Some(&2)
                 || outgoing.get(&retry_block) != Some(&1)
-                || outgoing.get(&throw_block).is_some()
+                || outgoing.contains_key(&throw_block)
             {
                 return Ok(None);
             }
@@ -12419,8 +12415,7 @@ impl<'a> Walker<'a> {
         // there is one, and the loop. `composed_account` returning `None` is the duplicate
         // ownership refusal. The body's exit is the loop summary's own exit, so a loop that
         // states a different continuation is an unresolved exit.
-        let mut published =
-            Vec::with_capacity(prefix_blocks.is_empty().then_some(0).unwrap_or(1) + 1);
+        let mut published = Vec::with_capacity(usize::from(!prefix_blocks.is_empty()) + 1);
         if !prefix_blocks.is_empty() {
             published.push(Region::Straight {
                 blocks: prefix_blocks.to_vec(),
@@ -13555,105 +13550,6 @@ impl<'a> Walker<'a> {
             block = next;
         }
         block
-    }
-
-    fn loop_finally_regions(
-        &mut self,
-        start: &CanonicalBlockId,
-        plan: &crate::guard::Plan,
-        outer: &Frame,
-    ) -> Result<Option<(Region, Region)>, StopReason> {
-        let crate::guard::Shape::LoopFinally { normal_cleanup, .. } = plan.shape() else {
-            return Ok(None);
-        };
-        let Some(header) = self
-            .canonical
-            .blocks()
-            .iter()
-            .find(|block| block.id().bci() == 11)
-            .map(|block| block.id().clone())
-        else {
-            return Ok(None);
-        };
-        let Some(exit) = self
-            .canonical
-            .blocks()
-            .iter()
-            .find(|block| block.id().bci() == 35)
-            .map(|block| block.id().clone())
-        else {
-            return Ok(None);
-        };
-        let Some(header_node) = self.view.index_of(&header) else {
-            return Ok(None);
-        };
-        let Some(exit_node) = self.view.index_of(&exit) else {
-            return Ok(None);
-        };
-        let expected = self
-            .view
-            .loop_entered_at(header_node)
-            .map(|loop_of| loop_of.blocks().clone());
-        let Some(expected) = expected else {
-            return Ok(None);
-        };
-        if start.bci() != 0
-            || *normal_cleanup != (4, 38)
-            || expected.len() != 2
-            || expected.contains(&exit_node)
-            || plan.owned().iter().any(|block| {
-                self.view.index_of(block).is_none_or(|node| {
-                    self.visited.contains(&node)
-                        || outer
-                            .scope
-                            .as_ref()
-                            .is_some_and(|scope| !scope.contains(&node))
-                })
-            })
-        {
-            return Ok(None);
-        }
-        let previous = TrialState::of(self);
-        let mut frame = outer.clone();
-        frame.scope = Some(expected.clone());
-        frame.boundary = Some(exit_node);
-        frame.own_try = None;
-        frame.own_finally = Some(((self.handlers[0].ordinal, plan.body()), None));
-        let walked = self.region_at(&header, &frame);
-        let (regions, next) = match walked {
-            Ok(run) => run,
-            Err(stop) => {
-                self.restore_claims(&previous);
-                return Err(stop);
-            }
-        };
-        let [loop_region @ Region::Loop { .. }] = regions.as_slice() else {
-            self.restore_claims(&previous);
-            return Ok(None);
-        };
-        let actual = loop_region
-            .blocks()
-            .iter()
-            .filter_map(|block| self.view.index_of(block))
-            .collect::<BTreeSet<_>>();
-        if next.as_ref() != Some(&exit)
-            || actual != expected
-            || self
-                .visited
-                .difference(previous.visited())
-                .copied()
-                .collect::<BTreeSet<_>>()
-                != expected
-        {
-            self.restore_claims(&previous);
-            return Ok(None);
-        }
-        Ok(Some((
-            Region::Straight {
-                blocks: vec![start.clone()],
-            },
-            loop_region.clone(),
-        )))
     }
 
     fn finally_body(
@@ -14853,6 +14749,7 @@ impl<'a> Walker<'a> {
             catch_type,
             normal_handler,
             catch_parameter,
+            cleanup,
             ..
         } = plan.shape()
         else {
@@ -14880,24 +14777,18 @@ impl<'a> Walker<'a> {
                 Some(block.bci()),
             )?;
         }
-        let Some(normal) = self
-            .canonical
-            .blocks()
-            .iter()
-            .find(|block| block.id().bci() == 0)
-            .map(|block| block.id().clone())
-        else {
-            return Ok(None);
-        };
+        // The lead, the protected body and the normal cleanup copy are one canonical block — the
+        // certificate's own entry block, which it states through the plan — read three times as
+        // three ranges; the cleanup copy's own range is the inner `try`'s.
         Ok(Some((
             Region::Straight {
                 blocks: vec![start.clone()],
             },
             Region::Try {
                 prefix: Vec::new(),
-                lead: (22, 22),
+                lead: (cleanup.0, cleanup.0),
                 body: Box::new(Region::Straight {
-                    blocks: vec![normal],
+                    blocks: vec![start.clone()],
                 }),
                 normal_exit_bci: None,
                 transparent: None,
@@ -15184,6 +15075,69 @@ impl<'a> Walker<'a> {
         )
     }
 
+    /// The protected call and the normal iterator cleanup, each walked on its own. The cleanup
+    /// shares the call's block, so that block's visited mark is released before the second walk.
+    /// A cleanup the walker cannot structure becomes the caller's `jre_guard_finally_copy` gap.
+    fn handler_loop_finally_regions(
+        &mut self,
+        start: &CanonicalBlockId,
+        plan: &crate::guard::Plan,
+        outer: &Frame,
+    ) -> Result<Option<(Region, Region)>, StopReason> {
+        let crate::guard::Shape::HandlerLoopFinally {
+            rows,
+            normal_cleanup,
+            ..
+        } = plan.shape()
+        else {
+            return Ok(None);
+        };
+        let Some(body) = self.bounded_shared_finally_body(
+            start,
+            plan.body(),
+            None,
+            ((rows[0], plan.body()), None),
+            plan,
+            outer,
+            None,
+        )?
+        else {
+            return Ok(None);
+        };
+        if !body.fallbacks().is_empty() {
+            return Ok(None);
+        }
+        let Some(cleanup_start) = plan.owned().iter().find(|block| {
+            self.ssa.block(block).is_some_and(|names| {
+                names
+                    .instructions()
+                    .iter()
+                    .any(|instruction| instruction.bci() == normal_cleanup.0)
+            })
+        }) else {
+            return Ok(None);
+        };
+        if let Some(node) = self.view.index_of(cleanup_start) {
+            self.visited.remove(&node);
+        }
+        let Some(cleanup) = self.bounded_shared_finally_body(
+            cleanup_start,
+            *normal_cleanup,
+            None,
+            ((rows[0], plan.body()), None),
+            plan,
+            outer,
+            None,
+        )?
+        else {
+            return Ok(None);
+        };
+        if !cleanup.fallbacks().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((body, cleanup)))
+    }
+
     fn bounded_shared_finally_body(
         &mut self,
         start: &CanonicalBlockId,
@@ -15267,20 +15221,28 @@ impl<'a> Walker<'a> {
         // The shapes whose protected body is presented with its own control flow: the fixed body
         // loops, and the two guard certificates, whose bodies are ordinary code the walk recovers —
         // a loop included. The flag is set by the claim alone, so no other shape widens.
-        let looping_body = span == plan.body()
-            && matches!(
-                plan.shape(),
-                crate::guard::Shape::SharedFinally {
-                    binding_row: Some(_),
-                    ..
-                } | crate::guard::Shape::MultiReturnLoopFinally { .. }
-                    | crate::guard::Shape::LockGuardFinally { .. }
-                    | crate::guard::Shape::ResourceGuardFinally { .. }
-                    | crate::guard::Shape::Finally {
-                        completion: crate::guard::FinallyCompletion::Void { .. },
+        // The iterable finally's normal cleanup is its own walk: the protected call is straight,
+        // and the cleanup continues from that shared block into the one iterator loop.
+        let handler_loop_cleanup = matches!(
+            plan.shape(),
+            crate::guard::Shape::HandlerLoopFinally { normal_cleanup, .. }
+                if *normal_cleanup == span
+        );
+        let looping_body = handler_loop_cleanup
+            || (span == plan.body()
+                && matches!(
+                    plan.shape(),
+                    crate::guard::Shape::SharedFinally {
+                        binding_row: Some(_),
                         ..
-                    }
-            );
+                    } | crate::guard::Shape::MultiReturnLoopFinally { .. }
+                        | crate::guard::Shape::LockGuardFinally { .. }
+                        | crate::guard::Shape::ResourceGuardFinally { .. }
+                        | crate::guard::Shape::Finally {
+                            completion: crate::guard::FinallyCompletion::Void { .. },
+                            ..
+                        }
+                ));
         // Both guard certificates keep their own row in a loop body frame below: the lock guard's
         // one row and the resource guard's row set cover the exception edges of the loop their
         // protected body holds.
@@ -17857,10 +17819,7 @@ impl<'a> Walker<'a> {
             let tail = match self.with_continuation_trial(|walker, _trial| {
                 let mut tail = Vec::new();
                 let mut continuation = Some(consumer.clone());
-                loop {
-                    let Some(start) = continuation.clone() else {
-                        break;
-                    };
+                while let Some(start) = continuation.clone() {
                     let (run, next) = walker.region_at(&start, frame)?;
                     tail.extend(run);
                     continuation = next;
@@ -20686,9 +20645,9 @@ impl<'a> Walker<'a> {
                     || duplicate.opcode() != 0x59
                     || !matches!(argument.opcode(), 0x12 | 0x13)
                     || call.opcode() != 0xb7
-                    || allocate.reads() != []
+                    || !allocate.reads().is_empty()
                     || duplicate.reads() != [(Slot::Stack(0), *allocated)]
-                    || argument.reads() != []
+                    || !argument.reads().is_empty()
                     || call.reads() != [(Slot::Stack(2), *parameter), (Slot::Stack(1), *receiver)]
                     || store.reads() != [(Slot::Stack(0), *initialized)]
                     || !self.ssa.value(*first).uses().is_empty()
@@ -21217,6 +21176,7 @@ impl<'a> Walker<'a> {
         body: &[Region],
         for_header: Option<&ForHeader>,
         terminal_returns: Option<&BTreeSet<usize>>,
+        allowed_catch_rows: Option<&BTreeSet<u32>>,
     ) -> Result<Option<u32>, StopReason> {
         let Some(tail) = body.last() else {
             return Ok(None);
@@ -21354,9 +21314,19 @@ impl<'a> Walker<'a> {
         let mut return_outgoing = 0usize;
         for edge in self.outgoing(latch_id) {
             poll(self.budget, Some(latch_bci))?;
-            outgoing += 1;
-            if edge.kind() != CanonicalEdgeKind::Normal || edge.to() != header_id {
-                return Ok(None);
+            match edge.kind() {
+                CanonicalEdgeKind::Normal => {
+                    if edge.to() != header_id {
+                        return Ok(None);
+                    }
+                    outgoing += 1;
+                }
+                // `goto`/`goto_w` never throw (JVMS §6.5); an exception edge on the latch block
+                // belongs to earlier throwing instructions already accounted for by the enclosing
+                // named `try`.
+                CanonicalEdgeKind::Exception { handler_ordinal }
+                    if allowed_catch_rows.is_some_and(|rows| rows.contains(&handler_ordinal)) => {}
+                _ => return Ok(None),
             }
         }
         if let Some(return_id) = return_id {
@@ -21436,7 +21406,13 @@ impl<'a> Walker<'a> {
                     )));
                 }
                 let gateway_origins = self
-                    .implicit_tail_latch_origin(header_node, &body, None, None)?
+                    .implicit_tail_latch_origin(
+                        header_node,
+                        &body,
+                        None,
+                        None,
+                        frame.named_catch_rows.as_deref(),
+                    )?
                     .into_iter()
                     .collect();
                 return Ok(Some((
@@ -21871,6 +21847,7 @@ impl<'a> Walker<'a> {
             &body,
             for_header.as_ref(),
             Some(&terminal_returns),
+            frame.named_catch_rows.as_deref(),
         ) {
             Ok(origin) => origin,
             Err(stop) => {
@@ -28297,11 +28274,9 @@ where
                             return Ok(None);
                         }
                         if color.get(&next) != Some(&2)
-                            && Some(next) != join
-                            && !entries.contains_key(&next)
+                            || Some(next) == join
+                            || entries.contains_key(&next)
                         {
-                            work.push((next, false));
-                        } else if Some(next) == join || entries.contains_key(&next) {
                             work.push((next, false));
                         }
                     }
@@ -30230,7 +30205,7 @@ mod tests {
 
         let mut no_steps = steps(0);
         let stop = real_walker!(no_steps)
-            .implicit_tail_latch_origin(header_node, body, None, None)
+            .implicit_tail_latch_origin(header_node, body, None, None, None)
             .expect_err("the two branch-shape charges must stop before arm proof");
         assert!(matches!(
             stop,
@@ -30244,7 +30219,7 @@ mod tests {
 
         let mut two_steps = steps(2);
         let stop = real_walker!(two_steps)
-            .implicit_tail_latch_origin(header_node, body, None, None)
+            .implicit_tail_latch_origin(header_node, body, None, None, None)
             .expect_err("the unique-latch charge must stop before edge scanning");
         assert!(matches!(
             stop,
@@ -30258,7 +30233,7 @@ mod tests {
 
         let mut three_steps = steps(3);
         let stop = real_walker!(three_steps)
-            .implicit_tail_latch_origin(header_node, body, None, None)
+            .implicit_tail_latch_origin(header_node, body, None, None, None)
             .expect_err("the full canonical-edge charge must stop before scanning");
         assert!(matches!(
             stop,
@@ -30283,13 +30258,13 @@ mod tests {
         );
         token.cancel();
         let stop = real_walker!(cancelled_budget)
-            .implicit_tail_latch_origin(header_node, body, None, None)
+            .implicit_tail_latch_origin(header_node, body, None, None, None)
             .expect_err("post-analysis cancellation must stop the proof walk");
         assert_eq!(stop, StopReason::Cancelled { at: Some(16) });
         let mut complete = steps(1 << 20);
         assert_eq!(
             real_walker!(complete)
-                .implicit_tail_latch_origin(header_node, body, None, None)
+                .implicit_tail_latch_origin(header_node, body, None, None, None)
                 .expect("complete direct proof"),
             Some(25)
         );
@@ -30391,6 +30366,7 @@ mod tests {
                     body,
                     Some(&for_proof),
                     Some(&no_terminal_returns),
+                    None,
                 )
                 .expect("missing terminal certificate is a refusal"),
             None,
@@ -30404,6 +30380,7 @@ mod tests {
                     body,
                     Some(&for_proof),
                     Some(&wrong_return_leaf),
+                    None,
                 )
                 .expect("a non-return block cannot stand in for the proved return leaf"),
             None,
@@ -30419,6 +30396,7 @@ mod tests {
                     body,
                     Some(&wrong_update_block),
                     Some(&terminal_returns),
+                    None,
                 )
                 .expect("a different update block refuses the combined certificate"),
             None,
@@ -30433,6 +30411,7 @@ mod tests {
                     body,
                     Some(&wrong_update_bci),
                     Some(&terminal_returns),
+                    None,
                 )
                 .expect("a different update BCI refuses the combined certificate"),
             None,
@@ -30511,6 +30490,7 @@ mod tests {
                     body,
                     Some(&for_proof),
                     Some(&terminal_returns),
+                    None,
                 )
                 .expect("real ForHeader return/latch certificate completes"),
             Some(25),
@@ -30532,9 +30512,9 @@ mod tests {
                 regions: Vec::new(),
             }),
         );
-        *then_arm = Box::new(Region::Sequence {
+        **then_arm = Region::Sequence {
             regions: vec![*nested_arm],
-        });
+        };
         let mut nested_tail_budget = steps(1 << 20);
         assert_eq!(
             real_walker!(nested_tail_budget)
@@ -30543,6 +30523,7 @@ mod tests {
                     &nested_tail,
                     Some(&for_proof),
                     Some(&terminal_returns),
+                    None,
                 )
                 .expect("nested tail is an ordinary shape refusal"),
             None,
@@ -30563,9 +30544,9 @@ mod tests {
         else {
             panic!("real body tail is the checked no-join If");
         };
-        *then_arm = Box::new(Region::Straight {
+        **then_arm = Region::Straight {
             blocks: vec![return_leaf, for_proof.update_block.clone()],
-        });
+        };
         let mut multi_block_tail_budget = steps(1 << 20);
         assert_eq!(
             real_walker!(multi_block_tail_budget)
@@ -30574,6 +30555,7 @@ mod tests {
                     &multi_block_tail,
                     Some(&for_proof),
                     Some(&terminal_returns),
+                    None,
                 )
                 .expect("multi-block tail is an ordinary shape refusal"),
             None,
@@ -30593,6 +30575,7 @@ mod tests {
                 body,
                 Some(&for_proof),
                 Some(&terminal_returns),
+                None,
             )
             .expect_err("one fewer AnalysisSteps stops the actual ForHeader latch proof");
         assert_eq!(
@@ -30633,6 +30616,7 @@ mod tests {
                 body,
                 Some(&for_proof),
                 Some(&terminal_returns),
+                None,
             )
             .expect_err("post-facts cancellation stops the actual latch proof");
         let expected_branch = match body.last().expect("actual loop body tail") {

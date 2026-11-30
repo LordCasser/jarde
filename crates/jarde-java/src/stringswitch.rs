@@ -12,7 +12,6 @@ use crate::facts::{CompareOp, ConstantValue, InvokeKind, Operation};
 use crate::stop::{StopReason, charge, poll};
 
 /// Facts the later region step may consume only as a whole.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Proof {
     pub(crate) hash_switch_bci: u32,

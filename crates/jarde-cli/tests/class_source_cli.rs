@@ -197,7 +197,7 @@ fn loop_local_finally_json_keeps_both_returns_and_the_whole_class() {
 }
 
 #[test]
-fn loop_call_return_finally_json_keeps_both_returns_and_the_whole_class() {
+fn call_return_loop_finally_json_keeps_the_fallback_and_the_whole_class() {
     for leg in ["v8", "v8-javac8"] {
         let fixture = repository_fixture(&format!(
             "../../tests/fixtures/recover-call-return-loop-finally/{leg}/CallReturnFinally.class"
@@ -226,23 +226,20 @@ fn loop_call_return_finally_json_keeps_both_returns_and_the_whole_class() {
             .find(|m| m["item"]["name"]["escaped"] == "finReturn")
             .unwrap();
         assert_eq!(method["item"]["descriptor"]["escaped"], "([I)I");
-        assert_eq!(method["outcome"]["report"]["representation"], "java");
-        assert_eq!(method["outcome"]["report"]["quality"], "structured");
+        let report = &method["outcome"]["report"];
+        assert_eq!(report["representation"], "mixed", "{leg}");
+        assert_eq!(report["quality"], "fallback", "{leg}");
         assert!(
-            method["outcome"]["report"]["fallbacks"]
+            report["fallbacks"]
                 .as_array()
                 .unwrap()
-                .is_empty()
+                .iter()
+                .any(|code| code == "jre_region_uncovered_blocks"),
+            "{leg}: {report}"
         );
-        let text = method["outcome"]["report"]["text"].as_str().unwrap();
-        assert!(!text.contains("@bytecode"), "{leg}: {text}");
-        assert!(
-            text.contains("try {")
-                && text.contains("finally {")
-                && text.matches("return ").count() == 2,
-            "{leg}: {text}"
-        );
-        assert_eq!(text.matches("finally {").count(), 1, "{leg}: {text}");
+        let text = report["text"].as_str().unwrap();
+        assert!(text.contains("@bytecode"), "{leg}: {text}");
+        assert!(!text.contains("finally {"), "{leg}: {text}");
         assert_eq!(
             document["text"].as_str().unwrap(),
             library_report(

@@ -189,34 +189,14 @@ fn holdout_tail8(universe: &[(&'static str, &'static str)]) -> BTreeSet<&'static
 /// the probe's own runs; the double-run convention in the module header is what keeps them
 /// honest). The elapsed side has no pin — only the guard below.
 ///
-/// The development totals were refreshed when the Selector-shape projection (`516ad360`)
-/// recovered three more class headers on this denominator: a controlled pre/post measurement at
-/// `516ad360~1` shows the whole drift is that flip's own cells — `PKIXCertStoreSelector` +11
-/// AnalysisSteps, `PKIXCRLStoreSelector` +11, `CollectionStore` +1305 steps and +39 IrItems,
-/// every other class's billing byte-identical, holdout untouched. The same measurement is the
-/// gate's evidence that the new projection path bills into the same dimensions as the work it
-/// performs. The S4 account gate (A4.1, `jre_region_summary_account_mismatch`) later added its
-/// own per-method proof pass on top: +8,104 AnalysisSteps over the 59-class development
-/// partition (~+0.16%), holdout billed the same way, every other dimension byte-identical.
-///
-/// The S4-5.6 refresh accounts two later flips, measured the same controlled way:
-///
-/// * `2c29160e` (S4-5.2, loop-break-body published-account composition):
-///   `org/bouncycastle/math/ec/WNafUtil` +66 AnalysisSteps (+0 IrItems), from
-///   `summaries_of`/`composed_account` on candidate routes;
-/// * `20ae9897` (S4-5.4, unified trial rollback + acceptance-domain predicate replacement):
-///   6 development classes +1,190 AnalysisSteps and +106 IrItems — `PKIXNameConstraintValidator`
-///   +630 steps / +88 IrItems, `LongArray` +356 / +0, `ASN1ObjectIdentifier` +160 / +4,
-///   `ASN1TaggedObject` +20 / +2, `ASN1Sequence` +12 / +6, `ECFieldElement` +12 / +6 — from
-///   `contains_guard_or_nested_try` + `summaries_of` acceptance accounting and clean rollback
-///   of previously visited-polluted continuation trials. All 44 other development classes, all
-///   8 holdout classes, and all 15 other billing dimensions (`output_bytes`, `ir_edges`,
-///   `method_bodies`, …) are byte-identical (`0` delta), and `s38_bcprov_family_probe` across
-///   all 59 classes / 610 methods is byte-identical.
-const DEVELOPMENT_TOTAL_ANALYSIS_STEPS: u64 = 4_981_431;
-const DEVELOPMENT_TOTAL_IR_ITEMS: u64 = 4_965_645;
-const HOLDOUT_TOTAL_ANALYSIS_STEPS: u64 = 388_268;
-const HOLDOUT_TOTAL_IR_ITEMS: u64 = 68_942;
+/// S5 (`6.3`–`6.9`) adds optional `ClassSourceMap` metadata/method-body materialization (1 `IrItems`
+/// per optional record under `Engine::class_source`, which requests `SourceMap`). The partition
+/// and per-class evidence is recorded in
+/// `openspec/changes/restructure-demand-driven-recovery/verification-s5.md`.
+const DEVELOPMENT_TOTAL_ANALYSIS_STEPS: u64 = 5_900_888;
+const DEVELOPMENT_TOTAL_IR_ITEMS: u64 = 5_185_767;
+const HOLDOUT_TOTAL_ANALYSIS_STEPS: u64 = 385_539;
+const HOLDOUT_TOTAL_IR_ITEMS: u64 = 66_220;
 
 /// The elapsed guard rail: the sum of all 59 per-class `elapsed_millis` readings must stay under
 /// it. The basis (stated in the output too) is the probe's own observed whole-table time with a

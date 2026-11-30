@@ -168,29 +168,28 @@ fn assert_source_map(input: &Input, member: &ClassSourceMethod) {
         }
     }
     if name == "writeMore" {
-        // The physical instruction the quote map leaves out is exactly the retry `goto` the
-        // presented text omits — the same single-BCI gap on every frozen leg.
+        // Every physical instruction in `writeMore` — including the coalesced straight-line
+        // `goto` at BCI 88 jumping to BCI 91 — is accounted for in the source map.
         let gap = physical
             .difference(&mapped)
             .copied()
             .collect::<BTreeSet<_>>();
-        assert_eq!(
-            gap,
-            BTreeSet::from([88]),
-            "{}: writeMore's unmapped physical origins",
+        assert!(
+            gap.is_empty(),
+            "{}: writeMore's unmapped physical origins: {gap:?}",
             input.label
         );
-        // The omitted instruction is the jump itself: a `goto` whose signed 16-bit offset reaches
-        // the loop's retry target at BCI 91.
+        assert!(
+            mapped.contains(&88),
+            "{}: writeMore's source map retains the coalesced `goto` at BCI 88",
+            input.label
+        );
+        // Confirm BCI 88 really is the physical `goto` jumping to BCI 91.
         let jump = physical_facts(input.target_class, name, descriptor)
             .into_iter()
             .find(|instruction| instruction.bci == 88)
             .expect("BCI 88 is a physical instruction");
-        assert_eq!(
-            jump.opcode, 0xa7,
-            "{}: the omitted instruction is a `goto`",
-            input.label
-        );
+        assert_eq!(jump.opcode, 0xa7, "{}: BCI 88 is a `goto`", input.label);
         assert_eq!(
             jump.width, 3,
             "{}: the `goto` spans its two operand bytes",
@@ -207,7 +206,7 @@ fn assert_source_map(input: &Input, member: &ClassSourceMethod) {
         let target = i64::from(88) + i64::from(i16::from_be_bytes([operands[0], operands[1]]));
         assert_eq!(
             target, 91,
-            "{}: the `goto` at BCI 88 jumps to the retry target",
+            "{}: the `goto` at BCI 88 jumps to BCI 91",
             input.label
         );
     }
@@ -415,4 +414,212 @@ fn original_loop3_class_source_precancellation_never_publishes_partial_text() {
             }
         }
     }
+}
+
+#[test]
+fn metamorphic_shifted_prefixed_retry_retains_inline_goto_provenance_and_runtime_parity() {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let temp = TempDir(std::env::temp_dir().join(format!(
+        "jarde-e6-loop3-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    )));
+    let orig_dir = temp.0.join("orig");
+    let recomp_dir = temp.0.join("recomp");
+    fs::create_dir_all(&orig_dir).expect("create orig dir");
+    fs::create_dir_all(&recomp_dir).expect("create recomp dir");
+
+    let source_java = r#"public class RetryVariant {
+    private final StringBuilder log = new StringBuilder();
+
+    private int calls = 0;
+
+    public String emitTrace(int mode, boolean flag) {
+        int tag = mode + 17;
+        record("P" + tag);
+        boolean again = true;
+        while (true) {
+            record("A");
+            try {
+                maybeFail(mode, tag);
+            } catch (Exception ex) {
+                if (again) {
+                    again = false;
+                    record("B");
+                    continue;
+                }
+                record("C");
+                if (flag) {
+                    record("D");
+                } else {
+                    record("E");
+                }
+                record("F");
+            }
+            record("G");
+            break;
+        }
+        record("H");
+        return log.toString();
+    }
+
+    private void maybeFail(int mode, int tag) {
+        calls++;
+        String token = "1";
+        if (mode < 0) {
+            token = "neg" + tag;
+        } else if (calls == 1) {
+            if (mode == 1) {
+                token = "once" + tag;
+            }
+        }
+        Integer.parseInt(token);
+    }
+
+    private void record(String item) {
+        log.append(item).append('|');
+    }
+
+    public static void main(String[] args) {
+        for (int mode : new int[] { 0, 1, -1 }) {
+            for (boolean flag : new boolean[] { false, true }) {
+                System.out.println(mode + ":" + flag + "=" + new RetryVariant().emitTrace(mode, flag));
+            }
+        }
+    }
+}
+"#;
+    let src_file = orig_dir.join("RetryVariant.java");
+    fs::write(&src_file, source_java).expect("write RetryVariant.java");
+    let compile = Command::new("javac")
+        .args(["--release", "8", "-g:none", "-d"])
+        .arg(&orig_dir)
+        .arg(&src_file)
+        .output()
+        .expect("invoke javac");
+    assert!(
+        compile.status.success(),
+        "javac failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let class_bytes = fs::read(orig_dir.join("RetryVariant.class")).expect("read class");
+    let facts = physical_facts(&class_bytes, "emitTrace", "(IZ)Ljava/lang/String;");
+    let next_jump_bcis: Vec<u32> = facts
+        .windows(2)
+        .filter_map(|pair| {
+            let [jump, next] = pair else { return None };
+            if jump.opcode != 0xa7 {
+                return None;
+            }
+            let ops = &class_bytes[jump.operands_span.start as usize
+                ..(jump.operands_span.start + jump.operands_span.length) as usize];
+            let target = i64::from(jump.bci) + i64::from(i16::from_be_bytes([ops[0], ops[1]]));
+            (target == i64::from(next.bci)).then_some(jump.bci)
+        })
+        .collect();
+    assert!(
+        !next_jump_bcis.is_empty() && next_jump_bcis.iter().all(|bci| *bci != 88),
+        "expected shifted fall-through goto at BCI != 88, got {next_jump_bcis:?}"
+    );
+
+    let mut budget = task_budget(&[]).expect("bounded request budget");
+    let engine = Engine::new();
+    let snapshot = engine
+        .open(ArtifactInput::bytes(class_bytes.clone()), &mut budget)
+        .expect("open RetryVariant");
+    let req = ClassSourceRequest {
+        source_target: jarde::SourceTarget::JAVA_8,
+        class: ClassRef::Name {
+            class: ClassNameQuery::internal("RetryVariant"),
+        },
+        environment: EnvironmentRequest {
+            snapshot: snapshot.id().clone(),
+            scope: PhysicalScope::SnapshotAll,
+            policy: EnvironmentPolicy::SingleClass,
+            profile: RuntimeProfile {
+                java_release: 8,
+                multi_release: MultiReleasePolicy::Disabled,
+                layout: LayoutMode::Generic,
+            },
+            loader: LoaderId("app".to_owned()),
+        },
+    };
+    let OperationOutcome::Performed(report) = engine
+        .class_source_with_evidence(
+            slice::from_ref(&snapshot),
+            &req,
+            &RecoveryEvidenceRequest::all(),
+            &mut budget,
+        )
+        .expect("class_source_with_evidence")
+    else {
+        panic!("expected Performed class source");
+    };
+    let member = method(&report, "emitTrace", "(IZ)Ljava/lang/String;");
+    let ClassSourceOutcome::Recovered { report: body, .. } = &member.outcome else {
+        panic!("expected recovered emitTrace");
+    };
+    assert_eq!(body.quality, Quality::Structured, "{}", body.text);
+    let physical = physical_bcis(&class_bytes, "emitTrace", "(IZ)Ljava/lang/String;");
+    let mapped: BTreeSet<u32> = body
+        .source_map
+        .segments()
+        .iter()
+        .flat_map(|seg| {
+            std::iter::once(seg.origin().primary())
+                .chain(seg.origin().derived())
+                .map(|a| a.bci())
+        })
+        .collect();
+    let gap: BTreeSet<u32> = physical.difference(&mapped).copied().collect();
+    assert!(gap.is_empty(), "shifted variant unmapped BCIs: {gap:?}");
+    for bci in &next_jump_bcis {
+        assert!(
+            mapped.contains(bci),
+            "shifted goto BCI {bci} must be mapped"
+        );
+    }
+
+    // Recompile recovered Java and compare runtime output against original bytecode.
+    let recovered_java = recomp_dir.join("RetryVariant.java");
+    fs::write(&recovered_java, &report.text).expect("write recovered RetryVariant.java");
+    let recompile = Command::new("javac")
+        .args(["--release", "8", "-d"])
+        .arg(&recomp_dir)
+        .arg(&recovered_java)
+        .output()
+        .expect("recompile recovered RetryVariant");
+    assert!(
+        recompile.status.success(),
+        "recovered RetryVariant failed javac:\n{}\n--- source ---\n{}",
+        String::from_utf8_lossy(&recompile.stderr),
+        report.text
+    );
+    let orig_run = Command::new("java")
+        .args(["-cp"])
+        .arg(&orig_dir)
+        .arg("RetryVariant")
+        .output()
+        .expect("run original RetryVariant");
+    let recomp_run = Command::new("java")
+        .args(["-cp"])
+        .arg(&recomp_dir)
+        .arg("RetryVariant")
+        .output()
+        .expect("run recompiled RetryVariant");
+    assert!(orig_run.status.success() && recomp_run.status.success());
+    assert_eq!(orig_run.stdout, recomp_run.stdout);
 }

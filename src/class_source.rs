@@ -64,41 +64,50 @@
 
 #[cfg(test)]
 use crate::JvmString;
+#[cfg(test)]
+use crate::TerminationReason;
 use crate::facade::{ClassDeclarationItem, ClassRef, EnvironmentRequest, FieldItem, MethodItem};
 use crate::{
     AnalysisStage, AttributeShell, Budget, Coverage, CpEntryFacts, Diagnostic, Error,
     ExecutionReport, JvmBytes, Limits, MemberHeader, MemberTableStop, NoBodyKind,
-    PhysicalDefinitionId, PhysicalMethodId, PhysicalView, Result, TerminationReason, UsageSnapshot,
-    attribute_facts, budget_dimension_code,
+    PhysicalDefinitionId, PhysicalMethodId, PhysicalView, Result, UsageSnapshot, attribute_facts,
 };
+use jarde_java::class_unit::ClassGenericHeader;
+use jarde_java::class_unit::GenericSignatureDisposition;
 #[cfg(test)]
-use jarde_java::declaration::method_arguments as arguments;
-use jarde_java::declaration::method_descriptor;
-pub(crate) use jarde_java::declaration::{
-    ProvedMethodParameter, decorate_qualified_type,
-    spellable_method_descriptor as spellable_descriptor, visibility,
-};
-#[cfg(test)]
-use jarde_java::generic_source_proof::spell_ordinary_signature_type_with_member_path;
-pub(crate) use jarde_java::generic_source_proof::{
-    ClassHeaderParentPosition, ClassHeaderParentProof, SameClassBodyValueSite,
+use jarde_java::class_unit::channels::generic_decl::spell_ordinary_signature_type_with_member_path;
+pub(crate) use jarde_java::class_unit::channels::generic_decl::{
+    ClassHeaderParentPosition, ClassHeaderParentProof, GenericDeclarationEdge,
+    GenericDeclarationEdgeKind, GenericDeclarationNode, SameClassBodyValueSite,
     SameClassConstructorReceiver, SameClassFieldReceiverSource, SameClassFieldUse,
     SameClassFieldWriteSource, SameClassGenericArgumentOrigin, SameClassGenericArgumentSource,
     SameClassGenericBodyReturnSource, SameClassGenericMethodBodyProof,
     SameClassGenericMethodContract, SameClassInvokeUse, SameClassMemberRef,
     SameClassOverloadCandidate, SameClassPublishedMethodParameters, SameClassUseFacts,
-    binary_pool_class_name, class_scope_variable, is_object_instance_method_name,
-    signature_class_erasure, spell_ordinary_signature_type,
+    binary_pool_class_name, class_scope_variable, generic_declaration_components,
+    is_object_instance_method_name, signature_class_erasure, spell_ordinary_signature_type,
 };
 #[cfg(test)]
-use jarde_java::generic_source_proof::{
+use jarde_java::class_unit::channels::generic_decl::{
     ordinary_primitive_result_matches, overload_source_type_assignable,
     prove_same_class_generic_substitution, spell_class_header_signature_type,
     wildcard_array_return_matches,
 };
-use jarde_java::metadata_literal::{
+use jarde_java::class_unit::channels::metadata_unit::{
     MemberDefault, TypeUseOwner, resolve_constant_value, spell_member_annotation_uses,
     spell_parameter_annotation_uses, spell_type_annotation_uses,
+};
+pub(crate) use jarde_java::class_unit::channels::source_proof::EnumConstructorSourceTail;
+use jarde_java::class_unit::source_stop_code as stop_code;
+use jarde_java::class_unit::{
+    ClassSourceMap, EnumConstructorSignature, EnumConstructorSignatures, GenericMethodBodyProofs,
+    GenericSignatureDispositions, RootClassHeader, RootClassUnit, WrittenRoot, write_root_class,
+};
+#[cfg(test)]
+use jarde_java::declaration::method_arguments as arguments;
+use jarde_java::declaration::method_descriptor;
+pub(crate) use jarde_java::declaration::{
+    ProvedMethodParameter, spellable_method_descriptor as spellable_descriptor,
 };
 #[cfg(test)]
 use jarde_java::names::legal_package_name;
@@ -106,7 +115,6 @@ use jarde_java::names::source_identifier;
 pub(crate) use jarde_java::names::written_name;
 use jarde_java::report::TypedFunctionalKind;
 use jarde_java::report::{GenericConstructorCandidate, GenericReturnCandidate, GenericReturnValue};
-pub(crate) use jarde_java::source_proof::EnumConstructorSourceTail;
 #[cfg(test)]
 use jarde_java::{NameTable, SlotEvidence};
 use jarde_java::{
@@ -114,15 +122,15 @@ use jarde_java::{
 };
 use jarde_reader::budget::CountedBudgetDimension;
 use jarde_reader::classfile::{
-    Base, ClassMemberFacts, CpEntryKind, DescriptorKind, ElementValueFacts, EnclosingMethodFacts,
-    InnerClassFacts, TypeAnnotationFacts, descriptor_facts,
+    Base, ClassMemberFacts, CpEntryKind, DescriptorKind, ElementValueFacts, TypeAnnotationFacts,
+    descriptor_facts,
 };
 #[cfg(test)]
 use jarde_reader::signature::TypeParameter;
 use jarde_reader::signature::{
-    ClassSignatureErasureProof, SignatureType, TypeArgument, TypeParameterErasure,
-    parse_class_signature, parse_field_signature, parse_method_signature,
-    prove_class_signature_erasure, prove_field_signature_erasure_with_class_scope,
+    SignatureType, TypeArgument, TypeParameterErasure, parse_class_signature,
+    parse_field_signature, parse_method_signature, prove_class_signature_erasure,
+    prove_field_signature_erasure_with_class_scope,
     prove_method_signature_erasure_with_class_scope,
 };
 use serde::{Deserialize, Serialize};
@@ -151,83 +159,15 @@ pub struct ClassSourceRequest {
     pub environment: EnvironmentRequest,
 }
 
-/// Typed class-level nesting facts supplied to class-source assembly from the selected class read.
-///
-/// These remain an internal handoff: they are not method IR or part of the serialized class-source
-/// report. Later assembly proofs may consume them without decoding the class attributes again.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ClassSourceAssemblyContext {
-    pub(crate) major_version: Option<u16>,
-    pub(crate) inner_classes: Vec<InnerClassFacts>,
-    pub(crate) enclosing_method: Option<EnclosingMethodFacts>,
-    pub(crate) resolved_inner_classes: Vec<ResolvedInnerClass>,
-    pub(crate) resolved_enclosing_method: Option<ResolvedEnclosingMethod>,
-}
-
+pub(crate) use jarde_java::class_unit::model::{
+    ClassSourceAssemblyContext, read_class_source_assembly_context,
+};
+use jarde_java::names::SourceClassNames;
+#[cfg(test)]
+use jarde_java::names::class_package_name as package_name;
 #[cfg(test)]
 use jarde_java::names::class_simple_name as simple_name;
-use jarde_java::names::{SourceClassNames, class_package_name as package_name};
 pub(crate) use jarde_reader::classfile::ResolvedInnerClass;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ResolvedEnclosingMethod {
-    pub(crate) class: Vec<u8>,
-    pub(crate) method: Option<(JvmBytes, JvmBytes)>,
-}
-
-/// Read the nesting facts the selected class contributes to assembly through the reader's typed
-/// attribute parser. The caller supplies only the selected class's own nesting shells.
-pub(crate) fn read_class_source_assembly_context(
-    bytes: &[u8],
-    shells: &[AttributeShell],
-    pool: &[CpEntryFacts],
-    budget: &mut Budget,
-) -> Result<ClassSourceAssemblyContext> {
-    let facts = attribute_facts(bytes, shells, pool, budget)?;
-    budget.charge(
-        CountedBudgetDimension::AnalysisSteps,
-        u64::try_from(facts.inner_classes.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(u64::from(facts.enclosing_method.is_some())),
-    )?;
-    let resolved_inner_classes =
-        jarde_reader::classfile::resolve_inner_classes(pool, &facts.inner_classes, budget)?;
-    let resolved_enclosing_method = facts
-        .enclosing_method
-        .as_ref()
-        .map(|method| {
-            let class = jarde_reader::classfile::cp_class_name(pool, method.class_index)?.0;
-            let member = if method.method_index == 0 {
-                None
-            } else {
-                match &jarde_reader::classfile::cp_entry(pool, method.method_index)?.kind {
-                    jarde_reader::classfile::CpEntryKind::NameAndType {
-                        name, descriptor, ..
-                    } => Some((name.clone(), descriptor.clone())),
-                    _ => {
-                        return Err(Error::invalid_input(
-                            "classfile_constant_pool_tag_mismatch",
-                            "EnclosingMethod method_index does not refer to a NameAndType constant",
-                        ));
-                    }
-                }
-            };
-            Ok(ResolvedEnclosingMethod {
-                class,
-                method: member,
-            })
-        })
-        .transpose()?;
-    Ok(ClassSourceAssemblyContext {
-        major_version: bytes
-            .get(6..8)
-            .map(|version| u16::from_be_bytes([version[0], version[1]])),
-        inner_classes: facts.inner_classes,
-        enclosing_method: facts.enclosing_method,
-        resolved_inner_classes,
-        resolved_enclosing_method,
-    })
-}
 
 // ---------------------------------------------------------------------------------------------
 // The report
@@ -282,25 +222,6 @@ pub struct ClassSourceDeclaration {
     pub generic_signature: Option<JvmBytes>,
     /// Why the class Signature could not be published as a complete Java header.
     pub generic_refusal: Option<String>,
-    /// The type-parameter header text a **successful** projection spelled (`U`,
-    /// `U, V`, `N extends java.lang.Number`). It is the one Signature projection the member
-    /// fold's own nested header can carry verbatim; `None` with a `generic_signature` states a
-    /// projection the fold does not have. Deliberately absent from the JSON view.
-    #[serde(skip)]
-    pub(crate) generic_type_parameters: Option<String>,
-    /// The exact class Signature erasure scope that published this header. It is kept for the
-    /// separately proved member-family pass and is deliberately absent from the JSON view.
-    #[serde(skip)]
-    pub(crate) generic_scope: Option<ClassSignatureErasureProof>,
-    /// The `implements` entries whose **published header text** carries the interface's own type
-    /// arguments, by binary name. This is the fact the bridge admission reads — the shared
-    /// contract of `recover-bridge-admission-gates` and this projection: a header that carries
-    /// the erased contract's type arguments is what lets a recompiled source regenerate the
-    /// bridge, so a bridge whose contract owner is one of these entries may hide, and every
-    /// other generic interface contract keeps its bridge visible. Empty for a header no
-    /// projection published, and deliberately absent from the JSON view.
-    #[serde(skip)]
-    pub(crate) header_interface_arguments: Vec<Vec<u8>>,
 }
 
 pub use jarde_java::report::{
@@ -362,14 +283,6 @@ pub struct ClassSourceField {
     pub markers: Vec<String>,
 }
 
-/// A same-read, same-class field whose exact integer ConstantValue is already in its declaration.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ProvedIntegerConstant {
-    pub(crate) field: FieldItem,
-    pub(crate) name: String,
-    pub(crate) value: i32,
-}
-
 /// One method of the presented class: the record of the class read, the spelling of its declaration,
 /// the text this presentation wrote for it, and the result of its own body's run.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -421,58 +334,32 @@ pub struct ClassSourceMethod {
     /// What the member's own body produced: one recovery run's report, a declaration without a body,
     /// an unspellable member, or the member-level refusal of its run.
     pub outcome: ClassSourceOutcome,
-    /// Same-run source candidate retained for the final family writer only.
-    #[serde(skip)]
-    pub(crate) same_run_generic_return: Option<GenericReturnCandidate>,
-    /// A complete same-run AST/SSA proof for the method body under its generic Signature. This is
-    /// installed only inside the class transaction after every return, condition, throw and
-    /// incoming call source has been joined to the physical method and formal slots.
-    #[serde(skip)]
-    pub(crate) same_class_generic_body_proof: Option<SameClassGenericMethodBodyProof>,
-    /// The physical method's ordinary Signature attempt refused. Family assembly may replace
-    /// that one marker on a cloned writer record only after its separate proof succeeds.
-    #[serde(skip)]
-    pub(crate) generic_signature_refused: bool,
-    /// The staged generic declaration and body were charged and published together.
-    #[serde(skip)]
-    pub(crate) generic_signature_projected: bool,
-    /// Closed source-tail shape parsed from this physical constructor's Signature.
-    #[serde(skip)]
-    pub(crate) enum_constructor_source_tail: EnumConstructorSourceTail,
-    /// Whether the ordinary physical-descriptor projection refused that source tail only because
-    /// the VM-injected enum name and ordinal make its descriptor longer.
-    #[serde(skip)]
-    pub(crate) enum_constructor_signature_erasure_refused: bool,
 }
 
 /// The fields changed while proving and rendering one generic-call member. Keeping this overlay
 /// separate lets the class transaction stage a declaration without cloning its RecoveryReport.
+/// The tentative body proof is a draft here: only a component that commits installs it in the
+/// class's [`jarde_java::class_unit::GenericMethodBodyProofs`], so no overlay read can expose it
+/// as committed evidence.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct GenericCallProjectionState {
     pub(crate) declaration: Option<String>,
     pub(crate) text: String,
     pub(crate) markers: Vec<String>,
     pub(crate) same_class_generic_body_proof: Option<SameClassGenericMethodBodyProof>,
-    pub(crate) generic_signature_refused: bool,
-    pub(crate) generic_signature_projected: bool,
-    pub(crate) enum_constructor_source_tail: EnumConstructorSourceTail,
-    pub(crate) enum_constructor_signature_erasure_refused: bool,
+    pub(crate) generic_signature: GenericSignatureDisposition,
 }
 
 impl ClassSourceMethod {
     /// Save only the mutable projection fields before the ordinary per-member Signature attempt.
     /// The RecoveryReport, annotations, and all other source facts remain in the original record.
+    /// The row's current disposition seeds the draft: the public record carries none itself.
     pub(crate) fn generic_call_projection_state(
         &self,
+        disposition: GenericSignatureDisposition,
         budget: &mut Budget,
     ) -> Result<GenericCallProjectionState> {
         budget.poll()?;
-        if self.same_class_generic_body_proof.is_some() {
-            return Err(Error::unsupported(
-                "generic_call_projection_state_unexpected_body_proof",
-                "the pre-transaction source snapshot already carries a staged body proof",
-            ));
-        }
         let mut copied_bytes = u64::try_from(self.text.len()).unwrap_or(u64::MAX);
         let mut copied_steps = 8u64;
         if let Some(declaration) = &self.declaration {
@@ -493,46 +380,67 @@ impl ClassSourceMethod {
             text: self.text.clone(),
             markers: self.markers.clone(),
             same_class_generic_body_proof: None,
-            generic_signature_refused: self.generic_signature_refused,
-            generic_signature_projected: self.generic_signature_projected,
-            enum_constructor_source_tail: self.enum_constructor_source_tail,
-            enum_constructor_signature_erasure_refused: self
-                .enum_constructor_signature_erasure_refused,
+            generic_signature: disposition,
         })
     }
 
-    /// Move a completed projection overlay onto its physical method record.
+    /// Move a raw, refused or rolled-back overlay onto its physical method record. Such an overlay
+    /// is a source snapshot only: a tentative body proof travels through
+    /// [`Self::commit_generic_call_projection_state`], which is the one route that can make it the
+    /// class's committed evidence.
+    ///
+    /// The row's draft disposition is stored beside the source it was decided for; the
+    /// committed body proof is not this route's to touch.
     pub(crate) fn install_generic_call_projection_state(
         &mut self,
         state: GenericCallProjectionState,
+        dispositions: &mut GenericSignatureDispositions,
     ) {
-        self.declaration = state.declaration;
-        self.text = state.text;
-        self.markers = state.markers;
-        self.same_class_generic_body_proof = state.same_class_generic_body_proof;
-        self.generic_signature_refused = state.generic_signature_refused;
-        self.generic_signature_projected = state.generic_signature_projected;
-        self.enum_constructor_source_tail = state.enum_constructor_source_tail;
-        self.enum_constructor_signature_erasure_refused =
-            state.enum_constructor_signature_erasure_refused;
+        dispositions.record(
+            &self.item.identity,
+            self.item.index,
+            state.generic_signature,
+        );
+        self.restore_generic_call_projection_state(state);
     }
 
-    fn take_generic_call_projection_state(&mut self) -> GenericCallProjectionState {
+    /// Install the overlay of a component that has just committed: its staged source fields and the
+    /// tentative body proof this row now owns. The class's [`GenericMethodBodyProofs`] replaces or
+    /// clears exactly this row, so a draft of an uncommitted component never becomes evidence.
+    pub(crate) fn commit_generic_call_projection_state(
+        &mut self,
+        mut state: GenericCallProjectionState,
+        body_proofs: &mut GenericMethodBodyProofs,
+        dispositions: &mut GenericSignatureDispositions,
+    ) {
+        body_proofs.record(
+            &self.item.identity,
+            self.item.index,
+            state.same_class_generic_body_proof.take(),
+        );
+        self.install_generic_call_projection_state(state, dispositions);
+    }
+
+    /// Move the source fields into an overlay seeded with the caller's local disposition. The
+    /// caller reads the outcome back from the overlay, so no collection is consulted.
+    fn take_generic_call_projection_state(
+        &mut self,
+        disposition: GenericSignatureDisposition,
+    ) -> GenericCallProjectionState {
         GenericCallProjectionState {
             declaration: self.declaration.take(),
             text: std::mem::take(&mut self.text),
             markers: std::mem::take(&mut self.markers),
-            same_class_generic_body_proof: self.same_class_generic_body_proof.take(),
-            generic_signature_refused: std::mem::take(&mut self.generic_signature_refused),
-            generic_signature_projected: std::mem::take(&mut self.generic_signature_projected),
-            enum_constructor_source_tail: std::mem::replace(
-                &mut self.enum_constructor_source_tail,
-                EnumConstructorSourceTail::Unrecognized,
-            ),
-            enum_constructor_signature_erasure_refused: std::mem::take(
-                &mut self.enum_constructor_signature_erasure_refused,
-            ),
+            same_class_generic_body_proof: None,
+            generic_signature: disposition,
         }
+    }
+
+    /// Move an overlay's source fields back onto the record without consulting any collection.
+    fn restore_generic_call_projection_state(&mut self, state: GenericCallProjectionState) {
+        self.declaration = state.declaration;
+        self.text = state.text;
+        self.markers = state.markers;
     }
 }
 
@@ -566,11 +474,7 @@ impl GenericCallProjectionState {
             text: self.text.clone(),
             markers: self.markers.clone(),
             same_class_generic_body_proof: None,
-            generic_signature_refused: self.generic_signature_refused,
-            generic_signature_projected: self.generic_signature_projected,
-            enum_constructor_source_tail: self.enum_constructor_source_tail,
-            enum_constructor_signature_erasure_refused: self
-                .enum_constructor_signature_erasure_refused,
+            generic_signature: self.generic_signature,
         })
     }
 
@@ -600,7 +504,7 @@ impl GenericCallProjectionState {
             &record.annotations,
         );
         budget.charge(CountedBudgetDimension::OutputBytes, bytes)?;
-        let Some(text) = jarde_java::source_proof::projected_body_method_text(
+        let Some(text) = jarde_java::class_unit::channels::source_proof::projected_body_method_text(
             Some(&declaration),
             match &record.outcome {
                 ClassSourceOutcome::Recovered { report, .. } => Some(report),
@@ -618,8 +522,11 @@ impl GenericCallProjectionState {
         };
         self.declaration = Some(declaration);
         self.text = text;
-        self.generic_signature_refused = false;
-        self.generic_signature_projected = signature;
+        self.generic_signature = if signature {
+            GenericSignatureDisposition::Projected
+        } else {
+            GenericSignatureDisposition::Physical
+        };
         Ok(true)
     }
 
@@ -687,8 +594,7 @@ impl GenericCallProjectionState {
         self.declaration = Some(declaration);
         self.text = text;
         self.markers = markers;
-        self.generic_signature_refused = false;
-        self.generic_signature_projected = true;
+        self.generic_signature = GenericSignatureDisposition::Projected;
         Ok(())
     }
 
@@ -715,7 +621,7 @@ impl GenericCallProjectionState {
         let text = format!("    {marker}\n{}", self.text);
         self.markers.push(marker);
         self.text = text;
-        self.generic_signature_refused = true;
+        self.generic_signature = GenericSignatureDisposition::Refused;
         Ok(())
     }
 
@@ -880,7 +786,8 @@ pub enum ClassSourceOutcome {
         /// The text here is the artifact as the recovery layer wrote it — a method **body**, with
         /// its own envelope comments and its own positions — while [`ClassSourceMethod::text`] is
         /// that artifact placed inside this presentation. The segment table's offsets are therefore
-        /// offsets of *this* text, not of the assembled source, which carries no map of its own.
+        /// offsets of *this* text. A class-map record, when one is published, is the writer's
+        /// translation of one of these spans, not a second table stored here.
         report: Box<RecoveryReport>,
         /// The analysis half of the same run.
         analysis: ClassSourceRunFacts,
@@ -958,8 +865,6 @@ pub struct ClassSourceReport {
     pub methods: Vec<ClassSourceMethod>,
     /// Names written only in the assembled source, anchored to their physical method and field.
     pub integer_constant_projections: Vec<MemberFamilyDerivedProjection>,
-    #[serde(skip)]
-    pub(crate) integer_constant_candidates: Vec<ProvedIntegerConstant>,
     /// Source-only direct override hints, each anchored to the child and selected parent methods.
     /// Neither method's physical annotation attributes are changed.
     pub direct_override_proofs: Vec<ClassSourceDirectOverrideProof>,
@@ -968,8 +873,7 @@ pub struct ClassSourceReport {
     /// of the *same* request budget at the end of that child's preparation.
     pub member_family: ClassSourceMemberFamily,
     /// A separately proved, narrow nested enum source projection. Each enum keeps its own
-    /// physical report (including its enum group proof); projecting it only changes the owner's
-    /// assembled text.
+    /// physical report; projecting it only changes the owner's assembled text.
     pub nested_enum_family: ClassSourceNestedEnumFamily,
     /// A separately proved direct member annotation. Its child remains a physical report even
     /// when the owner's assembled source contains the declaration.
@@ -994,19 +898,16 @@ pub struct ClassSourceReport {
     /// staged no projection beside the physical member records.
     #[serde(skip_serializing_if = "ClassSourceProjectionInputs::is_empty")]
     pub projection_inputs: ClassSourceProjectionInputs,
-    /// Same-run proof input retained only for the next class-source projection stage. This is
-    /// private assembly state and is deliberately absent from the serialized report.
-    #[serde(skip)]
-    pub(crate) enum_constant_proof: crate::enum_constants::ClassSourceEnumConstantProof,
-    /// Same-run selected enum subclass relations, awaiting exclusivity, constructor and body proof.
-    /// This private handoff has no projection authority and is deliberately absent from JSON.
-    #[serde(skip)]
-    pub(crate) enum_constant_body_relations: Vec<crate::facade::PendingEnumConstantBodyRelation>,
     /// The assembled Java source. Empty exactly when [`Self::declaration`] is `None`. A proved
     /// member projection contains one root source unit with a nested child declaration; refusal
     /// retains this root's physical text. The narrow derived ranges in `member_family` refer to
     /// this string; method-local recovery maps still refer only to their own recovery text.
     pub text: String,
+    /// Derived ranges bound to the current [`Self::text`]. Every record slices that string on a
+    /// UTF-8 boundary. Replacing `text` rebinds or clears this map; it is not part of the JSON
+    /// report. A missing field deserializes as an empty map.
+    #[serde(skip)]
+    pub class_map: jarde_java::class_unit::ClassSourceMap,
     /// The complete effective limits this request ran under.
     pub limits: Limits,
     /// What those limits were charged, in the engine's own dimensions.
@@ -1224,19 +1125,9 @@ pub struct StaticMemberCallProof {
     pub constructor: PhysicalMethodId,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct MemberCallProof {
-    pub caller: PhysicalMethodId,
-    pub allocation_bci: u32,
-    pub copy_bci: u32,
-    pub qualifier_bci: u32,
-    pub null_check_bci: u32,
-    pub null_pop_bci: u32,
-    pub constructor_bci: u32,
-    pub constructor: PhysicalMethodId,
-    pub ordinary_argument_bcis: Vec<u32>,
-}
+pub use jarde_java::class_unit::model::{
+    MemberCallProof, OuterSuperBridgeClosureProof, OuterSuperBridgeProof, OuterSuperCallProof,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1252,10 +1143,7 @@ pub enum ClassSourceMemberCapture {
     Proved {
         proof: MemberCaptureProof,
     },
-    StaticNoCapture {
-        #[serde(skip)]
-        target: Box<jarde_java::report::StaticMemberTargetInput>,
-    },
+    StaticNoCapture,
     /// The physical relation is proved, but no constructor use target is claimed.
     StaticDeclaration,
     Refused {
@@ -1263,40 +1151,7 @@ pub enum ClassSourceMemberCapture {
     },
 }
 
-pub use jarde_java::source_proof::{MemberCaptureProof, MemberCaptureRead};
-
-/// A physical, linear bridge from a selected Outer to its direct superclass method.
-/// This is evidence only; the family writer must separately accept every use before hiding it.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct OuterSuperBridgeProof {
-    pub bridge: PhysicalMethodId,
-    pub outer_name: JvmBytes,
-    pub invoke_bci: u32,
-    pub target_method: PhysicalMethodId,
-    pub target_owner: JvmBytes,
-    pub target_name: JvmBytes,
-    pub target_descriptor: JvmBytes,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct OuterSuperCallProof {
-    pub caller: PhysicalMethodId,
-    pub call_bci: u32,
-    pub capture_read_bci: u32,
-    pub argument_bcis: Vec<u32>,
-    pub bridge: OuterSuperBridgeProof,
-}
-
-/// Complete physical use census within the selected input and request-visible scope. It does
-/// not by itself prove Java source overload binding; the writer must establish that separately.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct OuterSuperBridgeClosureProof {
-    pub bridge: OuterSuperBridgeProof,
-    pub calls: Vec<OuterSuperCallProof>,
-}
+pub use jarde_java::class_unit::model::{MemberCaptureProof, MemberCaptureRead};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1309,9 +1164,19 @@ pub struct ClassSourceMemberRelation {
 }
 
 pub use jarde_java::bridge::ClassSourceBridgeProof;
-pub use jarde_java::source_proof::{ClassSourceEnumSwitchEntry, ClassSourceEnumSwitchProof};
+pub use jarde_java::class_unit::channels::initializers::{
+    ClassSourceInitializerField, ClassSourceInitializerProof,
+};
+pub use jarde_java::class_unit::model::{ClassSourceEnumSwitchEntry, ClassSourceEnumSwitchProof};
 
-pub use jarde_java::source_proof::{ClassSourceInitializerField, ClassSourceInitializerProof};
+pub(crate) type ClassSourceEnumConstantProof =
+    jarde_java::class_unit::channels::enum_unit::ClassSourceEnumConstantProof<ClassSourceMethod>;
+pub(crate) type ProvedEnumConstantGroup =
+    jarde_java::class_unit::channels::enum_unit::ProvedEnumConstantGroup<ClassSourceMethod>;
+pub(crate) type ProvedEnumConstantBodyGroup =
+    jarde_java::class_unit::channels::enum_unit::ProvedEnumConstantBodyGroup<ClassSourceMethod>;
+pub(crate) type ProvedEnumBodyConstant =
+    jarde_java::class_unit::channels::enum_unit::ProvedEnumBodyConstant<ClassSourceMethod>;
 
 /// The class-text projection inputs one root's assembled [`ClassSourceReport::text`] was staged
 /// with, retained as the facts of that first pass — never recomputed, and never a second decision.
@@ -1359,79 +1224,13 @@ impl ClassSourceProjectionInputs {
     }
 }
 
-/// One member's projected text, as the first pass placed it into the assembled class text.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClassSourceProjectedMemberText {
-    /// The unchanged physical `method_info` table index of the member this text substitutes.
-    pub member: u64,
-    /// The composed text: the member's own declaration and markers, the projection's added
-    /// marker lines, and the projected body placed inside them.
-    pub text: String,
-    /// The projected body this text was placed from, with the anchors a later re-spelling of
-    /// that body needs. `None` for a projection this report states as text only — a renamed
-    /// lambda companion, an array-constructor rewrite — whose body a later channel may keep but
-    /// not re-spell, because no anchor table was emitted for it.
-    pub emission: Option<ClassSourceProjectedMemberEmission>,
-}
-
-/// The re-spellable half of one projected member text: the emitted body and its own anchor table.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClassSourceProjectedMemberEmission {
-    /// The emitted body artifact: envelope comments, braces, statements — the text a projection
-    /// re-emitted from the member's own same-run program with its edits applied.
-    pub body: String,
-    /// The marker lines the projection added beside the member's own markers.
-    pub extra_markers: Vec<String>,
-    /// The emitted body's anchor table: byte ranges in `body` with the physical instruction
-    /// positions their nodes came from. Only segments anchored to this member are retained; a
-    /// spliced-in donor body (an inlined companion) keeps its own member's anchors and is not
-    /// re-spellable through this table.
-    pub segments: Vec<ClassSourceBodySegment>,
-}
-
-/// One anchor of a projected member emission: a byte range and the physical positions it states.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClassSourceBodySegment {
-    /// Start of the range, in bytes of [`ClassSourceProjectedMemberEmission::body`].
-    pub start: u64,
-    /// End of the range, in bytes of the same body.
-    pub end: u64,
-    /// The bytecode indexes of the physical instructions this range's nodes came from.
-    pub bcis: Vec<u32>,
-}
-
-/// The root's own enum-constant projection as staged texts: the constants list, the source
-/// constructors and the static initializer suffix, with the physical indices they replace or
-/// omit. A stopped or refused proof never reaches this retention.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClassSourceEnumProjectionTexts {
-    /// Physical field indices of the projected enum constants.
-    pub constant_field_indices: Vec<u64>,
-    /// The backing array field the projection's constants replaced.
-    pub backing_field_index: u64,
-    /// Physical method indices the projection omits (`values`/`valueOf` and the like).
-    pub implicit_method_indices: Vec<u64>,
-    /// The constants list text, as placed.
-    pub constants_text: String,
-    /// The source constructor texts, each with the physical method index it replaces.
-    pub constructor_texts: Vec<ClassSourceEnumConstructorText>,
-    /// The proved static initializer suffix, when one was staged.
-    pub initializer_text: Option<String>,
-}
-
-/// One enum constructor the projection re-spelled, keyed by the member it replaces.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClassSourceEnumConstructorText {
-    /// The unchanged physical `method_info` table index of the constructor.
-    pub member: u64,
-    /// The source constructor text, as placed.
-    pub text: String,
-}
+/// The projection texts `jarde_java` owns: a member's projected text, its re-spellable emission
+/// and the emission's anchors, as the first pass placed them into the assembled class text; the
+/// root's own enum-constant projection, as the texts it staged.
+pub use jarde_java::class_unit::model::{
+    ClassSourceBodySegment, ClassSourceEnumConstructorText, ClassSourceEnumProjectionTexts,
+    ClassSourceProjectedMemberEmission, ClassSourceProjectedMemberText,
+};
 
 // ---------------------------------------------------------------------------------------------
 // The class file's flags, as source spells them
@@ -1444,12 +1243,9 @@ pub struct ClassSourceEnumConstructorText {
 // wins, that an interface is abstract by its kind, and that a body-less member is `abstract` or
 // `native` are all read from the same table, below.
 
-/// `ACC_PUBLIC` (JVMS 4.1-B).
+/// `ACC_PUBLIC` (JVMS 4.1-B), as the tests' own flag vocabulary.
+#[cfg(test)]
 const ACC_PUBLIC: u16 = 0x0001;
-/// `ACC_PRIVATE` (JVMS 4.1-B).
-const ACC_PRIVATE: u16 = 0x0002;
-/// `ACC_PROTECTED` (JVMS 4.1-B).
-const ACC_PROTECTED: u16 = 0x0004;
 /// `ACC_FINAL` (JVMS 4.1-B).
 const ACC_FINAL: u16 = 0x0010;
 /// `ACC_STATIC` (JVMS 4.1-B/4.5-A/4.6-A): a class's own `static` describes a nesting this
@@ -1496,7 +1292,7 @@ fn field_type(descriptor: &[u8]) -> Option<String> {
 
 /// Adapt the physical member names to Java's shared marker spelling.
 fn label(item: &MethodItem) -> String {
-    jarde_java::source_proof::member_label(&item.name, &item.descriptor)
+    jarde_java::class_unit::channels::source_proof::member_label(&item.name, &item.descriptor)
 }
 
 /// One member's declaration as this presentation spells it, with the marker its spelling needs.
@@ -2492,7 +2288,7 @@ pub(crate) fn same_class_field_use_note(
     Ok(format!("same-class uses at {}", sites.join(", ")))
 }
 
-pub(crate) use jarde_java::generic_source_proof::charge_signature_type_proof;
+pub(crate) use jarde_java::class_unit::channels::generic_decl::charge_signature_type_proof;
 
 fn charge_field_write_source_proof(
     source: &SameClassFieldWriteSource,
@@ -3059,8 +2855,12 @@ pub(crate) enum SignatureProjection {
 /// Decide one generic method-header projection from this member's own Signature, an already
 /// published class-variable scope, and a typed return candidate from the same recovery run.
 /// Syntax/erasure failures are refusals; budget and cancellation remain operation stops.
+/// `disposition` is the caller's local row state: it is read into the overlay and written back
+/// from it on every result, so the caller alone owns where the row's disposition lives.
 pub(crate) fn project_method_signature(
     record: &mut ClassSourceMethod,
+    disposition: &mut GenericSignatureDisposition,
+    enum_signatures: &mut EnumConstructorSignatures,
     member: &MemberHeader,
     attributes: &MemberAttributes,
     candidate: Option<&GenericReturnCandidate>,
@@ -3085,18 +2885,21 @@ pub(crate) fn project_method_signature(
             && member.name.raw().0 == b"<init>"
             && member.descriptor.raw().0 == b"(Ljava/lang/String;ILjava/lang/String;)V"
         {
-            record.enum_constructor_source_tail = EnumConstructorSourceTail::SingleString;
+            enum_signatures.record(
+                &record.item.identity,
+                record.item.index,
+                EnumConstructorSignature::recognized(EnumConstructorSourceTail::SingleString),
+            );
         }
         return project_member_inner_descriptor_path(record, candidate, budget)
             .map(|()| SignatureProjection::Settled);
     }
-    let mut projection = record.take_generic_call_projection_state();
-    let previous_constructor_tail = projection.enum_constructor_source_tail;
-    let previous_constructor_erasure_refused =
-        projection.enum_constructor_signature_erasure_refused;
+    let mut projection = record.take_generic_call_projection_state(*disposition);
+    let mut constructor_signature = enum_signatures.of(&record.item.identity, record.item.index);
     let result = project_method_signature_with_state(
         record,
         &mut projection,
+        &mut constructor_signature,
         member,
         attributes,
         candidate,
@@ -3115,12 +2918,16 @@ pub(crate) fn project_method_signature(
         unproved_this_delegate_bci,
         budget,
     );
-    if result.is_err() {
-        projection.enum_constructor_source_tail = previous_constructor_tail;
-        projection.enum_constructor_signature_erasure_refused =
-            previous_constructor_erasure_refused;
+    // A stop leaves the previous fact in place; only a settled projection publishes this call's.
+    if result.is_ok() {
+        enum_signatures.record(
+            &record.item.identity,
+            record.item.index,
+            constructor_signature,
+        );
     }
-    record.install_generic_call_projection_state(projection);
+    *disposition = projection.generic_signature;
+    record.restore_generic_call_projection_state(projection);
     result
 }
 
@@ -3128,6 +2935,7 @@ pub(crate) fn project_method_signature(
 pub(crate) fn project_method_signature_with_state(
     record: &ClassSourceMethod,
     projection: &mut GenericCallProjectionState,
+    constructor_signature: &mut EnumConstructorSignature,
     member: &MemberHeader,
     attributes: &MemberAttributes,
     candidate: Option<&GenericReturnCandidate>,
@@ -3172,13 +2980,14 @@ pub(crate) fn project_method_signature_with_state(
             .0;
         let parsed = parse_method_signature(&raw, budget)?;
         let name = &member.name.raw().0;
-        projection.enum_constructor_source_tail =
-            jarde_java::source_proof::enum_constructor_source_tail(
+        *constructor_signature = EnumConstructorSignature::recognized(
+            jarde_java::class_unit::channels::source_proof::enum_constructor_source_tail(
                 shells.len(),
                 name,
                 &member.descriptor.raw().0,
                 &parsed,
-            );
+            ),
+        );
         let erasure = prove_method_signature_erasure_with_class_scope(
             &parsed,
             &member.descriptor.raw().0,
@@ -3189,7 +2998,7 @@ pub(crate) fn project_method_signature_with_state(
         let no_body_generic = matches!(record.outcome, ClassSourceOutcome::NoBody)
             && !parsed.type_parameters.is_empty();
         let class_scope_constructor =
-            jarde_java::generic_source_proof::class_scope_constructor_is_candidate(
+            jarde_java::class_unit::channels::generic_decl::class_scope_constructor_is_candidate(
                 &name,
                 &parsed,
                 class_signature_present,
@@ -3415,13 +3224,17 @@ pub(crate) fn project_method_signature_with_state(
         }
         Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => Err(error),
         Err(error) => {
-            projection.enum_constructor_signature_erasure_refused =
-                projection.enum_constructor_source_tail.is_recognized()
-                    && matches!(
-                        &error,
-                        Error::InvalidInput { code, .. }
-                            if code == "jvm_signature_erasure_mismatch"
-                    );
+            // The old ordinary projection always re-decided the special-erasure refusal here:
+            // any other failure keeps the parsed source tail without that refusal, and only the
+            // VM-injected name/ordinal mismatch marks it.
+            *constructor_signature = if matches!(
+                &error,
+                Error::InvalidInput { code, .. } if code == "jvm_signature_erasure_mismatch"
+            ) {
+                constructor_signature.refuse_special_erasure()
+            } else {
+                EnumConstructorSignature::recognized(constructor_signature.source_tail())
+            };
             projection
                 .refuse_generic(record, &error.to_string(), budget)
                 .map(|()| SignatureProjection::Settled)
@@ -3441,7 +3254,7 @@ pub(crate) fn staged_same_class_generic_method_contract_with_state(
 ) -> Result<Option<SameClassGenericMethodContract>> {
     staged_same_class_generic_method_contract_facts(
         record,
-        state.generic_signature_projected,
+        state.generic_signature.is_projected(),
         state.declaration.is_some(),
         member,
         attributes,
@@ -3526,6 +3339,9 @@ pub(crate) fn same_class_generic_method_contract_from_signature(
 /// erasure and source-type spelling machinery; it does not infer a type from emitted text.
 pub(crate) fn project_member_family_generic_signature(
     record: &mut ClassSourceMethod,
+    disposition: GenericSignatureDisposition,
+    generic_returns: &jarde_java::class_unit::GenericReturnCandidates,
+    body_proof: Option<&SameClassGenericMethodBodyProof>,
     member: &MemberHeader,
     attributes: &MemberAttributes,
     bytes: &[u8],
@@ -3540,11 +3356,11 @@ pub(crate) fn project_member_family_generic_signature(
     budget: &mut Budget,
 ) -> Result<()> {
     let shells = attribute_shells(member, b"Signature");
-    jarde_java::generic_source_proof::prove_member_family_signature_source_slice(
+    jarde_java::class_unit::channels::generic_decl::prove_member_family_signature_source_slice(
         shells.len(),
         class_scope,
         record.markers.len(),
-        record.generic_signature_refused,
+        disposition.is_refused(),
         !record.annotations.attributes.is_empty()
             || !record.parameter_annotations.attributes.is_empty()
             || !record.type_annotations.attributes.is_empty(),
@@ -3559,7 +3375,7 @@ pub(crate) fn project_member_family_generic_signature(
         })?
         .0;
     let parsed = parse_method_signature(&raw, budget)?;
-    jarde_java::generic_source_proof::prove_member_family_method_scope(&parsed)?;
+    jarde_java::class_unit::channels::generic_decl::prove_member_family_method_scope(&parsed)?;
     prove_method_signature_erasure_with_class_scope(
         &parsed,
         &member.descriptor.raw().0,
@@ -3568,9 +3384,13 @@ pub(crate) fn project_member_family_generic_signature(
         budget,
     )?;
 
-    let proof = record.same_class_generic_body_proof.as_ref();
+    // The owning class's collections hold this member's own same-run candidate and committed body
+    // proof; a row of another physical class reads none, so no family proof can borrow evidence
+    // from the other side.
+    let candidate = generic_returns.of(&record.item.identity, record.item.index);
+    let proof = body_proof;
     let (declaration, classification) =
-        jarde_java::generic_source_proof::member_family_generic_declaration(
+        jarde_java::class_unit::channels::generic_decl::member_family_generic_declaration(
             &member.name.raw().0,
             &member.descriptor.raw().0,
             record.item.access_flags,
@@ -3593,7 +3413,7 @@ pub(crate) fn project_member_family_generic_signature(
             &attributes.throws,
             !attributes.throws_raw.is_empty(),
             &parsed,
-            record.same_run_generic_return.as_ref(),
+            candidate,
             proof,
             proof.is_none_or(|proof| proof.method == record.item.identity),
             class_flags,
@@ -3608,7 +3428,10 @@ pub(crate) fn project_member_family_generic_signature(
     // `record` is a family-writer clone. Drop only the independently recorded scope refusal;
     // `project_generic` replaces it with the successful family-scope note below.
     record.markers.clear();
-    record.project_generic(declaration, &raw, classification, budget)
+    // `record` is a family-writer clone: the projection updates a local draft only, so no
+    // caller's row state changes before this `Result` is checked.
+    let mut draft = disposition;
+    record.project_generic(&mut draft, declaration, &raw, classification, budget)
 }
 
 /// Spell one generic constructor only after its same-run body candidate, Signature erasure, and
@@ -3632,7 +3455,7 @@ fn generic_constructor_declaration(
     class_signature_present: bool,
     budget: &mut Budget,
 ) -> Result<(String, &'static str)> {
-    jarde_java::generic_source_proof::generic_constructor_declaration(
+    jarde_java::class_unit::channels::generic_decl::generic_constructor_declaration(
         &record.item.name.raw().0,
         &record.item.descriptor.raw().0,
         record.item.access_flags,
@@ -3674,7 +3497,7 @@ fn prove_no_body_generic_hierarchy(
     class_interfaces: &[Vec<u8>],
     budget: &mut Budget,
 ) -> Result<()> {
-    jarde_java::generic_source_proof::prove_no_body_generic_hierarchy(
+    jarde_java::class_unit::channels::generic_decl::prove_no_body_generic_hierarchy(
         record.no_body_kind,
         &record.item.name.raw().0,
         class_internal,
@@ -3914,7 +3737,7 @@ fn body_method_local_generic_throws_declaration(
     class_signature_present: bool,
     budget: &mut Budget,
 ) -> Option<Result<String>> {
-    jarde_java::generic_source_proof::body_method_local_generic_throws_declaration(
+    jarde_java::class_unit::channels::generic_decl::body_method_local_generic_throws_declaration(
         &record.item.name.raw().0,
         &record.item.descriptor.raw().0,
         record.item.access_flags,
@@ -3952,7 +3775,7 @@ fn static_method_local_generic_throws_declaration(
     class_signature_present: bool,
     budget: &mut Budget,
 ) -> Option<Result<String>> {
-    jarde_java::generic_source_proof::static_method_local_generic_throws_declaration(
+    jarde_java::class_unit::channels::generic_decl::static_method_local_generic_throws_declaration(
         &record.item.name.raw().0,
         &record.item.descriptor.raw().0,
         record.item.access_flags,
@@ -3983,7 +3806,7 @@ fn no_body_generic_method_declaration(
     class_scope: &[TypeParameterErasure],
     budget: &mut Budget,
 ) -> Result<String> {
-    jarde_java::generic_source_proof::no_body_generic_method_declaration(
+    jarde_java::class_unit::channels::generic_decl::no_body_generic_method_declaration(
         &record.item.name.raw().0,
         &record.item.descriptor.raw().0,
         record.item.access_flags,
@@ -4019,10 +3842,11 @@ fn ordinary_parameterized_declaration(
     class_scope: &[TypeParameterErasure],
     budget: &mut Budget,
 ) -> Result<(String, &'static str)> {
-    let proof = projection
-        .and_then(|state| state.same_class_generic_body_proof.as_ref())
-        .or(record.same_class_generic_body_proof.as_ref());
-    jarde_java::generic_source_proof::ordinary_parameterized_declaration(
+    // Only this projection's own overlay can carry a tentative body proof: the ordinary per-member
+    // path runs before any component commits one, and a committed proof stays in the class's own
+    // collection.
+    let proof = projection.and_then(|state| state.same_class_generic_body_proof.as_ref());
+    jarde_java::class_unit::channels::generic_decl::ordinary_parameterized_declaration(
         &record.item.name.raw().0,
         &record.item.descriptor.raw().0,
         record.item.access_flags,
@@ -4071,7 +3895,7 @@ fn generic_void_body_declaration(
     resolved_inner_classes: &[ResolvedInnerClass],
     budget: &mut Budget,
 ) -> Option<Result<String>> {
-    jarde_java::generic_source_proof::generic_void_body_declaration(
+    jarde_java::class_unit::channels::generic_decl::generic_void_body_declaration(
         &record.item.name.raw().0,
         &record.item.descriptor.raw().0,
         record.item.access_flags,
@@ -4106,7 +3930,7 @@ fn generic_method_body_declaration(
             "body certificate does not match a preservable generic method declaration",
         ));
     }
-    jarde_java::generic_source_proof::generic_method_body_declaration(
+    jarde_java::class_unit::channels::generic_decl::generic_method_body_declaration(
         &record.item.name.raw().0,
         &record.item.descriptor.raw().0,
         record.item.access_flags,
@@ -4131,7 +3955,7 @@ fn generic_method_declaration(
     method_local_throws_proved: bool,
     first_bound_spelling: Option<&str>,
 ) -> Result<String> {
-    jarde_java::generic_source_proof::generic_method_declaration(
+    jarde_java::class_unit::channels::generic_decl::generic_method_declaration(
         &record.item.name.raw().0,
         &record.item.descriptor.raw().0,
         record.item.access_flags,
@@ -4163,7 +3987,7 @@ fn generic_null_instance_method_declaration(
     class_signature_present: bool,
     budget: &mut Budget,
 ) -> Option<Result<String>> {
-    jarde_java::generic_source_proof::generic_null_instance_method_declaration(
+    jarde_java::class_unit::channels::generic_decl::generic_null_instance_method_declaration(
         &record.item.name.raw().0,
         &record.item.descriptor.raw().0,
         record.item.access_flags,
@@ -4325,34 +4149,6 @@ pub(crate) fn spell_method(
     spelled
 }
 
-/// Spells one field's declaration, and the marker its own spelling needs.
-///
-/// `constant` is the value the field's own `ConstantValue` attribute (JVMS 4.7.2) states, as the
-/// read that resolved it published it: a field with one is written `<declaration> = <literal>`, and
-/// a field that declares no such attribute — or one whose value this presentation has no literal
-/// for — is written without an initializer at all. Nothing is inferred from a `<clinit>` or a use
-/// site, so the one `=` this presentation writes is the one the field's own attribute states.
-fn spell_field_declaration(
-    item: &FieldItem,
-    source_names: SourceClassNames<'_>,
-    constant: Option<&MemberDefault>,
-) -> Spelled {
-    let (declaration, marker) = jarde_java::declaration::spell_field_declaration(
-        &item.name,
-        &item.descriptor,
-        item.access_flags,
-        source_names,
-        constant,
-    );
-    Spelled {
-        declaration,
-        marker,
-        annotations: MemberAnnotationUses::default(),
-        parameter_annotations: ParameterAnnotationUses::default(),
-        type_annotations: TypeAnnotationUses::default(),
-    }
-}
-
 fn field_declaration_with_type(
     item: &FieldItem,
     ty: &str,
@@ -4471,7 +4267,7 @@ pub(crate) fn project_field_signature(
             }
         }
 
-        jarde_java::generic_source_proof::prove_field_signature_source(
+        jarde_java::class_unit::channels::generic_decl::prove_field_signature_source(
             record.declaration.is_some(),
             record.markers.is_empty(),
             &record.item.name.raw().0,
@@ -4577,7 +4373,7 @@ pub(crate) fn project_field_signature(
 // ---------------------------------------------------------------------------------------------
 
 // Shared Java writer; the physical records and final publication remain here.
-use jarde_java::source_proof::{
+use jarde_java::class_unit::channels::source_proof::{
     Artifact, Placed, artifact, block_member, block_member_text_bytes, comment_name,
     declaration_member, declaration_member_text_bytes, indent, placed_artifact_span,
 };
@@ -4590,25 +4386,7 @@ pub(crate) fn field_member_text(field: &ClassSourceField, declaration: &str) -> 
 
 /// One member written as its markers alone: nothing else about it can be spelled.
 fn comment_member(markers: &[String]) -> String {
-    jarde_java::source_proof::comment_member(markers)
-}
-
-/// The stable code of one execution plane's stop, or `None` when the plane is `Complete`.
-fn stop_code(execution: &ExecutionReport) -> Option<String> {
-    match execution {
-        ExecutionReport::Complete { .. } => None,
-        ExecutionReport::Partial { reason, .. } | ExecutionReport::Failed { reason, .. } => {
-            Some(match reason {
-                TerminationReason::BudgetExceeded { dimension } => {
-                    format!("budget_exceeded_{}", budget_dimension_code(*dimension))
-                }
-                TerminationReason::Error { code } | TerminationReason::Unsupported { code } => {
-                    code.clone()
-                }
-            })
-        }
-        ExecutionReport::Cancelled { .. } => Some("cancelled".to_owned()),
-    }
+    jarde_java::class_unit::channels::source_proof::comment_member(markers)
 }
 
 /// The markers one recovered member carries, in the order the text writes them.
@@ -4710,17 +4488,16 @@ impl ClassSourceDeclaration {
             annotation_refusals: Vec::new(),
             generic_signature: None,
             generic_refusal: None,
-            generic_type_parameters: None,
-            generic_scope: None,
-            header_interface_arguments: Vec::new(),
         })
     }
 
     /// Project the class's own Signature only after its parent identities and variable erasures
     /// agree with the physical header — and, for a `$`-nested name, after its own
     /// `InnerClasses` self row proves the member position (the fold's row criteria). The
-    /// returned scope is handed to member signatures only when the complete class header was
-    /// published.
+    /// returned header is the one this publication's scope and type-parameter text, handed to
+    /// member signatures and to the fold only when the complete class header was published.
+    /// The paired names are the `implements` entries whose published header carries that
+    /// interface's own type arguments. Absence and every stop return no pair.
     pub(crate) fn project_generic_signature(
         &mut self,
         bytes: &[u8],
@@ -4734,7 +4511,7 @@ impl ClassSourceDeclaration {
             usize,
             &mut Budget,
         ) -> Result<ClassHeaderParentProof>,
-    ) -> Result<Option<ClassSignatureErasureProof>> {
+    ) -> Result<Option<(ClassGenericHeader, Vec<Vec<u8>>)>> {
         let signatures: Vec<_> = shells
             .iter()
             .filter(|shell| shell.name.raw().0 == b"Signature")
@@ -4743,7 +4520,7 @@ impl ClassSourceDeclaration {
         if signatures.is_empty() {
             return Ok(None);
         }
-        let result = (|| -> Result<Option<(String, ClassSignatureErasureProof, Vec<Vec<u8>>)>> {
+        let result = (|| -> Result<Option<(String, ClassGenericHeader, Vec<Vec<u8>>)>> {
             let raw = attribute_facts(bytes, &signatures, pool, budget)?
                 .signature
                 .ok_or_else(|| {
@@ -4754,14 +4531,16 @@ impl ClassSourceDeclaration {
                 })?;
             let parsed = parse_class_signature(&raw.0, budget)?;
             let Some(shape) =
-                jarde_java::generic_source_proof::class_signature_source_shape(&parsed)
+                jarde_java::class_unit::channels::generic_decl::class_signature_source_shape(
+                    &parsed,
+                )
             else {
                 return Ok(None);
             };
             self.generic_signature = Some(raw.clone());
             let facts = &self.item.declaration;
             let (_, _, interface_only) = shape;
-            if !jarde_java::generic_source_proof::class_signature_source_header_is_eligible(
+            if !jarde_java::class_unit::channels::generic_decl::class_signature_source_header_is_eligible(
                 &self.name,
                 facts.access_flags,
                 shells,
@@ -4775,14 +4554,14 @@ impl ClassSourceDeclaration {
             // the chain head's exact code and message, so a row that does not join, a local or
             // anonymous shape, or a synthetic `$`-spelled top-level class stays blocked.
             if self.name.contains('$')
-                && !crate::member_inner::prove_nested_member_position(
+                && !jarde_java::class_unit::channels::nested_family::prove_nested_member_position(
                     &facts.this_class.raw().0,
                     facts.access_flags,
                     nesting,
                     budget,
                 )?
             {
-                return jarde_java::generic_source_proof::class_signature_own_header_refusal(
+                return jarde_java::class_unit::channels::generic_decl::class_signature_own_header_refusal(
                     interface_only,
                     "class kind, nesting, name, or type-use annotations lack a faithful generic header position",
                 );
@@ -4790,7 +4569,7 @@ impl ClassSourceDeclaration {
             let physical_super = match facts.super_class.as_ref() {
                 Some(physical_super) => physical_super,
                 None => {
-                    return jarde_java::generic_source_proof::class_signature_own_header_refusal(
+                    return jarde_java::class_unit::channels::generic_decl::class_signature_own_header_refusal(
                         interface_only,
                         "physical superclass is absent",
                     );
@@ -4799,7 +4578,7 @@ impl ClassSourceDeclaration {
             if facts.access_flags & ACC_INTERFACE != 0
                 && physical_super.raw().0 != b"java/lang/Object"
             {
-                return jarde_java::generic_source_proof::class_signature_own_header_refusal(
+                return jarde_java::class_unit::channels::generic_decl::class_signature_own_header_refusal(
                     interface_only,
                     "interface physical superclass is not java/lang/Object",
                 );
@@ -4816,7 +4595,7 @@ impl ClassSourceDeclaration {
                 budget,
             )?;
             let Some((declaration, type_parameters, header_interface_arguments)) =
-                jarde_java::generic_source_proof::project_class_signature_source_header(
+                jarde_java::class_unit::channels::generic_decl::project_class_signature_source_header(
                     parsed,
                     &proof,
                     shape,
@@ -4836,17 +4615,21 @@ impl ClassSourceDeclaration {
                 CountedBudgetDimension::OutputBytes,
                 u64::try_from(declaration.len()).unwrap_or(u64::MAX),
             )?;
-            // Recorded only past the last fallible step of the closure, so a stop never
-            // leaves a carried header beside a refusal.
-            self.generic_type_parameters = type_parameters;
-            Ok(Some((declaration, proof, header_interface_arguments)))
+            // Built only past the last fallible step of the closure, so a stop never leaves a
+            // carried header beside a refusal.
+            Ok(Some((
+                declaration,
+                ClassGenericHeader {
+                    scope: proof,
+                    type_parameters,
+                },
+                header_interface_arguments,
+            )))
         })();
         match result {
-            Ok(Some((declaration, proof, header_interface_arguments))) => {
+            Ok(Some((declaration, header, header_interface_arguments))) => {
                 self.declaration = declaration;
-                self.generic_scope = Some(proof.clone());
-                self.header_interface_arguments = header_interface_arguments;
-                Ok(Some(proof))
+                Ok(Some((header, header_interface_arguments)))
             }
             Ok(None) => {
                 // Nothing was published, so no entry may claim a header that carries type
@@ -4855,17 +4638,14 @@ impl ClassSourceDeclaration {
                 // interface-only class whose own header gates did not pass) leaves the physical
                 // declaration exactly as it was.
                 self.generic_signature = None;
-                self.header_interface_arguments = Vec::new();
                 Ok(None)
             }
             Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => {
                 self.generic_refusal = Some(format!("projection stopped: {error}"));
-                self.header_interface_arguments = Vec::new();
                 Err(error)
             }
             Err(error) => {
                 self.generic_refusal = Some(error.to_string());
-                self.header_interface_arguments = Vec::new();
                 Ok(None)
             }
         }
@@ -4877,7 +4657,7 @@ impl ClassSourceDeclaration {
         pool: &[CpEntryFacts],
         source_names: SourceClassNames<'_>,
     ) -> Self {
-        jarde_java::metadata_literal::spell_class_annotation_uses(
+        jarde_java::class_unit::channels::metadata_unit::spell_class_annotation_uses(
             &attributes,
             pool,
             source_names,
@@ -4897,7 +4677,7 @@ pub(crate) fn proved_package_info_source(
     structure_complete: bool,
     execution: &ExecutionReport,
 ) -> std::result::Result<String, &'static str> {
-    jarde_java::metadata_literal::proved_package_info_source(
+    jarde_java::class_unit::channels::metadata_unit::proved_package_info_source(
         facts,
         class_version,
         structure_complete,
@@ -4924,7 +4704,10 @@ impl ClassSourceField {
     }
 
     /// One field record with the spelling the text writes for it, initializer included when the
-    /// field's own `ConstantValue` attribute states one.
+    /// field's own `ConstantValue` attribute (JVMS 4.7.2) states one. Nothing is inferred from a
+    /// `<clinit>` or a use site, so the one `=` this presentation writes is the one the field's own
+    /// attribute states. The root only prepares the physical annotation metadata; the one field
+    /// declaration policy writes the proved type uses into the type's own slot.
     pub(crate) fn of(
         item: FieldItem,
         source_names: SourceClassNames<'_>,
@@ -4932,9 +4715,8 @@ impl ClassSourceField {
         annotations: MemberAnnotationFacts,
         pool: &[CpEntryFacts],
     ) -> Self {
-        let mut spelled = spell_field_declaration(&item, source_names, constant);
         let mut member_annotations =
-            spell_member_annotation_uses(annotations.declaration.clone(), pool, source_names);
+            spell_member_annotation_uses(annotations.declaration, pool, source_names);
         let type_annotations = spell_type_annotation_uses(
             annotations.type_uses,
             TypeUseOwner::Field,
@@ -4945,15 +4727,22 @@ impl ClassSourceField {
             None,
             source_names,
         );
-        jarde_java::declaration::place_field_annotations(
-            &mut spelled.declaration,
-            &item.descriptor.raw().0,
+        let (declaration, marker) = jarde_java::declaration::spell_field_declaration(
+            &item.name,
+            &item.descriptor,
+            item.access_flags,
             source_names,
+            constant,
             &type_annotations.field_uses,
             &mut member_annotations,
         );
-        spelled.annotations = member_annotations;
-        spelled.type_annotations = type_annotations;
+        let spelled = Spelled {
+            declaration,
+            marker,
+            annotations: member_annotations,
+            parameter_annotations: ParameterAnnotationUses::default(),
+            type_annotations,
+        };
         let markers = markers_of(&spelled);
         Self {
             item,
@@ -4970,7 +4759,7 @@ impl ClassSourceMethod {
     /// Adapt test facts to Java's integer-name placement policy.
     #[cfg(test)]
     pub(crate) fn integer_constant_projection_text(&self, body: &str) -> Option<String> {
-        jarde_java::source_proof::integer_constant_projection_text(
+        jarde_java::class_unit::channels::source_proof::integer_constant_projection_text(
             self.declaration.as_deref(),
             match &self.outcome {
                 ClassSourceOutcome::Recovered { report, .. } => Some(report.as_ref()),
@@ -4993,7 +4782,7 @@ impl ClassSourceMethod {
     /// projection through [`jarde_java::bridge`], which composes this text itself.
     #[cfg(test)]
     pub(crate) fn assert_projection_text(&self, body: &str) -> Option<String> {
-        jarde_java::source_proof::assert_projection_text(
+        jarde_java::class_unit::channels::source_proof::assert_projection_text(
             self.declaration.as_deref(),
             match &self.outcome {
                 ClassSourceOutcome::Recovered { report, .. } => Some(report.as_ref()),
@@ -5007,7 +4796,7 @@ impl ClassSourceMethod {
     /// The one physical-recovery marker that may be replaced by a later complete family re-run.
     /// It remains on this physical record; only the separately assembled source text omits it.
     pub(crate) fn has_only_explanation_marker(&self) -> bool {
-        jarde_java::source_proof::has_only_explanation_marker(
+        jarde_java::class_unit::channels::source_proof::has_only_explanation_marker(
             match &self.outcome {
                 ClassSourceOutcome::Recovered { report, .. } => Some(report.as_ref()),
                 _ => None,
@@ -5019,8 +4808,12 @@ impl ClassSourceMethod {
     }
 
     /// Stage the entire declaration, body placement and source note before publishing them.
+    ///
+    /// The caller owns the disposition: a publication sets `disposition` to `Projected`, and a
+    /// member this outcome cannot place, or a budget stop, leaves it as it was.
     pub(crate) fn project_generic(
         &mut self,
+        disposition: &mut GenericSignatureDisposition,
         declaration: String,
         signature: &[u8],
         proof: &str,
@@ -5056,16 +4849,18 @@ impl ClassSourceMethod {
         self.declaration = Some(declaration);
         self.text = text;
         self.markers = markers;
-        self.generic_signature_refused = false;
-        self.generic_signature_projected = true;
+        *disposition = GenericSignatureDisposition::Projected;
         Ok(())
     }
 
     /// A typed-only method reference cannot be left under a raw descriptor header if its
     /// class-source Signature transaction failed (including an output-budget stop). Retain the
     /// physical report for inspection, but publish only an explicit incomplete-source marker.
-    pub(crate) fn withhold_unprojected_functional_body(&mut self) {
-        if self.generic_signature_projected {
+    pub(crate) fn withhold_unprojected_functional_body(
+        &mut self,
+        disposition: GenericSignatureDisposition,
+    ) {
+        if disposition.is_projected() {
             return;
         }
         let marker = format!(
@@ -5115,7 +4910,7 @@ impl ClassSourceMethod {
     /// indentation, so a marker written beside the declaration does not fail it, while a body
     /// another projection already rewrote does. Such a member keeps its physical presentation.
     pub(crate) fn matches_current_text(&self, recovery_text: &str) -> bool {
-        jarde_java::source_proof::matches_current_text(
+        jarde_java::class_unit::channels::source_proof::matches_current_text(
             self.declaration.as_deref(),
             &self.text,
             recovery_text,
@@ -5129,9 +4924,16 @@ impl ClassSourceMethod {
         )
     }
 
-    /// Supply the existing projection facts to the Java-owned declared-cohort replay policy.
-    pub(crate) fn matches_declared_projection_input(&self, budget: &mut Budget) -> Result<bool> {
-        jarde_java::source_proof::matches_declared_projection_input(
+    /// Supply the existing projection facts to the Java-owned declared-cohort replay policy. The
+    /// caller supplies this member's exact committed body proof, which is what the class's own
+    /// [`jarde_java::class_unit::GenericMethodBodyProofs`] holds for the row.
+    pub(crate) fn matches_declared_projection_input(
+        &self,
+        disposition: GenericSignatureDisposition,
+        body_proof: Option<&SameClassGenericMethodBodyProof>,
+        budget: &mut Budget,
+    ) -> Result<bool> {
+        jarde_java::class_unit::channels::source_proof::matches_declared_projection_input(
             self.declaration.as_deref(),
             &self.text,
             match &self.outcome {
@@ -5142,8 +4944,8 @@ impl ClassSourceMethod {
             &self.annotations,
             &self.item.name,
             &self.item.descriptor,
-            self.generic_signature_projected,
-            self.same_class_generic_body_proof.as_ref(),
+            disposition.is_projected(),
+            body_proof,
             budget,
         )
     }
@@ -5194,7 +4996,7 @@ impl ClassSourceMethod {
         declaration_override: Option<&str>,
         extra_markers: &[String],
     ) -> Option<String> {
-        jarde_java::source_proof::projected_body_method_text(
+        jarde_java::class_unit::channels::source_proof::projected_body_method_text(
             self.declaration.as_deref(),
             match &self.outcome {
                 ClassSourceOutcome::Recovered { report, .. } => Some(report.as_ref()),
@@ -5221,7 +5023,7 @@ impl ClassSourceMethod {
         start: usize,
         end: usize,
     ) -> Option<(usize, usize)> {
-        jarde_java::source_proof::projected_body_span(
+        jarde_java::class_unit::channels::source_proof::projected_body_span(
             self.declaration.as_deref(),
             match &self.outcome {
                 ClassSourceOutcome::Recovered { report, .. } => Some(report.as_ref()),
@@ -5243,7 +5045,7 @@ impl ClassSourceMethod {
     /// declaration and annotations come from its own selected physical class; `body` is emitted
     /// from that method's same-run AST at the corresponding nested indentation.
     pub(crate) fn anonymous_projection_text(&self, body: &str) -> Option<String> {
-        jarde_java::source_proof::anonymous_projection_text(
+        jarde_java::class_unit::channels::source_proof::anonymous_projection_text(
             self.declaration.as_deref(),
             matches!(self.outcome, ClassSourceOutcome::Recovered { .. }),
             &self.markers,
@@ -5262,7 +5064,7 @@ impl ClassSourceMethod {
         body: &str,
         declaration_indent: usize,
     ) -> Option<String> {
-        jarde_java::source_proof::anonymous_projection_text_at(
+        jarde_java::class_unit::channels::source_proof::anonymous_projection_text_at(
             self.declaration.as_deref(),
             matches!(self.outcome, ClassSourceOutcome::Recovered { .. }),
             &self.markers,
@@ -5278,7 +5080,7 @@ impl ClassSourceMethod {
     }
 
     pub(crate) fn anonymous_return_projection_text(&self, body: &str) -> Option<String> {
-        jarde_java::source_proof::anonymous_return_projection_text(
+        jarde_java::class_unit::channels::source_proof::anonymous_return_projection_text(
             self.declaration.as_deref(),
             matches!(self.outcome, ClassSourceOutcome::Recovered { .. }),
             &self.markers,
@@ -5296,7 +5098,7 @@ impl ClassSourceMethod {
         body: &jarde_java::report::ClassSourceAnonymousReturn,
         anchors: Vec<MemberFamilyPhysicalAnchor>,
     ) -> Option<MemberFamilyMethodText> {
-        jarde_java::source_proof::anonymous_return_projection(
+        jarde_java::class_unit::channels::source_proof::anonymous_return_projection(
             self.declaration.as_deref(),
             matches!(self.outcome, ClassSourceOutcome::Recovered { .. }),
             &self.markers,
@@ -5319,17 +5121,18 @@ impl ClassSourceMethod {
         )
     }
 
-    /// [`Self::anonymous_return_projection`] for a member whose text must keep what it already
-    /// carries: the projected statements are placed under the member's own **physical prefix** —
-    /// every marker line exactly as the pass that wrote it wrote it, and the declaration's own
-    /// opening line — instead of being composed from the declaration alone.
+    /// [`Self::anonymous_return_projection`] for a member whose text must keep the prefix its writer
+    /// already emitted. That prefix is the annotation lines, then each marker indented one level
+    /// and the declaration line, when the method text begins with that sequence. Otherwise it is
+    /// the annotation lines and the declaration line alone — the shape [`block_member`] writes,
+    /// whose markers sit inside the braces and are not part of the retained prefix.
     ///
-    /// [`jarde_java::source_proof::anonymous_return_projection_text`] composes the member text itself and therefore
+    /// [`jarde_java::class_unit::channels::source_proof::anonymous_return_projection_text`] composes the member text itself and therefore
     /// has to refuse a member that carries a marker (it cannot reproduce one byte for byte: the
     /// generic Signature refusal writes its line one level in, while the recovery-time composer
-    /// writes its own two). Keeping the physical prefix instead makes the placement exact for both
-    /// writers, and the envelope the recovery layer wrote inside the block is dropped exactly as
-    /// the composed placement drops it. `body` is the **statements** form
+    /// writes its own two). The statement placement keeps the matching writer prefix instead, and
+    /// the envelope the recovery layer wrote inside the block is dropped exactly as the composed
+    /// placement drops it. `body` is the **statements** form
     /// [`jarde_java::report::emit_class_source_anonymous_return`] writes, and its expression range
     /// is translated through this placement.
     pub(crate) fn projected_statements_method_text(
@@ -5337,9 +5140,11 @@ impl ClassSourceMethod {
         body: &jarde_java::report::ClassSourceAnonymousReturn,
         anchors: Vec<MemberFamilyPhysicalAnchor>,
     ) -> Option<MemberFamilyMethodText> {
-        jarde_java::source_proof::projected_statements_method_text(
+        jarde_java::class_unit::channels::source_proof::projected_statements_method_text(
             self.declaration.as_deref(),
             matches!(self.outcome, ClassSourceOutcome::Recovered { .. }),
+            &self.markers,
+            &self.annotations,
             &self.text,
             body,
             |text, start, end| MemberFamilyMethodText {
@@ -5393,12 +5198,6 @@ impl ClassSourceMethod {
             text,
             markers,
             outcome: ClassSourceOutcome::NoBody,
-            same_run_generic_return: None,
-            same_class_generic_body_proof: None,
-            generic_signature_refused: false,
-            generic_signature_projected: false,
-            enum_constructor_source_tail: EnumConstructorSourceTail::Unrecognized,
-            enum_constructor_signature_erasure_refused: false,
         }
     }
 
@@ -5416,12 +5215,6 @@ impl ClassSourceMethod {
             type_annotations: spelled.type_annotations,
             markers,
             outcome: ClassSourceOutcome::Unspelled,
-            same_run_generic_return: None,
-            same_class_generic_body_proof: None,
-            generic_signature_refused: false,
-            generic_signature_projected: false,
-            enum_constructor_source_tail: EnumConstructorSourceTail::Unrecognized,
-            enum_constructor_signature_erasure_refused: false,
         }
     }
 
@@ -5456,12 +5249,6 @@ impl ClassSourceMethod {
                 execution,
                 diagnostics,
             },
-            same_run_generic_return: None,
-            same_class_generic_body_proof: None,
-            generic_signature_refused: false,
-            generic_signature_projected: false,
-            enum_constructor_source_tail: EnumConstructorSourceTail::Unrecognized,
-            enum_constructor_signature_erasure_refused: false,
         }
     }
 
@@ -5471,7 +5258,6 @@ impl ClassSourceMethod {
         spelled: Spelled,
         report: Box<RecoveryReport>,
         analysis: ClassSourceRunFacts,
-        same_run_generic_return: Option<GenericReturnCandidate>,
     ) -> Self {
         let mut markers = recovered_markers(&item, &spelled, &report, &analysis);
         let placed = if report.text.is_empty() {
@@ -5500,12 +5286,6 @@ impl ClassSourceMethod {
             text,
             markers,
             outcome: ClassSourceOutcome::Recovered { report, analysis },
-            same_run_generic_return,
-            same_class_generic_body_proof: None,
-            generic_signature_refused: false,
-            generic_signature_projected: false,
-            enum_constructor_source_tail: EnumConstructorSourceTail::Unrecognized,
-            enum_constructor_signature_erasure_refused: false,
         }
     }
 
@@ -5576,17 +5356,7 @@ fn markers_of(spelled: &Spelled) -> Vec<String> {
     markers
 }
 
-use jarde_java::source_proof::prefix_method_annotations;
-
-/// The text-only portion of a proved enum projection. The physical member records remain intact.
-pub(crate) struct EnumConstantSourceProjection {
-    constant_field_indices: Vec<u64>,
-    backing_field_index: u64,
-    implicit_method_indices: Vec<u64>,
-    constants_text: String,
-    constructor_texts: Vec<(u64, String)>,
-    initializer_text: Option<String>,
-}
+use jarde_java::class_unit::channels::source_proof::prefix_method_annotations;
 
 /// The already-proved choices and bookkeeping that control one class-text assembly.
 pub(crate) struct ClassSourceTextContext<'a> {
@@ -5595,9 +5365,9 @@ pub(crate) struct ClassSourceTextContext<'a> {
     pub(crate) declared_methods: u64,
     pub(crate) member_table: Option<&'a MemberTableStop>,
     pub(crate) execution: &'a ExecutionReport,
-    pub(crate) enum_projection: Option<&'a EnumConstantSourceProjection>,
+    pub(crate) enum_projection: Option<&'a ClassSourceEnumProjectionTexts>,
     pub(crate) array_helper_indices: Option<&'a [u64]>,
-    pub(crate) array_method_texts: Option<&'a [(u64, String)]>,
+    pub(crate) member_texts: Option<&'a [ClassSourceProjectedMemberText]>,
     pub(crate) array_helper_markers: Option<&'a [String]>,
     /// Physical field indices the assembled text omits: the assert projection's hidden switch
     /// field. `None` when no projection staged one, which is the assembly of every class that
@@ -5605,44 +5375,22 @@ pub(crate) struct ClassSourceTextContext<'a> {
     pub(crate) hidden_fields: Option<&'a [u64]>,
 }
 
-impl EnumConstantSourceProjection {
-    /// The texts of this projection as the report retains them: a fact copy, index for index.
-    pub(crate) fn retained(&self) -> ClassSourceEnumProjectionTexts {
-        ClassSourceEnumProjectionTexts {
-            constant_field_indices: self.constant_field_indices.clone(),
-            backing_field_index: self.backing_field_index,
-            implicit_method_indices: self.implicit_method_indices.clone(),
-            constants_text: self.constants_text.clone(),
-            constructor_texts: self
-                .constructor_texts
-                .iter()
-                .map(|(member, text)| ClassSourceEnumConstructorText {
-                    member: *member,
-                    text: text.clone(),
-                })
-                .collect(),
-            initializer_text: self.initializer_text.clone(),
-        }
-    }
-}
-
-/// Rebuilds the assembly-side enum projection from its retained texts: the same index sets and
-/// the same placed strings, so an assembly over the rebuilt projection writes the same bytes the
-/// first pass did. This is placement of retained facts, never a second proof.
-pub(crate) fn retained_enum_projection(
-    texts: &ClassSourceEnumProjectionTexts,
-) -> EnumConstantSourceProjection {
-    EnumConstantSourceProjection {
-        constant_field_indices: texts.constant_field_indices.clone(),
-        backing_field_index: texts.backing_field_index,
-        implicit_method_indices: texts.implicit_method_indices.clone(),
-        constants_text: texts.constants_text.clone(),
-        constructor_texts: texts
-            .constructor_texts
-            .iter()
-            .map(|entry| (entry.member, entry.text.clone()))
-            .collect(),
-        initializer_text: texts.initializer_text.clone(),
+impl<'a> ClassSourceTextContext<'a> {
+    /// The plain baseline both method-projection readers replay the ordinary root with: every
+    /// projection input off, so the render carries exactly the writer's default placements.
+    fn for_method_projection(root: &'a ClassSourceReport) -> Option<Self> {
+        Some(Self {
+            source_target: root.source_target,
+            initializer_field_order: None,
+            declared_methods: u64::try_from(root.methods.len()).ok()?,
+            member_table: None,
+            execution: &root.execution,
+            enum_projection: None,
+            array_helper_indices: None,
+            member_texts: None,
+            array_helper_markers: None,
+            hidden_fields: None,
+        })
     }
 }
 
@@ -5655,44 +5403,24 @@ pub(crate) fn initializer_field_order_from_proof(
     proof: &ClassSourceInitializerProof,
     fields: &[ClassSourceField],
 ) -> Option<Vec<usize>> {
-    let ClassSourceInitializerProof::Proved { fields: proved } = proof else {
-        return None;
-    };
-    let mut order = Vec::with_capacity(fields.len());
-    let mut projected = std::collections::BTreeSet::new();
-    for entry in proved {
-        let matching: Vec<usize> = fields
-            .iter()
-            .enumerate()
-            .filter_map(|(index, field)| (field.item.index == entry.field_index).then_some(index))
-            .collect();
-        let [physical] = matching.as_slice() else {
-            return None;
-        };
-        let physical = *physical;
-        if !projected.insert(physical) {
-            return None;
-        }
-        order.push(physical);
-    }
-    for (physical, _) in fields.iter().enumerate() {
-        if projected.insert(physical) {
-            order.push(physical);
-        }
-    }
-    (order.len() == fields.len()).then_some(order)
+    let field_indices: Vec<u64> = fields.iter().map(|field| field.item.index).collect();
+    jarde_java::class_unit::channels::initializers::initializer_field_order_from_proof(
+        proof,
+        &field_indices,
+    )
 }
 
 pub(crate) fn prepare_enum_constant_source_projection(
     declaration: &ClassSourceDeclaration,
     fields: &[ClassSourceField],
     methods: &[ClassSourceMethod],
-    group: &crate::enum_constants::ProvedOrdinaryEnumConstantGroup,
+    constructor_signatures: &EnumConstructorSignatures,
+    group: &jarde_java::class_unit::channels::enum_unit::ProvedOrdinaryEnumConstantGroup,
     terminal_constructor_body: Option<String>,
     initializer: Option<(u64, String)>,
     budget: &mut Budget,
-) -> Result<Option<EnumConstantSourceProjection>> {
-    let projection = jarde_java::source_proof::prepare_enum_constant_source_projection(
+) -> Result<Option<ClassSourceEnumProjectionTexts>> {
+    jarde_java::class_unit::channels::source_proof::prepare_enum_constant_source_projection(
         &declaration.name,
         fields,
         methods,
@@ -5720,10 +5448,11 @@ pub(crate) fn prepare_enum_constant_source_projection(
             )
         },
         |method| {
+            let signature = constructor_signatures.of(&method.item.identity, method.item.index);
             (
                 method.declaration.is_some(),
-                method.enum_constructor_source_tail,
-                method.enum_constructor_signature_erasure_refused,
+                signature.source_tail(),
+                signature.erasure_refused(),
                 method.markers.as_slice(),
                 &method.annotations,
                 &method.parameter_annotations,
@@ -5731,24 +5460,7 @@ pub(crate) fn prepare_enum_constant_source_projection(
             )
         },
         budget,
-    )?;
-    Ok(projection.map(
-        |(
-            constant_field_indices,
-            backing_field_index,
-            implicit_method_indices,
-            constants_text,
-            constructor_texts,
-            initializer_text,
-        )| EnumConstantSourceProjection {
-            constant_field_indices,
-            backing_field_index,
-            implicit_method_indices,
-            constants_text,
-            constructor_texts,
-            initializer_text,
-        },
-    ))
+    )
 }
 
 /// Place the members retained by the proved body group directly inside their owning constant.
@@ -5757,11 +5469,12 @@ pub(crate) fn prepare_enum_constant_body_source_projection(
     declaration: &ClassSourceDeclaration,
     fields: &[ClassSourceField],
     methods: &[ClassSourceMethod],
-    group: &crate::enum_constants::ProvedEnumConstantBodyGroup,
+    constructor_signatures: &EnumConstructorSignatures,
+    group: &ProvedEnumConstantBodyGroup,
     shape: &crate::facade::PendingEnumConstantBodyGroupShape,
     budget: &mut Budget,
-) -> Result<Option<EnumConstantSourceProjection>> {
-    let projection = jarde_java::source_proof::prepare_enum_constant_body_source_projection(
+) -> Result<Option<ClassSourceEnumProjectionTexts>> {
+    jarde_java::class_unit::channels::source_proof::prepare_enum_constant_body_source_projection(
         &declaration.item.definition,
         &declaration.name,
         fields,
@@ -5794,7 +5507,9 @@ pub(crate) fn prepare_enum_constant_body_source_projection(
                 method.markers.is_empty(),
                 matches!(method.outcome, ClassSourceOutcome::Recovered { .. }),
                 method.text.as_str(),
-                method.enum_constructor_source_tail,
+                constructor_signatures
+                    .of(&method.item.identity, method.item.index)
+                    .source_tail(),
             )
         },
         |constant| {
@@ -5807,23 +5522,7 @@ pub(crate) fn prepare_enum_constant_body_source_projection(
             )
         },
         budget,
-    )?;
-    Ok(projection.map(
-        |(
-            constant_field_indices,
-            backing_field_index,
-            implicit_method_indices,
-            constants_text,
-            constructor_texts,
-        )| EnumConstantSourceProjection {
-            constant_field_indices,
-            backing_field_index,
-            implicit_method_indices,
-            constants_text,
-            constructor_texts,
-            initializer_text: None,
-        },
-    ))
+    )
 }
 
 /// The marker of a produced artifact whose shape this presentation does not recognize.
@@ -5841,15 +5540,16 @@ fn not_placed_marker(item: &MethodItem) -> String {
 /// class-level proof and atomic expression emission.
 ///
 /// The `package` statement is the one thing written above the class: it is the package
-/// [`package_name`] reads off `this_class`, and a name with no `/` states none — the default
-/// package, which source spells with no statement at all. It is a statement about that one name and
-/// not about the directory the class was found in, which no read of this presentation established.
+/// [`jarde_java::names::class_package_name`] reads off `this_class`, and a name with no `/` states
+/// none — the default package, which source spells with no statement at all. It is a statement about
+/// that one name and not about the directory the class was found in, which no read of this
+/// presentation established.
 pub(crate) fn source_text(
     declaration: &ClassSourceDeclaration,
     fields: &[ClassSourceField],
     methods: &[ClassSourceMethod],
     context: &ClassSourceTextContext<'_>,
-) -> String {
+) -> WrittenRoot {
     source_text_with_member(
         declaration,
         fields,
@@ -5858,38 +5558,53 @@ pub(crate) fn source_text(
         context,
         None,
         &[],
+        RootNestedDeclarations::Siblings(&[]),
         &[],
-        &mut Vec::new(),
-        &[],
+        None,
     )
     .expect("ordinary class writer has no derived ranges to translate")
 }
 
-pub(crate) fn source_text_with_nested_declaration(
+/// The ordinary root render together with the body positions that same writer recorded.
+/// `None` is the source-target refusal, which returns before any member is placed.
+pub(crate) fn source_text_layout(
     declaration: &ClassSourceDeclaration,
     fields: &[ClassSourceField],
     methods: &[ClassSourceMethod],
     context: &ClassSourceTextContext<'_>,
-    method_texts: &[MemberFamilyMethodText],
-    nested: &NestedClassSourceText,
-) -> (String, Vec<MemberFamilyDerivedProjection>) {
-    source_text_with_nested_declarations(
+) -> (String, std::ops::Range<usize>, Option<RecordedRootBody>) {
+    let mut body = RecordedRootBody::default();
+    let WrittenRoot {
+        text,
+        nested_group: group,
+        ..
+    } = source_text_with_member(
         declaration,
         fields,
         &[],
         methods,
         context,
-        method_texts,
-        std::slice::from_ref(nested),
+        None,
         &[],
+        RootNestedDeclarations::Siblings(&[]),
+        &[],
+        Some(&mut |position| body.observe(position)),
     )
+    .expect("ordinary class writer has no derived ranges to translate");
+    let recorded = body.before_methods.is_some().then_some(body);
+    (text, group, recorded)
 }
 
 /// The same assembly with any number of sibling nested declarations: the fold's children are
 /// appended in the order the caller states (the root's own `InnerClasses` row order), one
 /// blank line apart, before the unit's closing brace. The hidden methods are root members a
 /// fold proved synthetic (the javac access bridges); each keeps a derived record anchored on
-/// the header its omission hides beside.
+/// the header its omission hides beside. The range is that writer's nested-class group: it
+/// covers every nested declaration and the separators between them, up to the root's closing
+/// brace. This helper passes no optional narrow member, so the group is the tail after the root
+/// body. `None` is the root writer refusing the unit, including a folded sibling it cannot spell;
+/// that refusal publishes no text and no map. A successful write is the writer's own `WrittenRoot`:
+/// the map stays bound to that text.
 pub(crate) fn source_text_with_nested_declarations(
     declaration: &ClassSourceDeclaration,
     fields: &[ClassSourceField],
@@ -5897,69 +5612,248 @@ pub(crate) fn source_text_with_nested_declarations(
     methods: &[ClassSourceMethod],
     context: &ClassSourceTextContext<'_>,
     method_texts: &[MemberFamilyMethodText],
-    nested: &[NestedClassSourceText],
+    nested: RootNestedDeclarations<'_>,
     hidden: &[HiddenFoldMethod],
-) -> (String, Vec<MemberFamilyDerivedProjection>) {
-    let mut derived = Vec::new();
-    let text = source_text_with_member(
-        declaration,
-        fields,
-        field_texts,
-        methods,
-        context,
-        None,
-        method_texts,
-        nested,
-        &mut derived,
-        hidden,
-    )
-    .expect("nested declaration writer has no member-family ranges to translate");
-    (text, derived)
+    body: Option<&mut RecordedRootBody>,
+) -> Option<WrittenRoot> {
+    let render = |record: Option<&mut dyn FnMut(jarde_java::class_unit::RootBodyPosition)>| {
+        source_text_with_member(
+            declaration,
+            fields,
+            field_texts,
+            methods,
+            context,
+            None,
+            method_texts,
+            nested,
+            hidden,
+            record,
+        )
+    };
+    if let Some(body) = body {
+        let mut record = |position| body.observe(position);
+        render(Some(&mut record))
+    } else {
+        render(None)
+    }
 }
 
-/// Rebuild one ordinary root source unit with staged method text and translate its physical spans.
-/// This intentionally accepts only a root the ordinary writer reproduces exactly; class-family or
-/// initializer projections need their own combined certificate and are refused here.
-pub(crate) fn source_text_with_method_projections(
+/// The ordered local edits that turn the published root into the nested-enum staged unit: one
+/// replacement per visible root method row the proof re-spelled, in the writer's own order and
+/// separator excluded, then the child as one trailing insertion at the same writer's nested-group
+/// cursor. [`NestedEnumRootEdits::OutsideProjection`] is a baseline that is not the published root,
+/// or a staged row the writer does not place — placing it anywhere else would inject a method the
+/// writer never emitted. A source-target refusal places no member at all, so it states no edit even
+/// when rows were staged. The enum chain is spelled before any edit is recorded;
+/// [`NestedEnumRootEdits::Unrendered`] means a level of that chain could not be spelled.
+pub(crate) fn nested_enum_root_local_edits(
+    declaration: &ClassSourceDeclaration,
+    fields: &[ClassSourceField],
+    methods: &[ClassSourceMethod],
+    context: &ClassSourceTextContext<'_>,
+    root_text: &str,
+    root_methods: Vec<MemberFamilyMethodText>,
+    nested: &PreparedNestedEnumMember<'_>,
+) -> NestedEnumRootEdits {
+    let Some(nested) = render_nested_enum_member(nested) else {
+        return NestedEnumRootEdits::Unrendered;
+    };
+    let (baseline, group, body) = source_text_layout(declaration, fields, methods, context);
+    if baseline != root_text {
+        return NestedEnumRootEdits::OutsideProjection;
+    }
+    let Some(body) = body else {
+        return NestedEnumRootEdits::Edits(Vec::new());
+    };
+    let mut staged: std::collections::BTreeMap<u64, MemberFamilyMethodText> = root_methods
+        .into_iter()
+        .map(|text| (text.index, text))
+        .collect();
+    let mut edits = Vec::new();
+    for (index, old) in &body.methods {
+        let Some(text) = staged.remove(index) else {
+            continue;
+        };
+        edits.push(jarde_java::class_unit::plan::LocalSourceEdit {
+            old: old.clone(),
+            text: text.text,
+            derived: text.derived,
+        });
+    }
+    if !staged.is_empty() {
+        return NestedEnumRootEdits::OutsideProjection;
+    }
+    // The child follows what the root's own body placed, exactly as the root writer's nested group
+    // does: one leading newline iff an item was written, then the child's own bytes.
+    let mut text = String::new();
+    let mut derived = Vec::new();
+    jarde_java::class_unit::append_nested_class(
+        &mut text,
+        !body.fields.is_empty() || !body.methods.is_empty(),
+        &nested.text,
+        nested.derived,
+        &mut derived,
+    );
+    edits.push(jarde_java::class_unit::plan::LocalSourceEdit {
+        old: group.start..group.start,
+        text,
+        derived,
+    });
+    NestedEnumRootEdits::Edits(edits)
+}
+
+/// Why a nested-enum slice did not publish local edits. Callers keep the two existing refusal
+/// sentences: an unspelled chain is not a root projection that landed outside the slice.
+pub(crate) enum NestedEnumRootEdits {
+    Edits(Vec<jarde_java::class_unit::plan::LocalSourceEdit>),
+    Unrendered,
+    OutsideProjection,
+}
+
+/// Declaration ranges the root writer records for every visible method row, in one replay.
+///
+/// Replays with the report's first-pass `projection_inputs` (hidden fields, omitted methods,
+/// staged member texts, markers, enum projection) so offsets align with `root.text` even after
+/// first-pass projections such as `assert` hiding `$assertionsDisabled` and `<clinit>`.
+pub(crate) fn replayed_method_declaration_ranges(
     root: &ClassSourceReport,
-    method_texts: &[MemberFamilyMethodText],
-) -> Option<(String, Vec<MemberFamilyDerivedProjection>)> {
+) -> Option<std::collections::HashMap<u64, std::ops::Range<usize>>> {
     let declaration = root.declaration.as_ref()?;
+    let inputs = &root.projection_inputs;
     let context = ClassSourceTextContext {
         source_target: root.source_target,
         initializer_field_order: None,
         declared_methods: u64::try_from(root.methods.len()).ok()?,
         member_table: None,
         execution: &root.execution,
-        enum_projection: None,
-        array_helper_indices: None,
-        array_method_texts: None,
-        array_helper_markers: None,
-        hidden_fields: None,
+        enum_projection: inputs.enum_projection.as_ref(),
+        array_helper_indices: (!inputs.omitted_methods.is_empty())
+            .then_some(inputs.omitted_methods.as_slice()),
+        member_texts: (!inputs.member_texts.is_empty()).then_some(inputs.member_texts.as_slice()),
+        array_helper_markers: (!inputs.markers.is_empty()).then_some(inputs.markers.as_slice()),
+        hidden_fields: (!inputs.hidden_fields.is_empty())
+            .then_some(inputs.hidden_fields.as_slice()),
     };
-    jarde_java::source_proof::assemble_method_projection_root(
-        source_text(declaration, &root.fields, &root.methods, &context),
-        &root.text,
-        method_texts,
-        |method| method.derived.len(),
-        || {
-            let mut derived = Vec::new();
-            let text = source_text_with_member(
-                declaration,
-                &root.fields,
-                &[],
-                &root.methods,
-                &context,
-                None,
-                method_texts,
-                &[],
-                &mut derived,
-                &[],
-            )?;
-            Some((text, derived))
-        },
-        |entry| (entry.start, entry.end, !entry.anchors.is_empty()),
-    )
+    let mut ranges = std::collections::HashMap::new();
+    let mut record = |position: jarde_java::class_unit::RootBodyPosition| {
+        if let jarde_java::class_unit::RootBodyPosition::Method { index: row, range } = position {
+            ranges.insert(row, range);
+        }
+    };
+    let WrittenRoot { .. } = source_text_with_member(
+        declaration,
+        &root.fields,
+        &[],
+        &root.methods,
+        &context,
+        None,
+        &[],
+        RootNestedDeclarations::Siblings(&[]),
+        &[],
+        Some(&mut record),
+    )?;
+    Some(ranges)
+}
+
+/// Declaration range the ordinary root writer records for method `index`.
+/// One plain replay, and the range is returned even when that replay's unit is not the
+/// published root — a trailing `<clinit>` the published text does not carry does not hide
+/// the method row. `None` is a refused unit or a row the writer does not place.
+pub(crate) fn replayed_method_declaration_range(
+    root: &ClassSourceReport,
+    index: u64,
+) -> Option<std::ops::Range<usize>> {
+    let (mut ranges, _text) = replay_plain_root_methods(root)?;
+    ranges.remove(&index)
+}
+
+/// The root method's declaration range in the published root text itself: one plain replay of
+/// the same writer pass that renders the root, recording the physical method rows,
+/// then byte-for-byte compared against the published root. `None` refuses the projection when
+/// the replayed unit differs, including when the method row itself was recorded.
+pub(crate) fn source_range_for_method_projection(
+    root: &ClassSourceReport,
+    index: u64,
+) -> Option<std::ops::Range<usize>> {
+    let (mut ranges, text) = replay_plain_root_methods(root)?;
+    (text == root.text).then(|| ranges.remove(&index)).flatten()
+}
+
+/// The plain root replay all method-range readers share. Every visible table row `index` is unique
+/// by construction. `None` is a refused unit; the text is the unit that replay wrote, still
+/// unchecked against the published root.
+fn replay_plain_root_methods(
+    root: &ClassSourceReport,
+) -> Option<(
+    std::collections::HashMap<u64, std::ops::Range<usize>>,
+    String,
+)> {
+    let declaration = root.declaration.as_ref()?;
+    let context = ClassSourceTextContext::for_method_projection(root)?;
+    let mut ranges = std::collections::HashMap::new();
+    let mut record = |position: jarde_java::class_unit::RootBodyPosition| {
+        if let jarde_java::class_unit::RootBodyPosition::Method { index: row, range } = position {
+            ranges.insert(row, range);
+        }
+    };
+    let WrittenRoot { text, .. } = source_text_with_member(
+        declaration,
+        &root.fields,
+        &[],
+        &root.methods,
+        &context,
+        None,
+        &[],
+        RootNestedDeclarations::Siblings(&[]),
+        &[],
+        Some(&mut record),
+    )?;
+    Some((ranges, text))
+}
+
+/// The ordered local edits that turn the published root into the staged method projection: one
+/// replacement per staged method at the physical row the ordinary writer states for it, in the
+/// writer's own order and with the blank-line separators left outside every range. `None` is a
+/// baseline that is not the published root, or a staged method row the writer does not place —
+/// placing it anywhere else would inject a method the writer never emitted. A source-target
+/// refusal places no member at all, so it states no edit either.
+///
+/// The derived spans stay in each edit's own text, the coordinates the projection's evidence was
+/// read in; the plan validates them there and shifts them when it places the group.
+pub(crate) fn method_projection_local_edits(
+    root: &ClassSourceReport,
+    method_texts: Vec<MemberFamilyMethodText>,
+) -> Option<Vec<(u64, jarde_java::class_unit::plan::LocalSourceEdit)>> {
+    let declaration = root.declaration.as_ref()?;
+    let context = ClassSourceTextContext::for_method_projection(root)?;
+    let (baseline, _, body) =
+        source_text_layout(declaration, &root.fields, &root.methods, &context);
+    if baseline != root.text {
+        return None;
+    }
+    let body = body?;
+    let mut staged: std::collections::BTreeMap<u64, MemberFamilyMethodText> = method_texts
+        .into_iter()
+        .map(|text| (text.index, text))
+        .collect();
+    let mut edits = Vec::new();
+    for (index, old) in &body.methods {
+        let Some(text) = staged.remove(index) else {
+            continue;
+        };
+        edits.push((
+            *index,
+            jarde_java::class_unit::plan::LocalSourceEdit {
+                old: old.clone(),
+                text: text.text,
+                derived: text.derived,
+            },
+        ));
+    }
+    if !staged.is_empty() {
+        return None;
+    }
+    Some(edits)
 }
 
 /// A family source unit is assembled from physical member records, with only certified body
@@ -5970,13 +5864,14 @@ pub(crate) struct MemberFamilyTextProjection<'a> {
     pub(crate) capture: Option<&'a MemberCaptureProof>,
     pub(crate) static_target: Option<&'a jarde_java::report::StaticMemberTargetInput>,
     pub(crate) generic_static: Option<&'a GenericStaticMemberText>,
-    pub(crate) root_methods: &'a [MemberFamilyMethodText],
+    /// The root rows this projection stages. They are owned because a narrow writer that states
+    /// its unit as local edits consumes each staged text and its anchors into its own edit.
+    pub(crate) root_methods: Vec<MemberFamilyMethodText>,
     pub(crate) child_methods: &'a [MemberFamilyMethodText],
     pub(crate) outer_super_bridges: &'a [OuterSuperBridgeClosureProof],
 }
 
 pub(crate) struct GenericStaticMemberText {
-    pub(crate) header: String,
     pub(crate) field_index: u64,
     pub(crate) field_declaration: String,
     pub(crate) bridge: PhysicalMethodId,
@@ -5991,10 +5886,14 @@ pub(crate) struct MemberFamilyMethodText {
     pub(crate) derived: Vec<MemberFamilyDerivedProjection>,
 }
 
-pub(crate) struct NestedClassSourceText {
-    pub(crate) text: String,
-    pub(crate) derived: Vec<MemberFamilyDerivedProjection>,
-}
+pub(crate) use jarde_java::class_unit::model::NestedClassSourceText;
+use jarde_java::class_unit::model::{
+    FoldedMemberProjectedField, FoldedMemberUnit, MethodDeclaration, NarrowMemberField,
+    NarrowMemberGenericStatic, NarrowMemberHeaderFacts, NarrowMemberMethod,
+    NarrowMemberStagedMethod, NarrowMemberUnit, NestedEnumField, NestedEnumMethod,
+    NestedEnumStagedMethod, NestedEnumUnit, PhysicalFieldDeclaration, RootNestedDeclarations,
+    SlotDisposition,
+};
 
 /// One root method a member fold omits from the assembled unit — a proved javac access bridge —
 /// with the anchors its hidden declaration records.
@@ -6084,93 +5983,84 @@ pub(crate) fn member_family_recovered_method_text_with_declaration(
     ))
 }
 
-/// The capture certificate's exact six-instruction template has no source-level constructor
-/// work beyond the direct zero-argument super call. Its implicit first parameter and field write
-/// are omitted together; ordinary parameters and their annotations retain descriptor positions.
-pub(crate) fn member_family_constructor_text(
-    method: &ClassSourceMethod,
-    simple_name: &str,
-) -> Option<String> {
-    if method.item.identity.name.0 != b"<init>"
-        || method.declaration.is_none()
-        || !method.declaration.as_ref()?.ends_with(')')
-        || !method.markers.is_empty()
-        || !method.annotations.refusals.is_empty()
-        || !method.parameter_annotations.refusals.is_empty()
-        || !method.type_annotations.refusals.is_empty()
-        || !method.type_annotations.field_uses.is_empty()
-        || !method.type_annotations.return_uses.is_empty()
-        || method.item.access_flags & !(ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED) != 0
-    {
-        return None;
-    }
-    let signature = method_descriptor(&method.item.identity.descriptor.0, false, false)?;
-    if signature.returns.is_some() || signature.parameters.is_empty() {
-        return None;
-    }
-    if method.parameter_annotations.uses_by_position.len() != signature.parameters.len()
-        || method.type_annotations.parameter_uses.len() != signature.parameters.len()
-    {
-        return None;
-    }
-    if method
-        .parameter_annotations
-        .uses_by_position
-        .first()
-        .is_some_and(|uses| !uses.is_empty())
-        || method
-            .type_annotations
-            .parameter_uses
-            .first()
-            .is_some_and(|uses| !uses.is_empty())
-    {
-        return None;
-    }
-    let mut declaration = String::new();
-    if let Some(word) = visibility(method.item.access_flags) {
-        declaration.push_str(word);
-        declaration.push(' ');
-    }
-    declaration.push_str(simple_name);
-    declaration.push('(');
-    for (ordinary_index, (ty, _)) in signature.parameters.iter().skip(1).enumerate() {
-        if ordinary_index != 0 {
-            declaration.push_str(", ");
-        }
-        let position = ordinary_index + 1;
-        for annotation in method
-            .parameter_annotations
-            .uses_by_position
-            .get(position)
-            .into_iter()
-            .flatten()
-        {
-            declaration.push_str(annotation);
-            declaration.push(' ');
-        }
-        let type_uses = method
-            .type_annotations
-            .parameter_uses
-            .get(position)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let ty = if type_uses.is_empty() {
-            ty.clone()
-        } else {
-            decorate_qualified_type(ty, type_uses)?
-        };
-        declaration.push_str(&ty);
-        declaration.push_str(&format!(" arg{ordinary_index}"));
-    }
-    declaration.push(')');
-    let text = format!("    {declaration} {{\n        super();\n        return;\n    }}\n");
-    Some(prefix_method_annotations(text, &method.annotations))
+/// One narrow member-family source.
+///
+/// `Local` is the ordinary unit as ordered local edits over the published root: one replacement per
+/// staged root row at the range that root's own writer recorded for it, then the child as a final
+/// insertion in the local buffer [`jarde_java::class_unit::append_nested_class`] writes, at the
+/// replayed nested-group cursor. Every byte outside those ranges is the published root verbatim.
+/// `Paired` is the unit two renders of one writer produced: the staged text, every span that writer
+/// recorded in it, and the offsets it moved. Those are the evidence the broad member fold states,
+/// so both arrive at one placement; the variant therefore describes the evidence, not a choice
+/// about where the unit is placed.
+pub(crate) enum NarrowMemberSource {
+    Local {
+        edits: Vec<jarde_java::class_unit::plan::LocalSourceEdit>,
+    },
+    Paired {
+        text: String,
+        derived: Vec<MemberFamilyDerivedProjection>,
+        paired_spans: Vec<jarde_java::class_unit::plan::PairedSpan>,
+    },
 }
 
+impl NarrowMemberSource {
+    /// The candidate length a projection charges: the published root with each local edit's old
+    /// width swapped for its own text, or the staged text when the root itself was rewritten.
+    pub(crate) fn candidate_len(&self, root_text: &str) -> usize {
+        match self {
+            Self::Local { edits } => edits.iter().fold(root_text.len(), |len, edit| {
+                len - (edit.old.end - edit.old.start) + edit.text.len()
+            }),
+            Self::Paired { text, .. } => text.len(),
+        }
+    }
+
+    /// Whether any logical line of the candidate satisfies `predicate`.
+    ///
+    /// A local candidate is the published root with each edit's own range swapped for that edit's
+    /// text, so it is read the same way: every old gap between two edits, then that edit's text.
+    /// The writer places each emitting method on a line boundary and ends its text in a newline,
+    /// the child buffer it composes ends in `}\n`, and the gaps it writes between members keep
+    /// those boundaries, so the chunks in order carry exactly the candidate's logical lines
+    /// without the candidate ever being built.
+    pub(crate) fn any_candidate_line(
+        &self,
+        root_text: &str,
+        mut predicate: impl FnMut(&str) -> bool,
+    ) -> bool {
+        match self {
+            Self::Local { edits } => {
+                let mut cursor = 0;
+                for edit in edits {
+                    if root_text[cursor..edit.old.start]
+                        .lines()
+                        .any(&mut predicate)
+                        || edit.text.lines().any(&mut predicate)
+                    {
+                        return true;
+                    }
+                    cursor = edit.old.end;
+                }
+                root_text[cursor..].lines().any(predicate)
+            }
+            Self::Paired { text, .. } => text.lines().any(predicate),
+        }
+    }
+}
+
+/// A family source unit is assembled from physical member records, with only certified body
+/// replacements and the one certified capture field omitted. No physical report is mutated.
+///
+/// A projection that removes no outer-super bridge and re-emits no root hidden assert field states
+/// its unit as local edits over the replayed root: one replacement per staged root row at the range
+/// that root's writer recorded, then the child. Two folds take the two full renders below and state
+/// the paired unit those renders prove: hiding an outer-super bridge moves the separators around
+/// the row it omits, and the root assert projection anchors a span outside any member range.
 pub(crate) fn member_family_source_text(
     root: &ClassSourceReport,
-    member: &MemberFamilyTextProjection<'_>,
-) -> Option<(String, Vec<MemberFamilyDerivedProjection>)> {
+    member: MemberFamilyTextProjection<'_>,
+) -> Option<NarrowMemberSource> {
     let declaration = root.declaration.as_ref()?;
     let child_declaration = member.child.declaration.as_ref()?;
     let capture_field = member.capture.and_then(|capture| {
@@ -6228,7 +6118,9 @@ pub(crate) fn member_family_source_text(
     // them (a lambda companion rewrite) keeps its pre-existing refusal here, and the assert
     // projection — which refuses beside any staged text — never adds one. The omitted-member and
     // hidden-field channels enter only for a class the assert projection itself staged (one
-    // with hidden fields), so every other first pass keeps exactly the equality it had.
+    // with hidden fields), so every other first pass keeps exactly the equality it had; the
+    // replay below therefore reproduces the published root, and the hidden fields and omitted
+    // members it carries are the root's own rendering, not a rewrite by this projection.
     let assert_projected = !root.projection_inputs.hidden_fields.is_empty();
     let context = ClassSourceTextContext {
         source_target: root.source_target,
@@ -6239,27 +6131,13 @@ pub(crate) fn member_family_source_text(
         enum_projection: None,
         array_helper_indices: assert_projected
             .then_some(&root.projection_inputs.omitted_methods[..]),
-        array_method_texts: None,
+        member_texts: None,
         array_helper_markers: None,
         hidden_fields: assert_projected.then_some(&root.projection_inputs.hidden_fields[..]),
     };
-    if source_text(declaration, &root.fields, &root.methods, &context) != root.text {
-        return None;
-    }
-    let mut derived = Vec::new();
-    let text = source_text_with_member(
-        declaration,
-        &root.fields,
-        &[],
-        &root.methods,
-        &context,
-        Some(member),
-        &[],
-        &[],
-        &mut derived,
-        &[],
-    )?;
-    let expected = 1
+    // The whole unit's derived count: one record the family states for itself, plus every span
+    // the staged rows of both sides carry.
+    let expected_derived = 1
         + usize::from(member.capture.is_none())
         + 3 * usize::from(member.generic_static.is_some())
         + member.outer_super_bridges.len()
@@ -6275,24 +6153,353 @@ pub(crate) fn member_family_source_text(
             .iter()
             .map(|method| method.derived.len())
             .sum::<usize>();
-    if derived.len() != expected
-        || derived.iter().any(|entry| {
-            entry.start >= entry.end
-                || text.get(entry.start..entry.end).is_none()
-                || entry.anchors.is_empty()
+    // Every published range is nonempty, anchored, and inside the text it was read in.
+    let derived_ok = |text: &str, derived: &[MemberFamilyDerivedProjection]| {
+        derived.iter().all(|entry| {
+            entry.start < entry.end
+                && text.get(entry.start..entry.end).is_some()
+                && !entry.anchors.is_empty()
         })
-    {
+    };
+    // A root this projection removes no member from keeps the published bytes: each staged root
+    // row is one local replacement at the range the root's own writer recorded for it, and the
+    // child is one final insertion at the replayed group cursor. Two folds still keep the two full
+    // renders below: hiding an outer-super bridge moves the separators around the row it omits,
+    // and the root assert projection anchors a span outside any member range.
+    if member.outer_super_bridges.is_empty() && root.projection_inputs.hidden_fields.is_empty() {
+        let (replay, group, body) =
+            source_text_layout(declaration, &root.fields, &root.methods, &context);
+        if replay != root.text {
+            return None;
+        }
+        // A source-target refusal records no body: no member is placed there, so the projection
+        // states no edit at all.
+        let Some(body) = body else {
+            return None;
+        };
+        let has_body = !body.fields.is_empty() || !body.methods.is_empty();
+        let (child_text, child_derived) = {
+            let prepared = prepared_narrow_member(&member);
+            let NestedClassSourceText { text, derived } =
+                jarde_java::class_unit::render_narrow_member_unit(prepared.unit())?;
+            (text, derived)
+        };
+        let mut staged: std::collections::BTreeMap<u64, MemberFamilyMethodText> = member
+            .root_methods
+            .into_iter()
+            .map(|text| (text.index, text))
+            .collect();
+        let mut edits = Vec::new();
+        // The writer's own emission order, and the range it records for a row is that method's
+        // text alone: the blank-line separator before a member stays outside every range.
+        for (index, old) in &body.methods {
+            let Some(text) = staged.remove(index) else {
+                continue;
+            };
+            // A row staged with the bytes the baseline already holds states no replacement of its
+            // own; only a derived span, which the baseline does not carry, needs one.
+            if text.derived.is_empty() && root.text.get(old.clone()) == Some(text.text.as_str()) {
+                continue;
+            }
+            edits.push(jarde_java::class_unit::plan::LocalSourceEdit {
+                old: old.clone(),
+                text: text.text,
+                derived: text.derived,
+            });
+        }
+        // One-to-one: every staged row found the physical row this writer places, so no staged
+        // method is injected beside one the writer never emitted.
+        if !staged.is_empty() {
+            return None;
+        }
+        let mut text = String::new();
+        let mut derived = Vec::new();
+        jarde_java::class_unit::append_nested_class(
+            &mut text,
+            has_body,
+            &child_text,
+            child_derived,
+            &mut derived,
+        );
+        edits.push(jarde_java::class_unit::plan::LocalSourceEdit {
+            old: group.start..group.start,
+            text,
+            derived,
+        });
+        let total_derived = edits.iter().map(|edit| edit.derived.len()).sum::<usize>();
+        if total_derived != expected_derived
+            || !edits
+                .iter()
+                .all(|edit| derived_ok(&edit.text, &edit.derived))
+        {
+            return None;
+        }
+        return Some(NarrowMemberSource::Local { edits });
+    }
+    // Both renders are recorded method by method, in emission order, so the staged one pairs
+    // spans by physical table row against the replay without searching either text. A render
+    // that moves no root method and omits no bridge needs no inventory: its only span is the
+    // child group.
+    let record = !member.root_methods.is_empty() || !member.outer_super_bridges.is_empty();
+    let mut baseline_methods = Vec::new();
+    let mut record_baseline = |position: jarde_java::class_unit::RootBodyPosition| {
+        let jarde_java::class_unit::RootBodyPosition::Method { index, range } = position else {
+            return;
+        };
+        baseline_methods.push((index, range));
+    };
+    let WrittenRoot {
+        text: baseline,
+        nested_group: baseline_group,
+        ..
+    } = source_text_with_member(
+        declaration,
+        &root.fields,
+        &[],
+        &root.methods,
+        &context,
+        None,
+        &[],
+        RootNestedDeclarations::Siblings(&[]),
+        &[],
+        record.then_some(&mut record_baseline as &mut dyn FnMut(_)),
+    )?;
+    if baseline != root.text {
         return None;
     }
-    Some((text, derived))
+    // The writer's range covers the nested-class group: the cursor before the optional member
+    // through the last child declaration, up to the root's closing brace. It is one insertion
+    // into the replayed root at the baseline cursor, beside the spans of the root text the
+    // staged render moved: each staged root method, and each run of outer super bridges omitted.
+    let mut staged_methods = Vec::new();
+    let mut record_staged = |position: jarde_java::class_unit::RootBodyPosition| {
+        let jarde_java::class_unit::RootBodyPosition::Method { index, range } = position else {
+            return;
+        };
+        staged_methods.push((index, range));
+    };
+    let WrittenRoot {
+        text,
+        nested_group: group,
+        map,
+        ..
+    } = source_text_with_member(
+        declaration,
+        &root.fields,
+        &[],
+        &root.methods,
+        &context,
+        Some(&member),
+        &[],
+        RootNestedDeclarations::Siblings(&[]),
+        &[],
+        record.then_some(&mut record_staged as &mut dyn FnMut(_)),
+    )?;
+    let derived = map.records();
+    // Baseline methods may also publish one body-origin record per placed recovery segment.
+    // Those records are not part of the count the family stated for its own spans.
+    let family_derived = derived
+        .iter()
+        .filter(|entry| entry.kind != MemberFamilyDerivedKind::MethodBodyOrigin)
+        .count();
+    if family_derived != expected_derived || !derived_ok(&text, derived) {
+        return None;
+    }
+    let paired_spans = member_family_paired_spans(
+        &member.root_methods,
+        &baseline_methods,
+        &staged_methods,
+        baseline_group.start,
+        &group,
+        None,
+    );
+    // These two layouts state their unit as the pair the renders prove: the staged text, every
+    // span the writer recorded in it, and the offsets it moved. The bridge and assert origins
+    // arrive as one leading run in the writer's own order — the omitted outer-super bridges, then
+    // the hidden root assert-switch fields — ahead of the member spans, and the ledger reads them
+    // in this order against the composed bytes.
+    Some(NarrowMemberSource::Paired {
+        text,
+        derived: map.records().to_vec(),
+        paired_spans,
+    })
 }
 
-/// Assemble the two separately proved declaration-only children inside the existing root writer.
+/// One root render's visible member ranges. `before_methods` is absent only when the writer
+/// returned the source-target refusal before placing a body.
+#[derive(Default)]
+pub(crate) struct RecordedRootBody {
+    pub(crate) fields: Vec<(u64, std::ops::Range<usize>)>,
+    pub(crate) methods: Vec<(u64, std::ops::Range<usize>)>,
+    before_methods: Option<usize>,
+}
+
+impl RecordedRootBody {
+    fn observe(&mut self, position: jarde_java::class_unit::RootBodyPosition) {
+        match position {
+            jarde_java::class_unit::RootBodyPosition::Field { index, range } => {
+                self.fields.push((index, range));
+            }
+            jarde_java::class_unit::RootBodyPosition::Method { index, range } => {
+                self.methods.push((index, range));
+            }
+            jarde_java::class_unit::RootBodyPosition::BeforeMethods(cursor) => {
+                self.before_methods = Some(cursor);
+            }
+        }
+    }
+}
+
+/// Paired spans for one broad member fold: changed staged fields in emission order, then the
+/// narrow method merge (hidden methods included), then the nested group that merge already
+/// appends. A source-target refusal on either render records nothing.
+pub(crate) fn member_fold_writer_spans(
+    baseline_text: &str,
+    staged_text: &str,
+    staged_fields: &[MemberFamilyMethodText],
+    staged_methods: &[MemberFamilyMethodText],
+    baseline: &RecordedRootBody,
+    staged: &RecordedRootBody,
+    baseline_group_start: usize,
+    group: &std::ops::Range<usize>,
+) -> Vec<jarde_java::class_unit::plan::PairedSpan> {
+    let (Some(old_before), Some(new_before)) = (baseline.before_methods, staged.before_methods)
+    else {
+        return Vec::new();
+    };
+    let changed_fields: std::collections::HashSet<u64> =
+        staged_fields.iter().map(|field| field.index).collect();
+    let staged_fields_at: std::collections::HashMap<u64, &std::ops::Range<usize>> = staged
+        .fields
+        .iter()
+        .map(|(index, range)| (*index, range))
+        .collect();
+    let mut paired = Vec::new();
+    for (index, old) in &baseline.fields {
+        if !changed_fields.contains(index) {
+            continue;
+        }
+        let Some(new) = staged_fields_at.get(index) else {
+            continue;
+        };
+        if baseline_text.get(old.clone()) == staged_text.get((*new).clone()) {
+            continue;
+        }
+        paired.push(jarde_java::class_unit::plan::PairedSpan {
+            old: old.clone(),
+            new: (*new).clone(),
+        });
+    }
+    paired.extend(member_family_paired_spans(
+        staged_methods,
+        &baseline.methods,
+        &staged.methods,
+        baseline_group_start,
+        group,
+        Some((old_before, new_before)),
+    ));
+    paired
+}
+
+/// The paired spans of one narrow member-family render over its exact baseline replay, in
+/// emission order.
+///
+/// Both renders show the root's methods from one ordered iterator, so the recorded rows merge
+/// monotonically by physical table index. A row both show and the projection rewrote pairs its
+/// two declaration ranges. A row only the baseline shows (a hidden outer super bridge) opens or
+/// extends a run; the run closes when the next survivor arrives, before that survivor's own
+/// pair. A run after a survivor covers the survivor's baseline end through the last omitted
+/// row's end — the exact removed text with its separators — and is empty at the survivor's
+/// staged end, which keeps the next method's separator. A run with no survivor before it covers
+/// the first omitted row's start through the next survivor's baseline start, empty at that
+/// survivor's staged start, so the header, fields and first separator stay verbatim. When no
+/// row survives, the run is the cursor before any method through the baseline group cursor,
+/// empty at the staged cursor before methods. Callers that kept the field prefix verbatim pass
+/// `None` and both cursors are the staged group start; a fold whose field rewrite moved that
+/// cursor passes the two recorded cursors. The child group is one insertion at the baseline
+/// group cursor. Ranges never overlap; the plan still verifies every byte outside them.
+fn member_family_paired_spans(
+    root_methods: &[MemberFamilyMethodText],
+    baseline_methods: &[(u64, std::ops::Range<usize>)],
+    staged_methods: &[(u64, std::ops::Range<usize>)],
+    baseline_group_start: usize,
+    group: &std::ops::Range<usize>,
+    before_methods_when_none: Option<(usize, usize)>,
+) -> Vec<jarde_java::class_unit::plan::PairedSpan> {
+    use jarde_java::class_unit::plan::PairedSpan;
+    let rewritten: std::collections::HashSet<u64> =
+        root_methods.iter().map(|method| method.index).collect();
+    let mut paired = Vec::new();
+    // The run of omitted rows still open, and the survivor before it: its baseline end and its
+    // staged end.
+    let mut omitted: Option<std::ops::Range<usize>> = None;
+    let mut survivor: Option<(usize, usize)> = None;
+    let close_run = |omitted: std::ops::Range<usize>,
+                     survivor: Option<(usize, usize)>,
+                     next: Option<(usize, usize)>,
+                     paired: &mut Vec<PairedSpan>| {
+        paired.push(match (survivor, next) {
+            (Some((old_end, staged_end)), _) => PairedSpan {
+                old: old_end..omitted.end,
+                new: staged_end..staged_end,
+            },
+            (None, Some((next_old_start, next_staged_start))) => PairedSpan {
+                old: omitted.start..next_old_start,
+                new: next_staged_start..next_staged_start,
+            },
+            (None, None) => {
+                let (old_start, new_at) =
+                    before_methods_when_none.unwrap_or((group.start, group.start));
+                PairedSpan {
+                    old: old_start..baseline_group_start,
+                    new: new_at..new_at,
+                }
+            }
+        });
+    };
+    let mut staged = staged_methods.iter();
+    let mut next_staged = staged.next();
+    for (index, old) in baseline_methods {
+        match next_staged {
+            Some((staged_index, new)) if staged_index == index => {
+                if let Some(run) = omitted.take() {
+                    close_run(run, survivor, Some((old.start, new.start)), &mut paired);
+                }
+                if rewritten.contains(index) {
+                    paired.push(PairedSpan {
+                        old: old.clone(),
+                        new: new.clone(),
+                    });
+                }
+                survivor = Some((old.end, new.end));
+                next_staged = staged.next();
+            }
+            _ => {
+                omitted = Some(match omitted {
+                    Some(run) => run.start..old.end,
+                    None => old.start..old.end,
+                });
+            }
+        }
+    }
+    if let Some(run) = omitted.take() {
+        close_run(run, survivor, None, &mut paired);
+    }
+    paired.push(PairedSpan {
+        old: baseline_group_start..baseline_group_start,
+        new: group.clone(),
+    });
+    paired
+}
+
+/// The local insertion of the two separately proved declaration-only children.
 /// The physical root remains the equality baseline, and neither child's text is published alone.
-pub(crate) fn declaration_pair_source_text(
+/// `nested_group` is the empty cursor `at..at` where the same writer would have appended both
+/// declarations. The map is bound to this local text; a bind failure publishes none of it.
+pub(crate) fn declaration_pair_source_insertion(
     root: &ClassSourceReport,
     members: &[ClassSourceMemberChild; 2],
-) -> Option<(String, Vec<MemberFamilyDerivedProjection>)> {
+) -> Option<WrittenRoot> {
     let declaration = root.declaration.as_ref()?;
     // The same retained-input equality as the narrow writer: the pair composes the physical root
     // the assert projection staged (omitted members and hidden fields included), while every
@@ -6307,16 +6514,24 @@ pub(crate) fn declaration_pair_source_text(
         enum_projection: None,
         array_helper_indices: assert_projected
             .then_some(&root.projection_inputs.omitted_methods[..]),
-        array_method_texts: None,
+        member_texts: None,
         array_helper_markers: None,
         hidden_fields: assert_projected.then_some(&root.projection_inputs.hidden_fields[..]),
     };
-    if source_text(declaration, &root.fields, &root.methods, &context) != root.text {
+    let (replay, group, body) =
+        source_text_layout(declaration, &root.fields, &root.methods, &context);
+    if replay != root.text {
         return None;
     }
-    let mut nested_text = String::new();
-    let mut nested_derived = Vec::new();
-    for (index, member) in members.iter().enumerate() {
+    // A source-target refusal returns before the body. The old assembly then recorded no derived
+    // ranges, and it required exactly six, so that stop still refuses.
+    let body = body?;
+    let has_body = !body.fields.is_empty() || !body.methods.is_empty();
+    // Each child is one narrow member unit. A method's declaration span is the prefix this
+    // text was written with — annotation lines, marker lines, then the indent on the
+    // declaration line — not a search of `method.text`. Both units are rendered before either
+    // text is appended, so a refusal publishes no half pair.
+    let stage_methods = |member: &ClassSourceMemberChild| -> Option<Vec<MemberFamilyMethodText>> {
         if member.relation.root != root.class || member.relation.child != member.child.class {
             return None;
         }
@@ -6325,15 +6540,22 @@ pub(crate) fn declaration_pair_source_text(
             let mut derived = Vec::new();
             if method.item.identity.name.0 != b"<init>" {
                 let declaration = method.declaration.as_ref()?;
-                let mut positions = method.text.match_indices(declaration);
-                let (start, _) = positions.next()?;
-                if positions.next().is_some() {
+                let mut start = 0usize;
+                for annotation in &method.annotations.uses {
+                    start += 4 + annotation.len() + 1;
+                }
+                for marker in &method.markers {
+                    start += indent(&format!("{marker}\n"), 1).len();
+                }
+                start += 4;
+                let end = start + declaration.len();
+                if method.text.get(start..end) != Some(declaration.as_str()) {
                     return None;
                 }
                 derived.push(MemberFamilyDerivedProjection {
                     kind: MemberFamilyDerivedKind::MemberMethodDeclaration,
                     start,
-                    end: start + declaration.len(),
+                    end,
                     anchors: vec![MemberFamilyPhysicalAnchor::MethodSignature {
                         method: method.item.identity.clone(),
                     }],
@@ -6345,45 +6567,40 @@ pub(crate) fn declaration_pair_source_text(
                 derived,
             });
         }
-        let projection = MemberFamilyTextProjection {
-            relation: &member.relation,
-            child: &member.child,
-            capture: None,
-            static_target: None,
-            generic_static: None,
-            root_methods: &[],
-            child_methods: &methods,
-            outer_super_bridges: &[],
-        };
-        let (text, derived) = render_member_class(&projection)?;
-        if index != 0 {
-            nested_text.push('\n');
-        }
-        let offset = nested_text.len();
-        nested_text.push_str(&text);
-        nested_derived.extend(derived.into_iter().map(|mut entry| {
-            entry.start += offset;
-            entry.end += offset;
-            entry
-        }));
-    }
-    let nested = NestedClassSourceText {
-        text: nested_text,
-        derived: nested_derived,
+        Some(methods)
     };
+    let [first, second] = members;
+    let first_methods = stage_methods(first)?;
+    let second_methods = stage_methods(second)?;
+    let first_projection = MemberFamilyTextProjection {
+        relation: &first.relation,
+        child: &first.child,
+        capture: None,
+        static_target: None,
+        generic_static: None,
+        root_methods: Vec::new(),
+        child_methods: &first_methods,
+        outer_super_bridges: &[],
+    };
+    let second_projection = MemberFamilyTextProjection {
+        relation: &second.relation,
+        child: &second.child,
+        capture: None,
+        static_target: None,
+        generic_static: None,
+        root_methods: Vec::new(),
+        child_methods: &second_methods,
+        outer_super_bridges: &[],
+    };
+    let first_member = prepared_narrow_member(&first_projection);
+    let second_member = prepared_narrow_member(&second_projection);
+    let rendered = [
+        jarde_java::class_unit::render_narrow_member_unit(first_member.unit())?,
+        jarde_java::class_unit::render_narrow_member_unit(second_member.unit())?,
+    ];
+    let mut text = String::new();
     let mut derived = Vec::new();
-    let text = source_text_with_member(
-        declaration,
-        &root.fields,
-        &[],
-        &root.methods,
-        &context,
-        None,
-        &[],
-        std::slice::from_ref(&nested),
-        &mut derived,
-        &[],
-    )?;
+    jarde_java::class_unit::append_declaration_pair(&mut text, has_body, rendered, &mut derived);
     if derived.len() != 6
         || derived.iter().any(|entry| {
             entry.start >= entry.end
@@ -6393,7 +6610,120 @@ pub(crate) fn declaration_pair_source_text(
     {
         return None;
     }
-    Some((text, derived))
+    let map = ClassSourceMap::bind(&text, derived)?;
+    let at = group.start;
+    let written_bytes = u64::try_from(text.len()).unwrap_or(u64::MAX);
+    Some(WrittenRoot {
+        text,
+        header_range: 0..0,
+        nested_group: at..at,
+        map,
+        written_bytes,
+    })
+}
+
+/// The caller's row buffer for one narrow member. The vecs own no text; they borrow the
+/// projection for the one `write_root_class` call that renders them.
+struct PreparedNarrowMember<'a> {
+    simple_name: &'a str,
+    access_flags: u16,
+    header_facts: NarrowMemberHeaderFacts<'a>,
+    old_name: &'a str,
+    annotation_uses: &'a [String],
+    child: &'a PhysicalDefinitionId,
+    root: &'a PhysicalDefinitionId,
+    capture_field_index: Option<u64>,
+    generic_static: Option<NarrowMemberGenericStatic<'a>>,
+    fields: Vec<NarrowMemberField<'a>>,
+    methods: Vec<NarrowMemberMethod<'a>>,
+    hidden_fields: &'a [u64],
+    omitted_methods: &'a [u64],
+    staged_methods: Vec<NarrowMemberStagedMethod<'a>>,
+}
+
+fn prepared_narrow_member<'a>(
+    member: &'a MemberFamilyTextProjection<'a>,
+) -> PreparedNarrowMember<'a> {
+    let child = member.child;
+    let declaration = child
+        .declaration
+        .as_ref()
+        .expect("validated child declaration");
+    let facts = &declaration.item.declaration;
+    PreparedNarrowMember {
+        simple_name: &member.relation.simple_name,
+        access_flags: member.relation.access_flags,
+        header_facts: NarrowMemberHeaderFacts {
+            this_class: &facts.this_class,
+            flags: facts.access_flags,
+            super_class: facts.super_class.as_ref(),
+            interfaces: &facts.interfaces,
+        },
+        old_name: &declaration.name,
+        annotation_uses: &declaration.annotation_uses,
+        child: &member.relation.child,
+        root: &member.relation.root,
+        capture_field_index: member.capture.map(|capture| capture.field_index),
+        generic_static: member
+            .generic_static
+            .map(|generic| NarrowMemberGenericStatic {
+                field_index: generic.field_index,
+                declaration: generic.field_declaration.as_str(),
+                bridge: &generic.bridge,
+                invoke_bci: generic.bridge_invoke_bci,
+            }),
+        fields: child
+            .fields
+            .iter()
+            .map(|field| NarrowMemberField {
+                index: field.item.index,
+                identity: &field.item.identity,
+                annotations: field.annotations.uses.as_slice(),
+                declaration: field.declaration.as_deref(),
+                markers: field.markers.as_slice(),
+            })
+            .collect(),
+        methods: child
+            .methods
+            .iter()
+            .map(|method| NarrowMemberMethod {
+                index: method.item.index,
+                identity: &method.item.identity,
+                text: method.text.as_str(),
+            })
+            .collect(),
+        hidden_fields: &child.projection_inputs.hidden_fields,
+        omitted_methods: &child.projection_inputs.omitted_methods,
+        staged_methods: member
+            .child_methods
+            .iter()
+            .map(|method| {
+                let (index, declaration) = method_slot_projection(method);
+                NarrowMemberStagedMethod { index, declaration }
+            })
+            .collect(),
+    }
+}
+
+impl<'a> PreparedNarrowMember<'a> {
+    fn unit(&self) -> NarrowMemberUnit<'_> {
+        NarrowMemberUnit {
+            simple_name: self.simple_name,
+            access_flags: self.access_flags,
+            header_facts: self.header_facts,
+            old_name: self.old_name,
+            annotation_uses: self.annotation_uses,
+            child: self.child,
+            root: self.root,
+            capture_field_index: self.capture_field_index,
+            generic_static: self.generic_static,
+            fields: &self.fields,
+            methods: &self.methods,
+            hidden_fields: self.hidden_fields,
+            omitted_methods: self.omitted_methods,
+            staged_methods: &self.staged_methods,
+        }
+    }
 }
 
 fn source_text_with_member(
@@ -6404,10 +6734,10 @@ fn source_text_with_member(
     context: &ClassSourceTextContext<'_>,
     member_family: Option<&MemberFamilyTextProjection<'_>>,
     method_texts: &[MemberFamilyMethodText],
-    nested_classes: &[NestedClassSourceText],
-    derived: &mut Vec<MemberFamilyDerivedProjection>,
+    nested_classes: RootNestedDeclarations<'_>,
     hidden_methods: &[HiddenFoldMethod],
-) -> Option<String> {
+    record_body: Option<&mut dyn FnMut(jarde_java::class_unit::RootBodyPosition)>,
+) -> Option<WrittenRoot> {
     if let Some(refusal) = jarde_java::declaration::source_unit_target_refusal(
         context.source_target,
         &declaration.item.declaration.this_class,
@@ -6426,70 +6756,35 @@ fn source_text_with_member(
         |field| !field.type_annotations.attributes.is_empty(),
         |method| !method.type_annotations.attributes.is_empty(),
     ) {
-        return Some(refusal);
+        let end = refusal.len();
+        let map = ClassSourceMap::bind(&refusal, Vec::new()).expect("an empty record list binds");
+        let written_bytes = u64::try_from(end).unwrap_or(u64::MAX);
+        return Some(WrittenRoot {
+            text: refusal,
+            header_range: 0..0,
+            nested_group: end..end,
+            map,
+            written_bytes,
+        });
     }
     let initializer_field_order = context.initializer_field_order;
     let declared_methods = context.declared_methods;
     let member_table = context.member_table;
     let execution = context.execution;
     let enum_projection = context.enum_projection;
-    let array_helper_indices = context.array_helper_indices;
-    let array_method_texts = context.array_method_texts;
-    let array_helper_markers = context.array_helper_markers;
-    let hidden_fields = context.hidden_fields;
-    let mut out = String::new();
-    out.push_str(&format!(
-        "// jarde: presentation of `{}` from the class file's own declaration and one recovery run per member.\n",
-        comment_name(&declaration.item.declaration.this_class)
-    ));
-    out.push_str(
-        "// jarde: not a compilable project: no imports and no resources are claimed (the `package` \
-         line is the class file's own name, not a claim about a directory); every place this text is \
-         not a full recovery carries a marker of this prefix.\n",
-    );
-    if let Some(package) = package_name(&declaration.item.declaration.this_class.raw().0) {
-        out.push_str(&format!("package {package};\n\n"));
-    }
-    for use_line in &declaration.annotation_uses {
-        out.push_str(use_line);
-        out.push('\n');
-    }
-    for refusal in &declaration.annotation_refusals {
-        out.push_str("// jarde: class annotation refused: ");
-        out.push_str(refusal);
-        out.push('\n');
-    }
-    if !declaration.annotation_uses.is_empty() || !declaration.annotation_refusals.is_empty() {
-        out.push('\n');
-    }
-    if let Some(signature) = &declaration.generic_signature {
-        out.push_str(&format!(
-            "// jarde: class Signature `{}` {}\n",
-            comment_text(&String::from_utf8_lossy(&signature.0)),
-            if declaration.generic_refusal.is_some() {
-                "not projected"
-            } else if declaration.name.contains('$') {
-                "projected after physical parent erasure and nested member proof"
-            } else {
-                "projected after physical parent erasure proof"
-            },
-        ));
-    }
-    if let Some(refusal) = &declaration.generic_refusal {
-        out.push_str("// jarde: class Signature projection refused: ");
-        out.push_str(&comment_text(refusal));
-        out.push('\n');
-    }
-    let header_start = out.len();
-    out.push_str(&declaration.declaration);
-    out.push_str(" {\n");
-    if let Some(member) = member_family {
-        for closed in member.outer_super_bridges {
-            derived.push(MemberFamilyDerivedProjection {
-                kind: MemberFamilyDerivedKind::HiddenOuterSuperBridge,
-                start: header_start,
-                end: out.len() - 1,
-                anchors: vec![
+    // Rows only. `write_root_class` renders the member before it records a root range, so a
+    // spelling failure is still `None` with no partial root text and no derived or body record.
+    let prepared_member = member_family.map(prepared_narrow_member);
+    let member = prepared_member.as_ref().map(PreparedNarrowMember::unit);
+    // The header origins in the order the writer binds them: the outer-super bridges the family
+    // proved, then the access bridges the fold proved synthetic.
+    let header_origins = member_family
+        .into_iter()
+        .flat_map(|member| member.outer_super_bridges)
+        .map(|closed| {
+            (
+                MemberFamilyDerivedKind::HiddenOuterSuperBridge,
+                vec![
                     MemberFamilyPhysicalAnchor::MethodPoint {
                         method: closed.bridge.bridge.clone(),
                         bci: closed.bridge.invoke_bci,
@@ -6501,27 +6796,14 @@ fn source_text_with_member(
                         descriptor: closed.bridge.target_descriptor.clone(),
                     },
                 ],
-            });
-        }
-    }
-    for hidden in hidden_methods {
-        derived.push(MemberFamilyDerivedProjection {
-            kind: MemberFamilyDerivedKind::HiddenAccessBridge,
-            start: header_start,
-            end: out.len() - 1,
-            anchors: hidden.anchors.clone(),
-        });
-    }
-    if let Some(markers) = array_helper_markers {
-        for marker in markers {
-            out.push_str(&indent(&format!("{marker}\n"), 1));
-        }
-    }
-    let mut first = true;
-    if let Some(projection) = enum_projection {
-        out.push_str(&projection.constants_text);
-        first = false;
-    }
+            )
+        })
+        .chain(hidden_methods.iter().map(|hidden| {
+            (
+                MemberFamilyDerivedKind::HiddenAccessBridge,
+                hidden.anchors.clone(),
+            )
+        }));
     let physical_order;
     let field_order = if let Some(order) = initializer_field_order {
         order
@@ -6529,368 +6811,239 @@ fn source_text_with_member(
         physical_order = (0..fields.len()).collect::<Vec<_>>();
         &physical_order
     };
-    for &field_index in field_order {
-        let field = &fields[field_index];
-        if enum_projection.is_some_and(|projection| {
-            field.item.index == projection.backing_field_index
-                || projection
-                    .constant_field_indices
-                    .contains(&field.item.index)
-        }) {
-            continue;
-        }
-        if hidden_fields.is_some_and(|hidden| hidden.contains(&field.item.index)) {
-            // The assert projection proved the field's whole pattern rewritten: the declaration
-            // goes with it, and the derived record keeps the physical field anchored on the
-            // header it was hidden beside.
-            derived.push(MemberFamilyDerivedProjection {
-                kind: MemberFamilyDerivedKind::HiddenAssertSwitchField,
-                start: header_start,
-                end: out.len() - 1,
-                anchors: vec![
-                    MemberFamilyPhysicalAnchor::Field {
-                        field: field.item.identity.clone(),
-                        index: field.item.index,
-                    },
-                    MemberFamilyPhysicalAnchor::ClassDefinition {
-                        definition: field.item.identity.owner.clone(),
-                    },
-                ],
-            });
-            continue;
-        }
-        if !first {
-            out.push('\n');
-        }
-        first = false;
-        for annotation in &field.annotations.uses {
-            out.push_str(&indent(&format!("{annotation}\n"), 1));
-        }
-        if let Some(projected) = field_texts
-            .iter()
-            .find(|projected| projected.index == field.item.index)
-        {
-            let offset = out.len();
-            out.push_str(&projected.text);
-            for entry in &projected.derived {
-                let source_span = projected.text.get(entry.start..entry.end)?;
-                let mut translated = entry.clone();
-                translated.start += offset;
-                translated.end += offset;
-                if out.get(translated.start..translated.end) != Some(source_span) {
-                    return None;
-                }
-                derived.push(translated);
-            }
-        } else {
-            match (&field.declaration, field.markers.is_empty()) {
-                (Some(declaration), _) => {
-                    out.push_str(&declaration_member(declaration, &field.markers))
-                }
-                (None, _) => out.push_str(&comment_member(&field.markers)),
-            }
-        }
-    }
-    if let Some(projection) = enum_projection
-        && let Some(initializer_text) = &projection.initializer_text
-    {
-        if !first {
-            out.push('\n');
-        }
-        first = false;
-        out.push_str(initializer_text);
-    }
-    for method in methods {
-        if member_family.is_some_and(|member| {
-            member
-                .outer_super_bridges
-                .iter()
-                .any(|closed| closed.bridge.bridge == method.item.identity)
-        }) {
-            continue;
-        }
-        if hidden_methods
-            .iter()
-            .any(|hidden| hidden.index == method.item.index)
-        {
-            continue;
-        }
-        if array_helper_indices.is_some_and(|indices| indices.contains(&method.item.index)) {
-            continue;
-        }
-        if let Some(projection) = enum_projection {
-            if let Some((_, constructor_text)) = projection
-                .constructor_texts
-                .iter()
-                .find(|(index, _)| *index == method.item.index)
-            {
-                if !first {
-                    out.push('\n');
-                }
-                first = false;
-                out.push_str(constructor_text);
-                continue;
-            }
-            if projection
-                .implicit_method_indices
-                .contains(&method.item.index)
-            {
-                continue;
-            }
-        }
-        if (initializer_field_order.is_some() || enum_projection.is_some())
-            && method.item.identity.name.0 == b"<clinit>"
-            && method.item.identity.descriptor.0 == b"()V"
-        {
-            continue;
-        }
-        if !first {
-            out.push('\n');
-        }
-        first = false;
-        if let Some(projected) = member_family.and_then(|member| {
-            member
-                .root_methods
-                .iter()
-                .find(|projected| projected.index == method.item.index)
-        }) {
-            append_family_method(&mut out, projected, false, derived)?;
-        } else if let Some(projected) = method_texts
-            .iter()
-            .find(|projected| projected.index == method.item.index)
-        {
-            append_family_method(&mut out, projected, false, derived)?;
-        } else if let Some((_, projected)) = array_method_texts
-            .and_then(|texts| texts.iter().find(|(index, _)| *index == method.item.index))
-        {
-            out.push_str(projected);
-        } else {
-            out.push_str(&method.text);
-        }
-    }
-    let presented = u64::try_from(methods.len()).unwrap_or(u64::MAX);
-    let mut trailing = Vec::new();
-    match member_table {
-        // The walk stopped inside a member record: what the members behind it are is not read, so no
-        // count of them is stated here — the stop's own code and position are what the bytes say.
-        Some(stop) => trailing.push(format!(
-            "// jarde: the class file's member table stopped at {}[{}] ({}); the members above are \
-             the reliable prefix and this presentation lists no others",
-            table_name(stop),
-            stop.index,
-            comment_text(&stop.code)
-        )),
-        None if presented < declared_methods => trailing.push(format!(
-            "// jarde: the class file declares {declared_methods} method record(s) and {presented} \
-             were presented: the request stopped before the rest ({})",
-            stop_code(execution).unwrap_or_else(|| "reason not stated".to_owned())
-        )),
-        None => {}
-    }
-    if !trailing.is_empty() {
-        out.push('\n');
-        for marker in trailing {
-            out.push_str(&indent(&format!("{marker}\n"), 1));
-        }
-    }
-    if let Some(member) = member_family {
-        if !first {
-            out.push('\n');
-        }
-        let offset = out.len();
-        let (child_text, child_derived) = render_member_class(member)?;
-        out.push_str(&child_text);
-        derived.extend(child_derived.into_iter().map(|mut entry| {
-            entry.start += offset;
-            entry.end += offset;
-            entry
-        }));
-    }
-    for nested in nested_classes {
-        if !first {
-            out.push('\n');
-        }
-        let offset = out.len();
-        out.push_str(&nested.text);
-        derived.extend(nested.derived.iter().cloned().map(|mut entry| {
-            entry.start += offset;
-            entry.end += offset;
-            entry
-        }));
-    }
-    out.push_str("}\n");
-    Some(out)
-}
+    use jarde_java::class_unit::model::{
+        EnumFieldProjections, PhysicalFieldDeclaration, ProjectedFieldDeclaration,
+        RootFieldProjections, RootMethodProjections,
+    };
 
-fn render_member_class(
-    member: &MemberFamilyTextProjection<'_>,
-) -> Option<(String, Vec<MemberFamilyDerivedProjection>)> {
-    let child = member.child;
-    let declaration = child
-        .declaration
-        .as_ref()
-        .expect("validated child declaration");
-    let facts = declaration.item.declaration.clone();
-    jarde_java::source_proof::render_member_class(
-        &member.relation.simple_name,
-        member.relation.access_flags,
-        (
-            &facts.this_class,
-            facts.access_flags,
-            facts.super_class.as_ref(),
-            &facts.interfaces,
-        ),
-        &declaration.name,
-        &declaration.annotation_uses,
-        member.capture.map(|capture| capture.field_index),
-        member.generic_static.map(|generic| {
-            (
-                &generic.header,
-                generic.field_index,
-                &generic.field_declaration,
-                &generic.bridge,
-                generic.bridge_invoke_bci,
-            )
+    let field_projections = RootFieldProjections {
+        enum_fields: enum_projection.map(|projection| EnumFieldProjections {
+            constants: &projection.constant_field_indices,
+            backing_field: projection.backing_field_index,
         }),
-        &child.fields,
-        &child.methods,
-        &child.projection_inputs.hidden_fields,
-        &child.projection_inputs.omitted_methods,
-        member.child_methods,
-        |field| {
-            (
-                field.item.index,
-                field.annotations.uses.as_slice(),
-                field.declaration.as_ref(),
-                field.markers.as_slice(),
-            )
+        assert_fields: context.hidden_fields.unwrap_or_default(),
+    };
+    let field_slots = field_order.iter().map(|&field_index| {
+        let field = &fields[field_index];
+        (
+            field.item.index,
+            field_projections.disposition(
+                (field.item.index, &field.item.identity),
+                &field.annotations.uses,
+                PhysicalFieldDeclaration {
+                    declaration: field.declaration.as_deref(),
+                    markers: &field.markers,
+                },
+                field_texts.iter().map(|projected| {
+                    (
+                        projected.index,
+                        ProjectedFieldDeclaration {
+                            text: &projected.text,
+                            derived: &projected.derived,
+                        },
+                    )
+                }),
+            ),
+        )
+    });
+    let method_projections = RootMethodProjections {
+        enum_methods: enum_projection,
+        initializer_projected: initializer_field_order.is_some(),
+        omitted_methods: context.array_helper_indices.unwrap_or_default(),
+        member_texts: context.member_texts.unwrap_or_default(),
+    };
+    // Local ranges only. The writer shifts them by the method cursor. A method that already
+    // has a member-family, staged, or `member_texts` declaration keeps that declaration.
+    let body_origins = methods
+        .iter()
+        .map(recovered_body_origins)
+        .collect::<Vec<_>>();
+    let method_slots = methods.iter().zip(&body_origins).map(|(method, origins)| {
+        let disposition = method_projections.disposition(
+            (method.item.index, &method.item.identity, &method.text),
+            member_family
+                .into_iter()
+                .flat_map(|member| member.outer_super_bridges)
+                .map(|closed| &closed.bridge.bridge),
+            hidden_methods.iter().map(|hidden| hidden.index),
+            member_family
+                .into_iter()
+                .flat_map(|member| member.root_methods.iter())
+                .map(method_slot_projection),
+            method_texts.iter().map(method_slot_projection),
+        );
+        let disposition = match disposition {
+            SlotDisposition::PhysicalBaseline(text) if !origins.is_empty() => {
+                SlotDisposition::ProjectedDeclaration(MethodDeclaration {
+                    text,
+                    derived: origins,
+                })
+            }
+            other => other,
+        };
+        (method.item.index, disposition)
+    });
+    let mut metadata_positions = Vec::new();
+    let mut record_body = record_body;
+    let written = write_root_class(
+        RootClassUnit {
+            header: RootClassHeader {
+                this_class: &declaration.item.declaration.this_class,
+                name: &declaration.name,
+                declaration: &declaration.declaration,
+                annotation_uses: &declaration.annotation_uses,
+                annotation_refusals: &declaration.annotation_refusals,
+                generic_signature: declaration
+                    .generic_signature
+                    .as_ref()
+                    .map(|signature| signature.0.as_slice()),
+                generic_refusal: declaration.generic_refusal.as_deref(),
+            },
+            body_markers: context.array_helper_markers.unwrap_or_default(),
+            enum_projection,
+            member_table,
+            declared_methods,
+            presented_methods: u64::try_from(methods.len()).unwrap_or(u64::MAX),
+            execution,
+            member,
+            nested_classes,
         },
-        |method| (method.item.index, &method.item.identity, &method.text),
-        |staged| (staged.index, &staged.text, staged.derived.as_slice()),
-        |staged| (&mut staged.text, &mut staged.derived),
-        |entry| (entry.start, entry.end),
-        |entry, start, end| {
-            entry.start = start;
-            entry.end = end;
-        },
-        |start, end, capture_field_index| {
-            let capture_field = child
-                .fields
-                .iter()
-                .find(|field| field.item.index == capture_field_index)
-                .expect("validated capture field");
-            MemberFamilyDerivedProjection {
-                kind: MemberFamilyDerivedKind::HiddenCaptureField,
-                start,
-                end,
-                anchors: vec![MemberFamilyPhysicalAnchor::Field {
-                    field: capture_field.item.identity.clone(),
-                    index: capture_field.item.index,
-                }],
+        header_origins,
+        field_slots,
+        method_slots,
+        |position| {
+            metadata_positions.push(position.clone());
+            if let Some(callback) = record_body.as_deref_mut() {
+                callback(position);
             }
         },
-        |start, end| MemberFamilyDerivedProjection {
-            kind: MemberFamilyDerivedKind::MemberClassDeclaration,
-            start,
-            end,
-            anchors: vec![
-                MemberFamilyPhysicalAnchor::ClassDefinition {
-                    definition: member.relation.child.clone(),
-                },
-                MemberFamilyPhysicalAnchor::ClassDefinition {
-                    definition: member.relation.root.clone(),
-                },
-            ],
-        },
-        |start, end, bridge, bci, is_bridge| {
-            if is_bridge {
-                MemberFamilyDerivedProjection {
-                    kind: MemberFamilyDerivedKind::MemberMethodDeclaration,
-                    start,
-                    end,
-                    anchors: vec![MemberFamilyPhysicalAnchor::MethodPoint {
-                        method: bridge.clone(),
-                        bci,
-                    }],
-                }
-            } else {
-                MemberFamilyDerivedProjection {
-                    kind: MemberFamilyDerivedKind::MemberGenericSignature,
-                    start,
-                    end,
-                    anchors: vec![MemberFamilyPhysicalAnchor::ClassDefinition {
-                        definition: member.relation.child.clone(),
-                    }],
+    )?;
+    let mut metadata = Vec::with_capacity(1 + metadata_positions.len());
+    if written.header_range.start < written.header_range.end {
+        metadata.push(jarde_java::ClassSourceMetadataOrigin {
+            kind: jarde_java::ClassSourceMetadataKind::ClassHeader,
+            start: written.header_range.start,
+            end: written.header_range.end,
+            anchor: MemberFamilyPhysicalAnchor::ClassDefinition {
+                definition: declaration.item.definition.clone(),
+            },
+        });
+    }
+    for position in metadata_positions {
+        match position {
+            jarde_java::class_unit::RootBodyPosition::Field { index, range } => {
+                if let Some(field) = fields.iter().find(|field| field.item.index == index) {
+                    metadata.push(jarde_java::ClassSourceMetadataOrigin {
+                        kind: jarde_java::ClassSourceMetadataKind::FieldDeclaration,
+                        start: range.start,
+                        end: range.end,
+                        anchor: MemberFamilyPhysicalAnchor::Field {
+                            field: field.item.identity.clone(),
+                            index,
+                        },
+                    });
                 }
             }
-        },
-        |start, end, field, generic| {
-            if generic {
-                MemberFamilyDerivedProjection {
-                    kind: MemberFamilyDerivedKind::MemberGenericSignature,
-                    start,
-                    end,
-                    anchors: vec![MemberFamilyPhysicalAnchor::Field {
-                        field: field.item.identity.clone(),
-                        index: field.item.index,
-                    }],
-                }
-            } else {
-                MemberFamilyDerivedProjection {
-                    kind: MemberFamilyDerivedKind::HiddenAssertSwitchField,
-                    start,
-                    end,
-                    anchors: vec![MemberFamilyPhysicalAnchor::Field {
-                        field: field.item.identity.clone(),
-                        index: field.item.index,
-                    }],
+            jarde_java::class_unit::RootBodyPosition::Method { index, range } => {
+                if let Some(method) = methods.iter().find(|method| method.item.index == index) {
+                    metadata.push(jarde_java::ClassSourceMetadataOrigin {
+                        kind: jarde_java::ClassSourceMetadataKind::MethodDeclaration,
+                        start: range.start,
+                        end: range.end,
+                        anchor: MemberFamilyPhysicalAnchor::MethodSignature {
+                            method: method.item.identity.clone(),
+                        },
+                    });
                 }
             }
-        },
-        |start, end, identity| MemberFamilyDerivedProjection {
-            kind: MemberFamilyDerivedKind::MemberConstructorName,
-            start,
-            end,
-            anchors: vec![
-                MemberFamilyPhysicalAnchor::MethodPoint {
-                    method: identity.clone(),
-                    bci: 0,
-                },
-                MemberFamilyPhysicalAnchor::ClassDefinition {
-                    definition: member.relation.child.clone(),
-                },
-            ],
-        },
-    )
+            jarde_java::class_unit::RootBodyPosition::BeforeMethods(_) => {}
+        }
+    }
+    let map = ClassSourceMap::bind_full(
+        &written.text,
+        jarde_java::ClassSourceMapState::NotRequested,
+        written.map.records().to_vec(),
+        metadata,
+        Vec::new(),
+    )?;
+    Some(WrittenRoot { map, ..written })
 }
 
-fn append_family_method(
-    out: &mut String,
+/// Local spans of one recovered method's own source segments, inside `method.text`.
+///
+/// A segment whose primary anchor names no method is omitted. So is one
+/// [`ClassSourceMethod::projected_body_span`] cannot place, and one whose placed range is not
+/// the slice of method text the writer copies. A newline segment matches that slice against
+/// [`placed_slice_expected`]: a line-start segment after the region's indent, a mid-line
+/// segment with that indent only on the lines after the first. Both the primary anchor and all
+/// derived physical anchors (such as an inlined accessor or synthetic bridge body at the same or
+/// different BCI) are preserved in anchor order without merging distinct physical owners.
+fn recovered_body_origins(method: &ClassSourceMethod) -> Vec<MemberFamilyDerivedProjection> {
+    let ClassSourceOutcome::Recovered { report, .. } = &method.outcome else {
+        return Vec::new();
+    };
+    let Some(span_index) =
+        jarde_java::class_unit::channels::source_proof::ProjectedBodySpanIndex::new(
+            method.declaration.as_deref(),
+            Some(report.as_ref()),
+            &method.markers,
+            &method.item.name,
+            &method.item.descriptor,
+            &method.annotations,
+            &report.text,
+            None,
+            &[],
+        )
+    else {
+        return Vec::new();
+    };
+    let mut derived = Vec::new();
+    for segment in report.source_map.segments() {
+        let Some(identity) = segment.origin().primary().method() else {
+            continue;
+        };
+        let Some((start, end)) = span_index.map_span(&method.text, segment.start(), segment.end())
+        else {
+            continue;
+        };
+        let mut anchors = vec![MemberFamilyPhysicalAnchor::MethodPoint {
+            method: identity.clone(),
+            bci: segment.origin().primary().bci(),
+        }];
+        for extra in segment.origin().derived() {
+            let Some(extra_method) = extra.method() else {
+                continue;
+            };
+            let candidate = MemberFamilyPhysicalAnchor::MethodPoint {
+                method: extra_method.clone(),
+                bci: extra.bci(),
+            };
+            if !anchors.contains(&candidate) {
+                anchors.push(candidate);
+            }
+        }
+        derived.push(MemberFamilyDerivedProjection {
+            kind: MemberFamilyDerivedKind::MethodBodyOrigin,
+            start,
+            end,
+            anchors,
+        });
+    }
+    derived
+}
+
+fn method_slot_projection(
     method: &MemberFamilyMethodText,
-    nested: bool,
-    derived: &mut Vec<MemberFamilyDerivedProjection>,
-) -> Option<()> {
-    jarde_java::source_proof::append_family_method(
-        out,
-        &method.text,
-        &method.derived,
-        nested,
-        derived,
-        |entry| (entry.start, entry.end),
-        |entry, start, end| {
-            entry.start = start;
-            entry.end = end;
+) -> (u64, jarde_java::class_unit::model::MethodDeclaration<'_>) {
+    (
+        method.index,
+        jarde_java::class_unit::model::MethodDeclaration {
+            text: &method.text,
+            derived: &method.derived,
         },
     )
 }
 
-/// Render one direct static member as a nested declaration of the fold's own source unit, from the
-/// child's typed declaration and member records. The child's physical report text is never parsed
-/// or sliced: the header is rebuilt from the row's own flags with the fold's spelling of the types
-/// it names, staged field and method texts carry the re-spelled references, and every physical
-/// constructor is renamed to the member's own source name — the pool's `$` name it came in with is
-/// not a name the nested unit can resolve. The staged texts' derived ranges are translated through
-/// this writer's placement, exactly as the family method writer does.
 /// The synthetic members one proved non-static child elides inside a fold's nested declaration:
 /// the capture field's row and the constructor's synthetic first parameter. The write statement
 /// itself is removed from the staged constructor text before this renderer sees it.
@@ -6911,4503 +7064,263 @@ pub(crate) struct NestedRetainedTexts<'a> {
     pub(crate) hidden_fields: &'a [u64],
 }
 
-pub(crate) fn nested_static_member_source_text(
-    simple_name: &str,
+/// The caller's row buffer for one folded member. The vecs own no text; they borrow the child and
+/// the staged texts for the one `write_root_class` call that spells them.
+pub(crate) struct PreparedFoldedMember<'a> {
+    simple_name: &'a str,
     access_flags: u16,
-    declaration: &ClassSourceDeclaration,
-    fields: &[ClassSourceField],
-    field_texts: &[MemberFamilyMethodText],
-    methods: &[ClassSourceMethod],
-    method_texts: &[MemberFamilyMethodText],
-    fold_targets: &[(&str, &str)],
-    child_definition: PhysicalDefinitionId,
-    root_definition: PhysicalDefinitionId,
-    elision: Option<InstanceMemberElision>,
-    retained: &NestedRetainedTexts<'_>,
-) -> Option<NestedClassSourceText> {
-    // The original physical declaration clone stays owned here through the writer call.
-    let facts = declaration.item.declaration.clone();
-    let (text, derived) = jarde_java::source_proof::nested_static_member_source_text(
-        simple_name,
-        access_flags,
-        (
-            &facts.this_class,
-            facts.access_flags,
-            facts.super_class.as_ref(),
-            &facts.interfaces,
-        ),
-        declaration.generic_type_parameters.as_deref(),
-        &declaration.name,
-        &declaration.annotation_uses,
-        &declaration.annotation_refusals,
-        fields,
-        field_texts,
-        methods,
-        method_texts,
-        fold_targets,
-        elision.map(|elision| elision.capture_field_index),
-        (
-            retained.omitted_methods,
-            retained.markers,
-            retained.member_texts,
-            retained.hidden_fields,
-        ),
-        |field| {
-            (
-                field.item.index,
-                field.annotations.uses.as_slice(),
-                field.declaration.as_ref(),
-                field.markers.as_slice(),
-            )
-        },
-        |method| (method.item.index, &method.item.identity, &method.text),
-        |staged| (staged.index, &staged.text, staged.derived.as_slice()),
-        |staged| (&mut staged.text, &mut staged.derived),
-        |retained| (retained.member, &retained.text),
-        |index, text| MemberFamilyMethodText {
-            index,
-            text,
-            derived: Vec::new(),
-        },
-        |entry| {
-            (
-                entry.start,
-                entry.end,
-                entry.kind == MemberFamilyDerivedKind::HiddenCaptureWrite,
-            )
-        },
-        |entry, start, end| {
-            entry.start = start;
-            entry.end = end;
-        },
-        |start, end| MemberFamilyDerivedProjection {
-            kind: MemberFamilyDerivedKind::MemberClassDeclaration,
-            start,
-            end,
-            anchors: vec![
-                MemberFamilyPhysicalAnchor::ClassDefinition {
-                    definition: child_definition.clone(),
-                },
-                MemberFamilyPhysicalAnchor::ClassDefinition {
-                    definition: root_definition.clone(),
-                },
-            ],
-        },
-        |start, end, field, capture| {
-            if capture {
-                MemberFamilyDerivedProjection {
-                    kind: MemberFamilyDerivedKind::HiddenCaptureField,
-                    start,
-                    end,
-                    anchors: vec![
-                        MemberFamilyPhysicalAnchor::Field {
-                            field: field.item.identity.clone(),
-                            index: field.item.index,
-                        },
-                        MemberFamilyPhysicalAnchor::ClassDefinition {
-                            definition: child_definition.clone(),
-                        },
-                    ],
-                }
-            } else {
-                MemberFamilyDerivedProjection {
-                    kind: MemberFamilyDerivedKind::HiddenAssertSwitchField,
-                    start,
-                    end,
-                    anchors: vec![
-                        MemberFamilyPhysicalAnchor::Field {
-                            field: field.item.identity.clone(),
-                            index: field.item.index,
-                        },
-                        MemberFamilyPhysicalAnchor::ClassDefinition {
-                            definition: child_definition.clone(),
-                        },
-                    ],
-                }
-            }
-        },
-        |start, end, method, parameter| {
-            if parameter {
-                MemberFamilyDerivedProjection {
-                    kind: MemberFamilyDerivedKind::HiddenConstructorParameter,
-                    start,
-                    end,
-                    anchors: vec![
-                        MemberFamilyPhysicalAnchor::ConstructorParameter {
-                            method: method.clone(),
-                            index: 0,
-                        },
-                        MemberFamilyPhysicalAnchor::ClassDefinition {
-                            definition: child_definition.clone(),
-                        },
-                    ],
-                }
-            } else {
-                MemberFamilyDerivedProjection {
-                    kind: MemberFamilyDerivedKind::MemberConstructorName,
-                    start,
-                    end,
-                    anchors: vec![
-                        MemberFamilyPhysicalAnchor::MethodPoint {
-                            method: method.clone(),
-                            bci: 0,
-                        },
-                        MemberFamilyPhysicalAnchor::ClassDefinition {
-                            definition: child_definition.clone(),
-                        },
-                    ],
-                }
-            }
-        },
-    )?;
-    Some(NestedClassSourceText { text, derived })
+    header_facts: NarrowMemberHeaderFacts<'a>,
+    generic_type_parameters: Option<&'a str>,
+    old_name: &'a str,
+    annotation_uses: &'a [String],
+    annotation_refusals: &'a [String],
+    child: &'a PhysicalDefinitionId,
+    root: &'a PhysicalDefinitionId,
+    fields: Vec<NarrowMemberField<'a>>,
+    field_texts: Vec<FoldedMemberProjectedField<'a>>,
+    methods: Vec<NarrowMemberMethod<'a>>,
+    method_texts: Vec<NarrowMemberStagedMethod<'a>>,
+    fold_targets: &'a [(&'a str, &'a str)],
+    capture_field_index: Option<u64>,
+    omitted_methods: &'a [u64],
+    retained_markers: &'a [String],
+    retained_member_texts: &'a [ClassSourceProjectedMemberText],
+    hidden_fields: &'a [u64],
 }
 
-/// Render a proved enum as a lexical member using the child's typed declaration and member
-/// records. The physical report text is never parsed or sliced.
-pub(crate) fn nested_enum_source_text(
-    simple_name: &str,
+/// Hold one folded child's rows without spelling them. The class-unit writer owns the placement,
+/// the re-spelling and the derived ranges, in the same root traversal as the folded siblings.
+pub(crate) fn prepared_folded_member<'a>(
+    simple_name: &'a str,
     access_flags: u16,
-    declaration: &ClassSourceDeclaration,
-    fields: &[ClassSourceField],
-    methods: &[ClassSourceMethod],
-    enum_projection: &EnumConstantSourceProjection,
-    method_texts: &[MemberFamilyMethodText],
-    descendant: Option<&NestedClassSourceText>,
-    anchors: Vec<MemberFamilyPhysicalAnchor>,
-) -> Option<NestedClassSourceText> {
-    let facts = declaration.item.declaration.clone();
-    let (text, derived) = jarde_java::source_proof::nested_enum_source_text(
+    declaration: &'a ClassSourceDeclaration,
+    generic_type_parameters: Option<&'a str>,
+    fields: &'a [ClassSourceField],
+    field_texts: &'a [MemberFamilyMethodText],
+    methods: &'a [ClassSourceMethod],
+    method_texts: &'a [MemberFamilyMethodText],
+    fold_targets: &'a [(&'a str, &'a str)],
+    child_definition: &'a PhysicalDefinitionId,
+    root_definition: &'a PhysicalDefinitionId,
+    elision: Option<InstanceMemberElision>,
+    retained: NestedRetainedTexts<'a>,
+) -> PreparedFoldedMember<'a> {
+    use jarde_java::class_unit::model::ProjectedFieldDeclaration;
+
+    let facts = &declaration.item.declaration;
+    PreparedFoldedMember {
         simple_name,
         access_flags,
-        (
-            &facts.this_class,
-            facts.access_flags,
-            facts.super_class.as_ref(),
-            &facts.interfaces,
-        ),
-        fields,
-        methods,
-        (
-            &enum_projection.constants_text,
-            enum_projection.backing_field_index,
-            &enum_projection.constant_field_indices,
-            &enum_projection.constructor_texts,
-            &enum_projection.implicit_method_indices,
-            enum_projection.initializer_text.as_deref(),
-        ),
+        header_facts: NarrowMemberHeaderFacts {
+            this_class: &facts.this_class,
+            flags: facts.access_flags,
+            super_class: facts.super_class.as_ref(),
+            interfaces: &facts.interfaces,
+        },
+        generic_type_parameters,
+        old_name: &declaration.name,
+        annotation_uses: &declaration.annotation_uses,
+        annotation_refusals: &declaration.annotation_refusals,
+        child: child_definition,
+        root: root_definition,
+        fields: fields
+            .iter()
+            .map(|field| NarrowMemberField {
+                index: field.item.index,
+                identity: &field.item.identity,
+                annotations: field.annotations.uses.as_slice(),
+                declaration: field.declaration.as_deref(),
+                markers: field.markers.as_slice(),
+            })
+            .collect(),
+        field_texts: field_texts
+            .iter()
+            .map(|text| FoldedMemberProjectedField {
+                index: text.index,
+                declaration: ProjectedFieldDeclaration {
+                    text: &text.text,
+                    derived: &text.derived,
+                },
+            })
+            .collect(),
+        methods: methods
+            .iter()
+            .map(|method| NarrowMemberMethod {
+                index: method.item.index,
+                identity: &method.item.identity,
+                text: method.text.as_str(),
+            })
+            .collect(),
+        method_texts: method_texts
+            .iter()
+            .map(|method| {
+                let (index, declaration) = method_slot_projection(method);
+                NarrowMemberStagedMethod { index, declaration }
+            })
+            .collect(),
+        fold_targets,
+        capture_field_index: elision.map(|elision| elision.capture_field_index),
+        omitted_methods: retained.omitted_methods,
+        retained_markers: retained.markers,
+        retained_member_texts: retained.member_texts,
+        hidden_fields: retained.hidden_fields,
+    }
+}
+
+impl<'a> PreparedFoldedMember<'a> {
+    pub(crate) fn unit(&self) -> FoldedMemberUnit<'_> {
+        FoldedMemberUnit {
+            simple_name: self.simple_name,
+            access_flags: self.access_flags,
+            header_facts: self.header_facts,
+            generic_type_parameters: self.generic_type_parameters,
+            old_name: self.old_name,
+            annotation_uses: self.annotation_uses,
+            annotation_refusals: self.annotation_refusals,
+            child: self.child,
+            root: self.root,
+            fields: &self.fields,
+            field_texts: &self.field_texts,
+            methods: &self.methods,
+            method_texts: &self.method_texts,
+            fold_targets: self.fold_targets,
+            capture_field_index: self.capture_field_index,
+            omitted_methods: self.omitted_methods,
+            retained_markers: self.retained_markers,
+            retained_member_texts: self.retained_member_texts,
+            hidden_fields: self.hidden_fields,
+        }
+    }
+}
+
+/// The caller's row buffer for one nested enum. The vecs own no physical text; they borrow the
+/// child and the staged method texts for the one write that spells this enum and its descendants.
+pub(crate) struct PreparedNestedEnumMember<'a> {
+    simple_name: &'a str,
+    access_flags: u16,
+    header_facts: NarrowMemberHeaderFacts<'a>,
+    projection: ClassSourceEnumProjectionTexts,
+    fields: Vec<NestedEnumField<'a>>,
+    methods: Vec<NestedEnumMethod<'a>>,
+    method_texts: Vec<MemberFamilyMethodText>,
+    descendant: Option<Box<PreparedNestedEnumMember<'a>>>,
+    anchors: Vec<MemberFamilyPhysicalAnchor>,
+}
+
+impl PreparedNestedEnumMember<'_> {
+    fn with_unit<R>(
+        &self,
+        descendant: Option<&NestedEnumUnit<'_>>,
+        finish: impl FnOnce(&NestedEnumUnit<'_>) -> R,
+    ) -> R {
+        let staged = self
+            .method_texts
+            .iter()
+            .map(|method| NestedEnumStagedMethod {
+                index: method.index,
+                declaration: MethodDeclaration {
+                    text: method.text.as_str(),
+                    derived: method.derived.as_slice(),
+                },
+            })
+            .collect::<Vec<_>>();
+        let unit = NestedEnumUnit {
+            simple_name: self.simple_name,
+            access_flags: self.access_flags,
+            header_facts: self.header_facts,
+            projection: &self.projection,
+            fields: &self.fields,
+            methods: &self.methods,
+            staged_methods: &staged,
+            descendant,
+            anchors: &self.anchors,
+        };
+        finish(&unit)
+    }
+}
+
+/// Hold one proved enum's rows without spelling them. The class-unit writer owns the placement,
+/// the descendant chain and the derived ranges.
+pub(crate) fn prepared_nested_enum_member<'a>(
+    simple_name: &'a str,
+    access_flags: u16,
+    declaration: &'a ClassSourceDeclaration,
+    fields: &'a [ClassSourceField],
+    methods: &'a [ClassSourceMethod],
+    projection: ClassSourceEnumProjectionTexts,
+    method_texts: Vec<MemberFamilyMethodText>,
+    descendant: Option<Box<PreparedNestedEnumMember<'a>>>,
+    anchors: Vec<MemberFamilyPhysicalAnchor>,
+) -> PreparedNestedEnumMember<'a> {
+    let facts = &declaration.item.declaration;
+    PreparedNestedEnumMember {
+        simple_name,
+        access_flags,
+        header_facts: NarrowMemberHeaderFacts {
+            this_class: &facts.this_class,
+            flags: facts.access_flags,
+            super_class: facts.super_class.as_ref(),
+            interfaces: &facts.interfaces,
+        },
+        projection,
+        fields: fields
+            .iter()
+            .map(|field| NestedEnumField {
+                index: field.item.index,
+                annotations: field.annotations.uses.as_slice(),
+                declaration: PhysicalFieldDeclaration {
+                    declaration: field.declaration.as_deref(),
+                    markers: field.markers.as_slice(),
+                },
+            })
+            .collect(),
+        methods: methods
+            .iter()
+            .map(|method| NestedEnumMethod {
+                index: method.item.index,
+                identity: &method.item.identity,
+                text: method.text.as_str(),
+            })
+            .collect(),
         method_texts,
         descendant,
-        |field| {
-            (
-                field.item.index,
-                field.annotations.uses.as_slice(),
-                field.declaration.as_ref(),
-                field.markers.as_slice(),
-            )
-        },
-        |method| (method.item.index, &method.item.identity, &method.text),
-        |staged| (staged.index, &staged.text, staged.derived.as_slice()),
-        |nested| (&nested.text, nested.derived.as_slice()),
-        |entry| (entry.start, entry.end),
-        |entry, start, end| {
-            entry.start = start;
-            entry.end = end;
-        },
-        |start, end| MemberFamilyDerivedProjection {
-            kind: MemberFamilyDerivedKind::NestedEnumDeclaration,
-            start,
-            end,
-            anchors,
-        },
-    )?;
-    Some(NestedClassSourceText { text, derived })
+        anchors,
+    }
 }
 
-/// The name of the member table one stop happened in.
-fn table_name(stop: &MemberTableStop) -> &'static str {
-    match stop.phase {
-        crate::MemberTablePhase::Fields => "fields",
-        crate::MemberTablePhase::Methods => "methods",
+/// Lend the enum chain and spell it once. Any level that returns nothing drops the chain.
+fn render_nested_enum_member(
+    member: &PreparedNestedEnumMember<'_>,
+) -> Option<NestedClassSourceText> {
+    fn rec(
+        member: &PreparedNestedEnumMember<'_>,
+        done: &mut dyn FnMut(&NestedEnumUnit<'_>) -> Option<NestedClassSourceText>,
+    ) -> Option<NestedClassSourceText> {
+        if let Some(descendant) = &member.descendant {
+            rec(descendant, &mut |child| {
+                member.with_unit(Some(child), |unit| done(unit))
+            })
+        } else {
+            member.with_unit(None, |unit| done(unit))
+        }
     }
+    rec(member, &mut |unit| {
+        jarde_java::class_unit::write_nested_enum(unit)
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use jarde_java::report::GenericConstructorFieldWrite;
-
-    fn cb_physical_method() -> ClassSourceMethod {
-        use crate::*;
-        let engine = Engine::new();
-        let mut budget = task_budget(&[]).unwrap();
-        let snapshot = engine
-            .open(
-                ArtifactInput::bytes(
-                    include_bytes!(
-                        "../tests/fixtures/s1-lambda-handle-names/helper-inline-dash.jar"
-                    )
-                    .to_vec(),
-                ),
-                &mut budget,
-            )
-            .unwrap();
-        let request = ClassSourceRequest {
-            source_target: SourceTarget::JAVA_8,
-            class: ClassRef::Name {
-                class: ClassNameQuery::internal("Subject"),
-            },
-            environment: EnvironmentRequest {
-                snapshot: snapshot.id().clone(),
-                scope: PhysicalScope::SnapshotAll,
-                policy: EnvironmentPolicy::PlainJar,
-                profile: RuntimeProfile {
-                    java_release: 8,
-                    multi_release: MultiReleasePolicy::Disabled,
-                    layout: LayoutMode::Generic,
-                },
-                loader: LoaderId("app".into()),
-            },
-        };
-        let OperationOutcome::Performed(class) = engine
-            .class_source_with_evidence(
-                &[snapshot],
-                &request,
-                &RecoveryEvidenceRequest::all(),
-                &mut budget,
-            )
-            .unwrap()
-        else {
-            panic!("class source did not run")
-        };
-        class
-            .methods
-            .iter()
-            .find(|method| method.item.name.raw().0 == b"run")
-            .unwrap()
-            .clone()
-    }
-
-    #[test]
-    fn cb_anonymous_placement_domains_preserve_distinct_eligibility() {
-        let mut base = cb_physical_method();
-        base.markers.clear();
-        base.item.access_flags &= !(ACC_STATIC | 0x0040 | 0x1000);
-        base.declaration = Some("public Object run()".into());
-        let body = "        return null;\n";
-        assert!(base.anonymous_projection_text(body).is_some());
-        for flag in [ACC_STATIC, 0x0040, 0x1000] {
-            let mut method = base.clone();
-            method.item.access_flags |= flag;
-            assert!(method.anonymous_projection_text(body).is_none());
-            assert!(method.anonymous_return_projection_text(body).is_some());
-        }
-        for variant in 0..6 {
-            let mut method = base.clone();
-            match variant {
-                0 => method.markers.push("// refusal".into()),
-                1 => method.parameter_annotations.refusals.push("refusal".into()),
-                2 => method
-                    .parameter_annotations
-                    .uses_by_position
-                    .push(vec!["@P".into()]),
-                3 => method.type_annotations.refusals.push("refusal".into()),
-                4 => method.type_annotations.return_uses.push("@T".into()),
-                _ => method.outcome = ClassSourceOutcome::NoBody,
-            }
-            assert!(
-                method.anonymous_projection_text(body).is_none(),
-                "{variant}"
-            );
-            assert!(
-                method.anonymous_return_projection_text(body).is_none(),
-                "{variant}"
-            );
-            // The ordinary body writer has no recovered/strict-anonymous eligibility gate.
-            assert!(
-                method
-                    .projected_body_method_text("{\n    return null;\n}\n", None, &[])
-                    .is_some()
-            );
-        }
-    }
-
-    #[test]
-    fn cb_return_and_current_prefix_ranges_are_exact_utf8() {
-        let mut method = cb_physical_method();
-        method.markers.clear();
-        method.declaration = Some("public Object run()".into());
-        let expression = "new Object() { String 名 = \"𐐀\"; }";
-        let text = format!("        return {expression};\n");
-        let from = text.find(expression).unwrap();
-        let body = jarde_java::report::ClassSourceAnonymousReturn {
-            text,
-            expression_range: from..from + expression.len(),
-        };
-        let anchor = MemberFamilyPhysicalAnchor::ClassDefinition {
-            definition: method.item.identity.owner.clone(),
-        };
-        let placed = method
-            .anonymous_return_projection(&body, vec![anchor.clone()])
-            .unwrap();
-        assert_eq!(placed.index, method.item.index);
-        assert_eq!(
-            &placed.text[placed.derived[0].start..placed.derived[0].end],
-            expression
-        );
-        assert_eq!(placed.derived[0].anchors, vec![anchor.clone()]);
-        let prefix = "    // generic Signature refusal\n    public Object run() {\n";
-        method.text = format!("{prefix}        old();\n    }}\n");
-        method.markers.push("// generic Signature refusal".into());
-        method.parameter_annotations.refusals.push("refusal".into());
-        let original = method.clone();
-        assert!(method.anonymous_return_projection(&body, vec![]).is_none());
-        let placed = method
-            .projected_statements_method_text(&body, vec![anchor.clone()])
-            .unwrap();
-        assert!(placed.text.starts_with(prefix));
-        assert_eq!(
-            &placed.text[placed.derived[0].start..placed.derived[0].end],
-            expression
-        );
-        assert_eq!(placed.derived[0].anchors, vec![anchor]);
-        for range in [
-            from..from,
-            0..usize::MAX,
-            body.text.find('𐐀').unwrap() + 1..body.text.find('𐐀').unwrap() + 4,
-        ] {
-            let mut bad = body.clone();
-            bad.expression_range = range;
-            assert!(
-                method
-                    .projected_statements_method_text(&bad, vec![])
-                    .is_none()
-            );
-            let mut strict = method.clone();
-            strict.markers.clear();
-            strict.parameter_annotations.refusals.clear();
-            assert!(strict.anonymous_return_projection(&bad, vec![]).is_none());
-        }
-        assert_eq!(method, original);
-        method.text.push_str("    public Object run() {\n");
-        assert!(
-            method
-                .projected_statements_method_text(&body, vec![])
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn cb_body_writer_and_span_keep_markers_annotations_and_declaration_gate() {
-        let mut method = cb_physical_method();
-        assert!(method.has_only_explanation_marker());
-        method.annotations.uses.push("@名".into());
-        let body = "// envelope\n{\n    return \"𐐀\";\n}\n";
-        let markers = ["// derived 名".to_string()];
-        let text = method
-            .projected_body_method_text(body, Some("Object 名()"), &markers)
-            .unwrap();
-        assert!(text.starts_with("    @名\n    Object 名() {\n"));
-        assert!(text.contains("// derived 名"));
-        assert!(!text.contains("produced no statement"));
-        let at = body.find('𐐀').unwrap();
-        let mapped = method
-            .projected_body_span(body, Some("Object 名()"), &markers, at, at + 4)
-            .unwrap();
-        assert_eq!(&text[mapped.0..mapped.1], "𐐀");
-        for (start, end) in [(at + 1, at + 4), (at, at), (0, body.len())] {
-            assert!(
-                method
-                    .projected_body_span(body, None, &markers, start, end)
-                    .is_none()
-            );
-        }
-        assert!(
-            method
-                .projected_body_method_text("not an artifact", None, &[])
-                .is_none()
-        );
-        method.declaration = None;
-        assert!(
-            method
-                .projected_body_method_text(body, Some("Object 名()"), &markers)
-                .is_none()
-        );
-        assert!(
-            method
-                .projected_body_span(body, Some("Object 名()"), &markers, at, at + 4)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn physical_explanation_marker_preserves_exact_body_matching_and_projected_spans() {
-        use crate::*;
-        let engine = Engine::new();
-        let mut budget = task_budget(&[]).unwrap();
-        let snapshot = engine
-            .open(
-                ArtifactInput::bytes(
-                    include_bytes!(
-                        "../tests/fixtures/s1-lambda-handle-names/helper-inline-dash.jar"
-                    )
-                    .to_vec(),
-                ),
-                &mut budget,
-            )
-            .unwrap();
-        let request = ClassSourceRequest {
-            source_target: SourceTarget::JAVA_8,
-            class: ClassRef::Name {
-                class: ClassNameQuery::internal("Subject"),
-            },
-            environment: EnvironmentRequest {
-                snapshot: snapshot.id().clone(),
-                scope: PhysicalScope::SnapshotAll,
-                policy: EnvironmentPolicy::PlainJar,
-                profile: RuntimeProfile {
-                    java_release: 8,
-                    multi_release: MultiReleasePolicy::Disabled,
-                    layout: LayoutMode::Generic,
-                },
-                loader: LoaderId("app".into()),
-            },
-        };
-        let OperationOutcome::Performed(class) = engine
-            .class_source_with_evidence(
-                &[snapshot],
-                &request,
-                &RecoveryEvidenceRequest::all(),
-                &mut budget,
-            )
-            .unwrap()
-        else {
-            panic!("class source did not run")
-        };
-        let method = class
-            .methods
-            .iter()
-            .find(|method| method.item.name.raw().0 == b"run")
-            .unwrap();
-        let ClassSourceOutcome::Recovered { report, .. } = &method.outcome else {
-            panic!("missing method")
-        };
-        assert!(method.has_only_explanation_marker());
-        assert!(method.matches_current_text(&report.text));
-        let mut changed = method.clone();
-        changed.text = changed.text.replace("@bytecode 0 5", "@bytecode 0");
-        assert!(!changed.matches_current_text(&report.text));
-        changed = method.clone();
-        changed.markers.push("// jarde: another projection".into());
-        changed.text = block_member(
-            changed.declaration.as_deref().unwrap(),
-            Placed::Block(artifact(&report.text).unwrap()),
-            &changed.markers,
-        );
-        assert!(!changed.matches_current_text(&report.text));
-        changed.generic_signature_projected = true;
-        assert!(
-            !changed
-                .matches_declared_projection_input(&mut Budget::new(
-                    unlimited_annotation_test_limits()
-                ))
-                .unwrap(),
-            "a forged generic flag cannot admit explanation-only text with an extra marker"
-        );
-        let notes = ["// jarde: derived body".to_string()];
-        let placed = method
-            .projected_body_method_text(&report.text, None, &notes)
-            .unwrap();
-        assert!(!placed.contains("produced no statement"));
-        let start = report.text.find("@bytecode").unwrap();
-        let end = start + "@bytecode 0 5".len();
-        let (from, to) = method
-            .projected_body_span(&report.text, None, &notes, start, end)
-            .unwrap();
-        assert_eq!(&placed[from..to], &report.text[start..end]);
-    }
-
-    #[test]
-    fn member_descriptor_type_tokens_do_not_rewrite_enclosing_prefixes() {
-        let physical = "p.𐐀pkg.Outer$Inner";
-        let source = "p.𐐀pkg.Outer.Inner";
-        let declaration =
-            "public static p.𐐀pkg.Outer$Inner make(p.𐐀pkg.Outer outer, p.𐐀pkg.Outer[][] rest)";
-        let (projected, count) = replace_java_type_token(declaration, physical, source);
-        assert_eq!(count, 1);
-        assert_eq!(replace_java_type_token(&projected, source, source).1, 1);
-        assert_eq!(
-            replace_java_type_token(&projected, "p.𐐀pkg.Outer", "p.𐐀pkg.Outer").1,
-            2
-        );
-        for outside in [
-            "𐐀p.𐐀pkg.Outer$Inner",
-            "p.𐐀pkg.Outer$InnerExtra",
-            "other.p.𐐀pkg.Outer$Inner",
-        ] {
-            assert_eq!(
-                replace_java_type_token(outside, physical, source),
-                (outside.to_owned(), 0)
-            );
-        }
-        assert_eq!(
-            descriptor_component_base("p.𐐀pkg.Outer[][]"),
-            "p.𐐀pkg.Outer"
-        );
-        assert_eq!(
-            replace_java_type_token("p.𐐀pkg.Outer... rest", "p.𐐀pkg.Outer", "Outer"),
-            ("Outer... rest".to_owned(), 1)
-        );
-        assert_eq!(
-            replace_java_type_token("p.𐐀pkg.Outer...Extra", "p.𐐀pkg.Outer", "Outer"),
-            ("p.𐐀pkg.Outer...Extra".to_owned(), 0)
-        );
-    }
-
-    #[test]
-    fn binary_pool_class_spelling_uses_mutf8_for_package_and_member_segments() {
-        for (raw, expected) in [
-            ("p/𐐀pkg/Outer$Inner", "p.𐐀pkg.Outer$Inner"),
-            ("p/𐐀Outer$𐐀Inner", "p.𐐀Outer$𐐀Inner"),
-            ("p/Lfoo", "p.Lfoo"),
-            ("p/_", "p._"),
-        ] {
-            assert_eq!(
-                binary_pool_class_name(&JvmBytes::from_unicode(raw).0).unwrap(),
-                expected
-            );
-        }
-        for raw in [
-            JvmBytes::from_unicode("p/😀"),
-            JvmBytes::from_unicode("p/Outer;Inner"),
-            JvmBytes(vec![b'p', b'/', 0xed, 0xa0, 0x80]),
-            JvmBytes(vec![b'p', b'/', 0xf0, 0x90, 0x90, 0x80]),
-        ] {
-            assert!(binary_pool_class_name(&raw.0).is_err(), "{raw:?}");
-        }
-    }
-
-    const ARRAY_RETURN_CLASS: &[u8] = include_bytes!(
-        "../tests/fixtures/p3-heterogeneous-array-initializers-v3/direct/javac8/classes/Main.class"
-    );
-
-    struct MissingHeaders {
-        loader: jarde_reader::view::LoaderId,
-    }
-
-    impl jarde_java::source_proof::RecoveryHeaders for MissingHeaders {
-        type Error = jarde_reader::error::Error;
-
-        fn caller_loader(&self) -> &jarde_reader::view::LoaderId {
-            &self.loader
-        }
-
-        fn selected_from(
-            &mut self,
-            _initiating_loader: &jarde_reader::view::LoaderId,
-            _owner: &[u8],
-            budget: &mut Budget,
-        ) -> std::result::Result<
-            jarde_java::source_proof::DependencyResult<
-                jarde_java::source_proof::ReferenceClassHeader,
-            >,
-            Self::Error,
-        > {
-            budget.poll()?;
-            Ok(jarde_java::source_proof::DependencyResult::Missing)
-        }
-
-        fn platform_unprovided(
-            &mut self,
-            _owner: &[u8],
-            budget: &mut Budget,
-        ) -> std::result::Result<bool, Self::Error> {
-            budget.poll()?;
-            Ok(true)
-        }
-    }
-
-    const MEMBER_ANNOTATION_TARGET: &[u8] = include_bytes!(
-        "../tests/fixtures/recovered-inputs/evidence/java-syntax-2026-09-22/member-annotation-uses/generated/original/MemberTagged.class"
-    );
-
-    #[test]
-    fn raw_receiver_assignment_uses_java_reference_and_array_erasure_rules() {
-        let java_release = 8;
-        for (source, target) in [
-            (
-                b"Ljava/lang/String;".as_slice(),
-                b"Ljava/lang/Object;".as_slice(),
-            ),
-            (
-                b"[Ljava/lang/String;".as_slice(),
-                b"[Ljava/lang/Object;".as_slice(),
-            ),
-            (
-                b"[[Ljava/lang/String;".as_slice(),
-                b"[[Ljava/lang/Object;".as_slice(),
-            ),
-            (b"[I".as_slice(), b"Ljava/lang/Object;".as_slice()),
-            (
-                b"[[Ljava/lang/Object;".as_slice(),
-                b"[Ljava/lang/Object;".as_slice(),
-            ),
-            (b"[[I".as_slice(), b"[Ljava/lang/Object;".as_slice()),
-            (b"[I".as_slice(), b"Ljava/lang/Cloneable;".as_slice()),
-        ] {
-            assert!(descriptor_reference_assignable(
-                source,
-                target,
-                java_release
-            ));
-        }
-        for (source, target) in [
-            (b"[I".as_slice(), b"[Ljava/lang/Object;".as_slice()),
-            (b"[I".as_slice(), b"[J".as_slice()),
-            (
-                b"[Ljava/lang/Object;".as_slice(),
-                b"[Ljava/lang/Number;".as_slice(),
-            ),
-        ] {
-            assert!(!descriptor_reference_assignable(
-                source,
-                target,
-                java_release
-            ));
-        }
-    }
-
-    #[test]
-    fn raw_receiver_type_proof_propagates_budget_and_cancellation() {
-        let method = generic_void_probe().0.item.identity;
-        let use_site = SameClassFieldUse {
-            caller: "set".to_owned(),
-            physical_method: method.clone(),
-            bci: 12,
-            opcode: 0xb5,
-            owner: b"probe/Bound".to_vec(),
-            name: b"value".to_vec(),
-            descriptor: b"Ljava/lang/Object;".to_vec(),
-            read_expressible: None,
-            write_source: Some(SameClassFieldWriteSource::Null),
-            receiver_source: Some(SameClassFieldReceiverSource::Parameter { slot: 0 }),
-            source_complete: true,
-        };
-        let published = [SameClassPublishedMethodParameters {
-            method,
-            parameter_slots: vec![0],
-            descriptor_parameters: vec![b"Lprobe/Bound;".to_vec()],
-            generic_parameters: None,
-            method_type_parameters: Vec::new(),
-        }];
-
-        assert!(
-            raw_field_receiver_source(
-                &use_site,
-                b"probe/Bound",
-                true,
-                &published,
-                &mut Budget::new(unlimited_annotation_test_limits()),
-            )
-            .expect("a published generic class can have a raw formal")
-        );
-        assert!(
-            !raw_field_receiver_source(
-                &use_site,
-                b"probe/Bound",
-                false,
-                &published,
-                &mut Budget::new(unlimited_annotation_test_limits()),
-            )
-            .expect("an ordinary nongeneric class reference is not a raw type")
-        );
-
-        let mut limits = unlimited_annotation_test_limits();
-        limits.analysis_steps = 0;
-        let mut budget = Budget::new(limits);
-        assert!(matches!(
-            raw_field_receiver_source(&use_site, b"probe/Bound", true, &published, &mut budget),
-            Err(Error::BudgetExceeded {
-                dimension: crate::BudgetDimension::AnalysisSteps,
-                ..
-            })
-        ));
-
-        let cancellation = crate::CancellationToken::new();
-        cancellation.cancel();
-        let mut budget =
-            Budget::with_cancellation_token(unlimited_annotation_test_limits(), cancellation);
-        assert!(matches!(
-            raw_field_receiver_source(&use_site, b"probe/Bound", true, &published, &mut budget),
-            Err(Error::Cancelled { .. })
-        ));
-    }
-
-    fn unlimited_annotation_test_limits() -> Limits {
-        Limits {
-            input_bytes: u64::MAX,
-            archive_entries: u64::MAX,
-            entry_bytes: u64::MAX,
-            read_bytes: u64::MAX,
-            class_bytes: u64::MAX,
-            attribute_bytes: u64::MAX,
-            code_bytes: u64::MAX,
-            result_items: u64::MAX,
-            output_bytes: u64::MAX,
-            class_headers: u64::MAX,
-            method_bodies: u64::MAX,
-            ir_items: u64::MAX,
-            ir_edges: u64::MAX,
-            analysis_steps: u64::MAX,
-            normalization_clones: u64::MAX,
-            nested_depth: u64::MAX,
-            dependency_depth: u64::MAX,
-            elapsed_millis: u64::MAX,
-        }
-    }
-
-    fn array_return_projection_probe()
-    -> (ClassSourceMethod, MemberAttributes, GenericReturnCandidate) {
-        let mut setup_budget = Budget::new(unlimited_annotation_test_limits());
-        let snapshot = jarde_reader::artifact::ArtifactSnapshot::open(
-            jarde_reader::artifact::ArtifactInput::bytes(ARRAY_RETURN_CLASS.to_vec()),
-            &mut setup_budget,
-        )
-        .expect("the direct-array class opens");
-        let domain = jarde_reader::view::LoadDomain {
-            loader: jarde_reader::view::LoaderId("app".to_owned()),
-            parent_loader: None,
-            delegation: jarde_reader::view::DelegationPolicy::ParentFirst,
-            roots: vec![jarde_reader::view::LoadRoot::StandaloneClass {
-                snapshot: snapshot.id().clone(),
-            }],
-            module_mode: jarde_reader::view::ModuleMode::ClassPath,
-            external_override: jarde_reader::view::RuntimeUncertainty::None,
-            runtime_transformation: jarde_reader::view::RuntimeUncertainty::None,
-        };
-        let method = PhysicalMethodId {
-            owner: jarde_reader::model::PhysicalDefinitionId {
-                location: jarde_reader::model::PhysicalClassLocation::StandaloneRoot {
-                    snapshot: snapshot.id().clone(),
-                },
-                class_bytes: jarde_reader::model::ClassBytesId {
-                    digest: jarde_reader::model::Digest(
-                        blake3::hash(ARRAY_RETURN_CLASS).to_hex().to_string(),
-                    ),
-                    length: u64::try_from(ARRAY_RETURN_CLASS.len()).expect("fixture length fits"),
-                },
-                variant: jarde_reader::model::PhysicalVariant::Base,
-            },
-            name: jarde_reader::model::JvmBytes(b"collectionGridDirect".to_vec()),
-            descriptor: jarde_reader::model::JvmBytes(b"()[[Ljava/util/Collection;".to_vec()),
-        };
-        let analysis_request = jarde_jvm::ir::MethodAnalysisRequest {
-            environment: jarde_jvm::environment::ResolutionEnvironment {
-                runtime: jarde_reader::view::RuntimeView {
-                    physical: jarde_reader::view::PhysicalView {
-                        snapshot: snapshot.id().clone(),
-                        scope: jarde_reader::view::PhysicalScope::SnapshotAll,
-                    },
-                    profile: jarde_reader::view::RuntimeProfile {
-                        java_release: 8,
-                        multi_release: jarde_reader::view::MultiReleasePolicy::Disabled,
-                        layout: jarde_reader::view::LayoutMode::Generic,
-                    },
-                    load_domain: domain.clone(),
-                },
-                domains: vec![domain],
-                providers: Vec::new(),
-            },
-            method: method.clone(),
-            stages: jarde_jvm::ir::AnalysisStage::ALL.to_vec(),
-        };
-        let analysis = jarde_jvm::engine::analyze_method_ir(
-            std::slice::from_ref(&snapshot),
-            &analysis_request,
-            &mut setup_budget,
-        )
-        .expect("the physical array method analyzes");
-        let recovery_facts = jarde_java::RecoveryFacts::new(
-            jarde_java::MethodFacts::new("collectionGridDirect", "()[[Ljava/util/Collection;", 0)
-                .with_access_flags(0x0009)
-                .with_declaring_class(jarde_java::DeclaringClass::new("Main", 0x0021)),
-        );
-        let request = jarde_java::RecoveryRequest::new(
-            analysis.ir(),
-            &recovery_facts,
-            jarde_java::pass::JAVA_8,
-            jarde_reader::view::RuntimeProfile {
-                java_release: 8,
-                multi_release: jarde_reader::view::MultiReleasePolicy::Disabled,
-                layout: jarde_reader::view::LayoutMode::Generic,
-            },
-        );
-        let reference_relations = jarde_java::source_proof::prove_reference_relations(
-            &analysis_request,
-            analysis.ir(),
-            &mut MissingHeaders {
-                loader: analysis_request
-                    .environment
-                    .runtime
-                    .load_domain
-                    .loader
-                    .clone(),
-            },
-            &mut setup_budget,
-        )
-        .expect("the direct-array reference relation walk completes");
-        let request = request.with_reference_relations(&reference_relations);
-        let mut recovery_budget = Budget::new(unlimited_annotation_test_limits());
-        let recovered = jarde_java::report::recover_for_class_source(
-            &request,
-            &mut recovery_budget,
-            jarde_java::report::ClassSourceOptions {
-                prove_generic_return: true,
-                ast_retention: jarde_java::report::ClassSourceAstRetention::All,
-
-                ..Default::default()
-            },
-            None,
-        );
-        let candidate = recovered
-            .candidates
-            .generic_return
-            .clone()
-            .expect("the frozen complete body supplies an array candidate");
-        assert!(matches!(
-            candidate.value,
-            GenericReturnValue::ArrayCreation { .. }
-        ));
-        let jvm_string = |value: &[u8]| {
-            let text = std::str::from_utf8(value).expect("probe strings are ASCII");
-            serde_json::from_value(serde_json::json!({
-                "raw": value,
-                "utf16": value.iter().map(|byte| u16::from(*byte)).collect::<Vec<_>>(),
-                "escaped": text,
-            }))
-            .expect("valid probe JVM string")
-        };
-        let descriptor_bytes = method.descriptor.0.clone();
-        let item = MethodItem {
-            index: 0,
-            identity: method,
-            name: jvm_string(b"collectionGridDirect"),
-            descriptor: jvm_string(&descriptor_bytes),
-            access_flags: 0x0009,
-            body: crate::facade::MemberBodyEvidence::CodeAttribute {
-                content_span: jarde_reader::model::ByteSpan::new(0, 0),
-            },
-        };
-        let spelled = Spelled {
-            declaration: Some(
-                "public static java.util.Collection[][] collectionGridDirect()".to_owned(),
-            ),
-            marker: None,
-            annotations: MemberAnnotationUses::default(),
-            parameter_annotations: ParameterAnnotationUses::default(),
-            type_annotations: TypeAnnotationUses::default(),
-        };
-        let run_facts = ClassSourceRunFacts {
-            execution: recovered.report.execution.clone(),
-            diagnostics: u64::try_from(recovered.report.diagnostics.len())
-                .expect("diagnostic count fits"),
-        };
-        let record = ClassSourceMethod::recovered(
-            item,
-            spelled,
-            Box::new(recovered.report),
-            run_facts,
-            Some(candidate.clone()),
-        );
-        let attributes = MemberAttributes {
-            default: None,
-            throws: Vec::new(),
-            throws_raw: Vec::new(),
-            parameters: None,
-        };
-        (record, attributes, candidate)
-    }
-
-    fn generic_void_probe() -> (
-        ClassSourceMethod,
-        MemberAttributes,
-        jarde_reader::signature::MethodSignature,
-        GenericReturnCandidate,
-        Vec<jarde_reader::signature::TypeParameterErasure>,
-    ) {
-        use jarde_reader::model::{
-            ClassBytesId, Digest, PhysicalClassLocation, PhysicalVariant, SnapshotId,
-        };
-        use jarde_reader::signature::{ClassType, ClassTypeSegment, SignatureType, TypeParameter};
-
-        let owner = PhysicalDefinitionId {
-            location: PhysicalClassLocation::StandaloneRoot {
-                snapshot: SnapshotId("void-generic-probe".to_owned()),
-            },
-            class_bytes: ClassBytesId {
-                digest: Digest("void-generic-probe".to_owned()),
-                length: 0,
-            },
-            variant: PhysicalVariant::Base,
-        };
-        let descriptor_bytes = b"(Lprobe/Bound;Z)V".to_vec();
-        let jvm_string = |value: &[u8]| {
-            let text = std::str::from_utf8(value).expect("probe strings are ASCII");
-            serde_json::from_value(serde_json::json!({
-                "raw": value,
-                "utf16": value.iter().map(|byte| u16::from(*byte)).collect::<Vec<_>>(),
-                "escaped": text,
-            }))
-            .expect("valid probe JVM string")
-        };
-        let name: JvmString = jvm_string(b"set");
-        let descriptor: JvmString = jvm_string(&descriptor_bytes);
-        let method = MethodItem {
-            index: 0,
-            identity: PhysicalMethodId {
-                owner,
-                name: JvmBytes(b"set".to_vec()),
-                descriptor: JvmBytes(descriptor_bytes.clone()),
-            },
-            name,
-            descriptor,
-            access_flags: ACC_PUBLIC,
-            body: crate::facade::MemberBodyEvidence::CodeAttribute {
-                content_span: jarde_reader::model::ByteSpan::new(0, 0),
-            },
-        };
-        let record = ClassSourceMethod {
-            item: method,
-            no_body_kind: None,
-            declaration: Some("public void set(probe.Bound arg1, boolean arg2)".to_owned()),
-            annotations: MemberAnnotationUses::default(),
-            parameter_annotations: ParameterAnnotationUses::default(),
-            type_annotations: TypeAnnotationUses::default(),
-            text: "    public void set(probe.Bound arg1, boolean arg2) { }\n".to_owned(),
-            markers: Vec::new(),
-            outcome: ClassSourceOutcome::NoBody,
-            same_run_generic_return: None,
-            same_class_generic_body_proof: None,
-            generic_signature_refused: false,
-            generic_signature_projected: false,
-            enum_constructor_source_tail: EnumConstructorSourceTail::Unrecognized,
-            enum_constructor_signature_erasure_refused: false,
-        };
-        let attributes = MemberAttributes {
-            default: None,
-            throws: Vec::new(),
-            throws_raw: Vec::new(),
-            parameters: None,
-        };
-        let parsed = jarde_reader::signature::MethodSignature {
-            type_parameters: vec![TypeParameter {
-                name: b"T".to_vec(),
-                class_bound: Some(SignatureType::Class(ClassType {
-                    segments: vec![ClassTypeSegment {
-                        binary_name: b"probe/Bound".to_vec(),
-                        arguments: Vec::new(),
-                    }],
-                })),
-                interface_bounds: Vec::new(),
-            }],
-            parameters: vec![
-                SignatureType::TypeVariable(b"T".to_vec()),
-                SignatureType::Base(b'Z'),
-            ],
-            result: None,
-            throws: Vec::new(),
-        };
-        let candidate = GenericReturnCandidate {
-            #[cfg(feature = "test-support")]
-            observation: jarde_java::observation::Token::candidate(),
-            parameters: vec![(1, "arg1".to_owned()), (2, "arg2".to_owned())],
-            value: GenericReturnValue::CompleteBody {
-                result_type: None,
-                unread_parameter_slots: vec![],
-                parameter_read_bcis: vec![],
-                parameter_receiver_calls: vec![],
-            },
-        };
-        let erasures = vec![jarde_reader::signature::TypeParameterErasure {
-            name: b"T".to_vec(),
-            descriptor: b"Lprobe/Bound;".to_vec(),
-        }];
-        (record, attributes, parsed, candidate, erasures)
-    }
-
-    #[test]
-    fn void_generic_signature_stops_before_publishing_on_cancel_or_analysis_budget() {
-        let (record, attributes, parsed, candidate, erasures) = generic_void_probe();
-        let mut detached_record = record.clone();
-        let projection = detached_record.take_generic_call_projection_state();
-        assert!(detached_record.declaration.is_none());
-        assert!(detached_record.text.is_empty());
-        assert!(detached_record.markers.is_empty());
-        let before = detached_record.clone();
-
-        let mut success_budget = Budget::new(unlimited_annotation_test_limits());
-        let declaration = generic_void_body_declaration(
-            &detached_record,
-            &projection,
-            &attributes,
-            &parsed,
-            Some(&candidate),
-            &erasures,
-            b"probe/Setter",
-            &[],
-            &mut success_budget,
-        )
-        .expect("Java selects the generic void route")
-        .expect("state-aware generic void proof reads the retained overlay");
-        assert!(declaration.contains("<T extends probe.Bound> void set(T arg1, boolean arg2)"));
-
-        let cancelled = jarde_reader::budget::CancellationToken::new();
-        cancelled.cancel();
-        let mut cancelled_budget =
-            Budget::with_cancellation_token(unlimited_annotation_test_limits(), cancelled);
-        let error = generic_void_body_declaration(
-            &detached_record,
-            &projection,
-            &attributes,
-            &parsed,
-            Some(&candidate),
-            &erasures,
-            b"probe/Setter",
-            &[],
-            &mut cancelled_budget,
-        )
-        .expect("Java selects the generic void route")
-        .expect_err("pre-cancellation stops the void Signature proof");
-        assert!(matches!(error, Error::Cancelled { .. }));
-        assert_eq!(detached_record, before);
-
-        let mut limits = unlimited_annotation_test_limits();
-        limits.analysis_steps = 0;
-        let mut exhausted = Budget::new(limits);
-        let error = generic_void_body_declaration(
-            &detached_record,
-            &projection,
-            &attributes,
-            &parsed,
-            Some(&candidate),
-            &erasures,
-            b"probe/Setter",
-            &[],
-            &mut exhausted,
-        )
-        .expect("Java selects the generic void route")
-        .expect_err("an exhausted analysis budget stops the void Signature proof");
-        assert!(matches!(error, Error::BudgetExceeded { .. }));
-        assert_eq!(detached_record, before);
-    }
-
-    #[test]
-    fn declared_projection_replay_requires_exact_physical_body_and_recorded_metadata() {
-        let (mut record, _, _) = array_return_projection_probe();
-        record
-            .project_generic(
-                "public static java.util.Collection<?>[][] collectionGridDirect()".to_owned(),
-                b"()[[Ljava/util/Collection<*>;",
-                "same-run array-return proof",
-                &mut Budget::new(unlimited_annotation_test_limits()),
-            )
-            .unwrap();
-        let ClassSourceOutcome::Recovered { report, .. } = &record.outcome else {
-            panic!("the real fixture retains its physical body");
-        };
-        assert!(!record.matches_current_text(&report.text));
-        assert!(
-            record
-                .matches_declared_projection_input(&mut Budget::new(
-                    unlimited_annotation_test_limits()
-                ))
-                .unwrap()
-        );
-        let marker_line = format!("        {}\n", record.markers[0]);
-        assert!(record.text.contains(&marker_line));
-        assert!(record.text.contains("        return "));
-        for text in [
-            record
-                .text
-                .replace("        return ", "        return null; // "),
-            record.text.replace("// @method ", "// @method stale "),
-            record.text.replace(&marker_line, ""),
-            record.text.replace(
-                &marker_line,
-                &format!("{marker_line}        // unrecorded prior projection\n"),
-            ),
-        ] {
-            assert_ne!(text, record.text);
-            let mut changed = record.clone();
-            changed.text = text;
-            assert!(
-                !changed
-                    .matches_declared_projection_input(&mut Budget::new(
-                        unlimited_annotation_test_limits()
-                    ))
-                    .unwrap(),
-                "a stale generic flag does not authorize changed body or metadata: {}",
-                changed.text
-            );
-        }
-        let mut changed = record.clone();
-        changed.markers[0].push_str(" stale recorded metadata");
-        assert!(
-            !changed
-                .matches_declared_projection_input(&mut Budget::new(
-                    unlimited_annotation_test_limits()
-                ))
-                .unwrap()
-        );
-        changed = record.clone();
-        changed.generic_signature_projected = false;
-        assert!(
-            !changed
-                .matches_declared_projection_input(&mut Budget::new(
-                    unlimited_annotation_test_limits()
-                ))
-                .unwrap(),
-            "unowned markers cannot opt another projection into the replay path"
-        );
-        let mut annotated = record.clone();
-        annotated.annotations.uses.push("@Deprecated".into());
-        annotated.text = prefix_method_annotations(annotated.text, &annotated.annotations);
-        assert!(
-            annotated
-                .matches_declared_projection_input(&mut Budget::new(
-                    unlimited_annotation_test_limits()
-                ))
-                .unwrap()
-        );
-        for text in [
-            annotated.text.replace("    @Deprecated\n", ""),
-            annotated.text.replace("@Deprecated", "@Override"),
-            annotated
-                .text
-                .replace("    @Deprecated\n", "        @Deprecated\n"),
-        ] {
-            assert_ne!(text, annotated.text);
-            let mut changed = annotated.clone();
-            changed.text = text;
-            assert!(
-                !changed
-                    .matches_declared_projection_input(&mut Budget::new(
-                        unlimited_annotation_test_limits()
-                    ))
-                    .unwrap(),
-                "recorded annotations must retain their exact spelling and placement"
-            );
-        }
-        annotated.annotations.uses[0] = "@Override".into();
-        assert!(
-            !annotated
-                .matches_declared_projection_input(&mut Budget::new(
-                    unlimited_annotation_test_limits()
-                ))
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn declared_projection_replay_propagates_budget_and_cancellation() {
-        let (mut record, _, _) = array_return_projection_probe();
-        record
-            .project_generic(
-                "public static java.util.Collection<?>[][] collectionGridDirect()".to_owned(),
-                b"()[[Ljava/util/Collection<*>;",
-                "same-run array-return proof",
-                &mut Budget::new(unlimited_annotation_test_limits()),
-            )
-            .unwrap();
-        let before = record.clone();
-        let mut measured = Budget::new(unlimited_annotation_test_limits());
-        assert!(
-            record
-                .matches_declared_projection_input(&mut measured)
-                .unwrap()
-        );
-        let exact_bytes = measured.usage().output_bytes;
-        assert_eq!(exact_bytes, record.text.len() as u64);
-        let mut exact = unlimited_annotation_test_limits();
-        exact.output_bytes = exact_bytes;
-        assert!(
-            record
-                .matches_declared_projection_input(&mut Budget::new(exact))
-                .unwrap()
-        );
-        let mut short = unlimited_annotation_test_limits();
-        short.output_bytes = exact_bytes - 1;
-        assert!(matches!(
-            record.matches_declared_projection_input(&mut Budget::new(short)),
-            Err(Error::BudgetExceeded {
-                dimension: crate::BudgetDimension::OutputBytes,
-                ..
-            })
-        ));
-        let (raw, _, _) = array_return_projection_probe();
-        let mut cancelled_raw = Budget::new(unlimited_annotation_test_limits());
-        cancelled_raw.cancellation_token().cancel();
-        assert!(matches!(
-            raw.matches_declared_projection_input(&mut cancelled_raw),
-            Err(Error::Cancelled { .. })
-        ));
-        let mut limits = unlimited_annotation_test_limits();
-        limits.output_bytes = 0;
-        assert!(matches!(
-            record.matches_declared_projection_input(&mut Budget::new(limits)),
-            Err(Error::BudgetExceeded {
-                dimension: crate::BudgetDimension::OutputBytes,
-                ..
-            })
-        ));
-        let mut limits = unlimited_annotation_test_limits();
-        limits.analysis_steps = 0;
-        assert!(matches!(
-            record.matches_declared_projection_input(&mut Budget::new(limits)),
-            Err(Error::BudgetExceeded {
-                dimension: crate::BudgetDimension::AnalysisSteps,
-                ..
-            })
-        ));
-        let mut cancelled = Budget::new(unlimited_annotation_test_limits());
-        cancelled.cancellation_token().cancel();
-        assert!(matches!(
-            record.matches_declared_projection_input(&mut cancelled),
-            Err(Error::Cancelled { .. })
-        ));
-        assert_eq!(record, before);
-    }
-
-    #[test]
-    fn generic_call_projection_state_stops_atomically_and_clones_with_metering() {
-        let (mut record, _, _, _, _) = generic_void_probe();
-        record.no_body_kind = Some(NoBodyKind::Abstract);
-        let old_marker = "// jarde: preexisting generic signature refusal".to_owned();
-        record.markers.push(old_marker.clone());
-        record.text = format!("    {old_marker}\n{}", record.text);
-
-        let mut snapshot_budget = Budget::new(unlimited_annotation_test_limits());
-        let mut state = record
-            .generic_call_projection_state(&mut snapshot_budget)
-            .expect("the pre-attempt projection state is retained");
-        let mut raw_clone_budget = Budget::new(unlimited_annotation_test_limits());
-        let before = state
-            .clone_raw_for_stage(&mut raw_clone_budget)
-            .expect("the raw state snapshot is metered");
-        let before_record = record.clone();
-
-        let signature = b"<T:Lprobe/Bound;>(TT;Z)V";
-        let proof = "same-run AST/Code/SSA void-body proof";
-        let marker = format!(
-            "// jarde: generic Signature `{}` projected after descriptor erasure and {proof}",
-            comment_text(&String::from_utf8_lossy(signature)),
-        );
-        let mut limits = unlimited_annotation_test_limits();
-        limits.output_bytes = u64::try_from(marker.len()).unwrap_or(u64::MAX);
-        let mut output_budget = Budget::new(limits);
-        let error = state
-            .project_generic(
-                &record,
-                "public <T extends probe.Bound> void set(T arg1, boolean arg2)".to_owned(),
-                signature,
-                proof,
-                &mut output_budget,
-            )
-            .expect_err("rendered member bytes exceed the remaining output budget");
-        assert!(matches!(error, Error::BudgetExceeded { .. }));
-        assert_eq!(state, before);
-        assert_eq!(record, before_record);
-
-        let cancellation = crate::CancellationToken::new();
-        cancellation.cancel();
-        let mut cancelled =
-            Budget::with_cancellation_token(unlimited_annotation_test_limits(), cancellation);
-        let error = state
-            .project_generic(
-                &record,
-                "public <T extends probe.Bound> void set(T arg1, boolean arg2)".to_owned(),
-                signature,
-                proof,
-                &mut cancelled,
-            )
-            .expect_err("pre-cancellation stops before mutating the staged overlay");
-        assert!(matches!(error, Error::Cancelled { .. }));
-        assert_eq!(state, before);
-        assert_eq!(record, before_record);
-
-        let mut no_analysis_limits = unlimited_annotation_test_limits();
-        no_analysis_limits.analysis_steps = 0;
-        let mut no_analysis = Budget::new(no_analysis_limits);
-        assert!(matches!(
-            state.clone_raw_for_stage(&mut no_analysis),
-            Err(Error::BudgetExceeded {
-                dimension: crate::BudgetDimension::AnalysisSteps,
-                ..
-            })
-        ));
-        assert_eq!(state, before);
-        assert_eq!(record, before_record);
-
-        let mut no_output_limits = unlimited_annotation_test_limits();
-        no_output_limits.output_bytes = 0;
-        let mut no_output = Budget::new(no_output_limits);
-        assert!(matches!(
-            state.clone_raw_for_stage(&mut no_output),
-            Err(Error::BudgetExceeded {
-                dimension: crate::BudgetDimension::OutputBytes,
-                ..
-            })
-        ));
-        assert_eq!(state, before);
-        assert_eq!(record, before_record);
-
-        let mut metered_copy_budget = Budget::new(unlimited_annotation_test_limits());
-        let copy = state
-            .clone_raw_for_stage(&mut metered_copy_budget)
-            .expect("a funded raw-state clone succeeds");
-        assert_eq!(copy, state);
-        assert_eq!(state, before);
-        assert_eq!(record, before_record);
-    }
-
-    #[test]
-    fn void_generic_header_output_budget_publishes_no_partial_declaration() {
-        let (mut record, _, _, _, _) = generic_void_probe();
-        record.no_body_kind = Some(NoBodyKind::Abstract);
-        let before = record.clone();
-        let mut limits = unlimited_annotation_test_limits();
-        limits.output_bytes = 0;
-        let error = record
-            .project_generic(
-                "public <T extends probe.Bound> void set(T arg1, boolean arg2)".to_owned(),
-                b"<T:Lprobe/Bound;>(TT;Z)V",
-                "same-run AST/SSA void-body proof",
-                &mut Budget::new(limits),
-            )
-            .expect_err("output budget rejects the complete staged projection");
-        assert!(matches!(error, Error::BudgetExceeded { .. }));
-        assert_eq!(record, before);
-        assert!(!record.text.contains("<T extends"));
-        assert!(!record.generic_signature_projected);
-    }
-
-    #[test]
-    fn functional_withholding_uses_projected_state_not_markers_or_source_text() {
-        let (mut failed, _, _, _, _) = generic_void_probe();
-        failed
-            .markers
-            .push("// jarde: generic Signature projected".to_owned());
-        failed.text = "    public java.util.function.Function raw() { return value; }\n".to_owned();
-        failed.withhold_unprojected_functional_body();
-        assert!(failed.text.contains("typed functional source"));
-        assert!(!failed.text.contains("Function raw"));
-
-        let (mut projected, _, _, _, _) = generic_void_probe();
-        projected.no_body_kind = Some(NoBodyKind::Abstract);
-        projected
-            .project_generic(
-                "public <T extends probe.Bound> void set(T arg1, boolean arg2)".to_owned(),
-                b"<T:Lprobe/Bound;>(TT;Z)V",
-                "same-run AST/SSA void-body proof",
-                &mut Budget::new(unlimited_annotation_test_limits()),
-            )
-            .expect("complete projection fits the budget");
-        assert!(projected.generic_signature_projected);
-        let text = projected.text.clone();
-        projected.withhold_unprojected_functional_body();
-        assert_eq!(projected.text, text);
-    }
-
-    #[test]
-    fn anonymous_capture_class_facts_are_passed_as_typed_assembly_input() {
-        const ANONYMOUS: &[u8] = include_bytes!(
-            "../tests/fixtures/proved-java-structure/anonymous-capture/AnonymousCaptureCases$1.class"
-        );
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-        let selected = jarde_reader::classfile::class_facts(ANONYMOUS, &mut budget)
-            .expect("the committed Java 8 anonymous class is structurally readable");
-        let shells: Vec<_> = selected
-            .attributes
-            .iter()
-            .filter(|attribute| {
-                matches!(
-                    attribute.name.raw().0.as_slice(),
-                    b"InnerClasses" | b"EnclosingMethod"
-                )
-            })
-            .cloned()
-            .collect();
-        let assembly = read_class_source_assembly_context(
-            ANONYMOUS,
-            &shells,
-            &selected.constant_pool,
-            &mut budget,
-        )
-        .expect("the selected class's nesting attributes decode into typed facts");
-
-        assert!(assembly.inner_classes.iter().any(|inner| {
-            jarde_reader::classfile::cp_class_name(&selected.constant_pool, inner.class_index)
-                .is_ok_and(|name| name.0 == b"AnonymousCaptureCases$1")
-                && inner.inner_name.is_none()
-        }));
-        let enclosing = assembly
-            .enclosing_method
-            .expect("anonymous local class has EnclosingMethod");
-        assert_eq!(
-            jarde_reader::classfile::cp_class_name(&selected.constant_pool, enclosing.class_index)
-                .expect("enclosing class index resolves")
-                .0,
-            b"AnonymousCaptureCases"
-        );
-        let method = selected
-            .constant_pool
-            .iter()
-            .find(|entry| entry.index == enclosing.method_index)
-            .expect("enclosing method index resolves");
-        let CpEntryKind::NameAndType {
-            name, descriptor, ..
-        } = &method.kind
-        else {
-            panic!("EnclosingMethod points to a NameAndType entry");
-        };
-        assert_eq!(name.0, b"baseArgumentAndCapture");
-        assert_eq!(descriptor.0, b"()LAnonymousCaptureCases$Renderer;");
-    }
-
-    #[test]
-    fn ordinary_signature_types_spell_each_structured_argument_and_array() {
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-        let parsed = parse_method_signature(
-            b"(Ljava/util/List<*>;Ljava/util/List<+Ljava/lang/Number;>;Ljava/util/List<-Ljava/lang/String;>;Ljava/util/Map<Ljava/lang/String;Ljava/util/List<Ljava/lang/Integer;>;>;[Ljava/util/List<Ljava/lang/String;>;)V",
-            &mut budget,
-        ).unwrap();
-        let written = parsed
-            .parameters
-            .iter()
-            .map(|ty| spell_ordinary_signature_type(ty, &[], &mut budget, 0).unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            written,
-            [
-                "java.util.List<?>",
-                "java.util.List<? extends java.lang.Number>",
-                "java.util.List<? super java.lang.String>",
-                "java.util.Map<java.lang.String, java.util.List<java.lang.Integer>>",
-                "java.util.List<java.lang.String>[]",
-            ]
-        );
-        let nested = parse_method_signature(b"(Lp/Outer.Inner;)V", &mut budget).unwrap();
-        assert!(matches!(
-            spell_ordinary_signature_type(&nested.parameters[0], &[], &mut budget, 0),
-            Err(Error::Unsupported { .. })
-        ));
-    }
-
-    #[test]
-    fn class_header_spelling_keeps_pool_names_the_member_spelling_refuses() {
-        // The design premise this pin answers: the member/annotation spelling channel refuses
-        // every `$`-named single-segment class, so the class header needs its own leaf rule —
-        // the class file's own binary name (`class_name`), which is what the raw header already
-        // states for every parent no `Signature` projects. Without the header rule the whole
-        // parent MVP and the interface projection could not spell a single `$` name.
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-        let parsed = parse_method_signature(
-            b"(LBR$Box<Ljava/lang/String;>;Ljava/lang/Comparable<LBR$Impl;>;Lp/Outer$Mid$Leaf<Ljava/lang/Integer;>;Ljava/lang/String;)V",
-            &mut budget,
-        )
-        .unwrap();
-        let written = parsed
-            .parameters
-            .iter()
-            .map(|ty| spell_class_header_signature_type(ty, &[], &mut budget, 0).unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            written,
-            [
-                "BR$Box<java.lang.String>",
-                "java.lang.Comparable<BR$Impl>",
-                "p.Outer$Mid$Leaf<java.lang.Integer>",
-                "java.lang.String",
-            ]
-        );
-        // The same types through the member spelling: the `$` names refuse (the boundary
-        // `ordinary-parameterized-signatures` pinned), and the no-`$` name is byte-identical
-        // between the two rules — the header rule changes nothing but the `$` refusal.
-        assert_eq!(
-            spell_ordinary_signature_type(&parsed.parameters[3], &[], &mut budget, 0).unwrap(),
-            "java.lang.String"
-        );
-        for index in [0, 1, 2] {
-            assert!(matches!(
-                spell_ordinary_signature_type(&parsed.parameters[index], &[], &mut budget, 0),
-                Err(Error::Unsupported { .. })
-            ));
-        }
-        // A name that is not a Java identifier has no spelling under either rule.
-        let bad = parse_method_signature(b"(Lp/Bad-Name;)V", &mut budget).unwrap();
-        assert!(matches!(
-            spell_class_header_signature_type(&bad.parameters[0], &[], &mut budget, 0),
-            Err(Error::Unsupported { .. })
-        ));
-    }
-
-    #[test]
-    fn selected_member_path_spells_only_exact_nested_signature_segments() {
-        let identity = jarde_reader::model::PhysicalDefinitionId {
-            location: jarde_reader::model::PhysicalClassLocation::StandaloneRoot {
-                snapshot: jarde_reader::model::SnapshotId("member-path-test".to_owned()),
-            },
-            class_bytes: jarde_reader::model::ClassBytesId {
-                digest: jarde_reader::model::Digest("member-path".to_owned()),
-                length: 0,
-            },
-            variant: jarde_reader::model::PhysicalVariant::Base,
-        };
-        let path = vec![
-            jarde_java::report::MemberInnerSourceSegmentInput {
-                definition: identity.clone(),
-                binary_name: jarde_reader::model::JvmBytes::from_unicode("matrix/Outer"),
-                source_name: "matrix.Outer".to_owned(),
-                type_parameter_count: 0,
-                enclosing_binary_name: None,
-                is_static: true,
-            },
-            jarde_java::report::MemberInnerSourceSegmentInput {
-                definition: identity.clone(),
-                binary_name: jarde_reader::model::JvmBytes::from_unicode("matrix/Outer$A"),
-                source_name: "matrix.Outer.A".to_owned(),
-                type_parameter_count: 1,
-                enclosing_binary_name: Some(jarde_reader::model::JvmBytes::from_unicode(
-                    "matrix/Outer",
-                )),
-                is_static: true,
-            },
-            jarde_java::report::MemberInnerSourceSegmentInput {
-                definition: identity,
-                binary_name: jarde_reader::model::JvmBytes::from_unicode("matrix/Outer$A$Generic"),
-                source_name: "matrix.Outer.A.Generic".to_owned(),
-                type_parameter_count: 1,
-                enclosing_binary_name: Some(jarde_reader::model::JvmBytes::from_unicode(
-                    "matrix/Outer$A",
-                )),
-                is_static: false,
-            },
-        ];
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-
-        let raw =
-            parse_method_signature(b"(Lmatrix/Outer$A;)Lmatrix/Outer$A;", &mut budget).unwrap();
-        assert_eq!(
-            spell_ordinary_signature_type_with_member_path(
-                &raw.parameters[0],
-                &[],
-                &path,
-                &mut budget,
-                0,
-            )
-            .unwrap(),
-            "matrix.Outer.A"
-        );
-
-        let parameterized = parse_method_signature(
-            b"(Lmatrix/Outer$A<Ljava/lang/String;>;)Lmatrix/Outer$A<Ljava/lang/String;>.Generic<Ljava/lang/Integer;>;",
-            &mut budget,
-        )
-        .unwrap();
-        assert_eq!(
-            spell_ordinary_signature_type_with_member_path(
-                &parameterized.parameters[0],
-                &[],
-                &path,
-                &mut budget,
-                0,
-            )
-            .unwrap(),
-            "matrix.Outer.A<java.lang.String>"
-        );
-        assert_eq!(
-            spell_ordinary_signature_type_with_member_path(
-                parameterized.result.as_ref().unwrap(),
-                &[],
-                &path,
-                &mut budget,
-                0,
-            )
-            .unwrap(),
-            "matrix.Outer.A<java.lang.String>.Generic<java.lang.Integer>"
-        );
-
-        let wrong_arity = parse_method_signature(
-            b"(Lmatrix/Outer$A<Ljava/lang/String;Ljava/lang/Integer;>;)V",
-            &mut budget,
-        )
-        .unwrap();
-        assert!(matches!(
-            spell_ordinary_signature_type_with_member_path(
-                &wrong_arity.parameters[0],
-                &[],
-                &path,
-                &mut budget,
-                0,
-            ),
-            Err(Error::Unsupported { .. })
-        ));
-
-        let omitted_enclosing = parse_method_signature(
-            b"(Lmatrix/Outer$A$Generic<Ljava/lang/Integer;>;)V",
-            &mut budget,
-        )
-        .unwrap();
-        assert!(matches!(
-            spell_ordinary_signature_type_with_member_path(
-                &omitted_enclosing.parameters[0],
-                &[],
-                &path,
-                &mut budget,
-                0,
-            ),
-            Err(Error::Unsupported { .. })
-        ));
-
-        let legal_dollar_name =
-            parse_method_signature(b"(Lmatrix/Dollar$Type;)V", &mut budget).unwrap();
-        assert!(matches!(
-            spell_ordinary_signature_type_with_member_path(
-                &legal_dollar_name.parameters[0],
-                &[],
-                &path,
-                &mut budget,
-                0,
-            ),
-            Err(Error::Unsupported { .. })
-        ));
-    }
-
-    /// The shape [`jarde_java::recover`] emits, so the split is tested against the text it really
-    /// produces rather than against a convenient one.
-    const ARTIFACT: &str = "// @method run()V\n// @declaration an instance method of `p/T`\n\
-                            // recovered from bytecode; presentation is not claimed to compile\n\
-                            {\n    if (arg0) {\n        return;\n    }\n}\n";
-
-    #[test]
-    fn one_field_descriptor_is_spelled_as_java_spells_it() {
-        for (descriptor, expected) in [
-            (&b"I"[..], "int"),
-            (b"Z", "boolean"),
-            (b"J", "long"),
-            (b"Ljava/lang/String;", "java.lang.String"),
-            (b"[I", "int[]"),
-            (b"[[J", "long[][]"),
-            (b"[Ljava/util/List;", "java.util.List[]"),
-        ] {
-            assert_eq!(
-                field_type(descriptor).as_deref(),
-                Some(expected),
-                "descriptor {}",
-                String::from_utf8_lossy(descriptor)
-            );
-        }
-    }
-
-    #[test]
-    fn bytes_that_are_not_a_field_descriptor_are_refused_rather_than_guessed() {
-        for descriptor in [
-            &b""[..],
-            b"V",
-            b"II",
-            b"Il",
-            b"Ljava/lang/String",
-            b"[Z]",
-            b"L;",
-            b"(",
-            b"not-a-descriptor",
-        ] {
-            assert_eq!(
-                field_type(descriptor),
-                None,
-                "descriptor {}",
-                String::from_utf8_lossy(descriptor)
-            );
-        }
-    }
-
-    /// P3 6.7: the third argument is the member's own `ACC_VARARGS`, and none of the descriptors
-    /// below declares one — the flag is stated by the test after this one, because it is the only
-    /// part of the reading it changes.
-    #[test]
-    fn one_method_descriptor_is_spelled_with_its_slots_and_its_return_type() {
-        let signature = method_descriptor(b"(JLjava/lang/String;[I)V", true, false)
-            .expect("a method descriptor");
-        assert_eq!(
-            signature.parameters,
-            vec![
-                ("long".to_owned(), 0),
-                ("java.lang.String".to_owned(), 2),
-                ("int[]".to_owned(), 3),
-            ],
-            "a wide parameter occupies two slots, and the next one starts after it"
-        );
-        assert!(!signature.varargs, "no `ACC_VARARGS` is set on this member");
-        assert_eq!(signature.returns, None, "`V` states no return type");
-        assert_eq!(signature.slots, 4);
-
-        let empty =
-            method_descriptor(b"()[Ljava/lang/Object;", true, false).expect("a method descriptor");
-        assert!(empty.parameters.is_empty());
-        assert!(
-            !empty.varargs,
-            "there is no parameter for the flag to reach"
-        );
-        assert_eq!(empty.returns.as_deref(), Some("java.lang.Object[]"));
-        assert_eq!(empty.slots, 0);
-    }
-
-    #[test]
-    fn method_parameters_need_a_complete_safe_slot_projection() {
-        let entry = |name: Option<&[u8]>, flags| jarde_reader::classfile::MethodParameterFacts {
-            name_index: u16::from(name.is_some()),
-            name: name.map(|name| jarde_reader::model::JvmBytes(name.to_vec())),
-            access_flags: flags,
-        };
-        let entries = [entry(Some(b"first"), 0), entry(Some(b"second"), ACC_FINAL)];
-        let proved = prove_method_parameters(&entries, b"(JDI)V", 0);
-        assert!(proved.is_none(), "descriptor count must match");
-        let proved = prove_method_parameters(&entries, b"(JD)V", 0).unwrap();
-        assert_eq!(
-            proved.iter().map(|item| item.slot).collect::<Vec<_>>(),
-            [1, 3]
-        );
-        assert!(proved[1].is_final);
-        let static_proved = prove_method_parameters(&entries, b"(JD)V", ACC_STATIC).unwrap();
-        assert_eq!(
-            static_proved
-                .iter()
-                .map(|item| item.slot)
-                .collect::<Vec<_>>(),
-            [0, 2]
-        );
-        for entries in [
-            [entry(None, 0), entry(Some(b"second"), 0)],
-            [entry(Some(b"first"), 0x1000), entry(Some(b"second"), 0)],
-            [entry(Some(b"first"), 0x8000), entry(Some(b"second"), 0)],
-        ] {
-            assert!(prove_method_parameters(&entries, b"(JD)V", 0).is_none());
-        }
-        assert!(prove_method_parameters(&entries, b"(JD)V", 0x0040).is_none());
-        assert!(
-            prove_method_parameters(
-                &[entry(Some(b"wide"), 0), entry(Some(b"arg2"), 0)],
-                b"(JLjava/lang/String;)V",
-                0,
-            )
-            .is_some(),
-            "source spelling resolves a wide-slot fallback collision after slot proof"
-        );
-    }
-
-    #[test]
-    fn method_parameter_names_preserve_raw_metadata_and_share_body_spelling() {
-        let names = [
-            JvmBytes::from_unicode("𐐀"),
-            JvmBytes(vec![0xed, 0xa0, 0x81]),
-            JvmBytes::from_unicode("class"),
-            JvmBytes::from_unicode("class"),
-        ];
-        let entries = names
-            .iter()
-            .map(|name| jarde_reader::classfile::MethodParameterFacts {
-                name_index: 1,
-                name: Some(name.clone()),
-                access_flags: 0,
-            })
-            .collect::<Vec<_>>();
-        let proved = prove_method_parameters(&entries, b"(IIII)V", ACC_STATIC).unwrap();
-        assert_eq!(
-            proved
-                .iter()
-                .map(|parameter| &parameter.name)
-                .collect::<Vec<_>>(),
-            names.iter().collect::<Vec<_>>()
-        );
-        let evidence = proved
-            .iter()
-            .map(|parameter| SlotEvidence::Whole(parameter.name.clone()))
-            .collect::<Vec<_>>();
-        let table = NameTable::build(4, 4, &evidence);
-        assert_eq!(table.whole(0).unwrap().text(), "𐐀");
-        assert!(table.whole(1).unwrap().aliased().is_some());
-        assert_ne!(
-            table.whole(2).unwrap().text(),
-            table.whole(3).unwrap().text()
-        );
-        for raw in [vec![0], vec![0xf0, 0x90, 0x90, 0x80], vec![0xed, 0xa0]] {
-            let entries = [jarde_reader::classfile::MethodParameterFacts {
-                name_index: 1,
-                name: Some(JvmBytes(raw)),
-                access_flags: 0,
-            }];
-            assert!(prove_method_parameters(&entries, b"(I)V", ACC_STATIC).is_none());
-        }
-    }
-
-    #[test]
-    fn wildcard_array_return_projection_requires_the_same_reifiable_array_shape() {
-        let physical = "java.util.Collection[][]";
-        for (signature, physical, expected) in [
-            (
-                b"()[[Ljava/util/Collection<*>;".as_slice(),
-                "java.util.Collection[][]",
-                true,
-            ),
-            (
-                b"()[Ljava/util/Map<**>;".as_slice(),
-                "java.util.Map[]",
-                true,
-            ),
-            (
-                b"()[[Ljava/util/Collection<Ljava/lang/String;>;".as_slice(),
-                "java.util.Collection[][]",
-                false,
-            ),
-            (
-                b"()[[Ljava/util/Collection<+Ljava/lang/Number;>;".as_slice(),
-                "java.util.Collection[][]",
-                false,
-            ),
-            (
-                b"()[[Ljava/util/Collection<-Ljava/lang/String;>;".as_slice(),
-                "java.util.Collection[][]",
-                false,
-            ),
-            (b"()TT;".as_slice(), "java.util.Collection[][]", false),
-            (
-                b"()[Ljava/util/Collection<*>;".as_slice(),
-                "java.util.Collection[][]",
-                false,
-            ),
-            (
-                b"()[[Ljava/util/List<*>;".as_slice(),
-                "java.util.Collection[][]",
-                false,
-            ),
-            (b"()V".as_slice(), "java.util.Collection[][]", false),
-        ] {
-            let mut budget = Budget::new(unlimited_annotation_test_limits());
-            let parsed = parse_method_signature(signature, &mut budget).unwrap();
-            assert_eq!(
-                wildcard_array_return_matches(
-                    physical,
-                    parsed.result.as_ref(),
-                    Some(physical),
-                    &mut budget,
-                )
-                .unwrap(),
-                expected,
-                "Signature shape {signature:?}"
-            );
-        }
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-        let parsed = parse_method_signature(b"()[[Ljava/util/Collection<*>;", &mut budget).unwrap();
-        assert!(
-            !wildcard_array_return_matches(
-                "java.util.Collection[]",
-                parsed.result.as_ref(),
-                Some(physical),
-                &mut budget,
-            )
-            .unwrap(),
-            "the same-run array spelling must equal the physical descriptor spelling"
-        );
-    }
-
-    #[test]
-    fn ordinary_parameterized_declaration_requires_array_candidate_and_unbounded_wildcards() {
-        let (record, attributes, candidate) = array_return_projection_probe();
-        let physical_descriptor = record.item.descriptor.raw().0.as_slice();
-        for (signature, erasure_matches, accepted) in [
-            (b"()[[Ljava/util/Collection<*>;".as_slice(), true, true),
-            (
-                b"()[[Ljava/util/Collection<Ljava/lang/Object;>;".as_slice(),
-                true,
-                false,
-            ),
-            (
-                b"()[[Ljava/util/Collection<+Ljava/lang/Object;>;".as_slice(),
-                true,
-                false,
-            ),
-            (
-                b"()[[Ljava/util/Collection<-Ljava/lang/Object;>;".as_slice(),
-                true,
-                false,
-            ),
-            (b"<T:Ljava/util/Collection;>()[[TT;".as_slice(), true, false),
-            (b"()[Ljava/util/Collection<*>;".as_slice(), false, false),
-            (b"()[[Ljava/util/List<*>;".as_slice(), false, false),
-        ] {
-            let mut budget = Budget::new(unlimited_annotation_test_limits());
-            let parsed = parse_method_signature(signature, &mut budget).unwrap();
-            if erasure_matches {
-                prove_method_signature_erasure_with_class_scope(
-                    &parsed,
-                    physical_descriptor,
-                    &[],
-                    &[],
-                    &mut budget,
-                )
-                .expect("same-erasure Signature control is reader-valid");
-            }
-            let projected = ordinary_parameterized_declaration(
-                &record,
-                None,
-                &attributes,
-                &parsed,
-                Some(&candidate),
-                0x0021,
-                b"Main",
-                Some(b"java/lang/Object"),
-                &[],
-                &[],
-                &mut budget,
-            );
-            if accepted {
-                assert_eq!(
-                    projected.unwrap().0,
-                    "public static java.util.Collection<?>[][] collectionGridDirect()"
-                );
-            } else {
-                assert!(
-                    projected.is_err(),
-                    "ordinary declaration path accepted Signature {signature:?}"
-                );
-            }
-        }
-
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-        let parsed = parse_method_signature(b"()[[Ljava/util/Collection<*>;", &mut budget).unwrap();
-        let missing = ordinary_parameterized_declaration(
-            &record,
-            None,
-            &attributes,
-            &parsed,
-            None,
-            0x0021,
-            b"Main",
-            Some(b"java/lang/Object"),
-            &[],
-            &[],
-            &mut budget,
-        );
-        assert!(
-            missing.is_err(),
-            "the real declaration path requires its same-run candidate"
-        );
-    }
-
-    #[test]
-    fn wildcard_array_declaration_gate_propagates_budget_and_cancellation() {
-        let parsed = parse_method_signature(
-            b"()[[Ljava/util/Collection<*>;",
-            &mut Budget::new(unlimited_annotation_test_limits()),
-        )
-        .unwrap();
-        let cancelled = jarde_reader::budget::CancellationToken::new();
-        cancelled.cancel();
-        let mut cancelled_budget =
-            Budget::with_cancellation_token(unlimited_annotation_test_limits(), cancelled);
-        assert!(matches!(
-            wildcard_array_return_matches(
-                "java.util.Collection[][]",
-                parsed.result.as_ref(),
-                Some("java.util.Collection[][]"),
-                &mut cancelled_budget,
-            ),
-            Err(Error::Cancelled { .. })
-        ));
-
-        let mut limits = unlimited_annotation_test_limits();
-        limits.analysis_steps = 0;
-        let mut exhausted = Budget::new(limits);
-        assert!(matches!(
-            wildcard_array_return_matches(
-                "java.util.Collection[][]",
-                parsed.result.as_ref(),
-                Some("java.util.Collection[][]"),
-                &mut exhausted,
-            ),
-            Err(Error::BudgetExceeded { .. })
-        ));
-
-        let mut limits = unlimited_annotation_test_limits();
-        limits.analysis_steps = 5;
-        let mut exhausted_during_arguments = Budget::new(limits);
-        assert!(matches!(
-            wildcard_array_return_matches(
-                "java.util.Collection[][]",
-                parsed.result.as_ref(),
-                Some("java.util.Collection[][]"),
-                &mut exhausted_during_arguments,
-            ),
-            Err(Error::BudgetExceeded {
-                dimension: crate::BudgetDimension::AnalysisSteps,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn projected_parameter_names_and_final_are_one_declaration() {
-        let signature =
-            method_descriptor(b"(Ljava/lang/String;I)Ljava/lang/String;", false, false).unwrap();
-        let parameters = vec![
-            ProvedMethodParameter {
-                slot: 1,
-                name: JvmBytes::from_unicode("paramStr"),
-                is_final: false,
-            },
-            ProvedMethodParameter {
-                slot: 2,
-                name: JvmBytes::from_unicode("number"),
-                is_final: true,
-            },
-        ];
-        let facts = RecoveryFacts::new(
-            jarde_java::MethodFacts::new("named", "(Ljava/lang/String;I)Ljava/lang/String;", 3)
-                .with_access_flags(0),
-        )
-        .with_debug_locals(vec![
-            jarde_java::DebugLocal::named(1, "paramStr"),
-            jarde_java::DebugLocal::named(2, "number"),
-        ]);
-        assert_eq!(
-            arguments(
-                Some(&facts),
-                None,
-                &signature,
-                SourceClassNames::default(),
-                &[],
-                &[],
-                Some(&parameters)
-            ),
-            "(java.lang.String paramStr, final int number)"
-        );
-        assert_eq!(
-            arguments(
-                None,
-                None,
-                &signature,
-                SourceClassNames::default(),
-                &[],
-                &[],
-                Some(&parameters)
-            ),
-            "(java.lang.String arg1, int arg2)"
-        );
-        let lvt = facts.clone().with_debug_locals(vec![
-            jarde_java::DebugLocal::over(1, "paramStr", 0, 4),
-            jarde_java::DebugLocal::over(2, "number", 0, 4),
-        ]);
-        assert_eq!(
-            arguments(
-                Some(&lvt),
-                None,
-                &signature,
-                SourceClassNames::default(),
-                &[],
-                &[],
-                Some(&parameters)
-            ),
-            "(java.lang.String paramStr, int number)"
-        );
-    }
-
-    /// P3 6.7: `ACC_VARARGS` (0x0080) is the member's own fact that its **last** parameter is the
-    /// variable-arity one, and the two facts it takes to write a `...` meet in the signature: the
-    /// flag, and a descriptor whose last component is an array. The reading of the descriptor itself
-    /// does not move — the types stay the arrays the bytes state — and the dots are what the
-    /// parameter list writes for the one position the flag reaches.
-    #[test]
-    fn a_varargs_flag_writes_the_last_parameters_array_as_the_dots() {
-        let ints = method_descriptor(b"(I[I)V", true, true).expect("a method descriptor");
-        assert_eq!(
-            ints.parameters,
-            vec![("int".to_owned(), 0), ("int[]".to_owned(), 1)],
-            "the descriptor's own types are read the same way with and without the flag"
-        );
-        assert!(ints.varargs);
-        assert_eq!(
-            arguments(
-                None,
-                None,
-                &ints,
-                SourceClassNames::default(),
-                &[],
-                &[],
-                None
-            ),
-            "(int arg0, int... arg1)"
-        );
-
-        // `[[B`: the dots take the place of the **last** `[]`, so the element type keeps the `[]`
-        // it has and the parameter is written `byte[]...`, never `byte[][]` or `byte...`.
-        let grid = method_descriptor(b"([[B)V", true, true).expect("a method descriptor");
-        assert_eq!(
-            arguments(
-                None,
-                None,
-                &grid,
-                SourceClassNames::default(),
-                &[],
-                &[],
-                None
-            ),
-            "(byte[]... arg0)"
-        );
-
-        // The controls. The same descriptor without the flag keeps the array spelling, and the flag
-        // on a member whose last parameter is not an array is written as the descriptor states it.
-        let without_the_flag =
-            method_descriptor(b"(I[I)V", true, false).expect("a method descriptor");
-        assert!(!without_the_flag.varargs);
-        assert_eq!(
-            arguments(
-                None,
-                None,
-                &without_the_flag,
-                SourceClassNames::default(),
-                &[],
-                &[],
-                None
-            ),
-            "(int arg0, int[] arg1)"
-        );
-        let not_an_array = method_descriptor(b"(II)V", true, true).expect("a method descriptor");
-        assert!(!not_an_array.varargs, "no `...` is invented for an `int`");
-        assert_eq!(
-            arguments(
-                None,
-                None,
-                &not_an_array,
-                SourceClassNames::default(),
-                &[],
-                &[],
-                None
-            ),
-            "(int arg0, int arg1)"
-        );
-        let no_parameters = method_descriptor(b"()V", true, true).expect("a method descriptor");
-        assert!(
-            !no_parameters.varargs,
-            "there is no last parameter to reach"
-        );
-        assert_eq!(
-            arguments(
-                None,
-                None,
-                &no_parameters,
-                SourceClassNames::default(),
-                &[],
-                &[],
-                None
-            ),
-            "()"
-        );
-
-        // The flag reaches the descriptor's last parameter and not the slot the receiver holds: an
-        // instance member's `this` is no position of the list, so the dots land on slot 1 here.
-        let instance = method_descriptor(b"([I)V", false, true).expect("a method descriptor");
-        assert_eq!(
-            arguments(
-                None,
-                None,
-                &instance,
-                SourceClassNames::default(),
-                &[],
-                &[],
-                None
-            ),
-            "(int... arg1)"
-        );
-    }
-
-    #[test]
-    fn recovered_names_follow_parameter_slots_across_a_wide_value() {
-        let signature = method_descriptor(b"(JI)I", true, false).expect("a method descriptor");
-        let recovered = [Some("arg0_2".to_owned()), None, Some("arg2_2".to_owned())];
-        assert_eq!(
-            arguments(
-                None,
-                Some(&recovered),
-                &signature,
-                SourceClassNames::default(),
-                &[],
-                &[],
-                None
-            ),
-            "(long arg0_2, int arg2_2)"
-        );
-    }
-
-    /// JVMS 2.6.1: an array fills **one** slot whatever its element type, and a member that is not
-    /// `static` puts its receiver in slot 0 — the two facts the parameter names of a declaration are
-    /// looked up by, and the two the body's own `arg<slot>` names are numbered by.
-    #[test]
-    fn an_arrays_element_width_does_not_move_the_parameters_after_it() {
-        let static_mixed = method_descriptor(b"([JI)V", true, false).expect("a method descriptor");
-        assert_eq!(
-            static_mixed.parameters,
-            vec![("long[]".to_owned(), 0), ("int".to_owned(), 1)],
-            "`long[]` is a reference: the `int` after it is at slot 1, not at slot 2"
-        );
-        assert_eq!(static_mixed.slots, 2);
-
-        let instance_mixed =
-            method_descriptor(b"([JI)V", false, false).expect("a method descriptor");
-        assert_eq!(
-            instance_mixed.parameters,
-            vec![("long[]".to_owned(), 1), ("int".to_owned(), 2)],
-            "slot 0 holds the receiver of a member that is not static"
-        );
-        assert_eq!(instance_mixed.slots, 3);
-
-        let double_grid = method_descriptor(b"([[DJ)J", true, false).expect("a method descriptor");
-        assert_eq!(
-            double_grid.parameters,
-            vec![("double[][]".to_owned(), 0), ("long".to_owned(), 1)],
-            "a two-dimensional `double[][]` is one slot, and the `long` after it two"
-        );
-        assert_eq!(double_grid.slots, 3);
-
-        // The controls: a `double` written on its own really is two slots, and an `int[]` (whose
-        // element is one slot wide) reads the same way before and after this rule.
-        let wide = method_descriptor(b"(DI)J", true, false).expect("a method descriptor");
-        assert_eq!(
-            wide.parameters,
-            vec![("double".to_owned(), 0), ("int".to_owned(), 2)]
-        );
-        assert_eq!(wide.slots, 3);
-        assert_eq!(wide.returns.as_deref(), Some("long"));
-        let narrow_array = method_descriptor(b"([II)V", true, false).expect("a method descriptor");
-        assert_eq!(
-            narrow_array.parameters,
-            vec![("int[]".to_owned(), 0), ("int".to_owned(), 1)]
-        );
-    }
-
-    #[test]
-    fn bytes_that_are_not_a_method_descriptor_are_refused_rather_than_guessed() {
-        for descriptor in [
-            &b""[..],
-            b"I",
-            b"()",
-            b"()VV",
-            b"(I",
-            b"(I)Z ",
-            b"not-a-descriptor",
-            // An object name Java cannot write is no type: a type position states a Java type or
-            // states that it could not be written, and a lossy spelling is neither.
-            b"(L\xff;)V",
-        ] {
-            assert_eq!(
-                // P3 6.7: the varargs flag is stated **beside** the descriptor the parameter list is
-                // read from, so a descriptor that is not one is refused before a flag can matter.
-                method_descriptor(descriptor, true, false),
-                None,
-                "descriptor {}",
-                String::from_utf8_lossy(descriptor)
-            );
-            assert!(!spellable_descriptor(descriptor));
-        }
-        assert!(spellable_descriptor(b"()V"));
-        assert!(spellable_descriptor(b"(JLjava/lang/String;[I)V"));
-        assert!(spellable_descriptor(b"([JI)V"));
-    }
-
-    #[test]
-    fn one_internal_name_is_spelled_dotted_and_nothing_else_about_it_changes() {
-        assert_eq!(
-            class_name(b"p/Outer$Inner"),
-            Some("p.Outer$Inner".to_owned())
-        );
-        assert_eq!(
-            class_name(b"HistoricalControlFlow"),
-            Some("HistoricalControlFlow".to_owned())
-        );
-        assert_eq!(class_name(b"a/b/C"), Some("a.b.C".to_owned()));
-    }
-
-    #[test]
-    fn a_binary_name_is_split_where_its_own_last_slash_is() {
-        // The class's own name: the package is everything before the **last** `/`, and a `$` inside
-        // either part stays where it is — no nesting relation is read out of it.
-        assert_eq!(simple_name(b"a/b/C"), Some("C".to_owned()));
-        assert_eq!(
-            simple_name(b"p/Outer$Inner"),
-            Some("Outer$Inner".to_owned())
-        );
-        assert_eq!(simple_name(b"p/More17$1"), Some("More17$1".to_owned()));
-        assert_eq!(simple_name(b"C"), Some("C".to_owned()));
-        assert_eq!(simple_name(b"p/_"), Some("_".to_owned()));
-        for raw in [
-            b"p/a-b".as_slice(),
-            b"p/class",
-            b"p/9Box",
-            b"p/package-info",
-        ] {
-            assert_eq!(simple_name(raw), None);
-        }
-
-        // The package line the same split states; a name with no `/` is the default package, which
-        // writes no line at all.
-        assert_eq!(package_name(b"a/b/C"), Some("a.b".to_owned()));
-        assert_eq!(package_name(b"p/Outer$Inner"), Some("p".to_owned()));
-        assert_eq!(package_name(b"C"), None);
-    }
-
-    #[test]
-    fn raw_class_names_decode_mutf8_without_using_display_identity() {
-        let raw = JvmBytes::from_unicode("𐐀pkg/𐐁Outer$𐐂Inner");
-        assert_eq!(class_name(&raw.0), Some("𐐀pkg.𐐁Outer$𐐂Inner".to_owned()));
-        assert_eq!(simple_name(&raw.0), Some("𐐁Outer$𐐂Inner".to_owned()));
-        assert_eq!(package_name(&raw.0), Some("𐐀pkg".to_owned()));
-        assert!(legal_package_name(&JvmBytes::from_unicode("𐐀pkg/𐐁part").0));
-        assert_eq!(class_name(b"p/\xed\xa0\x81"), None);
-        assert_eq!(simple_name(b"p/\xed\xa0\x81"), None);
-        assert_eq!(class_name(b"p/\xf0\x90\x90\x80"), None);
-        assert_eq!(class_name(&JvmBytes::from_unicode("p/\u{fffd}").0), None);
-        assert!(!legal_package_name(b"p/\xed\xa0\x81"));
-        assert!(!legal_package_name(b"p/bad-name"));
-    }
-
-    #[test]
-    fn raw_field_supplementary_declaration_keeps_its_scalar_spelling() {
-        let name = JvmBytes::from_unicode("𐐀count");
-        assert_eq!(written_name(&name.0), ("𐐀count".to_owned(), false));
-    }
-
-    #[test]
-    fn a_name_java_cannot_spell_becomes_the_deterministic_alias() {
-        assert_eq!(written_name(b"run"), ("run".to_owned(), false));
-        assert_eq!(written_name(b"int"), ("int_".to_owned(), true));
-        assert_eq!(written_name(b"weird-name"), ("weird_name".to_owned(), true));
-        assert_eq!(
-            written_name(b"weird-name"),
-            written_name(b"weird-name"),
-            "the alias is a function of the raw name alone"
-        );
-    }
-
-    #[test]
-    fn shared_member_writer_lengths_preserve_unicode_blank_lines_and_annotations() {
-        let declaration = "public void 𐐀雪()";
-        let marker_sets = [
-            vec![],
-            vec![String::new()],
-            vec!["// 𐐀 marker".to_owned()],
-            vec!["// first\n\n// 雪\n".to_owned()],
-        ];
-        let envelopes = ["", "// @method 𐐀雪()V\n", "\n// 注\n\n"];
-        let bodies = ["", "    return;\n", "    String value = \"𐐀雪\";\n\n"];
-        let annotation_sets = [vec![], vec!["@p.𐐀A".to_owned(), "@p.注".to_owned()]];
-        let mut checked = 0;
-        for markers in &marker_sets {
-            for envelope in envelopes {
-                for body in bodies {
-                    for annotations in &annotation_sets {
-                        let uses = MemberAnnotationUses {
-                            uses: annotations.clone(),
-                            ..Default::default()
-                        };
-                        let block = prefix_method_annotations(
-                            block_member(
-                                declaration,
-                                Placed::Block(Artifact {
-                                    envelope,
-                                    statements: body,
-                                }),
-                                markers,
-                            ),
-                            &uses,
-                        );
-                        assert_eq!(
-                            block_member_text_bytes(declaration, envelope, body, markers, &uses),
-                            u64::try_from(block.len()).unwrap(),
-                            "UTF-8 bytes and blank-line indentation must match real rendering"
-                        );
-                        let no_body = prefix_method_annotations(
-                            declaration_member(declaration, markers),
-                            &uses,
-                        );
-                        assert_eq!(
-                            declaration_member_text_bytes(declaration, markers, &uses),
-                            u64::try_from(no_body.len()).unwrap()
-                        );
-                        if !annotations.is_empty() {
-                            assert!(block.starts_with("    @p.𐐀A\n    @p.注\n"));
-                            assert!(no_body.starts_with("    @p.𐐀A\n    @p.注\n"));
-                        }
-                        assert!(block.ends_with("    }\n"));
-                        assert!(no_body.ends_with("public void 𐐀雪();\n"));
-                        checked += 1;
-                    }
-                }
-            }
-        }
-        assert_eq!(checked, 72);
-        println!("BU_WRITER_LENGTH pairs={checked}");
-    }
-
-    #[test]
-    fn one_artifact_is_split_at_its_own_block() {
-        let artifact = artifact(ARTIFACT).expect("the emitter's own shape");
-        assert_eq!(
-            artifact.envelope,
-            "// @method run()V\n// @declaration an instance method of `p/T`\n\
-             // recovered from bytecode; presentation is not claimed to compile\n"
-        );
-        assert_eq!(
-            artifact.statements, "    if (arg0) {\n        return;\n    }\n",
-            "the statements keep the one level of indentation their own block gave them"
-        );
-    }
-
-    #[test]
-    fn a_text_that_is_not_that_shape_is_not_placed() {
-        assert!(artifact("").is_none());
-        assert!(artifact("// only comments\n").is_none());
-        assert!(artifact("{\n    return;\n}\ntrailing\n").is_none());
-        assert!(artifact("}\n{\n").is_none());
-        assert!(
-            artifact("{\n    return;\n}\n").is_some(),
-            "an empty envelope is still the shape"
-        );
-    }
-
-    #[test]
-    fn one_member_block_puts_the_envelope_and_the_statements_at_the_same_depth() {
-        let artifact = artifact(ARTIFACT).expect("the emitter's own shape");
-        let member = block_member(
-            "public void run()",
-            Placed::Block(artifact),
-            &["// jarde: a marker".to_owned()],
-        );
-        assert_eq!(
-            member,
-            "    public void run() {\n\
-             \x20       // jarde: a marker\n\
-             \x20       // @method run()V\n\
-             \x20       // @declaration an instance method of `p/T`\n\
-             \x20       // recovered from bytecode; presentation is not claimed to compile\n\
-             \x20       if (arg0) {\n\
-             \x20           return;\n\
-             \x20       }\n\
-             \x20   }\n"
-        );
-    }
-
-    #[test]
-    fn one_member_without_an_artifact_keeps_its_marker_inside_the_block() {
-        let member = block_member(
-            "public void run()",
-            Placed::Without,
-            &["// jarde: no body".to_owned()],
-        );
-        assert_eq!(
-            member,
-            "    public void run() {\n        // jarde: no body\n    }\n"
-        );
-    }
-
-    #[test]
-    fn one_member_whose_artifact_cannot_be_placed_quotes_it_line_by_line() {
-        let member = block_member(
-            "public void run()",
-            Placed::Quoted("not a block\n"),
-            &["// jarde: not placed".to_owned()],
-        );
-        assert_eq!(
-            member,
-            "    public void run() {\n        // jarde: not placed\n        // not a block\n    }\n"
-        );
-    }
-
-    #[test]
-    fn one_stop_code_is_the_engines_own_spelling_of_its_reason() {
-        let cancelled = ExecutionReport::Cancelled {
-            usage: UsageSnapshot::default(),
-        };
-        assert_eq!(stop_code(&cancelled).as_deref(), Some("cancelled"));
-        let budget = ExecutionReport::Partial {
-            reason: TerminationReason::BudgetExceeded {
-                dimension: crate::BudgetDimension::MethodBodies,
-            },
-            usage: UsageSnapshot::default(),
-        };
-        assert_eq!(
-            stop_code(&budget).as_deref(),
-            Some("budget_exceeded_method_bodies")
-        );
-        let complete = ExecutionReport::Complete {
-            usage: UsageSnapshot::default(),
-        };
-        assert_eq!(stop_code(&complete), None);
-    }
-
-    #[test]
-    fn member_annotation_budget_stop_keeps_the_raw_shell_unread() {
-        let mut discovery = Budget::new(unlimited_annotation_test_limits());
-        let class = jarde_reader::classfile::class_facts(MEMBER_ANNOTATION_TARGET, &mut discovery)
-            .expect("the frozen class structure");
-        let field = class
-            .fields
-            .iter()
-            .find(|field| field.name.raw().0 == b"field")
-            .expect("the annotated field");
-        let mut limits = unlimited_annotation_test_limits();
-        limits.attribute_bytes = 0;
-        let mut budget = Budget::new(limits);
-
-        let read = declared_member_annotations(
-            MEMBER_ANNOTATION_TARGET,
-            field,
-            &class.constant_pool,
-            &mut budget,
-        );
-
-        assert_eq!(read.facts.declaration.attributes.len(), 1);
-        assert_eq!(
-            read.facts.declaration.attributes[0].attribute.name.raw().0,
-            b"RuntimeVisibleAnnotations"
-        );
-        assert!(read.facts.declaration.attributes[0].annotations.is_empty());
-        assert!(read.facts.declaration.refusals[0].contains("budget exceeded for AttributeBytes"));
-        assert!(matches!(
-            read.errors.as_slice(),
-            [Error::BudgetExceeded {
-                dimension: crate::BudgetDimension::AttributeBytes,
-                ..
-            }]
-        ));
-    }
-
-    #[test]
-    fn member_annotation_cancellation_keeps_the_raw_shell_unread() {
-        let mut discovery = Budget::new(unlimited_annotation_test_limits());
-        let class = jarde_reader::classfile::class_facts(MEMBER_ANNOTATION_TARGET, &mut discovery)
-            .expect("the frozen class structure");
-        let field = class
-            .fields
-            .iter()
-            .find(|field| field.name.raw().0 == b"field")
-            .expect("the annotated field");
-        let cancellation = crate::CancellationToken::new();
-        cancellation.cancel();
-        let mut budget =
-            Budget::with_cancellation_token(unlimited_annotation_test_limits(), cancellation);
-
-        let read = declared_member_annotations(
-            MEMBER_ANNOTATION_TARGET,
-            field,
-            &class.constant_pool,
-            &mut budget,
-        );
-
-        assert_eq!(read.facts.declaration.attributes.len(), 1);
-        assert!(read.facts.declaration.attributes[0].annotations.is_empty());
-        assert!(read.facts.declaration.refusals[0].contains("cancelled:"));
-        assert!(matches!(read.errors.as_slice(), [Error::Cancelled { .. }]));
-    }
-
-    #[test]
-    fn field_write_parameter_proof_distinguishes_published_generic_and_raw_parameters() {
-        use jarde_reader::signature::{ClassType, ClassTypeSegment, SignatureType, TypeArgument};
-
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-        let field = parse_field_signature(b"Ljava/util/List<TT;>;", &mut budget)
-            .expect("the target List<T> signature parses")
-            .ty;
-        let published =
-            parse_method_signature(b"(Ljava/util/List<Ljava/lang/String;>;)V", &mut budget)
-                .expect("the published List<String> parameter parses");
-        let raw_descriptor = b"Ljava/util/List;".to_vec();
-        let method_identity = generic_void_probe().0.item.identity;
-        let source = SameClassFieldWriteSource::Parameter {
-            method: method_identity.clone(),
-            slot: 1,
-        };
-        let class_scope = vec![jarde_reader::signature::TypeParameterErasure {
-            name: b"T".to_vec(),
-            descriptor: b"Ljava/lang/Object;".to_vec(),
-        }];
-        let string_literal = SameClassFieldWriteSource::StringConstant { value_bci: 7 };
-        let mut literal_budget = Budget::new(unlimited_annotation_test_limits());
-        assert!(!field_write_source_assignable(
-            &string_literal,
-            &field,
-            &class_scope,
-            &[],
-            8,
-        ));
-        assert!(
-            !raw_field_write_source_assignable(
-                &string_literal,
-                b"Ljava/lang/String;",
-                &[],
-                8,
-                &mut literal_budget,
-            )
-            .expect("string constant is deliberately excluded from generic field proofs")
-        );
-        let published_method = SameClassPublishedMethodParameters {
-            method: method_identity.clone(),
-            parameter_slots: vec![1],
-            descriptor_parameters: vec![raw_descriptor.clone()],
-            generic_parameters: Some(published.parameters),
-            method_type_parameters: Vec::new(),
-        };
-        assert!(!field_write_source_assignable(
-            &source,
-            &field,
-            &class_scope,
-            &[published_method],
-            8,
-        ));
-
-        let published_raw_method = SameClassPublishedMethodParameters {
-            method: method_identity.clone(),
-            parameter_slots: vec![1],
-            descriptor_parameters: vec![b"Ljava/util/List;".to_vec()],
-            generic_parameters: Some(vec![SignatureType::Class(ClassType {
-                segments: vec![ClassTypeSegment {
-                    binary_name: b"java/util/List".to_vec(),
-                    arguments: Vec::new(),
-                }],
-            })]),
-            method_type_parameters: Vec::new(),
-        };
-        assert!(field_write_source_assignable(
-            &source,
-            &field,
-            &class_scope,
-            &[published_raw_method],
-            8,
-        ));
-        let published_raw_array_list_method = SameClassPublishedMethodParameters {
-            method: method_identity.clone(),
-            parameter_slots: vec![1],
-            descriptor_parameters: vec![b"Ljava/util/ArrayList;".to_vec()],
-            generic_parameters: Some(vec![SignatureType::Class(ClassType {
-                segments: vec![ClassTypeSegment {
-                    binary_name: b"java/util/ArrayList".to_vec(),
-                    arguments: Vec::new(),
-                }],
-            })]),
-            method_type_parameters: Vec::new(),
-        };
-        assert!(field_write_source_assignable(
-            &source,
-            &field,
-            &class_scope,
-            &[published_raw_array_list_method.clone()],
-            8,
-        ));
-        assert!(!field_write_source_assignable(
-            &source,
-            &field,
-            &class_scope,
-            &[published_raw_array_list_method],
-            9,
-        ));
-
-        let raw_method = SameClassPublishedMethodParameters {
-            method: method_identity.clone(),
-            parameter_slots: vec![1],
-            descriptor_parameters: vec![raw_descriptor],
-            generic_parameters: None,
-            method_type_parameters: Vec::new(),
-        };
-        assert!(field_write_source_assignable(
-            &source,
-            &field,
-            &class_scope,
-            &[raw_method],
-            8,
-        ));
-
-        let raw_array_target = SignatureType::Array(Box::new(SignatureType::Class(ClassType {
-            segments: vec![ClassTypeSegment {
-                binary_name: b"java/util/List".to_vec(),
-                arguments: vec![TypeArgument::Exact(SignatureType::TypeVariable(
-                    b"T".to_vec(),
-                ))],
-            }],
-        })));
-        let array_source = SameClassFieldWriteSource::Parameter {
-            method: method_identity.clone(),
-            slot: 1,
-        };
-        let raw_array_method = SameClassPublishedMethodParameters {
-            method: method_identity.clone(),
-            parameter_slots: vec![1],
-            descriptor_parameters: vec![b"[Ljava/util/List;".to_vec()],
-            generic_parameters: None,
-            method_type_parameters: Vec::new(),
-        };
-        assert!(field_write_source_assignable(
-            &array_source,
-            &raw_array_target,
-            &class_scope,
-            &[raw_array_method],
-            8,
-        ));
-        let published_raw_array_method = SameClassPublishedMethodParameters {
-            method: method_identity.clone(),
-            parameter_slots: vec![1],
-            descriptor_parameters: vec![b"[Ljava/util/List;".to_vec()],
-            generic_parameters: Some(vec![SignatureType::Array(Box::new(SignatureType::Class(
-                ClassType {
-                    segments: vec![ClassTypeSegment {
-                        binary_name: b"java/util/List".to_vec(),
-                        arguments: Vec::new(),
-                    }],
-                },
-            )))]),
-            method_type_parameters: Vec::new(),
-        };
-        assert!(field_write_source_assignable(
-            &array_source,
-            &raw_array_target,
-            &class_scope,
-            &[published_raw_array_method],
-            8,
-        ));
-
-        let shadowed_method = SameClassPublishedMethodParameters {
-            method: method_identity,
-            parameter_slots: vec![1],
-            descriptor_parameters: vec![b"Ljava/lang/Object;".to_vec()],
-            generic_parameters: Some(vec![SignatureType::TypeVariable(b"T".to_vec())]),
-            method_type_parameters: vec![TypeParameter {
-                name: b"T".to_vec(),
-                class_bound: None,
-                interface_bounds: Vec::new(),
-            }],
-        };
-        let class_variable_source = SameClassFieldWriteSource::Parameter {
-            method: shadowed_method.method.clone(),
-            slot: 1,
-        };
-        assert!(!field_write_source_assignable(
-            &class_variable_source,
-            &SignatureType::TypeVariable(b"T".to_vec()),
-            &class_scope,
-            &[shadowed_method],
-            8,
-        ));
-    }
-
-    #[test]
-    fn raw_parameter_platform_widening_rejects_invalid_utf8_name_collisions() {
-        let target = SignatureType::Class(jarde_reader::signature::ClassType {
-            segments: vec![jarde_reader::signature::ClassTypeSegment {
-                binary_name: vec![b'f', b'o', b'o', b'/', 0x81],
-                arguments: vec![jarde_reader::signature::TypeArgument::Exact(
-                    SignatureType::TypeVariable(b"T".to_vec()),
-                )],
-            }],
-        });
-        assert!(!raw_parameter_assignable(b"Lfoo/\x80;", &target, 8));
-    }
-
-    #[test]
-    fn published_method_type_variable_uses_only_its_matching_raw_class_bound() {
-        use jarde_reader::signature::{ClassType, ClassTypeSegment, TypeArgument};
-
-        let string = || {
-            SignatureType::Class(ClassType {
-                segments: vec![ClassTypeSegment {
-                    binary_name: b"java/lang/String".to_vec(),
-                    arguments: Vec::new(),
-                }],
-            })
-        };
-        let target = SignatureType::Class(ClassType {
-            segments: vec![ClassTypeSegment {
-                binary_name: b"java/util/Map".to_vec(),
-                arguments: vec![TypeArgument::Exact(string()), TypeArgument::Exact(string())],
-            }],
-        });
-        let method_identity = generic_void_probe().0.item.identity;
-        let source = SameClassFieldWriteSource::Parameter {
-            method: method_identity.clone(),
-            slot: 1,
-        };
-        let raw_bound = TypeParameter {
-            name: b"R".to_vec(),
-            class_bound: Some(SignatureType::Class(ClassType {
-                segments: vec![ClassTypeSegment {
-                    binary_name: b"java/util/HashMap".to_vec(),
-                    arguments: Vec::new(),
-                }],
-            })),
-            interface_bounds: Vec::new(),
-        };
-        let method = SameClassPublishedMethodParameters {
-            method: method_identity.clone(),
-            parameter_slots: vec![1],
-            descriptor_parameters: vec![b"Ljava/util/HashMap;".to_vec()],
-            generic_parameters: Some(vec![SignatureType::TypeVariable(b"R".to_vec())]),
-            method_type_parameters: vec![raw_bound.clone()],
-        };
-        assert!(field_write_source_assignable(
-            &source,
-            &target,
-            &[],
-            &[method.clone()],
-            8,
-        ));
-        assert!(!field_write_source_assignable(
-            &source,
-            &target,
-            &[],
-            &[method.clone()],
-            9,
-        ));
-
-        let parameterized_bound = TypeParameter {
-            class_bound: Some(SignatureType::Class(ClassType {
-                segments: vec![ClassTypeSegment {
-                    binary_name: b"java/util/HashMap".to_vec(),
-                    arguments: vec![TypeArgument::Exact(string()), TypeArgument::Exact(string())],
-                }],
-            })),
-            ..raw_bound.clone()
-        };
-        let method_with_parameterized_bound = SameClassPublishedMethodParameters {
-            method: method_identity.clone(),
-            method_type_parameters: vec![parameterized_bound],
-            ..method.clone()
-        };
-        assert!(!field_write_source_assignable(
-            &source,
-            &target,
-            &[],
-            &[method_with_parameterized_bound],
-            8,
-        ));
-
-        let interface_only_bound = TypeParameter {
-            class_bound: None,
-            interface_bounds: vec![SignatureType::Class(ClassType {
-                segments: vec![ClassTypeSegment {
-                    binary_name: b"java/util/HashMap".to_vec(),
-                    arguments: Vec::new(),
-                }],
-            })],
-            ..raw_bound
-        };
-        let method_with_interface_bound = SameClassPublishedMethodParameters {
-            method: method_identity,
-            method_type_parameters: vec![interface_only_bound],
-            ..method
-        };
-        assert!(!field_write_source_assignable(
-            &source,
-            &target,
-            &[],
-            &[method_with_interface_bound],
-            8,
-        ));
-    }
-
-    #[test]
-    fn field_write_source_type_walk_charges_exact_work_and_propagates_stops() {
-        let mut parse_budget = Budget::new(unlimited_annotation_test_limits());
-        let source_type = parse_field_signature(b"Ljava/util/List<TT;>;", &mut parse_budget)
-            .expect("the parameter source type parses")
-            .ty;
-        let target_type = source_type.clone();
-        let method_identity = generic_void_probe().0.item.identity;
-        let source = SameClassFieldWriteSource::Parameter {
-            method: method_identity.clone(),
-            slot: 1,
-        };
-        let methods = [SameClassPublishedMethodParameters {
-            method: method_identity,
-            parameter_slots: vec![1],
-            descriptor_parameters: vec![b"Ljava/util/List;".to_vec()],
-            generic_parameters: Some(vec![source_type]),
-            method_type_parameters: Vec::new(),
-        }];
-        let class_scope = [jarde_reader::signature::TypeParameterErasure {
-            name: b"T".to_vec(),
-            descriptor: b"Ljava/lang/Object;".to_vec(),
-        }];
-
-        let mut exact = unlimited_annotation_test_limits();
-        exact.analysis_steps = 25;
-        let mut exact_budget = Budget::new(exact);
-        let assignable = prove_field_write_source_assignable(
-            &source,
-            &target_type,
-            &class_scope,
-            &methods,
-            8,
-            &mut exact_budget,
-        )
-        .expect("exactly twenty-five type and lookup steps fit");
-        assert!(assignable, "the parameter's published type matches");
-        assert_eq!(exact_budget.usage().analysis_steps, 25);
-
-        let mut short = unlimited_annotation_test_limits();
-        short.analysis_steps = 24;
-        let mut short_budget = Budget::new(short);
-        assert!(matches!(
-            prove_field_write_source_assignable(
-                &source,
-                &target_type,
-                &class_scope,
-                &methods,
-                8,
-                &mut short_budget,
-            ),
-            Err(Error::BudgetExceeded {
-                dimension: crate::BudgetDimension::AnalysisSteps,
-                limit: 24,
-                consumed: 24,
-                ..
-            })
-        ));
-        assert_eq!(short_budget.usage().analysis_steps, 24);
-
-        let cancellation = crate::CancellationToken::new();
-        cancellation.cancel();
-        let mut cancelled =
-            Budget::with_cancellation_token(unlimited_annotation_test_limits(), cancellation);
-        assert!(matches!(
-            prove_field_write_source_assignable(
-                &source,
-                &target_type,
-                &class_scope,
-                &methods,
-                8,
-                &mut cancelled,
-            ),
-            Err(Error::Cancelled { .. })
-        ));
-        assert_eq!(cancelled.usage().analysis_steps, 0);
-    }
-
-    #[test]
-    fn incomplete_same_class_field_inventory_cannot_prove_a_field_binding() {
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-        let class = jarde_reader::classfile::class_facts(MEMBER_ANNOTATION_TARGET, &mut budget)
-            .expect("the frozen class structure reads");
-        assert!(!class.fields.is_empty());
-        let facts = SameClassUseFacts {
-            complete: false,
-            invokes: &[],
-            field_uses: &[],
-            member_refs: &[],
-        };
-        assert_eq!(
-            prove_same_class_field_binding(
-                &class.this_class.raw().0,
-                &class.fields,
-                0,
-                &facts,
-                &mut budget,
-            )
-            .expect("an incomplete inventory is a refusal, not an error"),
-            SameClassBinding::Unproved,
-        );
-    }
-
-    #[test]
-    fn generic_constructor_field_write_requires_one_unique_instance_field_by_name() {
-        fn member(name: &[u8], descriptor: &[u8], access_flags: u16) -> MemberHeader {
-            let jvm_string = |raw: &[u8]| {
-                serde_json::from_value::<jarde_reader::model::JvmString>(serde_json::json!({
-                    "raw": raw,
-                    "utf16": raw.iter().map(|byte| *byte as u16).collect::<Vec<_>>(),
-                    "escaped": String::from_utf8_lossy(raw),
-                }))
-                .unwrap()
-            };
-            MemberHeader {
-                name: jvm_string(name),
-                descriptor: jvm_string(descriptor),
-                access_flags,
-                attributes: Vec::new(),
-            }
-        }
-
-        let write = GenericConstructorFieldWrite {
-            bci: 9,
-            owner: JvmBytes::from_unicode("Hold"),
-            name: JvmBytes::from_unicode("value"),
-            descriptor: JvmBytes::from_unicode("Ljava/lang/Object;"),
-            parameter_slot: 1,
-        };
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-        assert!(
-            jarde_java::generic_source_proof::generic_constructor_field_matches_physical_field(
-                &write,
-                b"Hold",
-                &[member(b"value", b"Ljava/lang/Object;", 0)],
-                &mut budget,
-            )
-            .expect("one matching instance field is a proof")
-        );
-
-        for fields in [
-            vec![member(b"value", b"Ljava/lang/String;", 0)],
-            vec![
-                member(b"value", b"Ljava/lang/Object;", 0),
-                member(b"value", b"Ljava/lang/String;", 0),
-            ],
-            vec![member(b"value", b"Ljava/lang/Object;", ACC_STATIC)],
-        ] {
-            let mut budget = Budget::new(unlimited_annotation_test_limits());
-            assert!(
-                !jarde_java::generic_source_proof::generic_constructor_field_matches_physical_field(
-                    &write,
-                    b"Hold",
-                    &fields,
-                    &mut budget,
-                )
-                .expect("a mismatched physical field is a refusal")
-            );
-        }
-    }
-
-    #[test]
-    fn class_scope_constructor_gate_matches_exact_same_class_target_and_receiver() {
-        fn member(name: &[u8], descriptor: &[u8]) -> MemberHeader {
-            let jvm_string = |raw: &[u8]| {
-                serde_json::from_value::<jarde_reader::model::JvmString>(serde_json::json!({
-                    "raw": raw,
-                    "utf16": raw.iter().map(|byte| *byte as u16).collect::<Vec<_>>(),
-                    "escaped": String::from_utf8_lossy(raw),
-                }))
-                .unwrap()
-            };
-            MemberHeader {
-                name: jvm_string(name),
-                descriptor: jvm_string(descriptor),
-                access_flags: 0,
-                attributes: Vec::new(),
-            }
-        }
-        fn invoke(
-            owner: &[u8],
-            descriptor: &[u8],
-            receiver: Option<SameClassConstructorReceiver>,
-            bci: u32,
-        ) -> SameClassInvokeUse {
-            let physical_owner = crate::PhysicalDefinitionId {
-                location: jarde_reader::model::PhysicalClassLocation::StandaloneRoot {
-                    snapshot: jarde_reader::model::SnapshotId("generic-call-invoke".to_owned()),
-                },
-                class_bytes: jarde_reader::model::ClassBytesId {
-                    digest: jarde_reader::model::Digest("generic-call-invoke".to_owned()),
-                    length: 0,
-                },
-                variant: jarde_reader::model::PhysicalVariant::Base,
-            };
-            SameClassInvokeUse {
-                caller: "caller()V".to_owned(),
-                physical_caller: PhysicalMethodId {
-                    owner: physical_owner,
-                    name: crate::JvmBytes(b"caller".to_vec()),
-                    descriptor: crate::JvmBytes(b"()V".to_vec()),
-                },
-                bci,
-                opcode: 0xb7,
-                owner: owner.to_vec(),
-                name: b"<init>".to_vec(),
-                descriptor: descriptor.to_vec(),
-                argument_values: Vec::new(),
-                receiver_value: None,
-                result_value: None,
-                argument_value_facts: Vec::new(),
-                receiver_value_fact: None,
-                result_value_fact: None,
-                ssa_operands_complete: false,
-                constructor_receiver: receiver,
-            }
-        }
-
-        let target = member(b"<init>", b"(Ljava/lang/Object;)V");
-        for (receiver, expected) in [
-            (
-                Some(SameClassConstructorReceiver::UninitializedThis),
-                Some(11),
-            ),
-            (Some(SameClassConstructorReceiver::Unknown), Some(11)),
-            (None, Some(11)),
-            (Some(SameClassConstructorReceiver::NewObject), None),
-        ] {
-            let invokes = [invoke(b"pkg/Hold", b"(Ljava/lang/Object;)V", receiver, 11)];
-            let facts = SameClassUseFacts {
-                complete: true,
-                invokes: &invokes,
-                field_uses: &[],
-                member_refs: &[],
-            };
-            let mut budget = Budget::new(unlimited_annotation_test_limits());
-            assert_eq!(
-                unproved_same_class_this_delegate_bci(b"pkg/Hold", &target, &facts, &mut budget,)
-                    .expect("bounded invocation scan succeeds"),
-                expected,
-            );
-        }
-
-        let invokes = [
-            invoke(
-                b"pkg/Other",
-                b"(Ljava/lang/Object;)V",
-                Some(SameClassConstructorReceiver::UninitializedThis),
-                21,
-            ),
-            invoke(
-                b"pkg/Hold",
-                b"(Ljava/lang/String;)V",
-                Some(SameClassConstructorReceiver::UninitializedThis),
-                22,
-            ),
-        ];
-        let facts = SameClassUseFacts {
-            complete: true,
-            invokes: &invokes,
-            field_uses: &[],
-            member_refs: &[],
-        };
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-        assert_eq!(
-            unproved_same_class_this_delegate_bci(b"pkg/Hold", &target, &facts, &mut budget,)
-                .expect("bounded invocation scan succeeds"),
-            None,
-        );
-    }
-
-    #[test]
-    fn generic_call_components_are_callee_first_and_cycles_are_rejected() {
-        let candidates = [0, 1, 2, 3];
-        let dependencies = [
-            GenericCallDependency {
-                caller: 0,
-                callee: 1,
-            },
-            GenericCallDependency {
-                caller: 1,
-                callee: 2,
-            },
-            GenericCallDependency {
-                caller: 2,
-                callee: 1,
-            },
-        ];
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-        let components = generic_call_components(&candidates, &dependencies, &mut budget)
-            .expect("finite graph planning is bounded");
-        assert_eq!(components.len(), 2);
-        assert_eq!(components[0].members, [0, 1, 2]);
-        assert_eq!(components[0].order, None);
-        assert_eq!(components[1].members, [3]);
-        assert_eq!(components[1].order.as_deref(), Some([3].as_slice()));
-
-        let dependencies = [
-            GenericCallDependency {
-                caller: 0,
-                callee: 1,
-            },
-            GenericCallDependency {
-                caller: 1,
-                callee: 2,
-            },
-        ];
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-        let components = generic_call_components(&candidates, &dependencies, &mut budget)
-            .expect("finite graph planning is bounded");
-        assert_eq!(components[0].order.as_deref(), Some([2, 1, 0].as_slice()));
-    }
-
-    #[test]
-    fn generic_call_components_meter_dense_fan_in_and_honor_cancellation() {
-        let callee_count = 8usize;
-        let caller_count = 8usize;
-        let candidates = (0..callee_count + caller_count).collect::<Vec<_>>();
-        let dependencies = (callee_count..callee_count + caller_count)
-            .flat_map(|caller| {
-                (0..callee_count).map(move |callee| GenericCallDependency { caller, callee })
-            })
-            .collect::<Vec<_>>();
-
-        let mut constrained_limits = unlimited_annotation_test_limits();
-        // The input-manifest precharge alone cannot also fund the graph's processing passes.
-        constrained_limits.analysis_steps =
-            u64::try_from(candidates.len().saturating_add(dependencies.len())).unwrap_or(u64::MAX);
-        let mut constrained_budget = Budget::new(constrained_limits);
-        assert!(matches!(
-            generic_call_components(&candidates, &dependencies, &mut constrained_budget),
-            Err(Error::BudgetExceeded {
-                dimension: crate::BudgetDimension::AnalysisSteps,
-                ..
-            })
-        ));
-
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-        let components = generic_call_components(&candidates, &dependencies, &mut budget)
-            .expect("a fully budgeted dense fan-in graph is ordered");
-        assert_eq!(components.len(), 1);
-        let expected_order = (0..callee_count + caller_count).collect::<Vec<_>>();
-        assert_eq!(
-            components[0].order.as_deref(),
-            Some(expected_order.as_slice())
-        );
-
-        let cancellation = crate::CancellationToken::new();
-        cancellation.cancel();
-        let mut cancelled_budget =
-            Budget::with_cancellation_token(unlimited_annotation_test_limits(), cancellation);
-        assert!(matches!(
-            generic_call_components(&candidates, &dependencies, &mut cancelled_budget),
-            Err(Error::Cancelled { .. })
-        ));
-    }
-
-    #[test]
-    fn generic_call_substitution_preserves_binders_bounds_and_arrays() {
-        use jarde_reader::signature::{ClassType, ClassTypeSegment};
-
-        let class_parameters = vec![TypeParameter {
-            name: b"T".to_vec(),
-            class_bound: Some(SignatureType::Class(ClassType {
-                segments: vec![ClassTypeSegment {
-                    binary_name: b"java/lang/Number".to_vec(),
-                    arguments: Vec::new(),
-                }],
-            })),
-            interface_bounds: vec![SignatureType::Class(ClassType {
-                segments: vec![ClassTypeSegment {
-                    binary_name: b"java/lang/Runnable".to_vec(),
-                    arguments: Vec::new(),
-                }],
-            })],
-        }];
-        let class_scope = vec![TypeParameterErasure {
-            name: b"T".to_vec(),
-            descriptor: b"Ljava/lang/Number;".to_vec(),
-        }];
-        let owner = PhysicalDefinitionId {
-            location: jarde_reader::model::PhysicalClassLocation::StandaloneRoot {
-                snapshot: jarde_reader::model::SnapshotId("generic-call-binder".to_owned()),
-            },
-            class_bytes: jarde_reader::model::ClassBytesId {
-                digest: jarde_reader::model::Digest("generic-call-binder".to_owned()),
-                length: 0,
-            },
-            variant: jarde_reader::model::PhysicalVariant::Base,
-        };
-        let identity = PhysicalMethodId {
-            owner: owner.clone(),
-            name: crate::JvmBytes(b"identity".to_vec()),
-            descriptor: crate::JvmBytes(b"(Ljava/lang/Number;)Ljava/lang/Number;".to_vec()),
-        };
-        let caller = PhysicalMethodId {
-            owner,
-            name: crate::JvmBytes(b"relay".to_vec()),
-            descriptor: crate::JvmBytes(b"(Ljava/lang/Number;)Ljava/lang/Number;".to_vec()),
-        };
-        let bound = |name: &[u8]| TypeParameter {
-            name: name.to_vec(),
-            class_bound: Some(SignatureType::Class(ClassType {
-                segments: vec![ClassTypeSegment {
-                    binary_name: b"java/lang/Number".to_vec(),
-                    arguments: Vec::new(),
-                }],
-            })),
-            interface_bounds: vec![SignatureType::Class(ClassType {
-                segments: vec![ClassTypeSegment {
-                    binary_name: b"java/lang/Runnable".to_vec(),
-                    arguments: Vec::new(),
-                }],
-            })],
-        };
-        let callee = SameClassGenericMethodContract {
-            method: identity.clone(),
-            method_parameters: vec![bound(b"U")],
-            parameters: vec![SignatureType::TypeVariable(b"U".to_vec())],
-            result: Some(SignatureType::TypeVariable(b"U".to_vec())),
-        };
-        let actual = SameClassGenericArgumentSource {
-            caller: caller.clone(),
-            origin: SameClassGenericArgumentOrigin::Formal { slot: 1 },
-            source_type: SignatureType::TypeVariable(b"T".to_vec()),
-            caller_method_parameters: Vec::new(),
-        };
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-        let substitution = prove_same_class_generic_substitution(
-            &class_scope,
-            &class_parameters,
-            &callee,
-            &[actual],
-            &mut budget,
-        )
-        .expect("the direct binder proof is bounded")
-        .expect("the matching class intersection bounds satisfy U");
-        assert_eq!(
-            substitution.method_arguments,
-            [SignatureType::TypeVariable(b"T".to_vec())]
-        );
-
-        let shadowed = SameClassGenericArgumentSource {
-            caller: caller.clone(),
-            origin: SameClassGenericArgumentOrigin::Formal { slot: 1 },
-            source_type: SignatureType::TypeVariable(b"T".to_vec()),
-            caller_method_parameters: vec![bound(b"T")],
-        };
-        let class_target = SameClassGenericMethodContract {
-            method: identity.clone(),
-            method_parameters: Vec::new(),
-            parameters: vec![SignatureType::TypeVariable(b"T".to_vec())],
-            result: Some(SignatureType::TypeVariable(b"T".to_vec())),
-        };
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-        assert!(
-            prove_same_class_generic_substitution(
-                &class_scope,
-                &class_parameters,
-                &class_target,
-                &[shadowed],
-                &mut budget,
-            )
-            .expect("the binder mismatch is an ordinary refusal")
-            .is_none()
-        );
-
-        let array_contract = SameClassGenericMethodContract {
-            method: identity,
-            method_parameters: Vec::new(),
-            parameters: vec![SignatureType::Array(Box::new(SignatureType::TypeVariable(
-                b"T".to_vec(),
-            )))],
-            result: Some(SignatureType::Array(Box::new(SignatureType::TypeVariable(
-                b"T".to_vec(),
-            )))),
-        };
-        let array_source = SameClassGenericArgumentSource {
-            caller,
-            origin: SameClassGenericArgumentOrigin::Formal { slot: 1 },
-            source_type: SignatureType::Array(Box::new(SignatureType::TypeVariable(b"T".to_vec()))),
-            caller_method_parameters: Vec::new(),
-        };
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-        assert!(
-            prove_same_class_generic_substitution(
-                &class_scope,
-                &class_parameters,
-                &array_contract,
-                &[array_source],
-                &mut budget,
-            )
-            .expect("array binder proof is bounded")
-            .is_some()
-        );
-    }
-
-    #[test]
-    fn complete_body_primitive_result_requires_exact_signature_and_descriptor_type() {
-        use jarde_java::ast::Type;
-        let parsed = SignatureType::Base(b'Z');
-        assert!(ordinary_primitive_result_matches(
-            &Type::Boolean,
-            Some(&parsed),
-            Some("boolean"),
-            Some("boolean")
-        ));
-        assert!(!ordinary_primitive_result_matches(
-            &Type::Int,
-            Some(&parsed),
-            Some("int"),
-            Some("int")
-        ));
-        assert!(!ordinary_primitive_result_matches(
-            &Type::Boolean,
-            Some(&parsed),
-            Some("boolean"),
-            Some("int")
-        ));
-        assert!(!ordinary_primitive_result_matches(
-            &Type::Boolean,
-            Some(&SignatureType::Base(b'I')),
-            Some("boolean"),
-            Some("boolean")
-        ));
-        assert!(!ordinary_primitive_result_matches(
-            &Type::Boolean,
-            None,
-            Some("boolean"),
-            Some("boolean")
-        ));
-    }
-}
+mod tests;
 
 #[cfg(test)]
-mod same_class_overload_proof_tests {
-    use super::*;
-    use jarde_java::facts::{CallTarget, InvokeKind};
-    use jarde_reader::model::{
-        ClassBytesId, Digest, PhysicalClassLocation, PhysicalVariant, SnapshotId,
-    };
-    use jarde_reader::signature::{ClassType, ClassTypeSegment};
-
-    fn unlimited_annotation_test_limits() -> Limits {
-        Limits {
-            input_bytes: u64::MAX,
-            archive_entries: u64::MAX,
-            entry_bytes: u64::MAX,
-            read_bytes: u64::MAX,
-            class_bytes: u64::MAX,
-            attribute_bytes: u64::MAX,
-            code_bytes: u64::MAX,
-            result_items: u64::MAX,
-            output_bytes: u64::MAX,
-            class_headers: u64::MAX,
-            method_bodies: u64::MAX,
-            ir_items: u64::MAX,
-            ir_edges: u64::MAX,
-            analysis_steps: u64::MAX,
-            normalization_clones: u64::MAX,
-            nested_depth: u64::MAX,
-            dependency_depth: u64::MAX,
-            elapsed_millis: u64::MAX,
-        }
-    }
-
-    fn owner() -> PhysicalDefinitionId {
-        PhysicalDefinitionId {
-            location: PhysicalClassLocation::StandaloneRoot {
-                snapshot: SnapshotId("gc07-overload-proof".to_owned()),
-            },
-            class_bytes: ClassBytesId {
-                digest: Digest("gc07-overload-proof".to_owned()),
-                length: 0,
-            },
-            variant: PhysicalVariant::Base,
-        }
-    }
-
-    fn method_header(name: &[u8], descriptor: &[u8], access_flags: u16) -> MemberHeader {
-        let jvm_string = |raw: &[u8]| {
-            serde_json::from_value::<jarde_reader::model::JvmString>(serde_json::json!({
-                "raw": raw,
-                "utf16": raw.iter().map(|byte| *byte as u16).collect::<Vec<_>>(),
-                "escaped": String::from_utf8_lossy(raw),
-            }))
-            .expect("test JVM string is valid")
-        };
-        MemberHeader {
-            name: jvm_string(name),
-            descriptor: jvm_string(descriptor),
-            access_flags,
-            attributes: Vec::new(),
-        }
-    }
-
-    fn invoke_use(
-        caller: &PhysicalMethodId,
-        owner: &[u8],
-        name: &[u8],
-        descriptor: &[u8],
-    ) -> SameClassInvokeUse {
-        SameClassInvokeUse {
-            caller: "relay(Ljava/lang/Number;)V".to_owned(),
-            physical_caller: caller.clone(),
-            bci: 7,
-            opcode: 0xb6,
-            owner: owner.to_vec(),
-            name: name.to_vec(),
-            descriptor: descriptor.to_vec(),
-            argument_values: Vec::new(),
-            receiver_value: None,
-            result_value: None,
-            argument_value_facts: Vec::new(),
-            receiver_value_fact: None,
-            result_value_fact: None,
-            ssa_operands_complete: false,
-            constructor_receiver: None,
-        }
-    }
-
-    #[test]
-    fn same_class_binding_defers_only_closed_same_arity_overload_competition() {
-        let owner_id = owner();
-        let caller = caller(&owner_id);
-        let class = b"p/Bound".to_vec();
-        let methods = [
-            method_header(b"pick", b"(Ljava/lang/Object;)V", ACC_PUBLIC),
-            method_header(b"pick", b"(Ljava/lang/String;)V", ACC_PUBLIC),
-        ];
-        let invoke = invoke_use(&caller, &class, b"pick", b"(Ljava/lang/Object;)V");
-        let complete = SameClassUseFacts {
-            complete: true,
-            invokes: std::slice::from_ref(&invoke),
-            field_uses: &[],
-            member_refs: &[],
-        };
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-        assert_eq!(
-            prove_same_class_method_binding(
-                &class,
-                Some(b"java/lang/Object"),
-                &[],
-                &methods,
-                0,
-                &complete,
-                &mut budget,
-            )
-            .expect("closed overload competition is a deferred proof"),
-            SameClassBinding::OverloadPending,
-        );
-
-        let no_incoming = SameClassUseFacts {
-            complete: true,
-            invokes: &[],
-            field_uses: &[],
-            member_refs: &[],
-        };
-        assert_eq!(
-            prove_same_class_method_binding(
-                &class,
-                Some(b"java/lang/Object"),
-                &[],
-                &methods,
-                0,
-                &no_incoming,
-                &mut budget,
-            )
-            .expect("unused overload has no call-site proof"),
-            SameClassBinding::Unproved,
-        );
-
-        let incomplete = SameClassUseFacts {
-            complete: false,
-            invokes: std::slice::from_ref(&invoke),
-            field_uses: &[],
-            member_refs: &[],
-        };
-        assert_eq!(
-            prove_same_class_method_binding(
-                &class,
-                Some(b"java/lang/Object"),
-                &[],
-                &methods,
-                0,
-                &incomplete,
-                &mut budget,
-            )
-            .expect("incomplete inventory remains a refusal"),
-            SameClassBinding::Unproved,
-        );
-
-        let unresolved = invoke_use(&caller, &class, b"pick", b"(Ljava/lang/Number;)V");
-        let unknown_use = SameClassUseFacts {
-            complete: true,
-            invokes: std::slice::from_ref(&unresolved),
-            field_uses: &[],
-            member_refs: &[],
-        };
-        assert_eq!(
-            prove_same_class_method_binding(
-                &class,
-                Some(b"java/lang/Object"),
-                &[],
-                &methods,
-                0,
-                &unknown_use,
-                &mut budget,
-            )
-            .expect("unexplained sibling target remains a refusal"),
-            SameClassBinding::Unproved,
-        );
-    }
-
-    #[test]
-    fn same_class_binding_defers_unreferenced_generic_sibling_for_real_same_arity_target() {
-        let owner_id = owner();
-        let caller = caller(&owner_id);
-        let class = b"p/BoundOverload".to_vec();
-        let methods = [
-            method_header(b"pick", b"(Ljava/lang/Number;)V", ACC_PUBLIC),
-            method_header(b"pick", b"(Ljava/lang/Comparable;)V", ACC_PUBLIC),
-        ];
-        // The real bytecode target is pick(Number). The generic sibling erases to Comparable
-        // and has no direct invoke, but it still participates in source overload resolution.
-        let invoked = invoke_use(&caller, &class, b"pick", b"(Ljava/lang/Number;)V");
-        let facts = SameClassUseFacts {
-            complete: true,
-            invokes: std::slice::from_ref(&invoked),
-            field_uses: &[],
-            member_refs: &[],
-        };
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-        assert_eq!(
-            prove_same_class_method_binding(
-                &class,
-                Some(b"java/lang/Object"),
-                &[],
-                &methods,
-                1,
-                &facts,
-                &mut budget,
-            )
-            .expect("closed competing header is deferred for the overload proof"),
-            SameClassBinding::OverloadPending,
-        );
-    }
-
-    #[test]
-    fn same_class_binding_keeps_unclosed_overload_inventories_unproved() {
-        let owner_id = owner();
-        let caller = caller(&owner_id);
-        let class = b"p/BoundOverload".to_vec();
-        let methods = [
-            method_header(b"pick", b"(Ljava/lang/Number;)V", ACC_PUBLIC),
-            method_header(b"pick", b"(Ljava/lang/Comparable;)V", ACC_PUBLIC),
-        ];
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-
-        let no_same_name_invoke = SameClassUseFacts {
-            complete: true,
-            invokes: &[],
-            field_uses: &[],
-            member_refs: &[],
-        };
-        assert_eq!(
-            prove_same_class_method_binding(
-                &class,
-                Some(b"java/lang/Object"),
-                &[],
-                &methods,
-                1,
-                &no_same_name_invoke,
-                &mut budget,
-            )
-            .expect("an unused overload set is refused"),
-            SameClassBinding::Unproved,
-        );
-
-        let invoked = invoke_use(&caller, &class, b"pick", b"(Ljava/lang/Number;)V");
-        let closed_calls = SameClassUseFacts {
-            complete: true,
-            invokes: std::slice::from_ref(&invoked),
-            field_uses: &[],
-            member_refs: &[],
-        };
-        assert_eq!(
-            prove_same_class_method_binding(
-                &class,
-                Some(b"java/lang/Number"),
-                &[],
-                &methods,
-                1,
-                &closed_calls,
-                &mut budget,
-            )
-            .expect("a non-Object parent leaves external overloads open"),
-            SameClassBinding::Unproved,
-        );
-        assert_eq!(
-            prove_same_class_method_binding(
-                &class,
-                Some(b"java/lang/Object"),
-                &[b"java/io/Serializable".to_vec()],
-                &methods,
-                1,
-                &closed_calls,
-                &mut budget,
-            )
-            .expect("implemented interfaces leave external overloads open"),
-            SameClassBinding::Unproved,
-        );
-        let member_ref = SameClassMemberRef {
-            owner: class.clone(),
-            name: b"pick".to_vec(),
-            descriptor: b"(Ljava/lang/Number;)V".to_vec(),
-            method: true,
-        };
-        let non_body_reference = SameClassUseFacts {
-            complete: true,
-            invokes: std::slice::from_ref(&invoked),
-            field_uses: &[],
-            member_refs: std::slice::from_ref(&member_ref),
-        };
-        assert_eq!(
-            prove_same_class_method_binding(
-                &class,
-                Some(b"java/lang/Object"),
-                &[],
-                &methods,
-                1,
-                &non_body_reference,
-                &mut budget,
-            )
-            .expect("non-body method references are not source overload proof"),
-            SameClassBinding::Unproved,
-        );
-
-        for (owner, descriptor, opcode) in [
-            (&class[..], &b"(Ljava/io/Serializable;)V"[..], 0xb6),
-            (&b"p/Foreign"[..], &b"(Ljava/lang/Number;)V"[..], 0xb6),
-            (&class[..], &b"(Ljava/lang/Number;)V"[..], 0xb8),
-        ] {
-            let mut invoke = invoke_use(&caller, owner, b"pick", descriptor);
-            invoke.opcode = opcode;
-            let facts = SameClassUseFacts {
-                complete: true,
-                invokes: std::slice::from_ref(&invoke),
-                field_uses: &[],
-                member_refs: &[],
-            };
-            assert_eq!(
-                prove_same_class_method_binding(
-                    &class,
-                    Some(b"java/lang/Object"),
-                    &[],
-                    &methods,
-                    1,
-                    &facts,
-                    &mut budget,
-                )
-                .expect("unexplained, foreign, or opcode-inconsistent use is refused"),
-                SameClassBinding::Unproved,
-            );
-        }
-
-        let duplicate = [
-            method_header(b"pick", b"(Ljava/lang/Number;)V", ACC_PUBLIC),
-            method_header(b"pick", b"(Ljava/lang/Comparable;)V", ACC_PUBLIC),
-            method_header(b"pick", b"(Ljava/lang/Comparable;)V", ACC_PUBLIC),
-        ];
-        let invoked = invoke_use(&caller, &class, b"pick", b"(Ljava/lang/Number;)V");
-        let facts = SameClassUseFacts {
-            complete: true,
-            invokes: std::slice::from_ref(&invoked),
-            field_uses: &[],
-            member_refs: &[],
-        };
-        assert_eq!(
-            prove_same_class_method_binding(
-                &class,
-                Some(b"java/lang/Object"),
-                &[],
-                &duplicate,
-                1,
-                &facts,
-                &mut budget,
-            )
-            .expect("ambiguous physical declaration is refused"),
-            SameClassBinding::Unproved,
-        );
-
-        for bad_flags in [ACC_PUBLIC | ACC_VARARGS, ACC_PUBLIC | 0x0040] {
-            let bad = [
-                method_header(b"pick", b"(Ljava/lang/Number;)V", ACC_PUBLIC),
-                method_header(b"pick", b"(Ljava/lang/Comparable;)V", bad_flags),
-            ];
-            assert_eq!(
-                prove_same_class_method_binding(
-                    &class,
-                    Some(b"java/lang/Object"),
-                    &[],
-                    &bad,
-                    1,
-                    &facts,
-                    &mut budget,
-                )
-                .expect("varargs and bridge competitors are refused"),
-                SameClassBinding::Unproved,
-            );
-        }
-    }
-
-    #[test]
-    fn same_class_binding_propagates_budget_and_cancellation() {
-        let owner_id = owner();
-        let caller = caller(&owner_id);
-        let class = b"p/BoundOverload".to_vec();
-        let methods = [
-            method_header(b"pick", b"(Ljava/lang/Number;)V", ACC_PUBLIC),
-            method_header(b"pick", b"(Ljava/lang/Comparable;)V", ACC_PUBLIC),
-        ];
-        let invoked = invoke_use(&caller, &class, b"pick", b"(Ljava/lang/Number;)V");
-        let facts = SameClassUseFacts {
-            complete: true,
-            invokes: std::slice::from_ref(&invoked),
-            field_uses: &[],
-            member_refs: &[],
-        };
-        let mut limits = unlimited_annotation_test_limits();
-        limits.analysis_steps = 0;
-        let mut exhausted = Budget::new(limits);
-        assert!(matches!(
-            prove_same_class_method_binding(
-                &class,
-                Some(b"java/lang/Object"),
-                &[],
-                &methods,
-                1,
-                &facts,
-                &mut exhausted,
-            ),
-            Err(Error::BudgetExceeded {
-                dimension: crate::BudgetDimension::AnalysisSteps,
-                ..
-            })
-        ));
-
-        let token = crate::CancellationToken::new();
-        token.cancel();
-        let mut cancelled =
-            Budget::with_cancellation_token(unlimited_annotation_test_limits(), token);
-        assert!(matches!(
-            prove_same_class_method_binding(
-                &class,
-                Some(b"java/lang/Object"),
-                &[],
-                &methods,
-                1,
-                &facts,
-                &mut cancelled,
-            ),
-            Err(Error::Cancelled { .. })
-        ));
-    }
-
-    fn class_type(name: &[u8]) -> SignatureType {
-        SignatureType::Class(ClassType {
-            segments: vec![ClassTypeSegment {
-                binary_name: name.to_vec(),
-                arguments: Vec::new(),
-            }],
-        })
-    }
-
-    fn number_comparable_parameter(name: &[u8]) -> TypeParameter {
-        TypeParameter {
-            name: name.to_vec(),
-            class_bound: Some(class_type(b"java/lang/Number")),
-            interface_bounds: vec![SignatureType::Class(ClassType {
-                segments: vec![ClassTypeSegment {
-                    binary_name: b"java/lang/Comparable".to_vec(),
-                    arguments: vec![TypeArgument::Exact(SignatureType::TypeVariable(
-                        name.to_vec(),
-                    ))],
-                }],
-            })],
-        }
-    }
-
-    fn number_parameter(name: &[u8]) -> TypeParameter {
-        TypeParameter {
-            name: name.to_vec(),
-            class_bound: Some(class_type(b"java/lang/Number")),
-            interface_bounds: Vec::new(),
-        }
-    }
-
-    fn caller(owner: &PhysicalDefinitionId) -> PhysicalMethodId {
-        PhysicalMethodId {
-            owner: owner.clone(),
-            name: crate::JvmBytes(b"relay".to_vec()),
-            descriptor: crate::JvmBytes(b"(Ljava/lang/Number;)V".to_vec()),
-        }
-    }
-
-    fn candidate(
-        owner: &PhysicalDefinitionId,
-        name: &[u8],
-        descriptor: &[u8],
-        parameters: Vec<SignatureType>,
-        method_parameters: Vec<TypeParameter>,
-    ) -> SameClassOverloadCandidate {
-        SameClassOverloadCandidate {
-            method: PhysicalMethodId {
-                owner: owner.clone(),
-                name: crate::JvmBytes(name.to_vec()),
-                descriptor: crate::JvmBytes(descriptor.to_vec()),
-            },
-            owner: b"p/Bound".to_vec(),
-            descriptor: descriptor.to_vec(),
-            access_flags: ACC_PUBLIC,
-            parameters,
-            method_parameters,
-            source_writable: true,
-        }
-    }
-
-    fn source(
-        caller: &PhysicalMethodId,
-        variable: &[u8],
-        binders: Vec<TypeParameter>,
-    ) -> SameClassOverloadActual {
-        SameClassOverloadActual {
-            source: Some(SameClassGenericArgumentSource {
-                caller: caller.clone(),
-                origin: SameClassGenericArgumentOrigin::Formal { slot: 1 },
-                source_type: SignatureType::TypeVariable(variable.to_vec()),
-                caller_method_parameters: binders,
-            }),
-            null_literal: false,
-        }
-    }
-
-    fn primitive_source(
-        caller: &PhysicalMethodId,
-        slot: u16,
-        descriptor: u8,
-    ) -> SameClassOverloadActual {
-        SameClassOverloadActual {
-            source: Some(SameClassGenericArgumentSource {
-                caller: caller.clone(),
-                origin: SameClassGenericArgumentOrigin::Formal { slot },
-                source_type: SignatureType::Base(descriptor),
-                caller_method_parameters: Vec::new(),
-            }),
-            null_literal: false,
-        }
-    }
-
-    fn invoke(
-        caller: &PhysicalMethodId,
-        class_parameters: &[TypeParameter],
-        class_scope: &[TypeParameterErasure],
-        target_descriptor: &str,
-        actuals: &[SameClassOverloadActual],
-        overloads: &[SameClassOverloadCandidate],
-        complete: bool,
-    ) -> Option<Vec<jarde_java::report::ClassSourceInvokeArgumentCast>> {
-        let target = CallTarget::new(
-            InvokeKind::Virtual,
-            "p/Bound",
-            "pick",
-            target_descriptor,
-            false,
-        );
-        prove_same_class_overload_argument_upcasts(
-            b"p/Bound",
-            Some(b"java/lang/Object"),
-            &[],
-            class_scope,
-            class_parameters,
-            caller,
-            &target,
-            17,
-            complete,
-            actuals,
-            overloads,
-            &mut Budget::new(unlimited_annotation_test_limits()),
-        )
-        .expect("the overload proof is bounded")
-    }
-
-    #[test]
-    fn bound_overload_casts_only_to_the_physical_targets_explicit_number_bound() {
-        let owner = owner();
-        let caller = caller(&owner);
-        let parameter = number_comparable_parameter(b"T");
-        let scope = vec![TypeParameterErasure {
-            name: b"T".to_vec(),
-            descriptor: b"Ljava/lang/Number;".to_vec(),
-        }];
-        let target = candidate(
-            &owner,
-            b"pick",
-            b"(Ljava/lang/Number;)V",
-            vec![class_type(b"java/lang/Number")],
-            Vec::new(),
-        );
-        let comparable = candidate(
-            &owner,
-            b"pick",
-            b"(Ljava/lang/Comparable;)V",
-            vec![class_type(b"java/lang/Comparable")],
-            Vec::new(),
-        );
-        let object = candidate(
-            &owner,
-            b"pick",
-            b"(Ljava/lang/Object;)V",
-            vec![class_type(b"java/lang/Object")],
-            Vec::new(),
-        );
-        let actuals = [source(&caller, b"T", Vec::new())];
-        let overloads = [target, comparable, object];
-        let edits = invoke(
-            &caller,
-            &[parameter],
-            &scope,
-            "(Ljava/lang/Number;)V",
-            &actuals,
-            &overloads,
-            true,
-        )
-        .expect("the complete closed overload set is provable");
-        assert_eq!(edits.len(), 1);
-        assert_eq!(edits[0].call_bci, 17);
-        assert_eq!(edits[0].argument_index, 0);
-        assert_eq!(edits[0].opcode, 0xb6);
-        assert_eq!(
-            edits[0].ty,
-            jarde_java::ast::Type::Reference("java.lang.Number".to_owned())
-        );
-    }
-
-    #[test]
-    fn wide_second_argument_keeps_its_descriptor_position_when_casting_first() {
-        let owner = owner();
-        let caller = PhysicalMethodId {
-            owner: owner.clone(),
-            name: crate::JvmBytes(b"relay".to_vec()),
-            descriptor: crate::JvmBytes(b"(Ljava/lang/Number;J)V".to_vec()),
-        };
-        let parameter = number_comparable_parameter(b"T");
-        let scope = vec![TypeParameterErasure {
-            name: b"T".to_vec(),
-            descriptor: b"Ljava/lang/Number;".to_vec(),
-        }];
-        let number_long = candidate(
-            &owner,
-            b"pick",
-            b"(Ljava/lang/Number;J)V",
-            vec![class_type(b"java/lang/Number"), SignatureType::Base(b'J')],
-            Vec::new(),
-        );
-        let comparable_long = candidate(
-            &owner,
-            b"pick",
-            b"(Ljava/lang/Comparable;J)V",
-            vec![
-                class_type(b"java/lang/Comparable"),
-                SignatureType::Base(b'J'),
-            ],
-            Vec::new(),
-        );
-        let object_long = candidate(
-            &owner,
-            b"pick",
-            b"(Ljava/lang/Object;J)V",
-            vec![class_type(b"java/lang/Object"), SignatureType::Base(b'J')],
-            Vec::new(),
-        );
-        let actuals = [
-            source(&caller, b"T", Vec::new()),
-            primitive_source(&caller, 2, b'J'),
-        ];
-        let edits = invoke(
-            &caller,
-            &[parameter],
-            &scope,
-            "(Ljava/lang/Number;J)V",
-            &actuals,
-            &[number_long, comparable_long, object_long],
-            true,
-        )
-        .expect("both descriptor parameters close the same physical call");
-        assert_eq!(edits.len(), 1);
-        assert_eq!(edits[0].argument_index, 0);
-    }
-
-    #[test]
-    fn plain_upper_bound_is_already_unique_and_same_name_string_is_closed_negative() {
-        let owner = owner();
-        let caller = caller(&owner);
-        let parameter = number_parameter(b"T");
-        let scope = vec![TypeParameterErasure {
-            name: b"T".to_vec(),
-            descriptor: b"Ljava/lang/Number;".to_vec(),
-        }];
-        let number = candidate(
-            &owner,
-            b"pick",
-            b"(Ljava/lang/Number;)V",
-            vec![class_type(b"java/lang/Number")],
-            Vec::new(),
-        );
-        let object = candidate(
-            &owner,
-            b"pick",
-            b"(Ljava/lang/Object;)V",
-            vec![class_type(b"java/lang/Object")],
-            Vec::new(),
-        );
-        let actuals = [source(&caller, b"T", Vec::new())];
-        assert_eq!(
-            invoke(
-                &caller,
-                &[parameter.clone()],
-                &scope,
-                "(Ljava/lang/Number;)V",
-                &actuals,
-                &[number.clone(), object.clone()],
-                true,
-            ),
-            Some(Vec::new())
-        );
-
-        let string = candidate(
-            &owner,
-            b"pick",
-            b"(Ljava/lang/String;)V",
-            vec![class_type(b"java/lang/String")],
-            Vec::new(),
-        );
-        assert_eq!(
-            invoke(
-                &caller,
-                &[parameter],
-                &scope,
-                "(Ljava/lang/Number;)V",
-                &actuals,
-                &[number, string, object],
-                true,
-            ),
-            Some(Vec::new())
-        );
-    }
-
-    #[test]
-    fn same_name_overload_uses_unbounded_typevar_and_does_not_narrow_to_string() {
-        let owner = owner();
-        let caller = caller(&owner);
-        let parameter = TypeParameter {
-            name: b"T".to_vec(),
-            class_bound: Some(class_type(b"java/lang/Object")),
-            interface_bounds: Vec::new(),
-        };
-        let scope = vec![TypeParameterErasure {
-            name: b"T".to_vec(),
-            descriptor: b"Ljava/lang/Object;".to_vec(),
-        }];
-        let object = candidate(
-            &owner,
-            b"pick",
-            b"(Ljava/lang/Object;)V",
-            vec![class_type(b"java/lang/Object")],
-            Vec::new(),
-        );
-        let string = candidate(
-            &owner,
-            b"pick",
-            b"(Ljava/lang/String;)V",
-            vec![class_type(b"java/lang/String")],
-            Vec::new(),
-        );
-        assert_eq!(
-            invoke(
-                &caller,
-                &[parameter],
-                &scope,
-                "(Ljava/lang/Object;)V",
-                &[source(&caller, b"T", Vec::new())],
-                &[object, string],
-                true,
-            ),
-            Some(Vec::new()),
-            "an unbounded T widens to Object and is not assignable to String"
-        );
-    }
-
-    #[test]
-    fn unknown_typevar_bound_is_not_negative_evidence_for_an_overload() {
-        let owner = owner();
-        let caller = caller(&owner);
-        let parameter = TypeParameter {
-            name: b"T".to_vec(),
-            class_bound: Some(class_type(b"foreign/Unknown")),
-            interface_bounds: Vec::new(),
-        };
-        let scope = vec![TypeParameterErasure {
-            name: b"T".to_vec(),
-            descriptor: b"Lforeign/Unknown;".to_vec(),
-        }];
-        let object = candidate(
-            &owner,
-            b"pick",
-            b"(Ljava/lang/Object;)V",
-            vec![class_type(b"java/lang/Object")],
-            Vec::new(),
-        );
-        let other = candidate(
-            &owner,
-            b"pick",
-            b"(Lforeign/MaybeNumber;)V",
-            vec![class_type(b"foreign/MaybeNumber")],
-            Vec::new(),
-        );
-        assert_eq!(
-            invoke(
-                &caller,
-                &[parameter],
-                &scope,
-                "(Ljava/lang/Object;)V",
-                &[source(&caller, b"T", Vec::new())],
-                &[object, other],
-                true,
-            ),
-            None,
-            "an unresolved bound/candidate relation cannot be called inapplicable"
-        );
-    }
-
-    #[test]
-    fn distinct_type_variables_are_not_assumed_incompatible() {
-        let method_parameters = [TypeParameter {
-            name: b"U".to_vec(),
-            class_bound: Some(SignatureType::TypeVariable(b"T".to_vec())),
-            interface_bounds: Vec::new(),
-        }];
-        let class_parameters = [TypeParameter {
-            name: b"T".to_vec(),
-            class_bound: Some(class_type(b"java/lang/Object")),
-            interface_bounds: Vec::new(),
-        }];
-        let class_scope = [TypeParameterErasure {
-            name: b"T".to_vec(),
-            descriptor: b"Ljava/lang/Object;".to_vec(),
-        }];
-        let mut budget = Budget::new(unlimited_annotation_test_limits());
-        assert_eq!(
-            overload_source_type_assignable(
-                &SignatureType::TypeVariable(b"U".to_vec()),
-                &SignatureType::TypeVariable(b"T".to_vec()),
-                &method_parameters,
-                &class_scope,
-                &class_parameters,
-                &mut budget,
-                0,
-            )
-            .expect("bounded type-variable comparison is charged"),
-            None,
-            "U extends T is related by its bound and cannot be called inapplicable"
-        );
-    }
-
-    #[test]
-    fn overload_proof_propagates_budget_exhaustion_and_cancellation() {
-        let owner = owner();
-        let caller = caller(&owner);
-        let target = candidate(
-            &owner,
-            b"pick",
-            b"(Ljava/lang/Number;)V",
-            vec![class_type(b"java/lang/Number")],
-            Vec::new(),
-        );
-        let actuals = [source(&caller, b"T", Vec::new())];
-        let parameters = [number_parameter(b"T")];
-        let scope = [TypeParameterErasure {
-            name: b"T".to_vec(),
-            descriptor: b"Ljava/lang/Number;".to_vec(),
-        }];
-        let mut limits = unlimited_annotation_test_limits();
-        limits.analysis_steps = 0;
-        let mut exhausted = Budget::new(limits);
-        assert!(matches!(
-            prove_same_class_overload_argument_upcasts(
-                b"p/Bound",
-                Some(b"java/lang/Object"),
-                &[],
-                &scope,
-                &parameters,
-                &caller,
-                &CallTarget::new(
-                    InvokeKind::Virtual,
-                    "p/Bound",
-                    "pick",
-                    "(Ljava/lang/Number;)V",
-                    false,
-                ),
-                17,
-                true,
-                &actuals,
-                &[target.clone()],
-                &mut exhausted,
-            ),
-            Err(Error::BudgetExceeded { .. })
-        ));
-
-        let token = jarde_reader::budget::CancellationToken::new();
-        token.cancel();
-        let mut cancelled =
-            Budget::with_cancellation_token(unlimited_annotation_test_limits(), token);
-        assert!(matches!(
-            prove_same_class_overload_argument_upcasts(
-                b"p/Bound",
-                Some(b"java/lang/Object"),
-                &[],
-                &scope,
-                &parameters,
-                &caller,
-                &CallTarget::new(
-                    InvokeKind::Virtual,
-                    "p/Bound",
-                    "pick",
-                    "(Ljava/lang/Number;)V",
-                    false,
-                ),
-                17,
-                true,
-                &actuals,
-                &[target],
-                &mut cancelled,
-            ),
-            Err(Error::Cancelled { .. })
-        ));
-    }
-
-    #[test]
-    fn callee_method_binder_is_substituted_and_unknown_user_hierarchy_refuses() {
-        let owner = owner();
-        let caller = caller(&owner);
-        let class_parameter = number_parameter(b"T");
-        let scope = vec![TypeParameterErasure {
-            name: b"T".to_vec(),
-            descriptor: b"Ljava/lang/Number;".to_vec(),
-        }];
-        let generic_target = candidate(
-            &owner,
-            b"pick",
-            b"(Ljava/lang/Number;)V",
-            vec![SignatureType::TypeVariable(b"U".to_vec())],
-            vec![number_parameter(b"U")],
-        );
-        let object = candidate(
-            &owner,
-            b"pick",
-            b"(Ljava/lang/Object;)V",
-            vec![class_type(b"java/lang/Object")],
-            Vec::new(),
-        );
-        let actuals = [source(&caller, b"T", Vec::new())];
-        assert_eq!(
-            invoke(
-                &caller,
-                &[class_parameter.clone()],
-                &scope,
-                "(Ljava/lang/Number;)V",
-                &actuals,
-                &[generic_target.clone(), object.clone()],
-                true,
-            ),
-            Some(Vec::new())
-        );
-
-        let unknown = candidate(
-            &owner,
-            b"pick",
-            b"(Lforeign/MaybeNumber;)V",
-            vec![class_type(b"foreign/MaybeNumber")],
-            Vec::new(),
-        );
-        assert_eq!(
-            invoke(
-                &caller,
-                &[class_parameter],
-                &scope,
-                "(Ljava/lang/Number;)V",
-                &actuals,
-                &[generic_target, object, unknown],
-                true,
-            ),
-            None,
-            "unknown hierarchy facts cannot be treated as a negative applicability result"
-        );
-    }
-
-    #[test]
-    fn incomplete_or_foreign_physical_inventories_never_pin_a_target() {
-        let owner = owner();
-        let caller = caller(&owner);
-        let parameter = number_parameter(b"T");
-        let scope = vec![TypeParameterErasure {
-            name: b"T".to_vec(),
-            descriptor: b"Ljava/lang/Number;".to_vec(),
-        }];
-        let target = candidate(
-            &owner,
-            b"pick",
-            b"(Ljava/lang/Number;)V",
-            vec![class_type(b"java/lang/Number")],
-            Vec::new(),
-        );
-        let actuals = [source(&caller, b"T", Vec::new())];
-        assert_eq!(
-            invoke(
-                &caller,
-                &[parameter.clone()],
-                &scope,
-                "(Ljava/lang/Number;)V",
-                &actuals,
-                &[target.clone()],
-                false,
-            ),
-            None
-        );
-
-        let mut foreign = target;
-        foreign.owner = b"q/Other".to_vec();
-        assert_eq!(
-            invoke(
-                &caller,
-                &[parameter],
-                &scope,
-                "(Ljava/lang/Number;)V",
-                &actuals,
-                &[foreign],
-                true,
-            ),
-            None
-        );
-
-        let object_named_target = CallTarget::new(
-            InvokeKind::Virtual,
-            "p/Bound",
-            "equals",
-            "(Ljava/lang/Number;)V",
-            false,
-        );
-        assert!(
-            prove_same_class_overload_argument_upcasts(
-                b"p/Bound",
-                Some(b"java/lang/Object"),
-                &[],
-                &scope,
-                &[number_parameter(b"T")],
-                &caller,
-                &object_named_target,
-                17,
-                true,
-                &actuals,
-                &[candidate(
-                    &owner,
-                    b"equals",
-                    b"(Ljava/lang/Number;)V",
-                    vec![class_type(b"java/lang/Number")],
-                    Vec::new(),
-                )],
-                &mut Budget::new(unlimited_annotation_test_limits()),
-            )
-            .expect("Object method names are an ordinary refusal")
-            .is_none(),
-            "Object's inherited equals(Object) belongs to the source overload set"
-        );
-    }
-}
+#[path = "class_source/tests/same_class_overload_proof_tests.rs"]
+mod same_class_overload_proof_tests;
 
 #[cfg(test)]
-use jarde_java::generic_source_proof::{
+use jarde_java::class_unit::channels::generic_decl::{
     SameClassOverloadActual, prove_same_class_overload_argument_upcasts,
 };
+
+#[cfg(test)]
+#[path = "class_source/tests/class_map_report_tests.rs"]
+mod class_map_report_tests;

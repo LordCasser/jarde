@@ -978,8 +978,7 @@ pub fn local_slot_single_write(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[doc(hidden)]
-pub fn scan_capture_method_uses(
+pub(crate) fn scan_capture_method_uses(
     method: &PhysicalMethodId,
     ir: &MethodIr,
     code: &MethodCodeFacts,
@@ -1051,8 +1050,7 @@ pub fn scan_capture_method_uses(
     Ok(Ok(reads))
 }
 
-#[doc(hidden)]
-pub fn capture_write_is_unique_site(
+pub(crate) fn capture_write_is_unique_site(
     method: &PhysicalMethodId,
     bci: u32,
     constructor: &PhysicalMethodId,
@@ -1081,8 +1079,7 @@ fn anonymous_double_constructor_shape(code: &MethodCodeFacts) -> bool {
         && code.exception_handlers.is_empty()
 }
 
-#[doc(hidden)]
-pub fn capture_constructor_shape(code: &MethodCodeFacts) -> bool {
+pub(crate) fn capture_constructor_shape(code: &MethodCodeFacts) -> bool {
     let instructions = &code.instructions;
     code.stopped_at.is_none()
         && instructions.len() == 6
@@ -1113,16 +1110,22 @@ fn field_reference_matches(
             if actual_owner.0 == owner && actual_name.0 == name && actual_descriptor.0 == descriptor)
 }
 
-#[doc(hidden)]
-pub fn ssa_instruction(ssa: &SsaTable, bci: u32) -> Option<&jarde_jvm::method_ir::SsaInstruction> {
+pub(crate) fn ssa_instruction(
+    ssa: &SsaTable,
+    bci: u32,
+) -> Option<&jarde_jvm::method_ir::SsaInstruction> {
     ssa.blocks()
         .iter()
         .flat_map(|block| block.instructions())
         .find(|instruction| instruction.bci() == bci)
 }
 
-#[doc(hidden)]
-pub fn value_from_entry_load(ssa: &SsaTable, value: ValueId, slot: Slot, load_bci: u32) -> bool {
+pub(crate) fn value_from_entry_load(
+    ssa: &SsaTable,
+    value: ValueId,
+    slot: Slot,
+    load_bci: u32,
+) -> bool {
     let Definition::Instruction { bci, .. } = ssa.value(value).def() else {
         return false;
     };
@@ -1136,8 +1139,7 @@ pub fn value_from_entry_load(ssa: &SsaTable, value: ValueId, slot: Slot, load_bc
         && matches!(ssa.value(*source).def(), Definition::Entry { slot: entry_slot, .. } if *entry_slot == slot))
 }
 
-#[doc(hidden)]
-pub fn value_from_this_load(ssa: &SsaTable, value: ValueId) -> bool {
+pub(crate) fn value_from_this_load(ssa: &SsaTable, value: ValueId) -> bool {
     let Definition::Instruction { bci, .. } = ssa.value(value).def() else {
         return false;
     };
@@ -1372,5 +1374,211 @@ pub fn prove_anonymous_capture<F: From<jarde_reader::error::Error>>(
     match result {
         Ok(proof) => Ok(Some(proof)),
         Err(_) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod internal_helper_tests {
+    use super::*;
+    use jarde_jvm::engine::analyze_method_ir;
+    use jarde_jvm::environment::ResolutionEnvironment;
+    use jarde_jvm::ir::{AnalysisStage, MethodAnalysisRequest};
+    use jarde_reader::artifact::{ArtifactInput, ArtifactSnapshot};
+    use jarde_reader::budget::Limits;
+    use jarde_reader::classfile::class_member_facts;
+    use jarde_reader::model::{
+        ArchiveNameBytes, ClassBytesId, Digest, PhysicalClassLocation, PhysicalDefinitionId,
+        PhysicalVariant,
+    };
+    use jarde_reader::view::{
+        DelegationPolicy, LayoutMode, LoadDomain, LoadRoot, LoaderId, ModuleMode,
+        MultiReleasePolicy, PhysicalScope, PhysicalView, RuntimeProfile, RuntimeUncertainty,
+        RuntimeView,
+    };
+
+    const FAMILY_JAR: &[u8] = include_bytes!(
+        "../../../tests/fixtures/recovered-inputs/evidence/java-syntax-2026-09-26/named-member-family-stage1/fixture.jar"
+    );
+
+    #[test]
+    fn member_capture_helpers_check_ssa_receiver_write_site_and_constructor_shape() {
+        let mut budget = Budget::new(Limits {
+            input_bytes: 1 << 22,
+            archive_entries: 1024,
+            entry_bytes: 1 << 22,
+            read_bytes: 1 << 22,
+            class_bytes: 1 << 22,
+            attribute_bytes: 1 << 22,
+            code_bytes: 1 << 22,
+            result_items: 1 << 16,
+            output_bytes: 1 << 22,
+            class_headers: 1024,
+            method_bodies: 1024,
+            ir_items: 1 << 20,
+            ir_edges: 1 << 20,
+            analysis_steps: 1 << 20,
+            normalization_clones: 1 << 16,
+            nested_depth: 8,
+            dependency_depth: 32,
+            elapsed_millis: u64::MAX,
+        });
+        let snapshot =
+            ArtifactSnapshot::open(ArtifactInput::bytes(FAMILY_JAR.to_vec()), &mut budget)
+                .expect("open frozen family jar");
+        let entries = snapshot.enumerate(&mut budget).expect("enumerate jar");
+        let member_entry = entries
+            .entries
+            .iter()
+            .find(|entry| entry.id.raw_name.0 == b"NamedMemberFamilyStage1$Member.class")
+            .expect("member entry");
+        let materialized = snapshot
+            .read_entry(member_entry, &mut budget)
+            .expect("read member entry");
+        let child_bytes = &materialized.bytes;
+        let facts = class_member_facts(child_bytes, &mut budget).expect("member facts");
+        let child_def = PhysicalDefinitionId {
+            location: PhysicalClassLocation::ArchiveEntry {
+                entry: member_entry.id.clone(),
+            },
+            class_bytes: ClassBytesId {
+                digest: Digest(blake3::hash(child_bytes).to_hex().to_string()),
+                length: child_bytes.len() as u64,
+            },
+            variant: PhysicalVariant::Base,
+        };
+        let loader = LoaderId("app".to_owned());
+        let root = LoadRoot::Container {
+            origin: member_entry.id.origin.clone(),
+            prefix: ArchiveNameBytes(Vec::new()),
+        };
+        let domain = LoadDomain {
+            loader: loader.clone(),
+            parent_loader: None,
+            delegation: DelegationPolicy::ParentFirst,
+            roots: vec![root.clone()],
+            module_mode: ModuleMode::ClassPath,
+            external_override: RuntimeUncertainty::None,
+            runtime_transformation: RuntimeUncertainty::None,
+        };
+        let env = ResolutionEnvironment {
+            runtime: RuntimeView {
+                physical: PhysicalView {
+                    snapshot: snapshot.id().clone(),
+                    scope: PhysicalScope::SnapshotAll,
+                },
+                profile: RuntimeProfile {
+                    java_release: 8,
+                    multi_release: MultiReleasePolicy::Disabled,
+                    layout: LayoutMode::Generic,
+                },
+                load_domain: domain.clone(),
+            },
+            domains: vec![domain],
+            providers: vec![jarde_jvm::environment::HeaderProvider {
+                id: jarde_jvm::environment::ProviderId("app".to_owned()),
+                roots: vec![root],
+            }],
+        };
+        let analyses: Vec<_> = facts
+            .methods
+            .iter()
+            .filter(|method| {
+                method
+                    .attributes
+                    .iter()
+                    .any(|attribute| attribute.name.raw().0 == b"Code")
+            })
+            .map(|method| {
+                let id = PhysicalMethodId {
+                    owner: child_def.clone(),
+                    name: method.name.raw().clone(),
+                    descriptor: method.descriptor.raw().clone(),
+                };
+                let analysis = analyze_method_ir(
+                    std::slice::from_ref(&snapshot),
+                    &MethodAnalysisRequest {
+                        environment: env.clone(),
+                        method: id.clone(),
+                        stages: AnalysisStage::ALL.to_vec(),
+                    },
+                    &mut budget,
+                )
+                .expect("analyze member method");
+                (id, analysis)
+            })
+            .collect();
+        let irs: Vec<_> = analyses
+            .iter()
+            .map(|(id, analysis)| (id.clone(), analysis.ir()))
+            .collect();
+        let proved = prove_family_capture(b"NamedMemberFamilyStage1", &facts, &irs, &mut budget)
+            .unwrap()
+            .unwrap();
+        let (read_id, read_ir) = irs.iter().find(|(id, _)| id.name.0 == b"read").unwrap();
+        let ssa = read_ir.ssa().unwrap();
+        let other_receiver = ssa_instruction(ssa, 1).unwrap().reads()[0].1;
+        let capture_receiver = ssa_instruction(ssa, 8).unwrap().reads()[0].1;
+        assert!(!value_from_this_load(ssa, other_receiver));
+        assert!(value_from_this_load(ssa, capture_receiver));
+        assert!(!capture_write_is_unique_site(
+            read_id,
+            8,
+            &proved.constructor,
+            2
+        ));
+
+        let mut extra_read = read_ir.code().unwrap().clone();
+        extra_read.instructions[1].constant_pool_index = Some(1);
+        let refusal = scan_capture_method_uses(
+            read_id,
+            read_ir,
+            &extra_read,
+            ssa,
+            &proved.constructor,
+            b"NamedMemberFamilyStage1$Member",
+            b"this$0",
+            b"LNamedMemberFamilyStage1;",
+            2,
+            CaptureReadReceiver::EntryThis,
+            &mut budget,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(refusal.contains("receiver"), "{refusal}");
+
+        let mut extra_write = read_ir.code().unwrap().clone();
+        extra_write.instructions[5].opcode = 0xb5;
+        let refusal = scan_capture_method_uses(
+            read_id,
+            read_ir,
+            &extra_write,
+            ssa,
+            &proved.constructor,
+            b"NamedMemberFamilyStage1$Member",
+            b"this$0",
+            b"LNamedMemberFamilyStage1;",
+            2,
+            CaptureReadReceiver::EntryThis,
+            &mut budget,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(refusal.contains("extra write"), "{refusal}");
+
+        let constructor_ir = irs.iter().find(|(id, _)| id.name.0 == b"<init>").unwrap().1;
+        let mut code = constructor_ir.code().unwrap().clone();
+        assert!(capture_constructor_shape(&code));
+        code.instructions[2].opcode = 0xb7;
+        assert!(!capture_constructor_shape(&code));
+        code.instructions[2].opcode = 0xb5;
+        code.exception_handlers
+            .push(jarde_reader::classfile::ExceptionHandlerFact {
+                ordinal: 0,
+                start_bci: 0,
+                end_bci: 5,
+                handler_bci: 9,
+                catch_type_index: None,
+            });
+        assert!(!capture_constructor_shape(&code));
     }
 }

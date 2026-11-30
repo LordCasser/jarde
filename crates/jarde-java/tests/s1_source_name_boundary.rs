@@ -1,5 +1,5 @@
 //! Raw JVM identity and Java type spelling are separate boundaries.
-use jarde_java::{source_proof::*, type_of_component};
+use jarde_java::{class_unit::channels::source_proof::*, type_of_component};
 use jarde_reader::classfile::{CpEntryFacts, CpEntryKind, DescriptorKind, descriptor_facts};
 use jarde_reader::model::{ByteSpan, JvmBytes};
 

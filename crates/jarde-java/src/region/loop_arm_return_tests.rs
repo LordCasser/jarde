@@ -1140,7 +1140,7 @@ fn reader_compound_tail_requires_return_certificate_but_legacy_if_still_works() 
                     &mut budget,
                 );
                 assert_eq!(
-                    w.implicit_tail_latch_origin(header_node, body, None, None)
+                    w.implicit_tail_latch_origin(header_node, body, None, None, None)
                         .expect("legacy If proof completes without a return certificate"),
                     Some(*gateway),
                 );
@@ -1197,7 +1197,7 @@ fn reader_compound_tail_requires_return_certificate_but_legacy_if_still_works() 
                 &mut budget,
             );
             assert_eq!(
-                w.implicit_tail_latch_origin(header_node, &mutated_body, None, None)
+                w.implicit_tail_latch_origin(header_node, &mutated_body, None, None, None)
                     .expect("missing CompoundIf certificate is an ordinary refusal"),
                 None,
                 "CompoundIf must not inherit the legacy no-ForHeader allowance",

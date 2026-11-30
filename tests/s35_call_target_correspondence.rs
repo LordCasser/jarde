@@ -8,11 +8,11 @@
 //! `Holder<java.lang.String>` receiver still compiles to `put(Ljava/lang/Object;)V`).
 //!
 //! Owner alignment: javac emits the receiver's compile-time type as the `invokevirtual`
-//! owner, so the original `this.put(...)` sites carry the subclass owner while the recovered
-//! text's declared receiver cast (`((Holder<java.lang.String>) this)`) carries the parent
-//! owner. Two owners are the same resolved member when one is the direct superclass of the
-//! other and the subclass side declares no member of the same name and descriptor (JVMS 5.4.3.3
-//! walks the superclass chain), which the comparison checks against the javap member tables.
+//! owner. The recovered qualifier is that same symbolic owner (`StringHolder` / `StringList`
+//! for `this`, the formal's class for a parameter), not a cast to the declaring parent.
+//! Name, descriptor and that owner compare exactly. The comparison still accepts a direct
+//! superclass owner only when one side's class declares no member of the same name and
+//! descriptor (JVMS 5.4.3.3).
 //!
 //! Delivered evidence:
 //!
@@ -852,9 +852,9 @@ fn engine_recompiles_the_family_with_the_same_call_targets() {
         }
     }
 
-    // The declared call sites consume the substituted declarations. `relay` consumes the
-    // substituted `get()` result and the substituted `put(java.lang.String)` formal through
-    // the parameterized receiver cast; both compile back to the erasure of the selected
+    // The declared call sites consume the substituted declarations through the original
+    // symbolic qualifier. `relay` keeps the physical `String` checkcast on `this.get()` and
+    // both `this.put(local1)` sites; both compile back to the erasure of the selected
     // `put(T)`/`get()` declarations — the substitution alignment this test pins.
     let relay = method(&string_holder_report, b"relay");
     assert!(
@@ -869,15 +869,11 @@ fn engine_recompiles_the_family_with_the_same_call_targets() {
         .text
         .clone();
     assert!(
-        relay_text.contains(
-            "java.lang.String local1 = (java.lang.String) ((Holder<java.lang.String>) this).get();"
-        ),
+        relay_text.contains("java.lang.String local1 = (java.lang.String) this.get();"),
         "the local declaration consumes the substituted get() result: {relay_text}"
     );
     assert_eq!(
-        relay_text
-            .matches("((Holder<java.lang.String>) this).put(local1);")
-            .count(),
+        relay_text.matches("this.put(local1);").count(),
         2,
         "both put call sites consume the substituted put(java.lang.String) formal: {relay_text}"
     );
@@ -886,9 +882,8 @@ fn engine_recompiles_the_family_with_the_same_call_targets() {
         .text
         .clone();
     assert!(
-        drive_text.contains("((Holder<java.lang.String>) arg0).put(arg1);")
-            && drive_text
-                .contains("return (java.lang.String) ((Holder<java.lang.String>) arg0).get();"),
+        drive_text.contains("arg0.put(arg1);")
+            && drive_text.contains("return (java.lang.String) arg0.get();"),
         "the static form consumes the substituted formals: {drive_text}"
     );
     assert_eq!(
@@ -916,13 +911,11 @@ fn engine_recompiles_the_family_with_the_same_call_targets() {
         .text
         .clone();
     assert!(
-        list_text.contains(
-            "java.lang.String local2 = (java.lang.String) ((java.util.ArrayList<java.lang.String>) this).get(0);"
-        ),
+        list_text.contains("java.lang.String local2 = (java.lang.String) this.get(0);"),
         "the inherited get(int) consumer commits: {list_text}"
     );
     assert!(
-        list_text.contains("((java.util.ArrayList<java.lang.String>) this).add(local2);"),
+        list_text.contains("this.add(local2);"),
         "the inherited add(E) consumer commits: {list_text}"
     );
     assert!(
@@ -953,15 +946,22 @@ fn engine_recompiles_the_family_with_the_same_call_targets() {
     // the recovered source consumes the substituted `put(java.lang.String)` formal, and both
     // the original and the recompiled classes emit `put(Ljava/lang/Object;)V` — the erasure
     // of the selected `put(T)` declaration, a stable Java 8 fact.
-    let recompiled_relay = &recompiled_members(&recovered_scratch.0, "StringHolder", "relay");
-    let put_sites = recompiled_relay
-        .iter()
-        .filter(|target| target.name == "put")
-        .collect::<Vec<_>>();
-    assert_eq!(put_sites.len(), 2, "relay keeps both put call sites");
-    for site in &put_sites {
+    let original_relay = recompiled_members(&scratch.0, "StringHolder", "relay");
+    let recompiled_relay = recompiled_members(&recovered_scratch.0, "StringHolder", "relay");
+    let put_sites = |targets: &[InvokeTarget]| {
+        targets
+            .iter()
+            .filter(|target| target.name == "put")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let original_puts = put_sites(&original_relay);
+    let recompiled_puts = put_sites(&recompiled_relay);
+    assert_eq!(recompiled_puts, original_puts);
+    assert_eq!(recompiled_puts.len(), 2, "relay keeps both put call sites");
+    for site in &recompiled_puts {
         assert_eq!(site.descriptor, "(Ljava/lang/Object;)V");
-        assert_eq!(site.owner, "Holder");
+        assert_eq!(site.owner, "StringHolder");
     }
 
     // The interface call stays an interface call on `java/util/List` with the erased `E`.
@@ -1467,31 +1467,44 @@ fn engine_keeps_the_selected_overload_member_in_the_recompiled_source() {
         .expect("the physical put(java.util.List) overload stays in the member table");
     assert_eq!(list_overload.item.name.raw().0, b"put");
 
-    // The subclass call site that selects the overload consumes the `List`-typed formal. The
-    // strict winner predicate proves it: the proved `java.util.List` argument strictly converts
-    // only to the substituted `put(java.util.List)` formal, so the overload target is the unique
-    // phase-1 winner whose erasure is the invoke's own descriptor — the declared consumer
-    // commits with the substituted receiver cast and keeps the List-typed argument.
+    // The subclass call that selects `put(java.util.List)` publishes the whole class with the
+    // original symbolic qualifier and the List-typed argument. That spelling matches the
+    // baseline `this.put(arg1)` form, so it carries no declared-consumer marker.
+    let declaration = string_holder_report
+        .declaration
+        .as_ref()
+        .expect("the StringHolder header is staged");
+    assert!(
+        declaration
+            .declaration
+            .contains("public class StringHolder extends Holder<java.lang.String>"),
+        "the parameterized parent header is published: {}",
+        declaration.declaration
+    );
     assert_eq!(
-        string_holder_report
-            .text
-            .matches("declared source types and physical consumers committed together")
-            .count(),
-        1,
-        "the admitted overload-target call site commits its declared consumer"
-    );
-    let relay_overload = method(&string_holder_report, b"relayOverload");
-    let relay_overload_text =
-        projected_member_text(&string_holder_report, relay_overload.item.index)
-            .text
-            .clone();
-    assert!(
-        relay_overload_text.contains("((Holder<java.lang.String>) this).put(arg1);"),
-        "the admitted overload-target call consumes the substituted receiver: {relay_overload_text}"
-    );
-    assert!(
-        !relay_overload_text.contains("(java.lang.Object)"),
-        "the overload-target argument is not wrapped to Object: {relay_overload_text}"
+        string_holder_report.text,
+        "\
+// jarde: presentation of `StringHolder` from the class file's own declaration and one recovery run per member.
+// jarde: not a compilable project: no imports and no resources are claimed (the `package` line is the class file's own name, not a claim about a directory); every place this text is not a full recovery carries a marker of this prefix.
+// jarde: class Signature `LHolder<Ljava/lang/String;>;` projected after physical parent erasure proof
+public class StringHolder extends Holder<java.lang.String> {
+    public StringHolder() {
+        // @method <init>()V
+        // @declaration a constructor of `StringHolder`, member flags 0x0001
+        // recovered from bytecode; presentation is not claimed to compile
+        super();
+        return;
+    }
+
+    public void relayOverload(java.util.List arg1) {
+        // @method relayOverload(Ljava/util/List;)V
+        // @declaration an instance method of `StringHolder`, member flags 0x0001
+        // recovered from bytecode; presentation is not claimed to compile
+        this.put(arg1);
+        return;
+    }
+}
+"
     );
 
     // Controlled recompile: the recovered source must still select the SAME overload member
@@ -1513,7 +1526,12 @@ fn engine_keeps_the_selected_overload_member_in_the_recompiled_source() {
         println!("{class} RECOMPILED={recompiled:#?}");
         assert_call_targets_correspond(&original, &recompiled, class);
     }
+    let original_targets = recompiled_members(&scratch.0, "StringHolder", "relayOverload");
     let targets = recompiled_members(&recovered_scratch.0, "StringHolder", "relayOverload");
+    assert_eq!(
+        targets, original_targets,
+        "relayOverload keeps the original ordered invokes, including the symbolic owner"
+    );
     assert_eq!(targets.len(), 1, "relayOverload issues exactly one invoke");
     assert_eq!(targets[0].kind, "invokevirtual");
     assert_eq!(targets[0].name, "put");
@@ -1521,11 +1539,7 @@ fn engine_keeps_the_selected_overload_member_in_the_recompiled_source() {
         targets[0].descriptor, "(Ljava/util/List;)V",
         "the recovered source still selects the put(java.util.List) overload"
     );
-    // The declared receiver cast `((Holder<java.lang.String>) this)` makes javac emit the
-    // parent owner; the original's StringHolder owner selects the same resolved member
-    // (JVMS 5.4.3.3 walks the superclass chain and the subclass declares no same-signature
-    // member), which `assert_call_targets_correspond` above already verified member-wise.
-    assert_eq!(targets[0].owner, "Holder");
+    assert_eq!(targets[0].owner, "StringHolder");
 
     // The complete overload family compiles and behaves identically to the original.
     let original_output = run_driver(&scratch.0);
@@ -1605,16 +1619,12 @@ fn engine_admits_the_overloaded_generic_target_through_the_strict_winner() {
         .text
         .clone();
     assert_eq!(
-        relay_text
-            .matches("((Holder<java.lang.String>) this).put(local1);")
-            .count(),
+        relay_text.matches("this.put(local1);").count(),
         2,
         "both put sites consume the substituted put(java.lang.String) formal: {relay_text}"
     );
     assert!(
-        relay_text.contains(
-            "java.lang.String local1 = (java.lang.String) ((Holder<java.lang.String>) this).get();",
-        ),
+        relay_text.contains("java.lang.String local1 = (java.lang.String) this.get();"),
         "the get consumer consumes the substituted get() result: {relay_text}"
     );
     assert!(
@@ -1644,16 +1654,23 @@ fn engine_admits_the_overloaded_generic_target_through_the_strict_winner() {
         println!("{class} RECOMPILED={recompiled:#?}");
         assert_call_targets_correspond(&original, &recompiled, class);
     }
+    let original_targets = recompiled_members(&scratch.0, "StringHolder", "relay");
     let targets = recompiled_members(&recovered_scratch.0, "StringHolder", "relay");
-    let put_sites = targets
-        .iter()
-        .filter(|target| target.name == "put")
-        .collect::<Vec<_>>();
-    assert_eq!(put_sites.len(), 2, "relay keeps both put call sites");
-    for site in &put_sites {
+    let put_sites = |targets: &[InvokeTarget]| {
+        targets
+            .iter()
+            .filter(|target| target.name == "put")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let original_puts = put_sites(&original_targets);
+    let recompiled_puts = put_sites(&targets);
+    assert_eq!(recompiled_puts, original_puts);
+    assert_eq!(recompiled_puts.len(), 2, "relay keeps both put call sites");
+    for site in &recompiled_puts {
         assert_eq!(site.kind, "invokevirtual");
         assert_eq!(site.descriptor, "(Ljava/lang/Object;)V");
-        assert_eq!(site.owner, "Holder");
+        assert_eq!(site.owner, "StringHolder");
     }
 }
 
@@ -1949,4 +1966,685 @@ fn missing_platform_header_degrades_the_call_targets_honestly() {
     println!("NOLIST_ORIGINAL={original:#?}");
     println!("NOLIST_DEGRADED={degraded:#?}");
     assert_call_targets_correspond(&original, &degraded, "StringList");
+}
+
+// Public null overload: both call sites push the same `aconst_null`, and only the selected
+// member differs (`pick(String)` vs `pick(Object)` through `Base<Object>`). The narrow site
+// stays an uncast `pick(null)`; the wide site keeps an exact Object cast. Recompiling the
+// public Engine text unchanged, from an empty classpath, must keep those Methodrefs in order
+// and the distinct return values.
+const NULL_OVERLOAD_BASE_SOURCE: &str = r#"
+public class Base<T> {
+    public String pick(T x) { return "wide"; }
+    public String pick(String x) { return "narrow"; }
+    public String pair(T first, T second) { return "pair-wide"; }
+    public String pair(T first, String second) { return "pair-narrow"; }
+}
+"#;
+
+const NULL_OVERLOAD_PROBE_SOURCE: &str = r#"
+public class Probe extends Base<Object> {
+    public String narrow() { return pick(null); }
+    public String wide() { return pick((Object) null); }
+    public String singleCast() { return pair(null, (Object) null); }
+}
+"#;
+
+const NULL_OVERLOAD_DRIVER_SOURCE: &str = r#"
+public class Driver {
+    public static void main(String[] args) {
+        Probe probe = new Probe();
+        System.out.println(probe.narrow());
+        System.out.println(probe.wide());
+        System.out.println(probe.singleCast());
+    }
+}
+"#;
+
+#[test]
+fn public_null_overload_keeps_ordered_methodrefs_and_distinct_results() {
+    let scratch = ScratchDirectory::new("null-overload");
+    let compiled = compile_sources(
+        &[
+            ("Base", NULL_OVERLOAD_BASE_SOURCE),
+            ("Probe", NULL_OVERLOAD_PROBE_SOURCE),
+            ("Driver", NULL_OVERLOAD_DRIVER_SOURCE),
+        ],
+        &scratch.0,
+    );
+    let original_narrow = recompiled_members(&scratch.0, "Probe", "narrow");
+    let original_wide = recompiled_members(&scratch.0, "Probe", "wide");
+    assert_eq!(
+        original_narrow
+            .iter()
+            .map(|target| target.descriptor.as_str())
+            .collect::<Vec<_>>(),
+        vec!["(Ljava/lang/String;)Ljava/lang/String;"],
+        "the uncast null selects pick(String)"
+    );
+    assert_eq!(
+        original_wide
+            .iter()
+            .map(|target| target.descriptor.as_str())
+            .collect::<Vec<_>>(),
+        vec!["(Ljava/lang/Object;)Ljava/lang/String;"],
+        "the Object cast selects pick(T)"
+    );
+    let original_single_cast = recompiled_members(&scratch.0, "Probe", "singleCast");
+    assert_eq!(
+        original_single_cast
+            .iter()
+            .map(|target| target.descriptor.as_str())
+            .collect::<Vec<_>>(),
+        vec!["(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/String;"],
+        "the second-position cast selects pair(T, T) through Base<Object>"
+    );
+
+    let engine = Engine::new();
+    let mut open_budget = task_budget(&[]).expect("default open budget");
+    let app = application_snapshot(
+        &engine,
+        &[
+            ("Base", compiled_class(&compiled, "Base")),
+            ("Probe", compiled_class(&compiled, "Probe")),
+        ],
+        &mut open_budget,
+    );
+    let platform = platform_snapshot(&engine, &mut open_budget);
+    let mut budget = task_budget(&[]).expect("the null-overload recovery budget");
+    let base_report = recover(&engine, &app, &platform, "Base", &mut budget);
+    let probe_report = recover(&engine, &app, &platform, "Probe", &mut budget);
+    assert!(matches!(
+        base_report.execution,
+        ExecutionReport::Complete { .. }
+    ));
+    assert!(matches!(
+        probe_report.execution,
+        ExecutionReport::Complete { .. }
+    ));
+
+    let base_declaration = base_report
+        .declaration
+        .as_ref()
+        .expect("the Base declaration is staged");
+    assert!(base_declaration.generic_refusal.is_none());
+    assert!(
+        base_declaration
+            .declaration
+            .contains("public class Base<T>"),
+        "the compatible generic header is published: {}",
+        base_declaration.declaration
+    );
+    let probe_declaration = probe_report
+        .declaration
+        .as_ref()
+        .expect("the Probe declaration is staged");
+    assert!(
+        probe_declaration.generic_refusal.is_none()
+            && (probe_declaration
+                .declaration
+                .contains("extends Base<java.lang.Object>")
+                || probe_declaration
+                    .declaration
+                    .contains("extends Base<Object>")),
+        "the substituted Base<Object> header is published: {:?} {}",
+        probe_declaration.generic_refusal,
+        probe_declaration.declaration
+    );
+    let generic_pick = base_report
+        .methods
+        .iter()
+        .find(|method| method.item.descriptor.raw().0 == b"(Ljava/lang/Object;)Ljava/lang/String;")
+        .expect("pick(T) stays in the member table");
+    assert!(
+        generic_pick
+            .declaration
+            .as_deref()
+            .is_some_and(|text| { text.contains("pick(T ") && text.contains("public ") }),
+        "pick(T) keeps its declared projection: {:?}",
+        generic_pick.declaration
+    );
+    let string_pick = base_report
+        .methods
+        .iter()
+        .find(|method| method.item.descriptor.raw().0 == b"(Ljava/lang/String;)Ljava/lang/String;")
+        .expect("pick(String) stays in the member table");
+    assert!(
+        string_pick.declaration.as_deref().is_some_and(|text| {
+            text.contains("pick(java.lang.String ") || text.contains("pick(String ")
+        }),
+        "pick(String) keeps its declared projection: {:?}",
+        string_pick.declaration
+    );
+
+    let narrow_text = method(&probe_report, b"narrow").text.clone();
+    assert!(
+        narrow_text.contains("pick(null)"),
+        "the narrow null call stays uncast: {narrow_text}"
+    );
+    let wide_text = method(&probe_report, b"wide").text.clone();
+    assert!(
+        wide_text.contains("pick((java.lang.Object) null)"),
+        "the wide null call keeps the exact Object cast: {wide_text}"
+    );
+    let single_cast_text = method(&probe_report, b"singleCast").text.clone();
+    assert!(
+        single_cast_text.contains("pair(null, (java.lang.Object) null)"),
+        "the two-operand call casts only the second position, not both: {single_cast_text}"
+    );
+
+    let recompiled_scratch = ScratchDirectory::new("null-overload-recompiled");
+    compile_sources(
+        &[
+            ("Base", &base_report.text),
+            ("Probe", &probe_report.text),
+            ("Driver", NULL_OVERLOAD_DRIVER_SOURCE),
+        ],
+        &recompiled_scratch.0,
+    );
+    let original = parse_javap(&scratch.0, "Probe");
+    let recompiled = parse_javap(&recompiled_scratch.0, "Probe");
+    assert_call_targets_correspond(&original, &recompiled, "Probe");
+    let narrow_targets = recompiled_members(&recompiled_scratch.0, "Probe", "narrow");
+    let wide_targets = recompiled_members(&recompiled_scratch.0, "Probe", "wide");
+    assert_eq!(
+        narrow_targets
+            .iter()
+            .map(|target| target.descriptor.as_str())
+            .collect::<Vec<_>>(),
+        vec!["(Ljava/lang/String;)Ljava/lang/String;"]
+    );
+    assert_eq!(
+        wide_targets
+            .iter()
+            .map(|target| target.descriptor.as_str())
+            .collect::<Vec<_>>(),
+        vec!["(Ljava/lang/Object;)Ljava/lang/String;"]
+    );
+    let original_output = run_driver(&scratch.0);
+    let recompiled_output = run_driver(&recompiled_scratch.0);
+    assert_eq!(original_output, "narrow\nwide\npair-wide\n");
+    assert_eq!(recompiled_output, original_output);
+}
+
+// Return-type selection: both sites call the erased `Producer.read()Object`, then the
+// physical String checkcast selects `Chooser.choose(String)` while the exact Object cast
+// selects `Chooser.choose(Object)`. A raw producer that returns a non-String must still
+// pass the broad site and throw ClassCastException on the narrow site.
+const RETURN_PRODUCER_SOURCE: &str = r#"
+public interface Producer<T> {
+    T read();
+}
+"#;
+
+const RETURN_CHOOSER_SOURCE: &str = r#"
+public interface Chooser<T> {
+    int choose(Object x);
+    int choose(String x);
+}
+"#;
+
+const RETURN_CHOICE_SOURCE: &str = r#"
+public class ReturnChoice {
+    public int narrow(Producer<String> p, Chooser<String> c) {
+        return c.choose(p.read());
+    }
+    public int broad(Producer<String> p, Chooser<String> c) {
+        return c.choose((Object) p.read());
+    }
+}
+"#;
+
+const RETURN_STRING_PRODUCER_SOURCE: &str = r#"
+public class StringProducer implements Producer<String> {
+    public String read() { return "text"; }
+}
+"#;
+
+const RETURN_STRING_CHOOSER_SOURCE: &str = r#"
+public class StringChooser implements Chooser<String> {
+    public int choose(Object x) { return 1; }
+    public int choose(String x) { return 2; }
+}
+"#;
+
+const RETURN_RAW_PRODUCER_SOURCE: &str = r#"
+public class RawProducer implements Producer {
+    public Object read() { return Integer.valueOf(7); }
+}
+"#;
+
+const RETURN_CHOICE_DRIVER_SOURCE: &str = r#"
+public class Driver {
+    public static void main(String[] args) {
+        ReturnChoice choice = new ReturnChoice();
+        StringProducer producer = new StringProducer();
+        StringChooser chooser = new StringChooser();
+        System.out.println(choice.narrow(producer, chooser));
+        System.out.println(choice.broad(producer, chooser));
+        RawProducer raw = new RawProducer();
+        System.out.println(choice.broad(raw, chooser));
+        try {
+            choice.narrow(raw, chooser);
+            System.out.println("narrow-ok");
+        } catch (ClassCastException failure) {
+            System.out.println("narrow-cce");
+        }
+    }
+}
+"#;
+
+fn published_generic(report: &ClassSourceReport, spelling: &str) {
+    let declaration = report
+        .declaration
+        .as_ref()
+        .unwrap_or_else(|| panic!("{spelling}: declaration is staged"));
+    assert!(
+        declaration.generic_refusal.is_none() && declaration.declaration.contains(spelling),
+        "the concrete generic declaration `{spelling}` is published: {:?} {}",
+        declaration.generic_refusal,
+        declaration.declaration
+    );
+}
+
+fn interface_descriptors(targets: &[InvokeTarget], name: &str) -> Vec<String> {
+    targets
+        .iter()
+        .filter(|target| target.kind == "invokeinterface" && target.name == name)
+        .map(|target| target.descriptor.clone())
+        .collect()
+}
+
+#[test]
+fn public_return_choice_keeps_ordered_interface_methodrefs() {
+    let scratch = ScratchDirectory::new("return-choice");
+    let compiled = compile_sources(
+        &[
+            ("Producer", RETURN_PRODUCER_SOURCE),
+            ("Chooser", RETURN_CHOOSER_SOURCE),
+            ("ReturnChoice", RETURN_CHOICE_SOURCE),
+            ("StringProducer", RETURN_STRING_PRODUCER_SOURCE),
+            ("StringChooser", RETURN_STRING_CHOOSER_SOURCE),
+            ("RawProducer", RETURN_RAW_PRODUCER_SOURCE),
+            ("Driver", RETURN_CHOICE_DRIVER_SOURCE),
+        ],
+        &scratch.0,
+    );
+    let original_narrow = recompiled_members(&scratch.0, "ReturnChoice", "narrow");
+    let original_broad = recompiled_members(&scratch.0, "ReturnChoice", "broad");
+    assert_eq!(
+        interface_descriptors(&original_narrow, "read"),
+        vec!["()Ljava/lang/Object;".to_owned()]
+    );
+    assert_eq!(
+        interface_descriptors(&original_narrow, "choose"),
+        vec!["(Ljava/lang/String;)I".to_owned()]
+    );
+    assert_eq!(
+        interface_descriptors(&original_broad, "read"),
+        vec!["()Ljava/lang/Object;".to_owned()]
+    );
+    assert_eq!(
+        interface_descriptors(&original_broad, "choose"),
+        vec!["(Ljava/lang/Object;)I".to_owned()]
+    );
+
+    let engine = Engine::new();
+    let mut open_budget = task_budget(&[]).expect("default open budget");
+    let app = application_snapshot(
+        &engine,
+        &[
+            ("Producer", compiled_class(&compiled, "Producer")),
+            ("Chooser", compiled_class(&compiled, "Chooser")),
+            ("ReturnChoice", compiled_class(&compiled, "ReturnChoice")),
+        ],
+        &mut open_budget,
+    );
+    let platform = platform_snapshot(&engine, &mut open_budget);
+    let mut budget = task_budget(&[]).expect("the return-choice recovery budget");
+    let producer = recover(&engine, &app, &platform, "Producer", &mut budget);
+    let chooser = recover(&engine, &app, &platform, "Chooser", &mut budget);
+    let choice = recover(&engine, &app, &platform, "ReturnChoice", &mut budget);
+    assert!(matches!(
+        producer.execution,
+        ExecutionReport::Complete { .. }
+    ));
+    assert!(matches!(
+        chooser.execution,
+        ExecutionReport::Complete { .. }
+    ));
+    assert!(matches!(choice.execution, ExecutionReport::Complete { .. }));
+    published_generic(&producer, "public interface Producer<T>");
+    published_generic(&chooser, "public interface Chooser<T>");
+    let read = producer
+        .methods
+        .iter()
+        .find(|method| method.item.descriptor.raw().0 == b"()Ljava/lang/Object;")
+        .expect("read stays in the member table");
+    assert!(
+        read.declaration
+            .as_deref()
+            .is_some_and(|text| { text.contains("public ") && text.contains("T read(") }),
+        "read publishes its type-variable return: {:?}",
+        read.declaration
+    );
+    let object_choose = chooser
+        .methods
+        .iter()
+        .find(|method| method.item.descriptor.raw().0 == b"(Ljava/lang/Object;)I")
+        .expect("choose(Object) stays in the member table");
+    let string_choose = chooser
+        .methods
+        .iter()
+        .find(|method| method.item.descriptor.raw().0 == b"(Ljava/lang/String;)I")
+        .expect("choose(String) stays in the member table");
+    assert!(
+        object_choose.declaration.as_deref().is_some_and(|text| {
+            text.contains("choose(java.lang.Object ") || text.contains("choose(Object ")
+        }),
+        "choose(Object) stays a concrete Object formal: {:?}",
+        object_choose.declaration
+    );
+    assert!(
+        string_choose.declaration.as_deref().is_some_and(|text| {
+            text.contains("choose(java.lang.String ") || text.contains("choose(String ")
+        }),
+        "choose(String) stays a concrete String formal: {:?}",
+        string_choose.declaration
+    );
+
+    // `declaration` is the HEADER-only spelling (src/class_source.rs:378), so the typed
+    // formals are checked there; `text` carries the member text the assembled source places,
+    // so the call-site casts are checked there.
+    let published_declaration = |name: &[u8]| -> String {
+        method(&choice, name)
+            .declaration
+            .as_deref()
+            .unwrap_or_else(|| {
+                panic!(
+                    "{} publishes its method declaration",
+                    String::from_utf8_lossy(name)
+                )
+            })
+            .to_owned()
+    };
+    let narrow_declaration = published_declaration(b"narrow");
+    let broad_declaration = published_declaration(b"broad");
+    for (member, declaration) in [
+        ("narrow", narrow_declaration.as_str()),
+        ("broad", broad_declaration.as_str()),
+    ] {
+        assert!(
+            declaration.contains("Producer<java.lang.String>")
+                && declaration.contains("Chooser<java.lang.String>"),
+            "{member} publishes both typed formals: {declaration}"
+        );
+    }
+    let narrow_text = &method(&choice, b"narrow").text;
+    let broad_text = &method(&choice, b"broad").text;
+    assert!(
+        narrow_text.contains("choose(")
+            && !narrow_text.contains("(java.lang.Object)")
+            && !narrow_text.contains("(Object)"),
+        "narrow keeps only the physical String checkcast, not an Object adaptation: {narrow_text}"
+    );
+    assert!(
+        broad_text.contains("choose((java.lang.Object)"),
+        "broad keeps the exact Object cast: {broad_text}"
+    );
+
+    let recompiled_scratch = ScratchDirectory::new("return-choice-recompiled");
+    compile_sources(
+        &[
+            ("Producer", &producer.text),
+            ("Chooser", &chooser.text),
+            ("ReturnChoice", &choice.text),
+            ("StringProducer", RETURN_STRING_PRODUCER_SOURCE),
+            ("StringChooser", RETURN_STRING_CHOOSER_SOURCE),
+            ("RawProducer", RETURN_RAW_PRODUCER_SOURCE),
+            ("Driver", RETURN_CHOICE_DRIVER_SOURCE),
+        ],
+        &recompiled_scratch.0,
+    );
+    let original = parse_javap(&scratch.0, "ReturnChoice");
+    let recompiled = parse_javap(&recompiled_scratch.0, "ReturnChoice");
+    assert_call_targets_correspond(&original, &recompiled, "ReturnChoice");
+    let narrow_targets = recompiled_members(&recompiled_scratch.0, "ReturnChoice", "narrow");
+    let broad_targets = recompiled_members(&recompiled_scratch.0, "ReturnChoice", "broad");
+    assert_eq!(
+        interface_descriptors(&narrow_targets, "read"),
+        vec!["()Ljava/lang/Object;".to_owned()]
+    );
+    assert_eq!(
+        interface_descriptors(&narrow_targets, "choose"),
+        vec!["(Ljava/lang/String;)I".to_owned()]
+    );
+    assert_eq!(
+        interface_descriptors(&broad_targets, "read"),
+        vec!["()Ljava/lang/Object;".to_owned()]
+    );
+    assert_eq!(
+        interface_descriptors(&broad_targets, "choose"),
+        vec!["(Ljava/lang/Object;)I".to_owned()]
+    );
+    let original_output = run_driver(&scratch.0);
+    let recompiled_output = run_driver(&recompiled_scratch.0);
+    assert_eq!(original_output, "2\n1\n1\nnarrow-cce\n");
+    assert_eq!(recompiled_output, original_output);
+}
+
+/// A raw `List` argument of `pick(T, Object)` is still applicable to the more specific
+/// `pick(List<String>, String)` by unchecked conversion (JLS 5.1.9) after the strict widening
+/// of `null`. That competitor is unresolved for the checked proof, so the declared consumer
+/// must not drop the original `(Object)` cast; the erased fallback keeps the wide invoke.
+const RAW_UNCHECKED_TARGET_SOURCE: &str = r#"
+import java.util.List;
+
+class Target<T> {
+    public String pick(T x, Object v) { return "wide"; }
+    public String pick(List<String> x, String v) { return "narrow"; }
+}
+"#;
+
+const RAW_UNCHECKED_CALL_SOURCE: &str = r#"
+import java.util.List;
+
+class RawCall {
+    static String original(Target<Object> target, List raw) {
+        return target.pick((Object) raw, null);
+    }
+}
+"#;
+
+const RAW_UNCHECKED_DRIVER_SOURCE: &str = r#"
+import java.util.ArrayList;
+import java.util.List;
+
+class Driver {
+    public static void main(String[] args) {
+        List raw = new ArrayList();
+        raw.add("x");
+        System.out.print(RawCall.original(new Target<Object>(), raw));
+    }
+}
+"#;
+
+#[test]
+fn raw_reference_argument_unchecked_conversion_keeps_the_wide_invoke() {
+    let scratch = ScratchDirectory::new("raw-unchecked");
+    let compiled = compile_sources(
+        &[
+            ("Target", RAW_UNCHECKED_TARGET_SOURCE),
+            ("RawCall", RAW_UNCHECKED_CALL_SOURCE),
+            ("Driver", RAW_UNCHECKED_DRIVER_SOURCE),
+        ],
+        &scratch.0,
+    );
+    let engine = Engine::new();
+    let mut open_budget = task_budget(&[]).expect("default open budget");
+    let app = application_snapshot(
+        &engine,
+        &[
+            ("Target", compiled_class(&compiled, "Target")),
+            ("RawCall", compiled_class(&compiled, "RawCall")),
+        ],
+        &mut open_budget,
+    );
+    let platform = platform_snapshot(&engine, &mut open_budget);
+    let mut budget = task_budget(&[]).expect("the raw unchecked recovery budget");
+    let report = recover(&engine, &app, &platform, "RawCall", &mut budget);
+    assert!(matches!(report.execution, ExecutionReport::Complete { .. }));
+    assert_eq!(
+        report
+            .text
+            .matches("declared source types and physical consumers committed together")
+            .count(),
+        0,
+        "the raw argument does not commit a declared consumer"
+    );
+    let original = &method(&report, b"original").text;
+    assert!(
+        original.contains("(java.lang.Object) arg1"),
+        "the erased fallback keeps the wide cast: {}",
+        original
+    );
+    assert!(
+        !original.contains("pick(arg1, null)"),
+        "the cast is not dropped: {}",
+        original
+    );
+
+    let recompiled_scratch = ScratchDirectory::new("raw-unchecked-recompiled");
+    let (success, log) = try_compile_sources(
+        &[
+            ("Target", RAW_UNCHECKED_TARGET_SOURCE),
+            ("RawCall", &report.text),
+            ("Driver", RAW_UNCHECKED_DRIVER_SOURCE),
+        ],
+        &recompiled_scratch.0,
+        &[],
+    );
+    assert!(success, "the conservative fallback recompiles: {log}");
+    let original_invokes = parse_javap(&scratch.0, "RawCall");
+    let recompiled_invokes = parse_javap(&recompiled_scratch.0, "RawCall");
+    assert_call_targets_correspond(&original_invokes, &recompiled_invokes, "RawCall");
+    let targets = recompiled_members(&recompiled_scratch.0, "RawCall", "original");
+    assert_eq!(
+        targets
+            .iter()
+            .map(|target| target.descriptor.as_str())
+            .collect::<Vec<_>>(),
+        vec!["(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/String;"]
+    );
+    let original_output = run_driver(&scratch.0);
+    let recompiled_output = run_driver(&recompiled_scratch.0);
+    assert_eq!(original_output, "wide");
+    assert_eq!(recompiled_output, original_output);
+}
+
+// The compile-time receiver of the default method call is `Impl<String>`, so javac
+// emits `invokevirtual Impl.count:()I` even though `SuperI` declares the member.
+// Keeping the class qualifier preserves the original invocation and symbolic owner.
+const INTERFACE_DISPATCH_SUPER_SOURCE: &str = r#"
+public interface SuperI<T> { default int count() { return 7; } }
+"#;
+
+const INTERFACE_DISPATCH_IMPL_SOURCE: &str = r#"
+public abstract class Impl<U> implements SuperI<U> {}
+"#;
+
+const INTERFACE_DISPATCH_CALLER_SOURCE: &str = r#"
+public class Caller {
+    public int run(Impl<String> impl) { return impl.count(); }
+}
+"#;
+
+const INTERFACE_DISPATCH_DRIVER_SOURCE: &str = r#"
+public class Driver {
+    public static void main(String[] args) {
+        Impl<String> impl = new Impl<String>() {
+            public int count() { return 41; }
+        };
+        System.out.println(new Caller().run(impl));
+    }
+}
+"#;
+
+#[test]
+fn interface_dispatch_through_abstract_class_recompiles_to_the_same_member() {
+    let scratch = ScratchDirectory::new("iface-dispatch");
+    let compiled = compile_sources(
+        &[
+            ("SuperI", INTERFACE_DISPATCH_SUPER_SOURCE),
+            ("Impl", INTERFACE_DISPATCH_IMPL_SOURCE),
+            ("Caller", INTERFACE_DISPATCH_CALLER_SOURCE),
+            ("Driver", INTERFACE_DISPATCH_DRIVER_SOURCE),
+        ],
+        &scratch.0,
+    );
+    // The original selects the default method through the abstract class receiver.
+    let original_targets = recompiled_members(&scratch.0, "Caller", "run");
+    assert_eq!(original_targets.len(), 1, "run issues exactly one invoke");
+    assert_eq!(original_targets[0].kind, "invokevirtual");
+    assert_eq!(original_targets[0].owner, "Impl");
+    assert_eq!(original_targets[0].name, "count");
+    assert_eq!(original_targets[0].descriptor, "()I");
+
+    let engine = Engine::new();
+    let mut open_budget = task_budget(&[]).expect("default open budget");
+    let app = application_snapshot(
+        &engine,
+        &[
+            ("SuperI", compiled_class(&compiled, "SuperI")),
+            ("Impl", compiled_class(&compiled, "Impl")),
+            ("Caller", compiled_class(&compiled, "Caller")),
+        ],
+        &mut open_budget,
+    );
+    let platform = platform_snapshot(&engine, &mut open_budget);
+    let mut budget = task_budget(&[]).expect("the interface dispatch recovery budget");
+    let report = recover(&engine, &app, &platform, "Caller", &mut budget);
+    assert!(matches!(report.execution, ExecutionReport::Complete { .. }));
+
+    // The typed formal and its use keep the compile-time receiver application.
+    let run = method(&report, b"run");
+    assert!(
+        run.declaration
+            .as_deref()
+            .is_some_and(|text| text.contains("public int run(Impl<java.lang.String> arg1)")),
+        "the Caller signature keeps its typed Impl<String> formal: {:?}",
+        run.declaration
+    );
+    let run_text = &projected_member_text(&report, run.item.index).text;
+    assert!(
+        run_text
+            .lines()
+            .any(|line| line.trim() == "return arg1.count();"),
+        "the declared consumer keeps the class receiver: {run_text}"
+    );
+
+    // Recompile the complete recovered Caller against the original support declarations.
+    let recompiled_scratch = ScratchDirectory::new("iface-dispatch-recompiled");
+    compile_sources(
+        &[
+            ("SuperI", INTERFACE_DISPATCH_SUPER_SOURCE),
+            ("Impl", INTERFACE_DISPATCH_IMPL_SOURCE),
+            ("Caller", &report.text),
+            ("Driver", INTERFACE_DISPATCH_DRIVER_SOURCE),
+        ],
+        &recompiled_scratch.0,
+    );
+    let recompiled_targets = recompiled_members(&recompiled_scratch.0, "Caller", "run");
+    assert_eq!(recompiled_targets.len(), 1, "run issues exactly one invoke");
+    assert_eq!(recompiled_targets[0].kind, "invokevirtual");
+    assert_eq!(recompiled_targets[0].owner, "Impl");
+    assert_eq!(recompiled_targets[0].name, "count");
+    assert_eq!(recompiled_targets[0].descriptor, "()I");
+
+    // The driver dispatches through a concrete anonymous `Impl<String>` override, so both
+    // forms select the same runtime method and print the same value.
+    let original_output = run_driver(&scratch.0);
+    let recompiled_output = run_driver(&recompiled_scratch.0);
+    assert_eq!(original_output, "41\n");
+    assert_eq!(recompiled_output, original_output);
 }

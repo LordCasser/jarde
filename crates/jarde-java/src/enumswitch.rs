@@ -98,43 +98,39 @@ pub(crate) struct EnumSwitchProjectionSource {
 }
 
 /// One enum constant to integer relationship proven from a helper's actual `<clinit>` code.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EnumSwitchMapEntry {
-    pub key: i64,
-    pub constant: Vec<u8>,
-    pub constant_field_bci: u32,
-    pub ordinal_bci: u32,
-    pub table_read_bci: u32,
-    pub store_bci: u32,
-    pub handler_ordinal: u32,
-    pub handler_bci: u32,
+pub(crate) struct EnumSwitchMapEntry {
+    pub(crate) key: i64,
+    pub(crate) constant: Vec<u8>,
+    pub(crate) constant_field_bci: u32,
+    pub(crate) ordinal_bci: u32,
+    pub(crate) table_read_bci: u32,
+    pub(crate) store_bci: u32,
+    pub(crate) handler_ordinal: u32,
+    pub(crate) handler_bci: u32,
 }
 
 /// Complete fixed-map proof for one helper initializer.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EnumSwitchMapProof {
-    pub initializer: Option<jarde_reader::model::PhysicalMethodId>,
-    pub allocation_bci: u32,
-    pub table_write_bci: u32,
-    pub entries: Vec<EnumSwitchMapEntry>,
+pub(crate) struct EnumSwitchMapProof {
+    pub(crate) initializer: Option<jarde_reader::model::PhysicalMethodId>,
+    pub(crate) allocation_bci: u32,
+    pub(crate) table_write_bci: u32,
+    pub(crate) entries: Vec<EnumSwitchMapEntry>,
 }
 
 /// One selected enum/table pair in a closed shared helper initializer.
-#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EnumSwitchMapRequest {
-    pub table_name: JvmBytes,
-    pub enum_owner: JvmBytes,
-    pub enum_constants: Vec<Vec<u8>>,
-    pub switch_keys: Vec<i64>,
+pub(crate) struct EnumSwitchMapRequest {
+    pub(crate) table_name: JvmBytes,
+    pub(crate) enum_owner: JvmBytes,
+    pub(crate) enum_constants: Vec<Vec<u8>>,
+    pub(crate) switch_keys: Vec<i64>,
 }
 
 /// The array factory named by the actual final call in the enum initializer. The caller resolves
 /// this symbolic reference against the selected physical enum definition before reading its body.
-#[doc(hidden)]
-pub fn enum_values_factory_name(
+pub(crate) fn enum_values_factory_name(
     initializer: &jarde_jvm::method_ir::MethodIr,
     enum_owner: &JvmBytes,
     values_field: &JvmBytes,
@@ -203,8 +199,7 @@ pub fn enum_values_factory_name(
 /// `ACC_ENUM` or for its fields to be named constants: a legal class file can alias those fields
 /// or rewrite constructor ordinals. Unknown shapes are refused so a source `case C` cannot silently
 /// change the integer dispatch selected by a synthetic table.
-#[doc(hidden)]
-pub fn prove_enum_constant_ordinals(
+pub(crate) fn prove_enum_constant_ordinals(
     initializer: &jarde_jvm::method_ir::MethodIr,
     constructor: &jarde_jvm::method_ir::MethodIr,
     values_bodies: (
@@ -554,8 +549,7 @@ pub fn prove_enum_constant_ordinals(
 /// Every instruction and both continuations of every handler must be accounted for. The field and
 /// call owners are supplied from the selected physical class facts; this function does not consult
 /// helper names or enum declaration order to create a mapping.
-#[doc(hidden)]
-pub fn prove_enum_switch_map_initializer(
+pub(crate) fn prove_enum_switch_map_initializer(
     ir: &jarde_jvm::method_ir::MethodIr,
     helper_owner: &[u8],
     table_name: &[u8],
@@ -581,8 +575,7 @@ pub fn prove_enum_switch_map_initializer(
 
 /// Proves every selected enum table in one shared javac helper `<clinit>` with one complete scan.
 /// Any helper field or operation outside the closed request set is refused.
-#[doc(hidden)]
-pub fn prove_enum_switch_map_initializer_group(
+pub(crate) fn prove_enum_switch_map_initializer_group(
     ir: &jarde_jvm::method_ir::MethodIr,
     helper_owner: &[u8],
     requests: &[EnumSwitchMapRequest],
@@ -1149,13 +1142,13 @@ pub fn prove_enum_switch_map_initializer_group(
             let actual_edge_list: Vec<_> = cfg
                 .edges()
                 .iter()
-                .filter_map(|edge| {
-                    (edge.kind()
+                .filter(|edge| {
+                    edge.kind()
                         == jarde_jvm::method_ir::CanonicalEdgeKind::Exception {
                             handler_ordinal: handler.ordinal,
-                        })
-                    .then(|| (edge.from().clone(), edge.to().clone()))
+                        }
                 })
+                .map(|edge| (edge.from().clone(), edge.to().clone()))
                 .collect();
             let actual_edges: BTreeSet<_> = actual_edge_list.iter().cloned().collect();
             if actual_edge_list.len() != actual_edges.len() || actual_edges != expected_edges {
@@ -1254,16 +1247,12 @@ pub fn prove_enum_switch_map_initializer_group(
             || table_read_bcis
                 .iter()
                 .any(|read| *read <= table_write_bci || *read >= next_group_start)
-            || table_reads
-                .iter()
-                .filter(|(other, reads)| {
-                    other.as_slice() != table_name
-                        && reads
-                            .iter()
-                            .any(|read| *read >= values_bci && *read < next_group_start)
-                })
-                .next()
-                .is_some()
+            || table_reads.iter().any(|(other, reads)| {
+                other.as_slice() != table_name
+                    && reads
+                        .iter()
+                        .any(|read| *read >= values_bci && *read < next_group_start)
+            })
         {
             return shape(
                 "shared table initializer groups are interleaved or not contiguous in BCI order",

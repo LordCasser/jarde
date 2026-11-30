@@ -13,3 +13,11 @@
 
 1. **ignored 腿不接 CI step——维持设计意图**：呈现腿守默认套件是 design 本意；行为腿在验收时本地跑。加 step 属共享 workflow 决定，登记为后续可选（`fixture_behavior_guards -- --ignored` 与 `p3_execution_comparison -- --ignored` 同形态，若后续巡查发现呈现腿盲区再接）。
 2. **handoff 第 128 行登记句刷新**：8 个未守卫 fixture 的补覆盖**已完成**（本片 6 件 + super-dispatch/super-args 既有守卫）——随本验收更新。
+
+## 匿名成员基类诊断复核
+
+原 class 在 `java -Xverify:all` 下仍匹配行为 golden。由公开 `Engine` 恢复的五份源码在 OpenJDK 23.0.1 以 `javac --release 8` 编译时退出 1。两个匿名子类各自缺少 `Outer` 类型和 `jarde_refused_body()` 方法，并触发隐式父构造器参数不匹配。该编译未产生旧断言要求的 `missing return statement`。
+
+用例要求 `javac` 非零退出，且诊断同时指向 `Outer` 和 `jarde_refused_body()`。一个只引用缺失方法 `unknownCall()` 的 Java 源文件也触发 `cannot find symbol`，但缺少这两条具体诊断。
+
+`cargo test --offline --locked -p jarde --test fixture_behavior_guards -- --include-ignored --test-threads=1` 在 JDK 23.0.1 下 14 项通过，包括六项 JVM 验证。隔离 Cargo 产物已清理。

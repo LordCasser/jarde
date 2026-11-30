@@ -4,13 +4,16 @@
 //! their declaration, whereas a parent's own references resolve from that parent's loader.
 //! This arena is the source-type domain consumed by variable planning; JVM erasures stay intact.
 
-use crate::report::{DeclaredGenericMemberTypes, DeclaredGenericType as Ty, DeclaredGenericTypes};
+use crate::report::{
+    DeclaredCallArgument, DeclaredCallArgumentSource, DeclaredCallBinding,
+    DeclaredGenericMemberTypes, DeclaredGenericType as Ty, DeclaredGenericTypes,
+};
 use crate::source_proof::{DependencyResult, RecoveryHeaders, ReferenceClassHeader};
 use jarde_jvm::resolver::ResolvedMemberRef;
 use jarde_reader::{
     budget::{Budget, CountedBudgetDimension as Cost},
     error::Result,
-    model::{JvmBytes, SymbolRef},
+    model::{JvmBytes, PhysicalDefinitionId, SymbolRef},
     signature::{ClassType, SignatureType, TypeArgument, TypeParameter, TypeParameterErasure},
     view::LoaderId,
 };
@@ -452,9 +455,13 @@ fn walk_hierarchy<H: RecoveryHeaders>(
     headers: &mut H,
     budget: &mut Budget,
 ) -> std::result::Result<DependencyResult<Vec<usize>>, H::Error> {
-    let mut pending = VecDeque::new();
-    let mut variables = vec![(source, Vec::new())];
     budget.charge(Cost::IrItems, 1)?;
+    // Phase one keeps the original variable loop: every bound branch carries its own variable
+    // path, a chain that revisits one of its own variables is a cycle, and only the reference
+    // leaves become hierarchy roots. The stack discovers leaves deepest-first, so the reversal
+    // restores the walk's original root order.
+    let mut pending = Vec::new();
+    let mut variables = vec![(source, Vec::new())];
     while let Some((node, mut ancestors)) = variables.pop() {
         budget.poll()?;
         budget.observe_dependency_depth(ancestors.len() as u64)?;
@@ -462,7 +469,7 @@ fn walk_hierarchy<H: RecoveryHeaders>(
         match types.types.get(node) {
             Some(Ty::Reference { .. }) => {
                 budget.charge(Cost::IrItems, 1)?;
-                pending.push_back((node, Vec::new()));
+                pending.push((node, 0usize, false));
             }
             Some(Ty::Variable { .. }) => {
                 if ancestors.contains(&node) {
@@ -486,11 +493,23 @@ fn walk_hierarchy<H: RecoveryHeaders>(
             _ => return Ok(DependencyResult::Unknown),
         }
     }
-    let mut seen = Vec::new();
+    pending.reverse();
+    // Phase two walks the applications depth-first over the heap, never the call stack. The
+    // active branch's keys sit in one stack indexed by depth, so an edge the walk actually
+    // traverses back onto its own branch is a cycle (Unknown), a first repeat on a distinct
+    // branch is the diamond's deterministic application, and a diamond of two applications of
+    // one physical class is Ambiguous at the moment it surfaces.
+    // The erasure mode belongs only to this walk: roots start clear, a node reached erased (or
+    // as a raw generic application) hands erasure to its outgoing parent edges, which then use
+    // the physical parent names even when the node itself is non-generic. The node's own
+    // physical identity, result dedup and member types stay untouched.
+    let mut seen: Vec<(usize, Option<bool>)> = Vec::new();
     let mut incomplete = false;
-    while let Some((node, mut ancestors)) = pending.pop_front() {
+    let mut ancestors: Vec<(LoaderId, PhysicalDefinitionId)> = Vec::new();
+    while let Some((node, depth, erased)) = pending.pop() {
+        ancestors.truncate(depth);
         budget.poll()?;
-        budget.observe_dependency_depth(ancestors.len() as u64)?;
+        budget.observe_dependency_depth(depth as u64)?;
         budget.charge(Cost::AnalysisSteps, 1)?;
         let header = match selected_node(types, node, headers, budget)? {
             DependencyResult::Found(header) => header,
@@ -502,10 +521,26 @@ fn walk_hierarchy<H: RecoveryHeaders>(
         };
         let key = (header.loader.clone(), header.definition.clone());
         if ancestors.contains(&key) {
+            // The walk traversed this edge onto a class already on its own branch: the closure
+            // is cyclic, and a proven cycle terminates the walk instead of deferring to whatever
+            // verdict a later branch might reach first.
             return Ok(DependencyResult::Unknown);
         }
-        let mut repeated = false;
-        for previous in &seen {
+        let raw_generic = match (&header.generic_signatures, types.types.get(node)) {
+            (Some(signatures), Some(Ty::Reference { arguments, .. })) => {
+                let formals = signatures.class.as_ref().map_or(&[][..], |(signature, _)| {
+                    signature.type_parameters.as_slice()
+                });
+                !formals.is_empty() && arguments.is_empty()
+            }
+            _ => false,
+        };
+        let erased_here = erased || raw_generic;
+        // One entry per physical node: `Some(mode)` marks the single expansion mode reached so
+        // far, `None` marks both. The same node reached in the other mode still expands once,
+        // while a physical conflict between distinct nodes stays Ambiguous.
+        let mut slot: Option<usize> = None;
+        for (index, (previous, _)) in seen.iter().enumerate() {
             budget.charge(Cost::AnalysisSteps, 1)?;
             let Ty::Reference { declaration, .. } = &types.types[*previous] else {
                 unreachable!()
@@ -514,15 +549,22 @@ fn walk_hierarchy<H: RecoveryHeaders>(
                 if *previous != node {
                     return Ok(DependencyResult::Ambiguous);
                 }
-                repeated = true;
+                slot = Some(index);
                 break;
             }
         }
-        if repeated {
-            continue;
+        match slot {
+            Some(index) => {
+                if seen[index].1 == Some(erased_here) || seen[index].1.is_none() {
+                    continue;
+                }
+                seen[index].1 = None;
+            }
+            None => {
+                budget.charge(Cost::IrItems, 1)?;
+                seen.push((node, Some(erased_here)));
+            }
         }
-        budget.charge(Cost::IrItems, 1)?;
-        seen.push(node);
         if target.is_some_and(|target| {
             header.loader == target.loader && header.definition == target.definition
         }) {
@@ -549,6 +591,7 @@ fn walk_hierarchy<H: RecoveryHeaders>(
             .map(|(parameter, argument)| (parameter.name.clone(), *argument))
             .collect();
         let parents: Vec<_> = if let Some((signature, _)) = &signatures.class
+            && !erased_here
             && parameters.len() == arguments.len()
         {
             budget.charge(Cost::IrItems, 1 + signature.interfaces.len() as u64)?;
@@ -571,6 +614,8 @@ fn walk_hierarchy<H: RecoveryHeaders>(
                 .cloned()
                 .collect()
         } else {
+            // An erased edge, or a header without a usable class signature, uses the
+            // physical parent names with empty bindings.
             budget.charge(
                 Cost::IrItems,
                 u64::from(header.super_name.is_some()) + header.interfaces.len() as u64,
@@ -589,6 +634,7 @@ fn walk_hierarchy<H: RecoveryHeaders>(
         };
         budget.charge(Cost::IrItems, 1)?;
         ancestors.push(key);
+        let first = pending.len();
         for parent in parents {
             let parent = match bind_declared_type(
                 types,
@@ -605,15 +651,19 @@ fn walk_hierarchy<H: RecoveryHeaders>(
                     continue;
                 }
             };
-            budget.charge(Cost::IrItems, 1 + ancestors.len() as u64)?;
+            budget.charge(Cost::IrItems, 1)?;
             budget.charge(Cost::IrEdges, 1)?;
-            pending.push_back((parent, ancestors.clone()));
+            pending.push((parent, depth + 1, erased_here));
         }
+        // Keep the physical declaration order on top of the heap stack so the next pop is the
+        // first-declared parent, while sibling entries reserved by earlier branches stay below.
+        pending[first..].reverse();
     }
     Ok(if incomplete {
         DependencyResult::Unknown
     } else {
-        DependencyResult::Found(seen)
+        budget.charge(Cost::IrItems, seen.len() as u64)?;
+        DependencyResult::Found(seen.into_iter().map(|(node, _)| node).collect())
     })
 }
 
@@ -1638,6 +1688,160 @@ fn assignable<H: RecoveryHeaders>(
     Ok(result)
 }
 
+/// A type whose source spelling needs the selected class's own variable declarations or arity.
+/// The root comes from a declaration or a body use, never from the arena's ambient receiver.
+pub(crate) fn declared_type_uses_class_header(
+    types: &DeclaredGenericTypes,
+    node: usize,
+    budget: &mut Budget,
+) -> Result<bool> {
+    fn visit(
+        types: &DeclaredGenericTypes,
+        node: usize,
+        budget: &mut Budget,
+        depth: u64,
+    ) -> Result<bool> {
+        budget.poll()?;
+        budget.observe_dependency_depth(depth)?;
+        budget.charge(Cost::AnalysisSteps, 1)?;
+        let Some(owner) = types.declaration.as_ref() else {
+            return Ok(true);
+        };
+        match types.types.get(node) {
+            Some(Ty::Variable {
+                loader,
+                owner: definition,
+                method: None,
+                ..
+            }) => Ok(*loader == owner.loader && *definition == owner.definition),
+            Some(Ty::Reference {
+                declaration,
+                arguments,
+            }) => {
+                if declaration.loader == owner.loader
+                    && declaration.definition == owner.definition
+                    && !arguments.is_empty()
+                {
+                    return Ok(true);
+                }
+                for argument in arguments {
+                    if visit(types, *argument, budget, depth + 1)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Some(Ty::Array(component)) => visit(types, *component, budget, depth + 1),
+            Some(Ty::Base(_) | Ty::Variable { .. }) => Ok(false),
+            None => Ok(true),
+        }
+    }
+    visit(types, node, budget, 0)
+}
+
+/// Whether a standalone recovery — a method body published with no class transaction and no
+/// method declaration beside it — may consume this arena.
+///
+/// The arena must describe `ir`'s own method. Its facts then close without that declaration's
+/// lexical context only when nothing the body would spell needs a header that run cannot publish:
+///
+/// - no class or method type parameter is bound, and the arena has not asked for a raw class
+///   head ([`DeclaredGenericTypes::raw_header_fallback`]);
+/// - no bound member is a field, is declared by the current class, or is reached through `this`
+///   or one of `this`'s parameterized ancestor applications.
+///
+/// Everything left — concrete parameters, results, locals and external member types — spells
+/// from its own selected definitions. This reads no header and grants no publication decision: a
+/// refused arena leaves the caller's erased baseline in place.
+pub fn permits_standalone_declared_types(
+    ir: &jarde_jvm::method_ir::MethodIr,
+    types: &DeclaredGenericTypes,
+    budget: &mut Budget,
+) -> Result<bool> {
+    budget.poll()?;
+    let Some(declaration) = ir.declaration() else {
+        return Ok(false);
+    };
+    let Some(current) = types.declaration.as_ref() else {
+        return Ok(false);
+    };
+    let SymbolRef::Method {
+        owner,
+        name,
+        descriptor,
+    } = &current.member
+    else {
+        return Ok(false);
+    };
+    if current.definition != declaration.identity().owner
+        || owner != declaration.class_name()
+        || name != declaration.name()
+        || descriptor != declaration.descriptor()
+    {
+        return Ok(false);
+    }
+    standalone_declared_closure(
+        types,
+        types.members.iter().map(|(_, member)| member),
+        budget,
+    )
+}
+
+/// The structural half of [`permits_standalone_declared_types`]: the same arena facts decide
+/// whichever run presents them, so the verdict is checked without a method IR.
+fn standalone_declared_closure<'a>(
+    types: &DeclaredGenericTypes,
+    members: impl Iterator<Item = &'a DeclaredGenericMemberTypes>,
+    budget: &mut Budget,
+) -> Result<bool> {
+    // A bound type parameter is spelled only by the header that declares it, and a raw head
+    // fallback states that the class head this arena needs is already refused.
+    if types.raw_header_fallback
+        || !types.class_parameters.is_empty()
+        || !types.method_parameters.is_empty()
+    {
+        return Ok(false);
+    }
+    let Some(current) = types.declaration.as_ref() else {
+        return Ok(false);
+    };
+    for member in members {
+        budget.poll()?;
+        budget.charge(Cost::IrItems, 1)?;
+        // A field's source shape (its qualifier, and the typed write beside a parameterized
+        // header) is a class component decision, never a standalone body's.
+        let DeclaredGenericMemberTypes::Method {
+            declaration,
+            application,
+            ..
+        } = member
+        else {
+            return Ok(false);
+        };
+        if declaration.loader == current.loader && declaration.definition == current.definition {
+            return Ok(false);
+        }
+        let Some(receiver) = types.receiver else {
+            continue;
+        };
+        let mut inherited = receiver == *application;
+        for (from, ancestor) in &types.relations {
+            budget.poll()?;
+            budget.charge(Cost::AnalysisSteps, 1)?;
+            if *from == receiver && *ancestor == *application {
+                inherited = true;
+                break;
+            }
+        }
+        // `this.carry(x)` on `Child extends Mid<Foo>` reads its substituted formals from the
+        // class head; an unparameterized ancestor such as `Object` depends on no head.
+        if inherited && has_source_arguments(types, *application, budget)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Fields that consume their declaring class's variable scope are part of a new class Header
 /// transaction even when no Code reads them. Reader has checked these variables against the
 /// actual class scope; unavailable Signature metadata is not an empty dependency set.
@@ -2031,10 +2235,28 @@ fn bind_erased_member_types<H: RecoveryHeaders>(
     Ok(DependencyResult::Found((parameters, result)))
 }
 
-/// One position of the strict invocation conversion (JLS 5.3 without boxing or primitive
-/// widening): identity, or the widening reference conversion of the bound arena. A raw formal
+/// One position of the strict invocation conversion (JLS 5.3, without boxing): identity,
+/// primitive widening, or the widening reference conversion of the bound arena. A raw formal
 /// application accepts any parameterization of the same declaration; array conversion peels one
-/// dimension at a time; a variable source converts through its proved bounds.
+/// dimension at a time, but an immediate primitive component is invariant; a variable source
+/// converts through its proved bounds.
+/// `Found(true)` proves the conversion, `Found(false)` proves its absence on a complete closure,
+/// and any other state leaves it unproved: an incomplete hierarchy is not incompatibility.
+///
+/// A raw application of a parameterized reference is not a strict widening. Argument
+/// applicability leaves it unresolved, because JLS 5.1.9 unchecked conversion can still apply
+/// it; specificity and field writes keep the refutation and cannot turn it into a typed cast.
+#[derive(Clone, Copy)]
+enum RawApplication {
+    Strict,
+    Argument,
+}
+
+/// `mode` belongs to phase-1 argument applicability only when it is [`RawApplication::Argument`].
+/// A selected raw application of a parameterized reference formal (the argument itself, or that
+/// formal's declaration reached raw along the selected ancestry) is then unresolved. The same
+/// mode follows reference-array components of any rank; an immediate primitive component stays
+/// invariant. [`RawApplication::Strict`] refutes that mismatch.
 fn strict_reference_widening<H: RecoveryHeaders>(
     types: &mut DeclaredGenericTypes,
     source: usize,
@@ -2042,20 +2264,39 @@ fn strict_reference_widening<H: RecoveryHeaders>(
     headers: &mut H,
     budget: &mut Budget,
     depth: u64,
-) -> std::result::Result<bool, H::Error> {
+    mode: RawApplication,
+) -> std::result::Result<DependencyResult<bool>, H::Error> {
     budget.poll()?;
     budget.charge(Cost::AnalysisSteps, 1)?;
     if source == target {
-        return Ok(true);
+        return Ok(DependencyResult::Found(true));
     }
     if depth > 16 {
-        return Ok(false);
+        return Ok(DependencyResult::Unknown);
     }
-    match (types.types.get(source), types.types.get(target)) {
-        (Some(Ty::Base(from)), Some(Ty::Base(to))) => Ok(from == to),
+    Ok(match (types.types.get(source), types.types.get(target)) {
+        (Some(Ty::Base(from)), Some(Ty::Base(to))) => {
+            let (from, to) = (*from, *to);
+            // JLS 5.1.2. Identity already returned above. No widening reaches `byte`, `char`,
+            // `short`, or `boolean`, and `char` does not widen to `short`.
+            DependencyResult::Found(matches!(
+                (from, to),
+                (b'B', b'S' | b'I' | b'J' | b'F' | b'D')
+                    | (b'S' | b'C', b'I' | b'J' | b'F' | b'D')
+                    | (b'I', b'J' | b'F' | b'D')
+                    | (b'J', b'F' | b'D')
+                    | (b'F', b'D')
+            ))
+        }
         (Some(Ty::Array(from)), Some(Ty::Array(to))) => {
             let (from, to) = (*from, *to);
-            strict_reference_widening(types, from, to, headers, budget, depth + 1)
+            if matches!(types.types.get(from), Some(Ty::Base(_)))
+                || matches!(types.types.get(to), Some(Ty::Base(_)))
+            {
+                DependencyResult::Found(from == to)
+            } else {
+                strict_reference_widening(types, from, to, headers, budget, depth + 1, mode)?
+            }
         }
         (
             Some(Ty::Reference { .. }),
@@ -2070,81 +2311,167 @@ fn strict_reference_widening<H: RecoveryHeaders>(
             let application =
                 match declared_supertype(types, source, &target_declaration, headers, budget)? {
                     DependencyResult::Found(application) => application,
-                    _ => return Ok(false),
+                    // The complete closure of `source` does not reach the target declaration.
+                    DependencyResult::Missing => return Ok(DependencyResult::Found(false)),
+                    DependencyResult::Ambiguous => return Ok(DependencyResult::Ambiguous),
+                    DependencyResult::Unknown => return Ok(DependencyResult::Unknown),
                 };
-            Ok(match types.types.get(application) {
+            match types.types.get(application) {
                 Some(Ty::Reference {
                     arguments: application_arguments,
                     ..
-                }) => raw_formal || application_arguments == &target_arguments,
-                _ => false,
-            })
+                }) => {
+                    if raw_formal || application_arguments == &target_arguments {
+                        DependencyResult::Found(true)
+                    } else if matches!(mode, RawApplication::Argument)
+                        && application_arguments.is_empty()
+                    {
+                        DependencyResult::Unknown
+                    } else {
+                        DependencyResult::Found(false)
+                    }
+                }
+                _ => DependencyResult::Unknown,
+            }
+        }
+        (Some(Ty::Array(_)), Some(Ty::Reference { declaration, .. })) => {
+            // Every array is an Object, Cloneable and Serializable (JLS 4.10.2), but the array
+            // node alone proves no platform header for those classes; the specificity decision
+            // stays unproved against them, while an unrelated class is refuted.
+            match &declaration.member {
+                SymbolRef::Class { owner }
+                    if matches!(
+                        owner.0.as_slice(),
+                        b"java/lang/Object" | b"java/lang/Cloneable" | b"java/io/Serializable"
+                    ) =>
+                {
+                    DependencyResult::Unknown
+                }
+                _ => DependencyResult::Found(false),
+            }
         }
         (Some(Ty::Variable { .. }), _) => {
-            let Some((_, bounds)) = types
-                .bounds
-                .iter()
-                .find(|(variable, _)| *variable == source)
-            else {
-                return Ok(false);
-            };
-            let bounds = bounds.clone();
-            if bounds.is_empty() {
-                return Ok(false);
-            }
-            for bound in bounds {
-                if strict_reference_widening(types, bound, target, headers, budget, depth + 1)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+            variable_widening(types, source, target, headers, budget, depth, mode)?
         }
-        _ => Ok(false),
-    }
+        _ => DependencyResult::Found(false),
+    })
 }
 
-/// Whether every position of `source` widens to the same position of `target`, and the reverse
-/// conversion does not hold: the strict JLS 15.12.2.5 specificity direction.
+/// A variable converts through its declared bounds: one proved bound converts it, only a
+/// refutation of every bound is false, and a variable without bounds cannot be decided.
+fn variable_widening<H: RecoveryHeaders>(
+    types: &mut DeclaredGenericTypes,
+    source: usize,
+    target: usize,
+    headers: &mut H,
+    budget: &mut Budget,
+    depth: u64,
+    mode: RawApplication,
+) -> std::result::Result<DependencyResult<bool>, H::Error> {
+    let Some((_, bounds)) = types
+        .bounds
+        .iter()
+        .find(|(variable, _)| *variable == source)
+    else {
+        return Ok(DependencyResult::Unknown);
+    };
+    let bounds = bounds.clone();
+    if bounds.is_empty() {
+        return Ok(DependencyResult::Unknown);
+    }
+    let mut unproved = Option::<DependencyResult<bool>>::None;
+    for bound in bounds {
+        match strict_reference_widening(types, bound, target, headers, budget, depth + 1, mode)? {
+            DependencyResult::Found(true) => return Ok(DependencyResult::Found(true)),
+            DependencyResult::Found(false) => {}
+            other => unproved = Some(other),
+        }
+    }
+    Ok(unproved.unwrap_or(DependencyResult::Found(false)))
+}
+
+/// Whether every position of `source` widens to the same position of `target`, and the whole
+/// reverse conversion does not hold: the strict JLS 15.12.2.5 specificity direction. A refuted
+/// forward position decides `Found(false)` whatever else is unproved; with every forward
+/// position proved, one refuted reverse position proves strictness and all reverse positions
+/// proved refute it; otherwise the undecided state is returned unproved, since an unknown
+/// conversion never establishes strictness either way. Two empty formal sets are not strict.
 fn formal_set_strictly_more_specific<H: RecoveryHeaders>(
     types: &mut DeclaredGenericTypes,
     source: &[usize],
     target: &[usize],
     headers: &mut H,
     budget: &mut Budget,
-) -> std::result::Result<bool, H::Error> {
-    let mut wider = source.len() == target.len();
-    let mut narrower = source.len() == target.len();
+) -> std::result::Result<DependencyResult<bool>, H::Error> {
+    if source.len() != target.len() || source.is_empty() {
+        return Ok(DependencyResult::Found(false));
+    }
+    let mut unproved = None;
+    let mut reverse_refuted = false;
     for (source, target) in source.iter().zip(target) {
         budget.poll()?;
-        if !strict_reference_widening(types, *source, *target, headers, budget, 0)? {
-            wider = false;
+        match strict_reference_widening(
+            types,
+            *source,
+            *target,
+            headers,
+            budget,
+            0,
+            RawApplication::Strict,
+        )? {
+            DependencyResult::Found(true) => {}
+            DependencyResult::Found(false) => return Ok(DependencyResult::Found(false)),
+            other => unproved = Some(other),
         }
-        if !strict_reference_widening(types, *target, *source, headers, budget, 0)? {
-            narrower = false;
-        }
-        if !wider {
-            break;
+        match strict_reference_widening(
+            types,
+            *target,
+            *source,
+            headers,
+            budget,
+            0,
+            RawApplication::Strict,
+        )? {
+            DependencyResult::Found(true) => {}
+            DependencyResult::Found(false) => reverse_refuted = true,
+            other => unproved = Some(other),
         }
     }
-    Ok(wider && !narrower)
+    Ok(match (unproved, reverse_refuted) {
+        (None, true) => DependencyResult::Found(true),
+        (None, false) => DependencyResult::Found(false),
+        (Some(unproved), _) => unproved,
+    })
 }
 
-/// Each argument's proved source node at one invoke, in operand order. The receiver sits at the
+/// One argument's final declared type at an invoke: a proved arena node, or the `null` literal
+/// instruction itself, which converts to every reference formal and to no primitive one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CallArgument {
+    Null,
+    Type(usize),
+}
+
+/// Each argument's final declared type at one invoke, in operand order. The receiver sits at the
 /// lowest consumed stack depth; the arguments above it keep the descriptor's order. A reference
 /// argument needs one proved arena node; a primitive argument carries the exact base type the
-/// invoke's own descriptor states (the verifier already attested that conversion). A missing,
-/// ambiguous or null reference proof returns `None`: the call's declared consumption stays
-/// unproved, and no other admission of the same method changes.
+/// invoke's own descriptor states (the verifier already attested that conversion). Only the
+/// `aconst_null` instruction read directly by the invoke is a bare null source: a null that
+/// reached the invoke through a local or a phi is the rendered expression's own type, and the
+/// emitter checks the rendered expression for the literal. A missing or ambiguous reference
+/// proof returns `None`: the call's declared consumption stays unproved, and no other admission
+/// of the same method changes.
 fn invoke_argument_types(
     ssa: &jarde_jvm::method_ir::SsaTable,
     instruction: &jarde_jvm::method_ir::SsaInstruction,
     descriptor: &[u8],
     is_static: bool,
+    operations: &crate::decode::Operations,
     values: &BTreeMap<jarde_jvm::method_ir::ValueId, BTreeSet<usize>>,
     types: &mut DeclaredGenericTypes,
     budget: &mut Budget,
-) -> Result<Option<Vec<usize>>> {
-    use jarde_jvm::method_ir::{Slot, Value};
+) -> Result<Option<Vec<CallArgument>>> {
+    use jarde_jvm::method_ir::{Definition, Slot, Value};
     let Ok(facts) = jarde_reader::classfile::descriptor_facts(
         descriptor,
         jarde_reader::classfile::DescriptorKind::Method,
@@ -2175,6 +2502,7 @@ fn invoke_argument_types(
     if operands.len() != parameters.len() {
         return Ok(None);
     }
+    budget.charge(Cost::IrItems, operands.len() as u64)?;
     let mut arguments = Vec::with_capacity(operands.len());
     for (position, (_, value)) in operands.iter().enumerate() {
         let parameter = parameters[position];
@@ -2183,49 +2511,117 @@ fn invoke_argument_types(
             Value::Long if parameter == *b"J" => b'J',
             Value::Float if parameter == *b"F" => b'F',
             Value::Double if parameter == *b"D" => b'D',
-            Value::Ref(_) | Value::Null => {
+            Value::Ref(_) => {
                 let Some(nodes) = values.get(value) else {
                     return Ok(None);
                 };
                 if nodes.len() != 1 {
                     return Ok(None);
                 }
-                arguments.push(*nodes.iter().next().expect("the single proved node"));
+                arguments.push(CallArgument::Type(
+                    *nodes.iter().next().expect("the single proved node"),
+                ));
+                continue;
+            }
+            Value::Null => {
+                let literal = matches!(
+                    ssa.value(*value).def(),
+                    Definition::Instruction { bci, .. }
+                        if matches!(
+                            operations.get(*bci),
+                            Some(crate::facts::Operation::Push(
+                                crate::facts::ConstantValue::Null
+                            ))
+                        )
+                );
+                if !literal || !values.get(value).is_some_and(BTreeSet::is_empty) {
+                    return Ok(None);
+                }
+                arguments.push(CallArgument::Null);
                 continue;
             }
             _ => return Ok(None),
         };
-        budget.charge(Cost::IrItems, 1)?;
-        arguments.push(intern(types, Ty::Base(base), budget)?);
+        arguments.push(CallArgument::Type(intern(types, Ty::Base(base), budget)?));
     }
     Ok(Some(arguments))
 }
 
-/// Admit one invoke's declared consumption from the published declarations of its receiver
-/// application. `argument_types` carries each argument's proved source node from the current
-/// value state; an absent, non-single or non-convertible argument set leaves the call unproved
-/// (`Found(false)`) without touching any other admission of the same method.
-///
-/// The set of candidates is the same-name, non-bridge, non-synthetic members of the application's
-/// hierarchy closure. Phase 1 (JLS 15.12.2.2) keeps the fixed-arity non-varargs members every
-/// proved argument strictly converts to; the resolved physical member must then be the unique
-/// strictly more specific winner (JLS 15.12.2.5) whose erasure descriptor is the invoke's own
-/// descriptor and whose defining class is the resolver's physical member. Same-erasure candidates
-/// with equal substituted formals are override views of that one member, not competing overloads;
-/// equal substituted formals with a different erasure stay a collision (both maximally specific)
-/// and refuse, exactly as javac reports the ambiguity. Phase 2/3 (boxing, varargs) and unprovable
-/// sibling formals still refuse: only a phase-1 selection is modeled.
-pub fn declared_call_binding<H: RecoveryHeaders>(
+/// Bind the constant-pool owner in the caller's domain and find its application in every
+/// possible receiver. The resolver's declaring application still owns member substitution.
+fn call_lookup_application<H: RecoveryHeaders>(
     types: &mut DeclaredGenericTypes,
-    member: &DeclaredGenericMemberTypes,
-    argument_types: Option<&[usize]>,
+    target: &crate::facts::CallTarget,
+    declaring_application: usize,
+    receivers: &BTreeSet<usize>,
     headers: &mut H,
     budget: &mut Budget,
-) -> std::result::Result<DependencyResult<bool>, H::Error> {
+) -> std::result::Result<Option<usize>, H::Error> {
+    use crate::facts::{ACC_INTERFACE, InvokeKind};
+    let interface = match target.kind() {
+        InvokeKind::Virtual => false,
+        InvokeKind::Interface => true,
+        InvokeKind::Static | InvokeKind::Special => return Ok(Some(declaring_application)),
+    };
+    let owner = target.raw_owner();
+    let caller_loader = headers.caller_loader().clone();
+    let DependencyResult::Found(header) =
+        headers.selected_generic_from(&caller_loader, &owner.0, budget)?
+    else {
+        return Ok(None);
+    };
+    if (header.flags & ACC_INTERFACE != 0) != interface {
+        return Ok(None);
+    }
+    let lookup = ResolvedMemberRef {
+        loader: header.loader,
+        definition: header.definition,
+        member: SymbolRef::Class {
+            owner: owner.clone(),
+        },
+    };
+    if matches!(&types.types[declaring_application], Ty::Reference { declaration, .. }
+        if declaration == &lookup)
+    {
+        // Every receiver has already proved this exact declaring application.
+        return Ok(Some(declaring_application));
+    }
+    let mut application = None;
+    for &receiver in receivers {
+        let DependencyResult::Found(next) =
+            declared_supertype(types, receiver, &lookup, headers, budget)?
+        else {
+            return Ok(None);
+        };
+        if !matches!(&types.types[next], Ty::Reference { declaration, .. } if declaration == &lookup)
+            || application.is_some_and(|previous| previous != next)
+        {
+            return Ok(None);
+        }
+        application = Some(next);
+    }
+    Ok(application)
+}
+
+struct OverloadCandidate {
+    descriptor: JvmBytes,
+    formals: Vec<usize>,
+    actual: bool,
+    public: bool,
+}
+
+/// Collect the substituted overload inventory once before trying any argument vector.
+/// `Found(None)` is a known census refusal, such as a bridge or varargs member.
+fn overload_inventory<H: RecoveryHeaders>(
+    types: &mut DeclaredGenericTypes,
+    member: &DeclaredGenericMemberTypes,
+    lookup_application: usize,
+    headers: &mut H,
+    budget: &mut Budget,
+) -> std::result::Result<DependencyResult<Option<Vec<OverloadCandidate>>>, H::Error> {
     const ACC_VARARGS: u16 = 0x0080;
     let DeclaredGenericMemberTypes::Method {
         declaration,
-        application,
         parameters,
         bci,
         ..
@@ -2240,14 +2636,14 @@ pub fn declared_call_binding<H: RecoveryHeaders>(
         return Ok(DependencyResult::Unknown);
     };
     budget.charge(Cost::IrItems, descriptor.0.len() as u64)?;
-    let applications = match walk_hierarchy(types, *application, None, headers, budget)? {
+    let applications = match walk_hierarchy(types, lookup_application, None, headers, budget)? {
         DependencyResult::Found(applications) => applications,
         DependencyResult::Missing => return Ok(DependencyResult::Missing),
         DependencyResult::Ambiguous => return Ok(DependencyResult::Ambiguous),
         DependencyResult::Unknown => return Ok(DependencyResult::Unknown),
     };
-    let mut original = false;
-    let mut applicable = Vec::<(ResolvedMemberRef, Vec<usize>)>::new();
+    let mut original_found = false;
+    let mut inventory = Vec::new();
     for application in applications {
         let Ty::Reference {
             declaration: class, ..
@@ -2274,13 +2670,29 @@ pub fn declared_call_binding<H: RecoveryHeaders>(
             let actual = header.loader == declaration.loader
                 && header.definition == declaration.definition
                 && candidate.descriptor.raw() == descriptor;
-            // Non-public declarations can affect lookup, while bridge hiding belongs to the
-            // joint class projection. Neither is silently treated as an absent overload.
+            let public = candidate.access_flags & crate::facts::ACC_PUBLIC != 0;
+            // A private method declared by the class whose body we are typing is a real
+            // candidate: `invokespecial` of that method is not `super`, and its same-class
+            // siblings stay in the specificity check. A private method of any other class in
+            // the hierarchy is neither inherited nor accessible, so it is skipped instead of
+            // competing. Every other non-public target, and every bridge, still refuses the
+            // binding rather than being dropped as if it were absent.
+            let current_class_private = candidate.access_flags & crate::facts::ACC_PRIVATE != 0
+                && types.declaration.as_ref().is_some_and(|current| {
+                    current.loader == header.loader && current.definition == header.definition
+                });
             if candidate.access_flags & (crate::facts::ACC_BRIDGE | crate::facts::ACC_SYNTHETIC)
                 != 0
-                || (actual && candidate.access_flags & crate::facts::ACC_PUBLIC == 0)
+                || (actual && !(public || current_class_private))
             {
-                return Ok(DependencyResult::Found(false));
+                return Ok(DependencyResult::Found(None));
+            }
+            if candidate.access_flags & crate::facts::ACC_PRIVATE != 0 && !current_class_private {
+                continue;
+            }
+            // The inventory only models fixed-arity members.
+            if candidate.access_flags & ACC_VARARGS != 0 {
+                return Ok(DependencyResult::Found(None));
             }
             budget.charge(Cost::IrItems, candidate.descriptor.raw().0.len() as u64)?;
             let facts = jarde_reader::classfile::descriptor_facts(
@@ -2288,15 +2700,7 @@ pub fn declared_call_binding<H: RecoveryHeaders>(
                 jarde_reader::classfile::DescriptorKind::Method,
             )?;
             if facts.parameters().len() != parameters.len() {
-                if candidate.access_flags & ACC_VARARGS != 0 {
-                    return Ok(DependencyResult::Found(false));
-                }
                 continue;
-            }
-            // Varargs members only compete in a later invocation phase this domain does not
-            // model, so their presence keeps the phase-1 selection unproved.
-            if candidate.access_flags & ACC_VARARGS != 0 {
-                return Ok(DependencyResult::Found(false));
             }
             let candidate_ref = ResolvedMemberRef {
                 loader: header.loader.clone(),
@@ -2319,76 +2723,305 @@ pub fn declared_call_binding<H: RecoveryHeaders>(
                     parameters: candidate_parameters,
                     ..
                 }) => candidate_parameters,
-                DependencyResult::Found(_) => return Ok(DependencyResult::Found(false)),
-                // A header the substitution still waits for delays the whole admission;
-                // an unprovable sibling formals set only ever breaks the proof, never
-                // creates it, so both refuse this call's declared consumption.
                 DependencyResult::Missing => return Ok(DependencyResult::Missing),
-                DependencyResult::Ambiguous | DependencyResult::Unknown => {
-                    return Ok(DependencyResult::Found(false));
+                DependencyResult::Ambiguous => return Ok(DependencyResult::Ambiguous),
+                DependencyResult::Found(_) | DependencyResult::Unknown => {
+                    return Ok(DependencyResult::Unknown);
                 }
             };
-            if actual {
-                original = true;
-            }
-            // JLS 15.12.2.2 phase 1: every proved argument strictly converts to the
-            // substituted formal. Candidates outside this set cannot carry the selection.
-            if let Some(args) = argument_types
-                && args.len() == candidate_parameters.len()
-            {
-                let mut applicable_candidate = true;
-                for (argument, formal) in args.iter().zip(&candidate_parameters) {
-                    if !strict_reference_widening(types, *argument, *formal, headers, budget, 0)? {
-                        applicable_candidate = false;
-                        break;
-                    }
-                }
-                if applicable_candidate {
-                    applicable.push((candidate_ref, candidate_parameters));
-                }
-            }
+            original_found |= actual;
+            budget.charge(Cost::IrItems, 1)?;
+            inventory.push(OverloadCandidate {
+                descriptor: candidate.descriptor.raw().clone(),
+                formals: candidate_parameters,
+                actual,
+                public,
+            });
         }
     }
-    if argument_types.is_none() {
-        return Ok(DependencyResult::Found(false));
-    };
-    if !original {
+    Ok(if original_found {
+        DependencyResult::Found(Some(inventory))
+    } else {
+        DependencyResult::Missing
+    })
+}
+
+/// JLS phase 1 applicability. One refuted position excludes the candidate even if other
+/// positions could not be decided.
+fn call_applicability<H: RecoveryHeaders>(
+    types: &mut DeclaredGenericTypes,
+    arguments: &[CallArgument],
+    formals: &[usize],
+    headers: &mut H,
+    budget: &mut Budget,
+) -> std::result::Result<DependencyResult<bool>, H::Error> {
+    if arguments.len() != formals.len() {
         return Ok(DependencyResult::Found(false));
     }
-    let Some((_, member_formals)) = applicable
-        .iter()
-        .find(|(candidate, _)| candidate == declaration)
-    else {
-        return Ok(DependencyResult::Found(false));
-    };
-    for (other, other_formals) in &applicable {
-        if other == declaration {
-            continue;
-        }
-        let SymbolRef::Method {
-            descriptor: other_descriptor,
-            ..
-        } = &other.member
-        else {
-            return Ok(DependencyResult::Found(false));
+    let mut applicability = DependencyResult::Found(true);
+    for (argument, formal) in arguments.iter().zip(formals) {
+        budget.charge(Cost::AnalysisSteps, 1)?;
+        let conversion = match *argument {
+            CallArgument::Null => match types.types.get(*formal) {
+                Some(Ty::Base(_)) => DependencyResult::Found(false),
+                Some(_) => DependencyResult::Found(true),
+                None => DependencyResult::Unknown,
+            },
+            CallArgument::Type(source) => strict_reference_widening(
+                types,
+                source,
+                *formal,
+                headers,
+                budget,
+                0,
+                RawApplication::Argument,
+            )?,
         };
-        // Same erasure and same substituted formals: override views of the one member the
-        // resolver selected, not a competing overload. A different erasure with equal
-        // substituted formals stays a collision and refuses below.
-        if other_descriptor == descriptor && other_formals == member_formals {
+        match conversion {
+            DependencyResult::Found(true) => {}
+            DependencyResult::Found(false) => return Ok(DependencyResult::Found(false)),
+            other => applicability = other,
+        }
+    }
+    Ok(applicability)
+}
+
+fn select_overload<H: RecoveryHeaders>(
+    types: &mut DeclaredGenericTypes,
+    inventory: &[OverloadCandidate],
+    original: &OverloadCandidate,
+    arguments: &[CallArgument],
+    headers: &mut H,
+    budget: &mut Budget,
+) -> std::result::Result<DependencyResult<bool>, H::Error> {
+    let mut unproved_applicability = None;
+    let mut blocked = false;
+    for candidate in inventory {
+        budget.charge(Cost::AnalysisSteps, 1)?;
+        // Same erasure and substituted formals are an override view. Equal formals with a
+        // different descriptor still compete.
+        if candidate.actual
+            || (candidate.descriptor == original.descriptor
+                && candidate.formals == original.formals)
+        {
             continue;
         }
-        if !formal_set_strictly_more_specific(
+        let applicability =
+            call_applicability(types, arguments, &candidate.formals, headers, budget)?;
+        if matches!(applicability, DependencyResult::Found(false)) {
+            continue;
+        }
+        let specificity = formal_set_strictly_more_specific(
             types,
-            member_formals,
-            other_formals,
+            &original.formals,
+            &candidate.formals,
             headers,
             budget,
-        )? {
-            return Ok(DependencyResult::Found(false));
+        )?;
+        if !matches!(applicability, DependencyResult::Found(_)) {
+            // Strict dominance suffices for an uncast winner even if the competitor might
+            // apply. An unrelated blocker cannot turn that uncertainty into cast authority.
+            if !matches!(specificity, DependencyResult::Found(true)) {
+                return Ok(applicability);
+            }
+            unproved_applicability = Some(applicability);
+            continue;
+        }
+        match specificity {
+            DependencyResult::Found(true) => {}
+            DependencyResult::Found(false) => blocked = true,
+            other => return Ok(other),
         }
     }
-    Ok(DependencyResult::Found(original))
+    Ok(if blocked {
+        unproved_applicability.unwrap_or(DependencyResult::Found(false))
+    } else {
+        DependencyResult::Found(true)
+    })
+}
+
+/// Plan one invoke's declared consumption from the overloads of its symbolic lookup
+/// application, with the minimal reference argument adaptations that select the bound original
+/// physical overload. `Found(Some(plan))` publishes the plan; `Found(None)` is a proved refusal
+/// that leaves the call unproved without touching any other admission of the same method; every
+/// other state is returned as it is.
+///
+/// The inventory and phase-1 selection are the ones `declared_call_binding` documents. The
+/// original no-cast winner is kept whenever it is proved. Only a fully known refusal is adapted:
+/// the resolved member must be applicable on its own, no competitor's applicability may be
+/// unproved (an unknown never authorizes a cast), and every competitor must be public (a member
+/// hidden from the caller's package keeps the conservative refusal). A cast goes only to a
+/// position whose argument is the null literal or strictly widens to the resolved formal (an
+/// upcast, never a narrowing cast or a runtime check) and whose source differs from that formal;
+/// casting exactly the resolved formal makes every competitor needing a strictly smaller type
+/// there inapplicable, as javac then no longer sees it. Subsets are tried by number of changed
+/// operands, so a one-position fix never gains extra casts, and the adapted vector must itself
+/// prove the original the unique winner. The receipt keeps each argument's own original source;
+/// the emitter proves the cast against the physical formal.
+fn plan_declared_call_binding<H: RecoveryHeaders>(
+    types: &mut DeclaredGenericTypes,
+    member: &DeclaredGenericMemberTypes,
+    lookup_application: usize,
+    arguments: &[CallArgument],
+    headers: &mut H,
+    budget: &mut Budget,
+) -> std::result::Result<DependencyResult<Option<Vec<DeclaredCallArgument>>>, H::Error> {
+    let DeclaredGenericMemberTypes::Method { parameters, .. } = member else {
+        return Ok(DependencyResult::Unknown);
+    };
+    let inventory = match overload_inventory(types, member, lookup_application, headers, budget)? {
+        DependencyResult::Found(Some(inventory)) => inventory,
+        DependencyResult::Found(None) => return Ok(DependencyResult::Found(None)),
+        DependencyResult::Missing => return Ok(DependencyResult::Missing),
+        DependencyResult::Ambiguous => return Ok(DependencyResult::Ambiguous),
+        DependencyResult::Unknown => return Ok(DependencyResult::Unknown),
+    };
+    let Some(original) = inventory.iter().find(|candidate| candidate.actual) else {
+        return Ok(DependencyResult::Missing);
+    };
+    if original.formals != *parameters {
+        return Ok(DependencyResult::Unknown);
+    }
+    match call_applicability(types, arguments, parameters, headers, budget)? {
+        DependencyResult::Found(true) => {}
+        DependencyResult::Found(false) => return Ok(DependencyResult::Found(None)),
+        DependencyResult::Missing => return Ok(DependencyResult::Missing),
+        DependencyResult::Ambiguous => return Ok(DependencyResult::Ambiguous),
+        DependencyResult::Unknown => return Ok(DependencyResult::Unknown),
+    }
+    let receipt = |adapted: &[CallArgument], budget: &mut Budget| -> Result<_> {
+        budget.charge(Cost::IrItems, arguments.len() as u64)?;
+        Ok(DependencyResult::Found(Some(
+            arguments
+                .iter()
+                .zip(adapted)
+                .map(|(source, target)| DeclaredCallArgument {
+                    source: match source {
+                        CallArgument::Null => DeclaredCallArgumentSource::NullLiteral,
+                        CallArgument::Type(node) => DeclaredCallArgumentSource::Type(*node),
+                    },
+                    cast_to_formal: source != target,
+                })
+                .collect(),
+        )))
+    };
+    match select_overload(types, &inventory, original, arguments, headers, budget)? {
+        DependencyResult::Found(true) => return Ok(receipt(arguments, budget)?),
+        DependencyResult::Found(false) => {}
+        DependencyResult::Missing => return Ok(DependencyResult::Missing),
+        DependencyResult::Ambiguous => return Ok(DependencyResult::Ambiguous),
+        DependencyResult::Unknown => return Ok(DependencyResult::Unknown),
+    }
+    if !inventory.iter().all(|candidate| candidate.public) {
+        return Ok(DependencyResult::Found(None));
+    }
+    // Applicability already proved that the original arguments widen to these formals.
+    let mut positions = Vec::new();
+    for (position, (&argument, &formal)) in arguments.iter().zip(parameters).enumerate() {
+        budget.charge(Cost::AnalysisSteps, 1)?;
+        if argument != CallArgument::Type(formal)
+            && matches!(
+                types.types.get(formal),
+                Some(Ty::Reference { .. } | Ty::Array(_) | Ty::Variable { .. })
+            )
+        {
+            budget.charge(Cost::IrItems, 1)?;
+            positions.push(position);
+        }
+    }
+    if positions.is_empty() {
+        return Ok(DependencyResult::Found(None));
+    }
+    budget.charge(Cost::IrItems, arguments.len() as u64)?;
+    let mut adapted = arguments.to_vec();
+    for count in 1..=positions.len() {
+        budget.charge(Cost::IrItems, count as u64)?;
+        let mut chosen = (0..count).collect::<Vec<_>>();
+        let mut unproved = None;
+        loop {
+            budget.charge(Cost::AnalysisSteps, 1 + arguments.len() as u64)?;
+            adapted.copy_from_slice(arguments);
+            for &index in &chosen {
+                let position = positions[index];
+                adapted[position] = CallArgument::Type(parameters[position]);
+            }
+            match select_overload(types, &inventory, original, &adapted, headers, budget)? {
+                DependencyResult::Found(true) => return Ok(receipt(&adapted, budget)?),
+                DependencyResult::Found(false) => {}
+                DependencyResult::Missing => unproved = Some(DependencyResult::Missing),
+                DependencyResult::Ambiguous => unproved = Some(DependencyResult::Ambiguous),
+                DependencyResult::Unknown => unproved = Some(DependencyResult::Unknown),
+            }
+            let Some(last) = chosen
+                .iter()
+                .enumerate()
+                .rposition(|(offset, index)| *index < positions.len() - count + offset)
+            else {
+                break;
+            };
+            chosen[last] += 1;
+            for offset in last + 1..count {
+                chosen[offset] = chosen[offset - 1] + 1;
+            }
+        }
+        if let Some(unproved) = unproved {
+            return Ok(unproved);
+        }
+    }
+    Ok(DependencyResult::Found(None))
+}
+
+/// Admit one invoke's declared consumption from the published declarations of its receiver
+/// application, without any argument adaptation: `argument_types` carries each argument's
+/// proved source node from the current value state; an absent, non-single or non-convertible
+/// argument set leaves the call unproved (`Found(false)`) without touching any other admission
+/// of the same method. The erased consistency check and the no-adaptation callers use this
+/// entry; the invoke sites plan through `plan_declared_call_binding`, the same reasoning.
+///
+/// The set of candidates is the same-name, non-bridge, non-synthetic members of the application's
+/// hierarchy closure. Phase 1 (JLS 15.12.2.2) keeps the fixed-arity non-varargs members every
+/// proved argument strictly converts to; the resolved physical member must then be the unique
+/// strictly more specific winner (JLS 15.12.2.5) whose erasure descriptor is the invoke's own
+/// descriptor and whose defining class is the resolver's physical member. Same-erasure candidates
+/// with equal substituted formals are override views of that one member, not competing overloads;
+/// equal substituted formals with a different erasure stay a collision (both maximally specific)
+/// and refuse, exactly as javac reports the ambiguity. Phase 2/3 (boxing, varargs) and unprovable
+/// sibling formals still refuse: only a phase-1 selection is modeled.
+pub fn declared_call_binding<H: RecoveryHeaders>(
+    types: &mut DeclaredGenericTypes,
+    member: &DeclaredGenericMemberTypes,
+    argument_types: Option<&[usize]>,
+    headers: &mut H,
+    budget: &mut Budget,
+) -> std::result::Result<DependencyResult<bool>, H::Error> {
+    let DeclaredGenericMemberTypes::Method { application, .. } = member else {
+        return Ok(DependencyResult::Unknown);
+    };
+    let inventory = match overload_inventory(types, member, *application, headers, budget)? {
+        DependencyResult::Found(Some(inventory)) => inventory,
+        DependencyResult::Found(None) => return Ok(DependencyResult::Found(false)),
+        DependencyResult::Missing => return Ok(DependencyResult::Missing),
+        DependencyResult::Ambiguous => return Ok(DependencyResult::Ambiguous),
+        DependencyResult::Unknown => return Ok(DependencyResult::Unknown),
+    };
+    let Some(original) = inventory.iter().find(|candidate| candidate.actual) else {
+        return Ok(DependencyResult::Missing);
+    };
+    let Some(argument_types) = argument_types else {
+        return Ok(DependencyResult::Found(false));
+    };
+    budget.charge(Cost::IrItems, argument_types.len() as u64)?;
+    let arguments = argument_types
+        .iter()
+        .copied()
+        .map(CallArgument::Type)
+        .collect::<Vec<_>>();
+    match call_applicability(types, &arguments, &original.formals, headers, budget)? {
+        DependencyResult::Found(true) => {
+            select_overload(types, &inventory, original, &arguments, headers, budget)
+        }
+        other => Ok(other),
+    }
 }
 
 /// Establish this method's own declaration in the bound domain. This does not publish its
@@ -2898,8 +3531,7 @@ pub(crate) fn proved_declared_conversion(
 /// Decide whether this method has a declared generic producer or a live reference member
 /// position to resolve. Primitive-only bodies and bare no-argument constructor prologues have
 /// neither; requesting their generic hierarchy would spend Header quota for no source decision.
-#[doc(hidden)]
-pub fn needs_declared_value_types<'a>(
+pub(crate) fn needs_declared_value_types<'a>(
     ir: &jarde_jvm::method_ir::MethodIr,
     mut known_header: impl FnMut(&[u8]) -> Option<&'a ReferenceClassHeader>,
     budget: &mut Budget,
@@ -3300,36 +3932,55 @@ pub fn declared_value_types<H: RecoveryHeaders>(
                 let Some(member) = member else {
                     continue;
                 };
-                if matches!(&member, DeclaredGenericMemberTypes::Method { .. }) {
-                    let SymbolRef::Method {
+                if let DeclaredGenericMemberTypes::Method {
+                    declaration,
+                    application,
+                    ..
+                } = &member
+                    && let Some(Operation::Invoke(target)) = operations.get(bci)
+                    && let SymbolRef::Method {
+                        descriptor: physical,
+                        ..
+                    } = &declaration.member
+                    && let SymbolRef::Method {
                         descriptor: invoke_descriptor,
                         ..
                     } = &symbol
-                    else {
-                        continue;
-                    };
-                    let argument_types = invoke_argument_types(
+                    && physical == invoke_descriptor
+                    && let Some(arguments) = invoke_argument_types(
                         ssa,
                         instruction,
                         &invoke_descriptor.0,
                         is_static,
+                        &operations,
                         &values,
                         &mut types,
                         budget,
-                    )?;
-                    if matches!(
-                        declared_call_binding(
-                            &mut types,
-                            &member,
-                            argument_types.as_deref(),
-                            headers,
-                            budget,
-                        )?,
-                        DependencyResult::Found(true)
-                    ) {
-                        budget.charge(Cost::IrItems, 1 + block.block().path().len() as u64)?;
-                        types.unique_calls.push((block.block().clone(), bci));
-                    }
+                    )?
+                    && let Some(lookup_application) = call_lookup_application(
+                        &mut types,
+                        target,
+                        *application,
+                        applications,
+                        headers,
+                        budget,
+                    )?
+                    && let DependencyResult::Found(Some(plan)) = plan_declared_call_binding(
+                        &mut types,
+                        &member,
+                        lookup_application,
+                        &arguments,
+                        headers,
+                        budget,
+                    )?
+                {
+                    budget.charge(Cost::IrItems, 1 + block.block().path().len() as u64)?;
+                    types.unique_calls.push(DeclaredCallBinding {
+                        block: block.block().clone(),
+                        bci,
+                        lookup_application,
+                        arguments: plan,
+                    });
                 }
                 let result = match &member {
                     DeclaredGenericMemberTypes::Field { ty, .. }
@@ -3457,6 +4108,12 @@ pub fn declared_value_types<H: RecoveryHeaders>(
             }
         }
     }
+    wanted.extend(
+        types
+            .unique_calls
+            .iter()
+            .map(|call| call.lookup_application),
+    );
     wanted.extend(types.result);
     wanted.extend(types.erased_result);
     wanted.extend(types.parameters.iter().map(|(_, node)| *node));
@@ -3515,7 +4172,7 @@ pub fn declared_value_types<H: RecoveryHeaders>(
             if types
                 .unique_calls
                 .iter()
-                .any(|(block, call)| *block == owner && *call == *bci)
+                .any(|call| call.block == owner && call.bci == *bci)
             {
                 continue;
             }
@@ -3528,7 +4185,8 @@ pub fn declared_value_types<H: RecoveryHeaders>(
             if !has_source_arguments(&types, *application, budget)? {
                 continue;
             }
-            budget.charge(Cost::IrItems, erased_parameters.len() as u64)?;
+            // The degraded emitter uses descriptor types. Recheck that spelling as-is;
+            // a possible adaptation of those types would not make the raw body coherent.
             if !matches!(
                 declared_call_binding(
                     &mut types,
@@ -3542,6 +4200,1633 @@ pub fn declared_value_types<H: RecoveryHeaders>(
                 types.raw_header_fallback = true;
             }
         }
+        // The stored operand of every instance field write, keyed by its own BCI, so the
+        // member walk below stays a single pass without reopening any instruction twice.
+        let mut writes = BTreeMap::<u32, jarde_jvm::method_ir::ValueId>::new();
+        for block in ssa.blocks() {
+            for instruction in block.instructions() {
+                if !matches!(
+                    operations.get(instruction.bci()),
+                    Some(Operation::Field {
+                        access: FieldAccess::Write,
+                        is_static: false,
+                        ..
+                    })
+                ) {
+                    continue;
+                }
+                // A putfield's operand stack holds the receiver below the stored value, the
+                // same ordering the receiver seed extraction already relies on.
+                if let Some((_, stored)) = instruction
+                    .reads()
+                    .iter()
+                    .filter(|(slot, _)| matches!(slot, Slot::Stack(_)))
+                    .max_by_key(|(slot, _)| match slot {
+                        Slot::Stack(depth) => *depth,
+                        _ => 0,
+                    })
+                {
+                    writes.insert(instruction.bci(), *stored);
+                }
+            }
+        }
+        for (_, member) in types.members.clone() {
+            let DeclaredGenericMemberTypes::Field {
+                application,
+                bci,
+                ty,
+                erased_ty,
+                ..
+            } = &member
+            else {
+                continue;
+            };
+            if ty == erased_ty {
+                continue;
+            }
+            let inherited =
+                receiver == *application || types.relations.contains(&(receiver, *application));
+            if !inherited {
+                continue;
+            }
+            budget.poll()?;
+            if !has_source_arguments(&types, *application, budget)? {
+                continue;
+            }
+            let Some(stored) = writes.get(bci) else {
+                continue;
+            };
+            // Only a typed write keeps the substituted field type in the projected source; a
+            // degraded body spells the stored value's erased source type instead. When none of
+            // the stored value's proved declared types strictly converts to the substituted
+            // type, that raw write cannot compile beside the parameterized header.
+            budget.charge(Cost::IrItems, 1)?;
+            let mut converts = false;
+            for node in values.get(stored).into_iter().flatten() {
+                if matches!(
+                    strict_reference_widening(
+                        &mut types,
+                        *node,
+                        *ty,
+                        headers,
+                        budget,
+                        0,
+                        RawApplication::Strict,
+                    )?,
+                    DependencyResult::Found(true)
+                ) {
+                    converts = true;
+                    break;
+                }
+            }
+            if !converts {
+                types.raw_header_fallback = true;
+            }
+        }
     }
     Ok(DependencyResult::Found(types))
+}
+
+#[cfg(test)]
+mod declared_call_binding_private_tests {
+    use super::*;
+    use crate::facts::{ACC_BRIDGE, ACC_PRIVATE, ACC_PUBLIC};
+    use crate::source_proof::GenericHeaderSignatures;
+    use jarde_reader::budget::Limits;
+    use jarde_reader::classfile::{AttributeShell, MemberHeader};
+    use jarde_reader::model::{
+        ClassBytesId, Digest, JvmString, PhysicalClassLocation, PhysicalDefinitionId,
+        PhysicalVariant, SnapshotId,
+    };
+    use std::sync::Arc;
+
+    const CALLER: &[u8] = b"flow/SameClassPrivateCaller";
+    const BASE: &[u8] = b"flow/SameClassPrivateBase";
+
+    fn limits() -> Limits {
+        Limits {
+            ir_items: 1 << 18,
+            ir_edges: 1 << 18,
+            analysis_steps: 1 << 18,
+            dependency_depth: 32,
+            nested_depth: 32,
+            elapsed_millis: u64::MAX,
+            ..Limits::default()
+        }
+    }
+
+    fn definition(name: &str) -> PhysicalDefinitionId {
+        PhysicalDefinitionId {
+            location: PhysicalClassLocation::StandaloneRoot {
+                snapshot: SnapshotId(name.to_owned()),
+            },
+            class_bytes: ClassBytesId {
+                digest: Digest(name.to_owned()),
+                length: 1,
+            },
+            variant: PhysicalVariant::Base,
+        }
+    }
+
+    fn method(name: &str, descriptor: &str, access_flags: u16) -> MemberHeader {
+        MemberHeader {
+            name: JvmString::from_unicode(name),
+            descriptor: JvmString::from_unicode(descriptor),
+            access_flags,
+            attributes: Vec::<AttributeShell>::new(),
+        }
+    }
+
+    fn header(
+        loader: &LoaderId,
+        definition: PhysicalDefinitionId,
+        super_name: Option<&[u8]>,
+        methods: Vec<MemberHeader>,
+    ) -> ReferenceClassHeader {
+        ReferenceClassHeader {
+            loader: loader.clone(),
+            definition,
+            flags: ACC_PUBLIC,
+            super_name: super_name.map(Vec::from),
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            generic_signatures: Some(Arc::new(GenericHeaderSignatures {
+                class: None,
+                fields: Vec::new(),
+                methods: methods.iter().map(|_| None).collect(),
+            })),
+            methods,
+        }
+    }
+
+    struct Selected {
+        loader: LoaderId,
+        headers: BTreeMap<Vec<u8>, ReferenceClassHeader>,
+    }
+
+    impl Selected {
+        fn new(loader: &LoaderId) -> Self {
+            Self {
+                loader: loader.clone(),
+                headers: BTreeMap::new(),
+            }
+        }
+
+        fn add(&mut self, owner: &[u8], header: ReferenceClassHeader) {
+            self.headers.insert(owner.to_vec(), header);
+        }
+    }
+
+    impl RecoveryHeaders for Selected {
+        type Error = jarde_reader::error::Error;
+
+        fn caller_loader(&self) -> &LoaderId {
+            &self.loader
+        }
+
+        fn selected_from(
+            &mut self,
+            initiating_loader: &LoaderId,
+            owner: &[u8],
+            _budget: &mut Budget,
+        ) -> std::result::Result<DependencyResult<ReferenceClassHeader>, Self::Error> {
+            Ok(match self.headers.get(owner) {
+                Some(header) if &header.loader == initiating_loader => {
+                    DependencyResult::Found(header.clone())
+                }
+                _ => DependencyResult::Unknown,
+            })
+        }
+
+        fn platform_unprovided(
+            &mut self,
+            _owner: &[u8],
+            _budget: &mut Budget,
+        ) -> std::result::Result<bool, Self::Error> {
+            Ok(false)
+        }
+    }
+
+    /// The bound body of `Caller.run()V`, with `Caller` as the current class.
+    fn caller_types(loader: &LoaderId, caller: &PhysicalDefinitionId) -> DeclaredGenericTypes {
+        DeclaredGenericTypes {
+            declaration: Some(ResolvedMemberRef {
+                loader: loader.clone(),
+                definition: caller.clone(),
+                member: SymbolRef::Method {
+                    owner: JvmBytes(CALLER.to_vec()),
+                    name: JvmBytes(b"run".to_vec()),
+                    descriptor: JvmBytes(b"()V".to_vec()),
+                },
+            }),
+            ..DeclaredGenericTypes::default()
+        }
+    }
+
+    fn class_node(
+        types: &mut DeclaredGenericTypes,
+        budget: &mut Budget,
+        loader: &LoaderId,
+        owner: &[u8],
+        definition: &PhysicalDefinitionId,
+    ) -> usize {
+        intern(
+            types,
+            Ty::Reference {
+                declaration: ResolvedMemberRef {
+                    loader: loader.clone(),
+                    definition: definition.clone(),
+                    member: SymbolRef::Class {
+                        owner: JvmBytes(owner.to_vec()),
+                    },
+                },
+                arguments: Vec::new(),
+            },
+            budget,
+        )
+        .expect("the application node interns")
+    }
+
+    fn method_member(
+        loader: &LoaderId,
+        owner: &[u8],
+        definition: &PhysicalDefinitionId,
+        name: &[u8],
+        descriptor: &[u8],
+        application: usize,
+        parameters: Vec<usize>,
+    ) -> DeclaredGenericMemberTypes {
+        DeclaredGenericMemberTypes::Method {
+            bci: 4,
+            declaration: ResolvedMemberRef {
+                loader: loader.clone(),
+                definition: definition.clone(),
+                member: SymbolRef::Method {
+                    owner: JvmBytes(owner.to_vec()),
+                    name: JvmBytes(name.to_vec()),
+                    descriptor: JvmBytes(descriptor.to_vec()),
+                },
+            },
+            application,
+            parameters: parameters.clone(),
+            erased_parameters: parameters,
+            result: None,
+            erased_result: None,
+            throws: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn accepts_private_same_class_method() {
+        let loader = LoaderId("test-loader".to_owned());
+        let caller = definition("caller");
+        let mut budget = Budget::new(limits());
+        let mut types = caller_types(&loader, &caller);
+        let application = class_node(&mut types, &mut budget, &loader, CALLER, &caller);
+        let int = intern(&mut types, Ty::Base(b'I'), &mut budget).expect("int interns");
+        let mut selected = Selected::new(&loader);
+        selected.add(
+            CALLER,
+            header(
+                &loader,
+                caller.clone(),
+                None,
+                vec![method("tag", "(I)I", ACC_PRIVATE)],
+            ),
+        );
+        let bound = method_member(
+            &loader,
+            CALLER,
+            &caller,
+            b"tag",
+            b"(I)I",
+            application,
+            vec![int],
+        );
+        assert!(matches!(
+            declared_call_binding(&mut types, &bound, Some(&[int]), &mut selected, &mut budget),
+            Ok(DependencyResult::Found(true))
+        ));
+    }
+
+    #[test]
+    fn refuses_private_method_of_superclass() {
+        let loader = LoaderId("test-loader".to_owned());
+        let caller = definition("caller");
+        let base = definition("base");
+        let mut budget = Budget::new(limits());
+        let mut types = caller_types(&loader, &caller);
+        let application = class_node(&mut types, &mut budget, &loader, BASE, &base);
+        let int = intern(&mut types, Ty::Base(b'I'), &mut budget).expect("int interns");
+        let mut selected = Selected::new(&loader);
+        selected.add(
+            BASE,
+            header(
+                &loader,
+                base.clone(),
+                None,
+                vec![method("tag", "(I)I", ACC_PRIVATE)],
+            ),
+        );
+        selected.add(
+            CALLER,
+            header(
+                &loader,
+                caller.clone(),
+                Some(BASE),
+                vec![method("tag", "(I)I", ACC_PUBLIC)],
+            ),
+        );
+        let bound = method_member(
+            &loader,
+            BASE,
+            &base,
+            b"tag",
+            b"(I)I",
+            application,
+            vec![int],
+        );
+        assert!(matches!(
+            declared_call_binding(&mut types, &bound, Some(&[int]), &mut selected, &mut budget),
+            Ok(DependencyResult::Found(false))
+        ));
+    }
+
+    #[test]
+    fn refuses_bridge_candidate() {
+        let loader = LoaderId("test-loader".to_owned());
+        let caller = definition("caller");
+        let mut budget = Budget::new(limits());
+        let mut types = caller_types(&loader, &caller);
+        let application = class_node(&mut types, &mut budget, &loader, CALLER, &caller);
+        let int = intern(&mut types, Ty::Base(b'I'), &mut budget).expect("int interns");
+        let mut selected = Selected::new(&loader);
+        selected.add(
+            CALLER,
+            header(
+                &loader,
+                caller.clone(),
+                None,
+                vec![method("tag", "(I)I", ACC_PUBLIC | ACC_BRIDGE)],
+            ),
+        );
+        let bound = method_member(
+            &loader,
+            CALLER,
+            &caller,
+            b"tag",
+            b"(I)I",
+            application,
+            vec![int],
+        );
+        assert!(matches!(
+            declared_call_binding(&mut types, &bound, Some(&[int]), &mut selected, &mut budget),
+            Ok(DependencyResult::Found(false))
+        ));
+    }
+
+    /// `Caller` declares `tag(Lflow/Arg;)V` (the resolved member) beside `tag(Object;)V`. The
+    /// argument is exactly `flow/Arg`, so the original formal is proved, while the competing
+    /// formal needs `Arg`'s hierarchy. `bead` controls whether `Arg`'s superclass `flow/Bead`
+    /// has a selected header, and `second` appends that primitive position to both overloads.
+    fn arg_overload_headers(
+        loader: &LoaderId,
+        caller: &PhysicalDefinitionId,
+        bead: bool,
+        second: &str,
+    ) -> Selected {
+        let arg = definition("arg");
+        let object = definition("object");
+        let mut arg_header = header(loader, arg.clone(), Some(b"java/lang/Object"), Vec::new());
+        arg_header.generic_signatures = Some(Arc::new(GenericHeaderSignatures {
+            class: Some((
+                jarde_reader::signature::ClassSignature {
+                    type_parameters: Vec::new(),
+                    superclass: jarde_reader::signature::ClassType {
+                        segments: vec![jarde_reader::signature::ClassTypeSegment {
+                            binary_name: b"flow/Bead".to_vec(),
+                            arguments: Vec::new(),
+                        }],
+                    },
+                    interfaces: Vec::new(),
+                },
+                jarde_reader::signature::ClassSignatureErasureProof {
+                    type_parameters: Vec::new(),
+                    superclass: b"flow/Bead".to_vec(),
+                    interfaces: Vec::new(),
+                },
+            )),
+            fields: Vec::new(),
+            methods: Vec::new(),
+        }));
+        let mut selected = Selected::new(loader);
+        selected.add(b"flow/Arg", arg_header);
+        selected.add(
+            b"java/lang/Object",
+            header(&loader, object.clone(), None, Vec::new()),
+        );
+        selected.add(
+            CALLER,
+            header(
+                loader,
+                caller.clone(),
+                None,
+                vec![
+                    method("tag", &format!("(Lflow/Arg;{second})V"), ACC_PUBLIC),
+                    method("tag", &format!("(Ljava/lang/Object;{second})V"), ACC_PUBLIC),
+                ],
+            ),
+        );
+        if bead {
+            selected.add(
+                b"flow/Bead",
+                header(
+                    &loader,
+                    definition("bead"),
+                    Some(b"java/lang/Object"),
+                    Vec::new(),
+                ),
+            );
+        }
+        selected
+    }
+
+    fn arg_overload_binding(
+        loader: &LoaderId,
+        caller: &PhysicalDefinitionId,
+        second: bool,
+    ) -> (DeclaredGenericTypes, DeclaredGenericMemberTypes, Vec<usize>) {
+        let mut budget = Budget::new(limits());
+        let mut types = caller_types(loader, caller);
+        let application = class_node(&mut types, &mut budget, loader, CALLER, caller);
+        let arg = class_node(
+            &mut types,
+            &mut budget,
+            loader,
+            b"flow/Arg",
+            &definition("arg"),
+        );
+        let mut arguments = vec![arg];
+        if second {
+            arguments.push(intern(&mut types, Ty::Base(b'I'), &mut budget).expect("int interns"));
+        }
+        let bound = method_member(
+            loader,
+            CALLER,
+            caller,
+            b"tag",
+            if second {
+                b"(Lflow/Arg;I)V"
+            } else {
+                b"(Lflow/Arg;)V"
+            },
+            application,
+            arguments.clone(),
+        );
+        (types, bound, arguments)
+    }
+
+    /// The competing `tag(Object)` is applicable as far as proved, and only `Arg`'s missing
+    /// super chain leaves that unrefuted: the original must not be asserted as the unique winner.
+    #[test]
+    fn unproved_competing_applicability_does_not_assert_original() {
+        let loader = LoaderId("test-loader".to_owned());
+        let caller = definition("caller");
+        let (mut types, bound, arguments) = arg_overload_binding(&loader, &caller, false);
+        let mut budget = Budget::new(limits());
+        let mut selected = arg_overload_headers(&loader, &caller, false, "");
+        assert!(matches!(
+            declared_call_binding(
+                &mut types,
+                &bound,
+                Some(&arguments),
+                &mut selected,
+                &mut budget
+            ),
+            Ok(DependencyResult::Unknown)
+        ));
+    }
+
+    /// With `Arg -> Bead -> Object` selected, the competing overload is proved applicable and
+    /// strictly less specific, so the original stays the proved unique winner.
+    #[test]
+    fn complete_hierarchy_keeps_original_unique_winner() {
+        let loader = LoaderId("test-loader".to_owned());
+        let caller = definition("caller");
+        let (mut types, bound, arguments) = arg_overload_binding(&loader, &caller, false);
+        let mut budget = Budget::new(limits());
+        let mut selected = arg_overload_headers(&loader, &caller, true, "");
+        assert!(matches!(
+            declared_call_binding(
+                &mut types,
+                &bound,
+                Some(&arguments),
+                &mut selected,
+                &mut budget
+            ),
+            Ok(DependencyResult::Found(true))
+        ));
+    }
+
+    /// `(Arg,I)` against `(Object,I)`: the `int` position converts both ways, and the
+    /// refuted `Object -> Arg` reverse position alone proves strictness.
+    #[test]
+    fn one_refuted_reverse_position_proves_multiargument_strictness() {
+        let loader = LoaderId("test-loader".to_owned());
+        let caller = definition("caller");
+        let (mut types, bound, arguments) = arg_overload_binding(&loader, &caller, true);
+        let mut budget = Budget::new(limits());
+        let mut selected = arg_overload_headers(&loader, &caller, true, "I");
+        assert!(matches!(
+            declared_call_binding(
+                &mut types,
+                &bound,
+                Some(&arguments),
+                &mut selected,
+                &mut budget
+            ),
+            Ok(DependencyResult::Found(true))
+        ));
+    }
+
+    /// A private superclass overload must stay out of phase-1 competition even though the
+    /// invoked member itself belongs to the current class: it is neither inherited nor
+    /// accessible, so a same-arity sibling that is strictly more specific must not steal or
+    /// block the selection.
+    #[test]
+    fn private_superclass_overload_stays_out_of_competition() {
+        let loader = LoaderId("test-loader".to_owned());
+        let caller = definition("caller");
+        let base = definition("base");
+        let object = definition("object");
+        let string = definition("string");
+        let mut budget = Budget::new(limits());
+        let mut types = caller_types(&loader, &caller);
+        let application = class_node(&mut types, &mut budget, &loader, CALLER, &caller);
+        let object_node = class_node(
+            &mut types,
+            &mut budget,
+            &loader,
+            b"java/lang/Object",
+            &object,
+        );
+        let string_node = class_node(
+            &mut types,
+            &mut budget,
+            &loader,
+            b"java/lang/String",
+            &string,
+        );
+        let mut selected = Selected::new(&loader);
+        selected.add(
+            CALLER,
+            header(
+                &loader,
+                caller.clone(),
+                Some(BASE),
+                vec![method(
+                    "tag",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    ACC_PRIVATE,
+                )],
+            ),
+        );
+        selected.add(
+            BASE,
+            header(
+                &loader,
+                base.clone(),
+                None,
+                vec![method(
+                    "tag",
+                    "(Ljava/lang/String;)Ljava/lang/String;",
+                    ACC_PRIVATE,
+                )],
+            ),
+        );
+        selected.add(
+            b"java/lang/String",
+            header(
+                &loader,
+                string.clone(),
+                Some(b"java/lang/Object"),
+                Vec::new(),
+            ),
+        );
+        selected.add(
+            b"java/lang/Object",
+            header(&loader, object.clone(), None, Vec::new()),
+        );
+        let bound = method_member(
+            &loader,
+            CALLER,
+            &caller,
+            b"tag",
+            b"(Ljava/lang/Object;)Ljava/lang/Object;",
+            application,
+            vec![object_node],
+        );
+        assert!(matches!(
+            declared_call_binding(
+                &mut types,
+                &bound,
+                Some(&[string_node]),
+                &mut selected,
+                &mut budget
+            ),
+            Ok(DependencyResult::Found(true))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod standalone_declared_closure_tests {
+    use super::*;
+    use jarde_reader::budget::Limits;
+    use jarde_reader::model::{
+        ClassBytesId, Digest, PhysicalClassLocation, PhysicalDefinitionId, PhysicalVariant,
+        SnapshotId,
+    };
+
+    const CHILD: &[u8] = b"flow/Child";
+
+    fn limits() -> Limits {
+        Limits {
+            ir_items: 1 << 16,
+            analysis_steps: 1 << 16,
+            dependency_depth: 32,
+            elapsed_millis: u64::MAX,
+            ..Limits::default()
+        }
+    }
+
+    fn definition(name: &str) -> PhysicalDefinitionId {
+        PhysicalDefinitionId {
+            location: PhysicalClassLocation::StandaloneRoot {
+                snapshot: SnapshotId(name.to_owned()),
+            },
+            class_bytes: ClassBytesId {
+                digest: Digest(name.to_owned()),
+                length: 1,
+            },
+            variant: PhysicalVariant::Base,
+        }
+    }
+
+    fn class(
+        types: &mut DeclaredGenericTypes,
+        budget: &mut Budget,
+        loader: &LoaderId,
+        owner: &[u8],
+        definition: &PhysicalDefinitionId,
+        arguments: Vec<usize>,
+    ) -> usize {
+        intern(
+            types,
+            Ty::Reference {
+                declaration: ResolvedMemberRef {
+                    loader: loader.clone(),
+                    definition: definition.clone(),
+                    member: SymbolRef::Class {
+                        owner: JvmBytes(owner.to_vec()),
+                    },
+                },
+                arguments,
+            },
+            budget,
+        )
+        .expect("the application node interns")
+    }
+
+    /// The shape of `flow/Child.knownFlow`: a non-generic class above a parameterized parent,
+    /// `this` typed `Child`, the `Base<List<Foo>>` ancestor its class head substitutes, and the
+    /// external `List<Foo>` application the body reads through.
+    struct Arena {
+        types: DeclaredGenericTypes,
+        loader: LoaderId,
+        list: PhysicalDefinitionId,
+        base: PhysicalDefinitionId,
+        child: PhysicalDefinitionId,
+        list_foo: usize,
+        base_list_foo: usize,
+    }
+
+    impl Arena {
+        fn new(owner: &[u8], method: &[u8]) -> Self {
+            let loader = LoaderId("test-loader".to_owned());
+            let (child, mid, base, list, foo) = (
+                definition("child"),
+                definition("mid"),
+                definition("base"),
+                definition("list"),
+                definition("foo"),
+            );
+            let mut types = DeclaredGenericTypes {
+                declaration: Some(ResolvedMemberRef {
+                    loader: loader.clone(),
+                    definition: child.clone(),
+                    member: SymbolRef::Method {
+                        owner: JvmBytes(owner.to_vec()),
+                        name: JvmBytes(method.to_vec()),
+                        descriptor: JvmBytes(b"()V".to_vec()),
+                    },
+                }),
+                ..DeclaredGenericTypes::default()
+            };
+            let mut budget = Budget::new(limits());
+            let foo_node = class(
+                &mut types,
+                &mut budget,
+                &loader,
+                b"identity/Foo",
+                &foo,
+                Vec::new(),
+            );
+            let list_foo = class(
+                &mut types,
+                &mut budget,
+                &loader,
+                b"java/util/List",
+                &list,
+                vec![foo_node],
+            );
+            let base_list_foo = class(
+                &mut types,
+                &mut budget,
+                &loader,
+                b"flow/Base",
+                &base,
+                vec![list_foo],
+            );
+            let mid_foo = class(
+                &mut types,
+                &mut budget,
+                &loader,
+                b"flow/Mid",
+                &mid,
+                vec![foo_node],
+            );
+            let receiver = class(&mut types, &mut budget, &loader, owner, &child, Vec::new());
+            types.receiver = Some(receiver);
+            types.relations = vec![
+                (receiver, mid_foo),
+                (mid_foo, base_list_foo),
+                (receiver, base_list_foo),
+            ];
+            Self {
+                types,
+                loader,
+                list,
+                base,
+                child,
+                list_foo,
+                base_list_foo,
+            }
+        }
+
+        fn call(
+            &self,
+            owner: &[u8],
+            name: &[u8],
+            definition: &PhysicalDefinitionId,
+            application: usize,
+        ) -> DeclaredGenericMemberTypes {
+            DeclaredGenericMemberTypes::Method {
+                bci: 4,
+                declaration: ResolvedMemberRef {
+                    loader: self.loader.clone(),
+                    definition: definition.clone(),
+                    member: SymbolRef::Method {
+                        owner: JvmBytes(owner.to_vec()),
+                        name: JvmBytes(name.to_vec()),
+                        descriptor: JvmBytes(b"(I)Ljava/lang/Object;".to_vec()),
+                    },
+                },
+                application,
+                parameters: Vec::new(),
+                erased_parameters: Vec::new(),
+                result: None,
+                erased_result: None,
+                throws: Vec::new(),
+            }
+        }
+
+        fn permits(&self, members: &[DeclaredGenericMemberTypes]) -> bool {
+            standalone_declared_closure(&self.types, members.iter(), &mut Budget::new(limits()))
+                .expect("the verdict is charged within the test budget")
+        }
+    }
+
+    /// `knownFlow`, under renamed class and method spellings: the one bound member is `get` on
+    /// the external `List<Foo>`, which needs no header this body cannot publish.
+    #[test]
+    fn admits_external_member_of_a_non_generic_declaration() {
+        for (owner, method) in [(CHILD, &b"knownFlow"[..]), (b"other/Leaf", &b"renamed"[..])] {
+            let arena = Arena::new(owner, method);
+            assert!(arena.permits(&[]), "no bound member closes on its own");
+            let get = arena.call(b"java/util/List", b"get", &arena.list, arena.list_foo);
+            assert!(
+                arena.permits(&[get]),
+                "an external application needs no header"
+            );
+        }
+    }
+
+    /// `inheritedMethod`/`inheritedField`: `this` reaches the member through the parameterized
+    /// `Base<List<Foo>>` only the class head substitutes. The same application is independent
+    /// once no `this` reaches it, and a field is a class component wherever it is declared.
+    #[test]
+    fn refuses_member_reached_through_this_parameterized_ancestor() {
+        let arena = Arena::new(CHILD, b"inheritedMethod");
+        let inherited = arena.call(b"flow/Base", b"getBase", &arena.base, arena.base_list_foo);
+        assert!(!arena.permits(std::slice::from_ref(&inherited)));
+
+        let mut receiverless = Arena::new(CHILD, b"staticKnown");
+        receiverless.types.receiver = None;
+        assert!(receiverless.permits(std::slice::from_ref(&inherited)));
+
+        let field = DeclaredGenericMemberTypes::Field {
+            bci: 4,
+            declaration: ResolvedMemberRef {
+                loader: arena.loader.clone(),
+                definition: arena.list.clone(),
+                member: SymbolRef::Field {
+                    owner: JvmBytes(b"java/util/List".to_vec()),
+                    name: JvmBytes(b"size".to_vec()),
+                    descriptor: JvmBytes(b"I".to_vec()),
+                },
+            },
+            access_flags: 0x0001,
+            application: arena.list_foo,
+            ty: arena.list_foo,
+            erased_ty: arena.list_foo,
+        };
+        assert!(!arena.permits(&[field]));
+    }
+
+    /// A same-class call, a refused class head, and any lexical type parameter are each refused
+    /// on their own, with no other member bound.
+    #[test]
+    fn refuses_same_class_member_raw_fallback_and_type_parameters() {
+        let arena = Arena::new(CHILD, b"knownFlow");
+        let helper = arena.call(
+            CHILD,
+            b"helper",
+            &arena.child,
+            arena.types.receiver.expect("this is typed"),
+        );
+        assert!(!arena.permits(&[helper]));
+
+        let mut fallback = Arena::new(CHILD, b"knownFlow");
+        fallback.types.raw_header_fallback = true;
+        assert!(!fallback.permits(&[]));
+
+        let mut binders = Arena::new(CHILD, b"knownFlow");
+        let mut budget = Budget::new(limits());
+        let variable = intern(
+            &mut binders.types,
+            Ty::Variable {
+                loader: binders.loader.clone(),
+                owner: binders.child.clone(),
+                method: None,
+                ordinal: 0,
+                name: JvmBytes(b"T".to_vec()),
+                erasure: JvmBytes(b"Ljava/lang/Object;".to_vec()),
+            },
+            &mut budget,
+        )
+        .expect("the class binder interns");
+        binders.types.class_parameters.push(variable);
+        assert!(!binders.permits(&[]));
+    }
+}
+
+#[cfg(test)]
+mod walk_hierarchy_cycle_tests {
+    use super::*;
+    use crate::facts::ACC_PUBLIC;
+    use crate::source_proof::GenericHeaderSignatures;
+    use jarde_reader::budget::Limits;
+    use jarde_reader::model::{
+        ClassBytesId, Digest, PhysicalClassLocation, PhysicalDefinitionId, PhysicalVariant,
+        SnapshotId,
+    };
+    use jarde_reader::signature::{
+        ClassSignature, ClassSignatureErasureProof, ClassType, ClassTypeSegment, SignatureType,
+        TypeArgument, TypeParameter, TypeParameterErasure,
+    };
+    use std::sync::Arc;
+
+    fn class_type(name: &[u8], arguments: Vec<TypeArgument>) -> ClassType {
+        ClassType {
+            segments: vec![ClassTypeSegment {
+                binary_name: name.to_vec(),
+                arguments,
+            }],
+        }
+    }
+
+    fn limits() -> Limits {
+        Limits {
+            ir_items: 1 << 16,
+            ir_edges: 1 << 16,
+            analysis_steps: 1 << 16,
+            dependency_depth: 32,
+            elapsed_millis: u64::MAX,
+            ..Limits::default()
+        }
+    }
+
+    fn definition(name: &str) -> PhysicalDefinitionId {
+        PhysicalDefinitionId {
+            location: PhysicalClassLocation::StandaloneRoot {
+                snapshot: SnapshotId(name.to_owned()),
+            },
+            class_bytes: ClassBytesId {
+                digest: Digest(name.to_owned()),
+                length: 1,
+            },
+            variant: PhysicalVariant::Base,
+        }
+    }
+
+    struct Selected {
+        loader: LoaderId,
+        headers: BTreeMap<Vec<u8>, ReferenceClassHeader>,
+    }
+
+    impl Selected {
+        fn new() -> Self {
+            Self {
+                loader: LoaderId("cycle-loader".to_owned()),
+                headers: BTreeMap::new(),
+            }
+        }
+
+        /// A selected class without a class Signature: the walk reads its parents as raw edges.
+        fn add(
+            &mut self,
+            owner: &[u8],
+            super_name: Option<&[u8]>,
+            interfaces: &[&[u8]],
+        ) -> PhysicalDefinitionId {
+            let definition = definition(std::str::from_utf8(owner).expect("test names are UTF-8"));
+            self.headers.insert(
+                owner.to_vec(),
+                ReferenceClassHeader {
+                    loader: self.loader.clone(),
+                    definition: definition.clone(),
+                    flags: ACC_PUBLIC,
+                    super_name: super_name.map(Vec::from),
+                    interfaces: interfaces.iter().map(|name| Vec::from(*name)).collect(),
+                    fields: Vec::new(),
+                    methods: Vec::new(),
+                    generic_signatures: Some(Arc::new(GenericHeaderSignatures {
+                        class: None,
+                        fields: Vec::new(),
+                        methods: Vec::new(),
+                    })),
+                },
+            );
+            definition
+        }
+
+        fn application(&self, types: &mut DeclaredGenericTypes, owner: &[u8]) -> usize {
+            let header = &self.headers[owner];
+            intern(
+                types,
+                Ty::Reference {
+                    declaration: ResolvedMemberRef {
+                        loader: header.loader.clone(),
+                        definition: header.definition.clone(),
+                        member: SymbolRef::Class {
+                            owner: JvmBytes(owner.to_vec()),
+                        },
+                    },
+                    arguments: Vec::new(),
+                },
+                &mut Budget::new(limits()),
+            )
+            .expect("the application interns")
+        }
+
+        fn target(&self, owner: &[u8]) -> ResolvedMemberRef {
+            let header = &self.headers[owner];
+            ResolvedMemberRef {
+                loader: header.loader.clone(),
+                definition: header.definition.clone(),
+                member: SymbolRef::Class {
+                    owner: JvmBytes(owner.to_vec()),
+                },
+            }
+        }
+
+        /// A selected class with a class Signature, used for generic and signature-carrying
+        /// non-generic classes alike.
+        fn add_generic(
+            &mut self,
+            owner: &[u8],
+            super_name: Option<&[u8]>,
+            signature: ClassSignature,
+        ) -> PhysicalDefinitionId {
+            let proof = ClassSignatureErasureProof {
+                type_parameters: signature
+                    .type_parameters
+                    .iter()
+                    .map(|parameter| TypeParameterErasure {
+                        name: parameter.name.clone(),
+                        descriptor: b"Ljava/lang/Object;".to_vec(),
+                    })
+                    .collect(),
+                superclass: super_name.map(Vec::from).unwrap_or_default(),
+                interfaces: Vec::new(),
+            };
+            let definition = definition(std::str::from_utf8(owner).expect("test names are UTF-8"));
+            self.headers.insert(
+                owner.to_vec(),
+                ReferenceClassHeader {
+                    loader: self.loader.clone(),
+                    definition: definition.clone(),
+                    flags: ACC_PUBLIC,
+                    super_name: super_name.map(Vec::from),
+                    interfaces: Vec::new(),
+                    fields: Vec::new(),
+                    methods: Vec::new(),
+                    generic_signatures: Some(Arc::new(GenericHeaderSignatures {
+                        class: Some((signature, proof)),
+                        fields: Vec::new(),
+                        methods: Vec::new(),
+                    })),
+                },
+            );
+            definition
+        }
+
+        /// The application node the walk reaches for `owner`, found by physical owner name.
+        fn seen_node(&self, types: &DeclaredGenericTypes, seen: &[usize], owner: &[u8]) -> usize {
+            seen.iter()
+                .copied()
+                .find(|node| {
+                    matches!(
+                        &types.types[*node],
+                        Ty::Reference { declaration, .. }
+                            if declaration.member == SymbolRef::Class {
+                                owner: JvmBytes(owner.to_vec()),
+                            }
+                    )
+                })
+                .expect("the walk reached the owner")
+        }
+    }
+
+    impl RecoveryHeaders for Selected {
+        type Error = jarde_reader::error::Error;
+
+        fn caller_loader(&self) -> &LoaderId {
+            &self.loader
+        }
+
+        fn selected_from(
+            &mut self,
+            initiating_loader: &LoaderId,
+            owner: &[u8],
+            _budget: &mut Budget,
+        ) -> std::result::Result<DependencyResult<ReferenceClassHeader>, Self::Error> {
+            Ok(match self.headers.get(owner) {
+                Some(header) if &header.loader == initiating_loader => {
+                    DependencyResult::Found(header.clone())
+                }
+                _ => DependencyResult::Unknown,
+            })
+        }
+
+        fn platform_unprovided(
+            &mut self,
+            _owner: &[u8],
+            _budget: &mut Budget,
+        ) -> std::result::Result<bool, Self::Error> {
+            Ok(false)
+        }
+    }
+
+    /// `Root extends A implements B; A extends B; B extends A implements C`. Each of A and B is
+    /// first reached from Root, so neither repeat sits on the branch that reaches it again.
+    fn cross_cycle() -> (DeclaredGenericTypes, Selected, [usize; 4]) {
+        let mut headers = Selected::new();
+        headers.add(b"cycle/A", Some(b"cycle/B"), &[]);
+        headers.add(b"cycle/C", None, &[]);
+        headers.add(b"cycle/B", Some(b"cycle/A"), &[b"cycle/C"]);
+        headers.add(b"cycle/Root", Some(b"cycle/A"), &[b"cycle/B"]);
+        let mut types = DeclaredGenericTypes::default();
+        let nodes = [
+            headers.application(&mut types, b"cycle/Root"),
+            headers.application(&mut types, b"cycle/A"),
+            headers.application(&mut types, b"cycle/B"),
+            headers.application(&mut types, b"cycle/C"),
+        ];
+        (types, headers, nodes)
+    }
+
+    /// The suspect: a cycle among edges the walk actually traversed is not a closed hierarchy,
+    /// and every caller of the walk must refuse it instead of proving a relation through it.
+    #[test]
+    fn cross_branch_parent_cycle_is_unknown_through_every_caller() {
+        let (mut types, mut headers, [root, _a, _b, c]) = cross_cycle();
+        let mut budget = Budget::new(limits());
+        assert!(matches!(
+            walk_hierarchy(&mut types, root, None, &mut headers, &mut budget).unwrap(),
+            DependencyResult::Unknown
+        ));
+        assert!(matches!(
+            declared_supertype(
+                &mut types,
+                root,
+                &headers.target(b"cycle/C"),
+                &mut headers,
+                &mut budget
+            )
+            .unwrap(),
+            DependencyResult::Unknown
+        ));
+        assert!(matches!(
+            declared_assignable(&mut types, root, c, &mut headers, &mut budget).unwrap(),
+            DependencyResult::Unknown
+        ));
+        prove_declared_relations(&mut types, &mut headers, &mut budget).unwrap();
+        assert!(
+            !types.relations.iter().any(|(from, _)| *from == root),
+            "a cyclic closure contributes no relation: {:?}",
+            types.relations
+        );
+    }
+
+    /// Demand semantics are unchanged: a target reached directly is proved by the edge that
+    /// reached it without forcing its own parents, so the cycle behind it does not refuse it.
+    #[test]
+    fn a_directly_reached_target_is_proved_without_crossing_the_cycle() {
+        let (mut types, mut headers, [root, a, b, _c]) = cross_cycle();
+        let mut budget = Budget::new(limits());
+        for (owner, node) in [(b"cycle/A", a), (b"cycle/B", b)] {
+            assert!(matches!(
+                declared_supertype(
+                    &mut types,
+                    root,
+                    &headers.target(owner),
+                    &mut headers,
+                    &mut budget
+                )
+                .unwrap(),
+                DependencyResult::Found(found) if found == node
+            ));
+        }
+        assert!(matches!(
+            declared_assignable(&mut types, root, a, &mut headers, &mut budget).unwrap(),
+            DependencyResult::Found(true)
+        ));
+    }
+
+    /// The verdicts beside the cycle refusal: a diamond meeting at the same application stays
+    /// Found, a parent naming a class already on its own branch stays Unknown, and a selected
+    /// header the supplier lacks leaves the closure Unknown rather than Missing.
+    #[test]
+    fn diamond_branch_cycle_and_absent_header_keep_their_verdicts() {
+        let mut headers = Selected::new();
+        headers.add(b"cycle/D", None, &[]);
+        headers.add(b"cycle/A", Some(b"cycle/D"), &[]);
+        headers.add(b"cycle/B", Some(b"cycle/D"), &[]);
+        headers.add(b"cycle/Root", Some(b"cycle/A"), &[b"cycle/B"]);
+        let mut types = DeclaredGenericTypes::default();
+        let root = headers.application(&mut types, b"cycle/Root");
+        let d = headers.application(&mut types, b"cycle/D");
+        let mut budget = Budget::new(limits());
+        assert!(matches!(
+            walk_hierarchy(&mut types, root, None, &mut headers, &mut budget).unwrap(),
+            DependencyResult::Found(seen) if seen.len() == 4
+        ));
+        assert!(matches!(
+            declared_assignable(&mut types, root, d, &mut headers, &mut budget).unwrap(),
+            DependencyResult::Found(true)
+        ));
+
+        let mut headers = Selected::new();
+        headers.add(b"cycle/Self", Some(b"cycle/Self"), &[]);
+        headers.add(b"cycle/Root", Some(b"cycle/Self"), &[]);
+        let self_node = headers.application(&mut types, b"cycle/Self");
+        assert!(matches!(
+            walk_hierarchy(&mut types, self_node, None, &mut headers, &mut budget).unwrap(),
+            DependencyResult::Unknown
+        ));
+
+        let mut headers = Selected::new();
+        headers.add(b"cycle/Root", Some(b"cycle/Absent"), &[]);
+        let root = headers.application(&mut types, b"cycle/Root");
+        assert!(matches!(
+            walk_hierarchy(&mut types, root, None, &mut headers, &mut budget).unwrap(),
+            DependencyResult::Unknown
+        ));
+    }
+
+    /// `Child extends Mid` raw, `Mid<T> extends Fixed`, `Fixed extends Root<Str>`, `Root<T>`.
+    /// The erasure Child inherits through the raw Mid must carry onto the outgoing edges of the
+    /// non-generic Fixed, so the closure reaches a raw Root; starting at Fixed itself keeps the
+    /// typed Root<Str> application with its Str argument.
+    fn erasure_chain() -> (DeclaredGenericTypes, Selected, usize, usize) {
+        let mut headers = Selected::new();
+        headers.add(b"e/Child", Some(b"e/Mid"), &[]);
+        headers.add_generic(
+            b"e/Mid",
+            Some(b"e/Fixed"),
+            ClassSignature {
+                type_parameters: vec![TypeParameter {
+                    name: b"T".to_vec(),
+                    class_bound: None,
+                    interface_bounds: Vec::new(),
+                }],
+                superclass: class_type(b"e/Fixed", Vec::new()),
+                interfaces: Vec::new(),
+            },
+        );
+        headers.add_generic(
+            b"e/Fixed",
+            Some(b"e/Root"),
+            ClassSignature {
+                type_parameters: Vec::new(),
+                superclass: class_type(
+                    b"e/Root",
+                    vec![TypeArgument::Exact(SignatureType::Class(class_type(
+                        b"e/Str",
+                        Vec::new(),
+                    )))],
+                ),
+                interfaces: Vec::new(),
+            },
+        );
+        headers.add_generic(
+            b"e/Root",
+            Some(b"e/Base"),
+            ClassSignature {
+                type_parameters: vec![TypeParameter {
+                    name: b"T".to_vec(),
+                    class_bound: None,
+                    interface_bounds: Vec::new(),
+                }],
+                superclass: class_type(b"e/Base", Vec::new()),
+                interfaces: Vec::new(),
+            },
+        );
+        headers.add(b"e/Base", None, &[]);
+        headers.add(b"e/Str", None, &[]);
+        let mut types = DeclaredGenericTypes::default();
+        let child = headers.application(&mut types, b"e/Child");
+        let fixed = headers.application(&mut types, b"e/Fixed");
+        (types, headers, child, fixed)
+    }
+
+    /// Red to green: the inherited erasure survives the non-generic Fixed, so Child's closure
+    /// contains only the raw Root application and never a typed Root<Str>.
+    #[test]
+    fn inherited_erasure_reaches_raw_root_through_nongeneric_fixed() {
+        let (mut types, mut headers, child, _fixed) = erasure_chain();
+        let mut budget = Budget::new(limits());
+        let seen = match walk_hierarchy(&mut types, child, None, &mut headers, &mut budget).unwrap()
+        {
+            DependencyResult::Found(seen) => seen,
+            _ => panic!("the erased closure must complete"),
+        };
+        let root = headers.seen_node(&types, &seen, b"e/Root");
+        let Ty::Reference { arguments, .. } = &types.types[root] else {
+            unreachable!()
+        };
+        assert!(
+            arguments.is_empty(),
+            "the inherited erasure must reach Root raw, got {arguments:?}"
+        );
+    }
+
+    /// The independent start at Fixed is typed: its Root application carries the Str argument,
+    /// proving the erasure mode stays per walk and never erases Fixed's own declared types.
+    #[test]
+    fn typed_start_at_fixed_retains_the_root_argument() {
+        let (mut types, mut headers, _child, fixed) = erasure_chain();
+        let mut budget = Budget::new(limits());
+        let seen = match walk_hierarchy(&mut types, fixed, None, &mut headers, &mut budget).unwrap()
+        {
+            DependencyResult::Found(seen) => seen,
+            _ => panic!("the typed closure must complete"),
+        };
+        let root = headers.seen_node(&types, &seen, b"e/Root");
+        let Ty::Reference { arguments, .. } = &types.types[root] else {
+            unreachable!()
+        };
+        let [argument] = arguments.as_slice() else {
+            panic!("Root must be applied to one argument, got {arguments:?}")
+        };
+        let Ty::Reference { declaration, .. } = &types.types[*argument] else {
+            panic!("the Root argument must be the Str reference")
+        };
+        assert_eq!(
+            declaration.member,
+            SymbolRef::Class {
+                owner: JvmBytes(b"e/Str".to_vec())
+            }
+        );
+    }
+}
+
+#[cfg(test)]
+mod strict_invocation_widening_tests {
+    use super::*;
+    use crate::facts::ACC_PUBLIC;
+    use crate::source_proof::GenericHeaderSignatures;
+    use jarde_reader::budget::Limits;
+    use jarde_reader::model::{
+        ClassBytesId, Digest, PhysicalClassLocation, PhysicalDefinitionId, PhysicalVariant,
+        SnapshotId,
+    };
+    use std::sync::Arc;
+
+    fn limits() -> Limits {
+        Limits {
+            ir_items: 1 << 16,
+            ir_edges: 1 << 16,
+            analysis_steps: 1 << 16,
+            dependency_depth: 32,
+            elapsed_millis: u64::MAX,
+            ..Limits::default()
+        }
+    }
+
+    struct Selected {
+        loader: LoaderId,
+        headers: BTreeMap<Vec<u8>, ReferenceClassHeader>,
+    }
+
+    impl Selected {
+        fn new() -> Self {
+            Self {
+                loader: LoaderId("widen-loader".to_owned()),
+                headers: BTreeMap::new(),
+            }
+        }
+
+        fn add(&mut self, owner: &[u8], super_name: Option<&[u8]>) {
+            let name = std::str::from_utf8(owner).expect("test names are UTF-8");
+            self.headers.insert(
+                owner.to_vec(),
+                ReferenceClassHeader {
+                    loader: self.loader.clone(),
+                    definition: PhysicalDefinitionId {
+                        location: PhysicalClassLocation::StandaloneRoot {
+                            snapshot: SnapshotId(name.to_owned()),
+                        },
+                        class_bytes: ClassBytesId {
+                            digest: Digest(name.to_owned()),
+                            length: 1,
+                        },
+                        variant: PhysicalVariant::Base,
+                    },
+                    flags: ACC_PUBLIC,
+                    super_name: super_name.map(Vec::from),
+                    interfaces: Vec::new(),
+                    fields: Vec::new(),
+                    methods: Vec::new(),
+                    generic_signatures: Some(Arc::new(GenericHeaderSignatures {
+                        class: None,
+                        fields: Vec::new(),
+                        methods: Vec::new(),
+                    })),
+                },
+            );
+        }
+
+        fn reference(&self, types: &mut DeclaredGenericTypes, owner: &[u8]) -> usize {
+            let header = &self.headers[owner];
+            intern(
+                types,
+                Ty::Reference {
+                    declaration: ResolvedMemberRef {
+                        loader: header.loader.clone(),
+                        definition: header.definition.clone(),
+                        member: SymbolRef::Class {
+                            owner: JvmBytes(owner.to_vec()),
+                        },
+                    },
+                    arguments: Vec::new(),
+                },
+                &mut Budget::new(limits()),
+            )
+            .expect("the reference interns")
+        }
+    }
+
+    impl RecoveryHeaders for Selected {
+        type Error = jarde_reader::error::Error;
+
+        fn caller_loader(&self) -> &LoaderId {
+            &self.loader
+        }
+
+        fn selected_from(
+            &mut self,
+            initiating_loader: &LoaderId,
+            owner: &[u8],
+            _budget: &mut Budget,
+        ) -> std::result::Result<DependencyResult<ReferenceClassHeader>, Self::Error> {
+            Ok(match self.headers.get(owner) {
+                Some(header) if &header.loader == initiating_loader => {
+                    DependencyResult::Found(header.clone())
+                }
+                _ => DependencyResult::Unknown,
+            })
+        }
+
+        fn platform_unprovided(
+            &mut self,
+            _owner: &[u8],
+            _budget: &mut Budget,
+        ) -> std::result::Result<bool, Self::Error> {
+            Ok(false)
+        }
+    }
+
+    fn base(types: &mut DeclaredGenericTypes, descriptor: u8) -> usize {
+        intern(types, Ty::Base(descriptor), &mut Budget::new(limits())).expect("base interns")
+    }
+
+    fn array(types: &mut DeclaredGenericTypes, component: usize) -> usize {
+        intern(types, Ty::Array(component), &mut Budget::new(limits())).expect("array interns")
+    }
+
+    fn widens(
+        types: &mut DeclaredGenericTypes,
+        headers: &mut Selected,
+        from: usize,
+        to: usize,
+    ) -> bool {
+        matches!(
+            conversion(types, headers, from, to),
+            DependencyResult::Found(true)
+        )
+    }
+
+    fn conversion(
+        types: &mut DeclaredGenericTypes,
+        headers: &mut Selected,
+        from: usize,
+        to: usize,
+    ) -> DependencyResult<bool> {
+        strict_reference_widening(
+            types,
+            from,
+            to,
+            headers,
+            &mut Budget::new(limits()),
+            0,
+            RawApplication::Strict,
+        )
+        .expect("the conversion is budgeted")
+    }
+
+    #[test]
+    fn primitive_widening_follows_jls_and_stops_at_identity() {
+        let mut types = DeclaredGenericTypes::default();
+        let mut headers = Selected::new();
+        let byte = base(&mut types, b'B');
+        let short = base(&mut types, b'S');
+        let char = base(&mut types, b'C');
+        let int = base(&mut types, b'I');
+        let long = base(&mut types, b'J');
+        let float = base(&mut types, b'F');
+        let double = base(&mut types, b'D');
+        let boolean = base(&mut types, b'Z');
+        for (from, to) in [
+            (byte, short),
+            (byte, int),
+            (byte, long),
+            (byte, float),
+            (byte, double),
+            (short, int),
+            (short, long),
+            (short, float),
+            (short, double),
+            (char, int),
+            (char, long),
+            (char, float),
+            (char, double),
+            (int, long),
+            (int, float),
+            (int, double),
+            (long, float),
+            (long, double),
+            (float, double),
+        ] {
+            assert!(widens(&mut types, &mut headers, from, to));
+            assert!(widens(&mut types, &mut headers, from, from));
+            assert!(!widens(&mut types, &mut headers, to, from));
+        }
+        assert!(!widens(&mut types, &mut headers, char, short));
+        assert!(!widens(&mut types, &mut headers, short, char));
+        assert!(!widens(&mut types, &mut headers, boolean, int));
+        assert!(!widens(&mut types, &mut headers, int, boolean));
+    }
+
+    #[test]
+    fn primitive_array_components_do_not_promote() {
+        let mut types = DeclaredGenericTypes::default();
+        let mut headers = Selected::new();
+        let byte = base(&mut types, b'B');
+        let int = base(&mut types, b'I');
+        let bytes = array(&mut types, byte);
+        let ints = array(&mut types, int);
+        let bytes_2 = array(&mut types, bytes);
+        let ints_2 = array(&mut types, ints);
+        assert!(widens(&mut types, &mut headers, bytes, bytes));
+        assert!(!widens(&mut types, &mut headers, bytes, ints));
+        assert!(!widens(&mut types, &mut headers, ints, bytes));
+        assert!(!widens(&mut types, &mut headers, bytes_2, ints_2));
+    }
+
+    /// `tag(Object, short)` and `tag(String, int)` are both phase-1 applicable to
+    /// `(Object, short)`, and neither formal set is strictly more specific.
+    #[test]
+    fn object_short_versus_string_int_is_not_strictly_more_specific() {
+        let mut headers = Selected::new();
+        headers.add(b"java/lang/Object", None);
+        headers.add(b"java/lang/String", Some(b"java/lang/Object"));
+        let mut types = DeclaredGenericTypes::default();
+        let object = headers.reference(&mut types, b"java/lang/Object");
+        let string = headers.reference(&mut types, b"java/lang/String");
+        let short = base(&mut types, b'S');
+        let int = base(&mut types, b'I');
+        let strings = array(&mut types, string);
+        let objects = array(&mut types, object);
+        assert!(widens(&mut types, &mut headers, string, object));
+        assert!(!widens(&mut types, &mut headers, object, string));
+        assert!(widens(&mut types, &mut headers, strings, objects));
+        assert!(!widens(&mut types, &mut headers, objects, strings));
+        assert!(widens(&mut types, &mut headers, short, int));
+        let mut budget = Budget::new(limits());
+        let original = formal_set_strictly_more_specific(
+            &mut types,
+            &[object, short],
+            &[string, int],
+            &mut headers,
+            &mut budget,
+        )
+        .expect("specificity is budgeted");
+        let competitor = formal_set_strictly_more_specific(
+            &mut types,
+            &[string, int],
+            &[object, short],
+            &mut headers,
+            &mut budget,
+        )
+        .expect("specificity is budgeted");
+        assert!(matches!(original, DependencyResult::Found(false)));
+        assert!(matches!(competitor, DependencyResult::Found(false)));
+        assert!(matches!(
+            formal_set_strictly_more_specific(
+                &mut types,
+                &[short],
+                &[int],
+                &mut headers,
+                &mut budget,
+            )
+            .expect("specificity is budgeted"),
+            DependencyResult::Found(true)
+        ));
+    }
+
+    /// An array converts to no proved reference: the JVM intrinsic array supertypes stay
+    /// unresolved (no header proves them here), while an unrelated class is refuted.
+    #[test]
+    fn array_to_reference_stays_unresolved_for_intrinsic_supertypes() {
+        let mut headers = Selected::new();
+        headers.add(b"java/lang/Object", None);
+        headers.add(b"java/lang/Cloneable", None);
+        headers.add(b"java/io/Serializable", None);
+        headers.add(b"java/lang/String", Some(b"java/lang/Object"));
+        let mut types = DeclaredGenericTypes::default();
+        let object = headers.reference(&mut types, b"java/lang/Object");
+        let cloneable = headers.reference(&mut types, b"java/lang/Cloneable");
+        let serializable = headers.reference(&mut types, b"java/io/Serializable");
+        let string = headers.reference(&mut types, b"java/lang/String");
+        let strings = array(&mut types, string);
+        assert!(matches!(
+            conversion(&mut types, &mut headers, strings, object),
+            DependencyResult::Unknown
+        ));
+        assert!(matches!(
+            conversion(&mut types, &mut headers, strings, cloneable),
+            DependencyResult::Unknown
+        ));
+        assert!(matches!(
+            conversion(&mut types, &mut headers, strings, serializable),
+            DependencyResult::Unknown
+        ));
+        assert!(matches!(
+            conversion(&mut types, &mut headers, strings, string),
+            DependencyResult::Found(false)
+        ));
+    }
 }

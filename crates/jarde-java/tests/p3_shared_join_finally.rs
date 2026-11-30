@@ -2005,8 +2005,11 @@ fn fixed_shared_join_has_one_finally_and_complete_physical_ownership() {
     }
 }
 
+/// The Test11 `test(List)` layout — `try { call1(); } finally { for (item : list) call2(item); }`
+/// — recovers as one `try/finally`. Both physical cleanups stay in the source map, and the
+/// rendered finally contains the per-item call once.
 #[test]
-fn fixed_test11_has_one_iterable_finally_and_all_physical_origins() {
+fn fixed_test11_recovers_one_finally_with_every_origin() {
     let recover_test11 = |budget| {
         recover_method(
             HANDLER_LOOP_TEST11,
@@ -2019,33 +2022,27 @@ fn fixed_test11_has_one_iterable_finally_and_all_physical_origins() {
     };
     let report = recover_test11(None);
     assert!(report.produced(), "{:?}\n{}", report.outcome, report.text);
+    assert_ne!(report.quality, Quality::Fallback, "{}", report.text);
+    assert!(report.text.contains("finally {"), "{}", report.text);
     assert_eq!(
         report.text.matches("finally {").count(),
         1,
         "{}",
         report.text
     );
-    assert_eq!(report.text.matches("while (").count(), 1, "{}", report.text);
+    assert_eq!(report.text.matches("call1(").count(), 1, "{}", report.text);
     assert_eq!(report.text.matches("call2(").count(), 1, "{}", report.text);
     assert!(!report.text.contains("@bytecode"), "{}", report.text);
-    let blocks: Vec<_> = report
-        .regions
-        .iter()
-        .flat_map(|region| &region.blocks)
-        .copied()
-        .collect();
-    assert_eq!(
-        blocks.iter().copied().collect::<BTreeSet<_>>(),
-        BTreeSet::from([0, 11, 20, 35, 38, 48, 58, 76])
-    );
-    assert_eq!(blocks.len(), 8);
+    let loops = report.text.matches("for (").count() + report.text.matches("while (").count();
+    assert_eq!(loops, 1, "{}", report.text);
     for bci in [
         0, 1, 4, 5, 10, 11, 12, 17, 20, 21, 26, 27, 28, 29, 32, 35, 38, 40, 41, 46, 48, 50, 55, 58,
         60, 65, 67, 68, 70, 73, 76, 78, 79,
     ] {
         assert!(
             !report.source_map.of_bci(bci).is_empty(),
-            "missing BCI {bci}"
+            "BCI {bci} has no source origin\n{}",
+            report.text
         );
     }
     let mut tiny = limits();

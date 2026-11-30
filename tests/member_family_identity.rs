@@ -649,7 +649,7 @@ fn static_member_projects_as_nested_and_keeps_dollar_top_level_independent() {
     let root = report_from_named(jar.clone(), "StaticMemberBasic", task_limits(&[]).unwrap());
     let ClassSourceMemberFamily::Prepared {
         child,
-        capture: ClassSourceMemberCapture::StaticNoCapture { .. },
+        capture: ClassSourceMemberCapture::StaticNoCapture,
         calls: ClassSourceMemberCalls::StaticProved { sites },
         projection: ClassSourceMemberProjection::Projected { derived },
         ..
@@ -660,6 +660,13 @@ fn static_member_projects_as_nested_and_keeps_dollar_top_level_independent() {
             root.member_family
         );
     };
+    // The capture records only that state; the selected target it is written from travels outside
+    // the report, so the wire document stays one tag and no input payload.
+    let serialized = serde_json::to_value(&root).unwrap();
+    assert_eq!(
+        serialized["member_family"]["capture"],
+        serde_json::json!({ "state": "static_no_capture" })
+    );
     assert_eq!(sites.len(), 1);
     assert!(root.text.contains("static Leaf make()"));
     assert!(root.text.contains("return new Leaf();"));
@@ -669,6 +676,26 @@ fn static_member_projects_as_nested_and_keeps_dollar_top_level_independent() {
     assert!(child.text.contains("class StaticMemberBasic$Leaf"));
     assert!(child.text.contains("StaticMemberBasic$Leaf()"));
     assert_eq!(derived.len(), 4);
+    let construction = derived
+        .iter()
+        .find(|projection| projection.kind == MemberFamilyDerivedKind::MemberConstruction)
+        .unwrap();
+    assert_eq!(
+        &root.text[construction.start..construction.end],
+        "new Leaf()"
+    );
+    assert_eq!(
+        construction.anchors[0],
+        MemberFamilyPhysicalAnchor::MethodPoint {
+            method: sites[0].caller.clone(),
+            bci: sites[0].allocation_bci,
+        }
+    );
+    let return_type = derived
+        .iter()
+        .find(|projection| projection.kind == MemberFamilyDerivedKind::MemberReturnType)
+        .expect("static member projection records the return type");
+    assert_eq!(&root.text[return_type.start..return_type.end], "Leaf");
 
     let top = report_from_named(jar, "Named$Top", task_limits(&[]).unwrap());
     assert!(top.text.contains("class Named$Top"));
@@ -1490,7 +1517,10 @@ fn family_call_rerender_restores_effect_and_null_exception_order() {
         child, projection, ..
     } = &report.member_family
     else {
-        panic!("effect family relation is not prepared");
+        panic!(
+            "effect family relation is not prepared: {:?}",
+            report.member_family
+        );
     };
     assert!(
         matches!(projection, ClassSourceMemberProjection::Projected { .. }),

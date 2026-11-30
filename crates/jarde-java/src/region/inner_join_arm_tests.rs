@@ -688,8 +688,7 @@ public class BooleanArmReturn {
             );
             let continued_origin = run
                 .last()
-                .map(|region| region.blocks().into_iter().next_back().cloned())
-                .flatten();
+                .and_then(|region| region.blocks().into_iter().next_back().cloned());
             assert_eq!(
                 continued_origin,
                 Some(return_block.clone()),

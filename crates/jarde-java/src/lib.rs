@@ -64,47 +64,50 @@ mod asserts;
 mod assignability;
 pub mod ast;
 pub mod bridge;
-pub mod class_source_plan;
+#[doc(hidden)]
+pub mod class_unit;
 pub mod concat;
 pub(crate) mod ctor_order;
 pub mod declaration;
 pub mod enumswitch;
+#[cfg(test)]
+mod enumswitch_tests;
 pub mod evidence;
 pub mod facts;
 pub mod field;
 mod fragmented_catch;
-#[doc(hidden)]
-pub mod generic_source_proof;
-#[doc(hidden)]
-pub mod generic_types;
-pub mod guard;
+pub(crate) mod generic_source_proof;
+pub(crate) mod generic_types;
+#[cfg(test)]
+mod generic_types_tests;
+pub use region::guard;
 pub mod init;
 pub mod lambda;
-#[doc(hidden)]
-pub mod member_capture;
-#[doc(hidden)]
-pub mod metadata_literal;
+pub(crate) mod member_capture;
+pub(crate) mod metadata_literal;
 pub mod names;
 pub mod normal_flow;
 #[cfg(any(test, feature = "test-support"))]
 pub mod observation;
 pub mod pass;
+pub mod port;
 pub mod region;
 pub mod report;
 pub mod source_map;
-#[doc(hidden)]
-pub mod source_proof;
+pub(crate) mod source_proof;
 pub mod stop;
 pub(crate) mod stringswitch;
 
-pub(crate) mod build;
 pub(crate) mod decode;
 pub(crate) mod demand_counts;
 pub(crate) mod emit;
+pub(crate) mod method_build;
+pub(crate) use method_build as build;
 #[cfg(test)]
 mod oracle;
 pub(crate) mod refusal;
 pub(crate) mod reuse;
+pub(crate) mod types;
 
 /// Whether one reference source type widens to a required reference type under a release's
 /// transcribed platform relationships. This closed relation does not inspect or infer user types.
@@ -134,8 +137,9 @@ pub use init::{InitRecord, InitRefusal, NewRecord, NewRefusal};
 pub use lambda::{LambdaCapture, LambdaForm, LambdaRecord, LambdaRefusal, type_of_component};
 pub use pass::{IrTable, Pass, Precondition, RuleVersion, SourceTarget};
 pub use report::{
-    CapturedOuterReadInput, CapturedParameterReadInput, OuterSuperCallInput, RecoveryContent,
-    RecoveryOutcome, RecoveryReport, RecoveryRequest, RegionRecord, recover,
+    CallerPreviewRequest, CapturedOuterReadInput, CapturedParameterReadInput, OuterSuperCallInput,
+    RecoveryContent, RecoveryOutcome, RecoveryReport, RecoveryRequest, RegionRecord,
+    VerifiedRecoveryRequest, recover,
 };
 
 pub use ast::{AssignOp, BinaryOp, ConstructorTarget, Expr, ExprKind, Stmt, StmtKind, Type};
@@ -152,5 +156,9 @@ pub use names::{
 };
 pub use normal_flow::{ExcludedEdges, NormalFlowView};
 pub use region::{FallbackReason, Recovered, Region};
-pub use source_map::{Origin, OriginSet, Provenance, Segment, SourceMap};
+pub use source_map::{
+    ClassSourceMap, ClassSourceMapGap, ClassSourceMapGapKind, ClassSourceMapState,
+    ClassSourceMetadataKind, ClassSourceMetadataOrigin, Origin, OriginSet, Provenance, Segment,
+    SourceMap,
+};
 pub use stop::StopReason;

@@ -2403,7 +2403,7 @@ fn consumes_the_instance(
         built,
         receiver,
         RECEIVER_TRACE_BOUND,
-        meter.as_deref_mut(),
+        meter,
     )
 }
 

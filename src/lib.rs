@@ -63,17 +63,20 @@ pub use jarde_reader::{artifact, budget, error, model, multi_release, runtime_ma
 // segment is read through stay below, because the map's own read surface answers the questions
 // 1.3 poses ("which text came from this BCI", "what covers this byte") without naming them.
 pub use jarde_java::{
-    BytecodeRange, EvidenceCategory, EvidenceState, IrTable, LambdaCapture, LambdaForm,
-    LambdaRecord, LambdaRefusal, MethodFacts, Precondition, RecoveryContent, RecoveryEvidence,
-    RecoveryEvidenceKind, RecoveryEvidenceRequest, RecoveryFacts, RecoveryOutcome, RecoveryReport,
-    RecoveryRequest, RegionRecord, RuleVersion, SourceMap, SourceTarget, StopReason, recover,
+    BytecodeRange, ClassSourceMap, ClassSourceMapGap, ClassSourceMapGapKind, ClassSourceMapState,
+    ClassSourceMetadataKind, ClassSourceMetadataOrigin, EvidenceCategory, EvidenceState, IrTable,
+    LambdaCapture, LambdaForm, LambdaRecord, LambdaRefusal, MethodFacts, Precondition,
+    RecoveryContent, RecoveryEvidence, RecoveryEvidenceKind, RecoveryEvidenceRequest,
+    RecoveryFacts, RecoveryOutcome, RecoveryReport, RecoveryRequest, RegionRecord, RuleVersion,
+    SourceMap, SourceTarget, StopReason, recover,
 };
 
 pub mod bulk;
 pub mod class_source;
-mod enum_constants;
 pub mod facade;
-mod member_inner;
+mod fact_port;
+pub mod query_pipeline;
+pub mod source_tree;
 // The D0 1.3 counting port (change `add-demand-driven-core-results`): a bounded, test-support-only
 // count of what the demand paths did — class materializations, preparations, body decodes, recovery
 // presentations and the owning records this facade built — beside the reader's `PreparedClass`
@@ -109,6 +112,8 @@ pub use jarde_reader::ledger::{BulkStop, BulkStopKind, OperationLedger, UsageOwn
 pub use class_source::*;
 pub use facade::*;
 pub use inspect::{ClassSource, ClassTarget, EngineBytecodeReport, EngineHeaderReport};
+pub use query_pipeline::*;
+pub use source_tree::*;
 // The facts cache (P5 2.3) crosses as the names a caller needs to switch it on and read what it
 // did: the handle a budget is given, the identity a store is read under, the schemas its entry layers
 // key their products by, and the report that says how many lookups were answered, discarded or

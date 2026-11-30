@@ -1610,14 +1610,14 @@ fn a42_the_admitted_dispatch_refuses_a_body_block_outside_the_protected_range() 
                     regions: Vec::new(),
                 },
             );
-            *body = Box::new(Region::Sequence {
+            **body = Region::Sequence {
                 regions: vec![
                     Region::Straight {
                         blocks: vec![handler_block],
                     },
                     inner,
                 ],
-            });
+            };
 
             let mut budget = ample();
             let mismatches =

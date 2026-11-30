@@ -3067,7 +3067,7 @@ mod tests {
         let target = graph
             .blocks
             .iter()
-            .find(|block| block.id.path.as_slice() == &[0] && block.id.bci == 12)
+            .find(|block| block.id.path.as_slice() == [0] && block.id.bci == 12)
             .expect("the clone has the conditional arm block")
             .id
             .clone();
@@ -3087,7 +3087,7 @@ mod tests {
         let target = graph
             .blocks
             .iter()
-            .find(|block| block.id.path.as_slice() == &[0] && block.id.bci == 12)
+            .find(|block| block.id.path.as_slice() == [0] && block.id.bci == 12)
             .expect("the clone has the conditional arm block")
             .id
             .clone();

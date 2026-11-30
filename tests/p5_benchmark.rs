@@ -2206,7 +2206,8 @@ const MACHINERY: [&str; 5] = [
 /// total absence, and it prints which needles the exempt file really names once there is one — so
 /// "one module is allowed to schedule" and "a scheduler is built" stay two separate facts a reader
 /// can tell apart.
-const BULK_MODULE: &str = "src/bulk.rs";
+const BULK_MODULE: &str = "src/bulk/mod.rs";
+const BULK_WORKER: &str = "src/bulk/worker.rs";
 
 /// Only this child may use scoped workers to exercise deterministic worker-panic/drain behavior.
 /// It is not a production scheduler exemption, and all other machinery/cache scans still apply.
@@ -2323,7 +2324,13 @@ const BULK_ENTRY: &str = "recover_all";
 ///
 /// That the facade is in the set is what forces the finer check beside it: a file-level rule cannot
 /// say *which* entry of a file delegates to the operation, and the facade holds all of them.
-const BULK_NAMING_FILES: [&str; 3] = [BULK_MODULE, "src/lib.rs", "src/facade.rs"];
+const BULK_NAMING_FILES: [&str; 5] = [
+    BULK_MODULE,
+    "src/bulk/coordinator.rs",
+    BULK_WORKER,
+    "src/lib.rs",
+    "src/facade.rs",
+];
 
 /// The entries this guard is about, named so that it fails when it stops looking at them.
 ///
@@ -2381,7 +2388,7 @@ fn machinery_hits(text: &str, needles: &[&str]) -> Vec<String> {
 /// checkable: the guard's self-check passes the exempt path and refuses the near misses that a wider
 /// rule — a file name, a directory, a name prefix — would have let through.
 fn may_schedule(path: &str) -> bool {
-    path == BULK_MODULE
+    path == BULK_WORKER
 }
 
 /// The **one** other file that may switch the facts store on: the explicit bulk adapter.
@@ -3703,12 +3710,14 @@ fn the_engine_has_one_disabled_facts_cache_and_no_index_or_scheduler() {
     // every other file. Without this, `may_schedule` could be widened to a pattern in one edit and the
     // whole scan above would keep reporting the same clean result.
     assert!(
-        may_schedule(BULK_MODULE),
+        may_schedule(BULK_WORKER),
         "the exempt path is not exempt, so the scan above refused it by accident"
     );
     for path in [
         "crates/jarde-cli/src/bulk.rs",
+        "src/bulk.rs",
         "src/bulk/mod.rs",
+        "src/bulk/coordinator.rs",
         "src/bulk",
         "src/bulk.rs.bak",
         "src/bulk_scheduler.rs",

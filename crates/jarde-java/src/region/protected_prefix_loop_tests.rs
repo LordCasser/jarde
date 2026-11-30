@@ -1810,10 +1810,8 @@ fn retry_owner_edge_closure_rejects_each_unowned_edge_class() {
             .collect();
         let expected = rows
             .iter()
-            .filter_map(|(from, kind, to)| {
-                (*kind == CanonicalEdgeKind::Normal && *to == &facts.outer_exit)
-                    .then(|| walker.view.index_of(from).expect("real exit source"))
-            })
+            .filter(|(_, kind, to)| *kind == CanonicalEdgeKind::Normal && *to == &facts.outer_exit)
+            .map(|(from, _, _)| walker.view.index_of(from).expect("real exit source"))
             .collect::<BTreeSet<_>>();
         assert_eq!(
             retry_owner_edges_closed(

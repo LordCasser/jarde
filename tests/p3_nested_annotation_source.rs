@@ -37,6 +37,64 @@ fn budget() -> Budget {
     task_budget(&[]).expect("the default class-source budget is bounded")
 }
 
+fn non_comment_body(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn holder_at(output_bytes: u64) -> std::result::Result<ClassSourceReport, String> {
+    let mut limits = budget().limits().clone();
+    limits.output_bytes = output_bytes;
+    let mut spent = Budget::new(limits);
+    let engine = Engine::new();
+    let snapshot = engine
+        .open(ArtifactInput::bytes(jar(HOLDER, HOLDER_A)), &mut spent)
+        .map_err(|error| format!("open: {error}"))?;
+    let request = ClassSourceRequest {
+        source_target: jarde::SourceTarget::JAVA_8,
+        class: ClassRef::Name {
+            class: ClassNameQuery::internal("dt22/Holder"),
+        },
+        environment: EnvironmentRequest {
+            snapshot: snapshot.id().clone(),
+            scope: PhysicalScope::SnapshotAll,
+            policy: EnvironmentPolicy::PlainJar,
+            profile: RuntimeProfile {
+                java_release: 8,
+                multi_release: MultiReleasePolicy::Disabled,
+                layout: LayoutMode::Generic,
+            },
+            loader: LoaderId("app".to_owned()),
+        },
+    };
+    match engine
+        .class_source(std::slice::from_ref(&snapshot), &request, &mut spent)
+        .map_err(|error| format!("class_source: {error}"))?
+    {
+        OperationOutcome::Performed(report) => Ok(report),
+        other => Err(format!("outcome: {other:?}")),
+    }
+}
+
+fn annotation_projected(report: &ClassSourceReport) -> bool {
+    matches!(
+        report.nested_annotation_family,
+        ClassSourceNestedAnnotationFamily::Prepared {
+            projection: ClassSourceNestedAnnotationProjection::Projected { .. },
+            ..
+        }
+    )
+}
+
+fn stopped_with_body(report: &ClassSourceReport) -> bool {
+    matches!(
+        report.execution,
+        ExecutionReport::Partial { .. } | ExecutionReport::Failed { .. }
+    ) && !non_comment_body(&report.text).is_empty()
+}
+
 fn report(holder: &[u8], holder_a: &[u8], name: &str, budget: &mut Budget) -> ClassSourceReport {
     let engine = Engine::new();
     let snapshot = engine
@@ -400,5 +458,92 @@ fn cancellation_stops_before_any_nested_declaration_is_published() {
     assert!(
         matches!(result, Ok(OperationOutcome::Incomplete(_))),
         "{result:?}"
+    );
+}
+
+/// Highest `OutputBytes` at or below `measured - 1` that stops with a non-empty non-comment body.
+fn highest_stopped_output(measured: u64) -> Option<(u64, ClassSourceReport)> {
+    let mut low = 0u64;
+    let mut high = measured - 1;
+    let mut best = None;
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        match holder_at(mid) {
+            Ok(report) if stopped_with_body(&report) => {
+                best = Some((mid, report));
+                low = mid.saturating_add(1);
+            }
+            Ok(report)
+                if matches!(
+                    report.execution,
+                    ExecutionReport::Partial { .. } | ExecutionReport::Failed { .. }
+                ) =>
+            {
+                low = mid.saturating_add(1);
+            }
+            Ok(_) => {
+                if mid == 0 {
+                    break;
+                }
+                high = mid - 1;
+            }
+            Err(_) => low = mid.saturating_add(1),
+        }
+    }
+    best
+}
+
+#[test]
+fn a_stopped_nested_annotation_publishes_no_partial_declaration() {
+    let complete = report(HOLDER, HOLDER_A, "dt22/Holder", &mut budget());
+    let measured = complete.usage.output_bytes;
+    assert!(measured > 0, "the unlimited root charges no output bytes");
+    assert!(
+        matches!(complete.execution, ExecutionReport::Complete { .. }),
+        "{:?}",
+        complete.execution
+    );
+    assert!(
+        complete.text.contains("public @interface A {"),
+        "{}",
+        complete.text
+    );
+    assert!(complete.text.contains("default 0x1.19999ap0f"));
+
+    let mut limit = measured - 1;
+    let mut stopped = holder_at(limit).expect("one byte under the measured output still runs");
+    if matches!(stopped.execution, ExecutionReport::Complete { .. })
+        && annotation_projected(&stopped)
+    {
+        let Some((found, report)) = highest_stopped_output(measured) else {
+            panic!(
+                "no OutputBytes in 0..={} stops with a non-empty body; measured={measured}",
+                measured - 1
+            );
+        };
+        limit = found;
+        stopped = report;
+    }
+
+    assert!(
+        matches!(
+            stopped.execution,
+            ExecutionReport::Partial { .. } | ExecutionReport::Failed { .. }
+        ),
+        "OutputBytes {limit} did not stop: {:?}",
+        stopped.execution
+    );
+    let body = non_comment_body(&stopped.text);
+    let has_interface = body.contains("@interface");
+    let has_nested_name = body.contains("@interface A");
+    let has_full_header = body.contains("public @interface A {");
+    let has_default = body.contains("default 0x1.19999ap0f");
+    assert!(
+        !has_interface || has_default,
+        "OutputBytes {limit} published @interface without its default:\n{body}"
+    );
+    assert!(
+        !has_nested_name || (has_full_header && has_default),
+        "OutputBytes {limit} published a partial nested annotation:\n{body}"
     );
 }

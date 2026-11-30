@@ -566,9 +566,22 @@ fn the_jvm_consumers_share_the_prepared_bundle_instead_of_copying_it() {
         !prepared.contains("constant_pool.clone()"),
         "and copies no constant pool per method: {prepared}"
     );
+    // The member half the identity read and a held header both finish through shares the bundle
+    // it was handed — the read's own, or the caller's — instead of copying it.
+    let unprepared = engine
+        .find("fn read_unprepared_driver_member(")
+        .expect("the unprepared member half of the driver read is in this file");
+    let unprepared = &engine[unprepared..];
+    let unprepared = &unprepared[..unprepared
+        .find("\n/// The existing input error for more than one exact raw member match")
+        .expect("the member half ends where the next helper begins")];
     assert!(
-        engine.contains("facts: Arc::clone(&read.header.facts),"),
-        "the direct read shares the bundle its own single read produced"
+        unprepared.contains("facts: Arc::clone(facts),"),
+        "the unprepared member half shares the bundle it was handed: {unprepared}"
+    );
+    assert!(
+        !unprepared.contains("constant_pool.clone()"),
+        "and copies no constant pool per method: {unprepared}"
     );
     // The single-method entry's own discipline is unchanged: the same one read, the same one decode
     // and the same declaration taken from the header facts that read holds.
