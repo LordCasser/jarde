@@ -58,6 +58,7 @@ use jarde_jvm::method_ir::{
     SsaTable, ValueId,
 };
 use jarde_reader::budget::{Budget, CountedBudgetDimension};
+use jarde_reader::classfile::{BootstrapMethodFacts, CpEntryFacts, CpEntryKind, cp_entry};
 use serde::Serialize;
 
 use crate::ast::Type;
@@ -65,7 +66,7 @@ use crate::build::dup_x1_operands;
 use crate::build::stack_operands;
 use crate::decode::Operations;
 use crate::evidence::Publication;
-use crate::facts::{CompareOp, ConstantValue, FieldAccess, InvokeKind, Operation};
+use crate::facts::{CompareOp, ConstantValue, DynamicSite, FieldAccess, InvokeKind, Operation};
 use crate::lambda::parse_method_bytes;
 use crate::pass::{CONCAT, Precondition, RuleVersion};
 use crate::refusal::{Gap, Refusal};
@@ -140,6 +141,32 @@ pub(crate) struct Cut {
     pub(crate) join_block: CanonicalBlockId,
 }
 
+/// One verified `java/lang/invoke/StringConcatFactory` `invokedynamic` site (P3 2c.22).
+///
+/// The proof comes solely from the class file's own `BootstrapMethods` entry, constant pool,
+/// `InvokeDynamic` descriptor, and SSA operand count: either `makeConcatWithConstants` with one
+/// `CONSTANT_String` recipe containing only literal text and `\u{0001}` dynamic placeholders matching
+/// the site descriptor's parameters (no `\u{0002}`, no extra bootstrap arguments), or `makeConcat`
+/// with zero bootstrap arguments. Every other shape stays unverified and falls through to the
+/// existing dynamic-site A04 refusal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct IndyConcatSite {
+    /// Dynamic parameter types from the `InvokeDynamic` entry's method descriptor, in stack order.
+    pub(crate) parameters: Vec<Type>,
+    /// Ordered concatenation parts: literal runs from the recipe interleaved with dynamic operand
+    /// indices `0..parameters.len()`.
+    pub(crate) parts: Vec<IndyConcatPart>,
+}
+
+/// One ordered piece of a verified `StringConcatFactory` concatenation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum IndyConcatPart {
+    /// A non-empty literal substring from the recipe.
+    Literal(String),
+    /// Dynamic operand `index` read off the stack in left-to-right order.
+    Dynamic(usize),
+}
+
 /// Every chain of one body, and the refusals of the ones that were not chains.
 ///
 /// # The plan is not the record (change `add-demand-driven-core-results`, D3)
@@ -153,6 +180,8 @@ pub(crate) struct Cut {
 pub(crate) struct Plan {
     chains: BTreeMap<u32, Chain>,
     owned: BTreeSet<u32>,
+    /// Verified `StringConcatFactory` `invokedynamic` sites keyed by instruction BCI (P3 2c.22).
+    indy_sites: BTreeMap<u32, IndyConcatSite>,
     /// Why a candidate chain was not presented, in BCI order: the internal decision every selection
     /// reports as a gap beside the records only a selected run materializes.
     refused: Vec<Refused>,
@@ -227,6 +256,7 @@ impl Plan {
         Self {
             chains: BTreeMap::new(),
             owned: BTreeSet::new(),
+            indy_sites: BTreeMap::new(),
             refused: Vec::new(),
         }
     }
@@ -249,6 +279,41 @@ impl Plan {
         self.chains.get(&bci)
     }
 
+    /// The verified `StringConcatFactory` site at one BCI, when one exists (P3 2c.22).
+    pub(crate) fn indy_at(&self, bci: u32) -> Option<&IndyConcatSite> {
+        self.indy_sites.get(&bci)
+    }
+
+    /// Scans the SSA body for verified `java/lang/invoke/StringConcatFactory` `invokedynamic`
+    /// sites under `budget` and records them on this plan (P3 2c.22).
+    ///
+    /// Sites that do not satisfy every precondition are simply omitted so they fall through to the
+    /// existing dynamic-site A04 refusal (or lambda recovery when bootstrapped by
+    /// `LambdaMetafactory`).
+    pub(crate) fn plan_indy_sites(
+        &mut self,
+        ssa: &SsaTable,
+        operations: &Operations,
+        bootstrap: &[BootstrapMethodFacts],
+        pool: &[CpEntryFacts],
+        budget: &mut Budget,
+    ) -> Result<(), StopReason> {
+        for block in ssa.blocks() {
+            for instruction in block.instructions() {
+                let bci = instruction.bci();
+                let Some(Operation::InvokeDynamic(site)) = operations.get(bci) else {
+                    continue;
+                };
+                if let Some(verified) = verify_indy_site(site, bootstrap, pool, budget, bci)?
+                    && stack_operands(instruction).len() == verified.parameters.len()
+                {
+                    self.indy_sites.insert(bci, verified);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The proved conditional cut a verified chain crosses in one block, when one does.
     ///
     /// A value produced in that block **before** the branch is read by consumers at or after the
@@ -267,11 +332,11 @@ impl Plan {
         self.refused.iter().map(Refused::gap)
     }
 
-    /// Whether this rule decided anything about this body: it verified a chain or refused a
-    /// candidate. The question the rule index is built from, and it does not depend on the evidence
-    /// selection or on a driver range.
+    /// Whether this rule decided anything about this body: it verified a chain, verified a
+    /// `StringConcatFactory` site, or refused a candidate. The question the rule index is built
+    /// from, and it does not depend on the evidence selection or on a driver range.
     pub(crate) fn answered(&self) -> bool {
-        !self.chains.is_empty() || !self.refused.is_empty()
+        !self.chains.is_empty() || !self.indy_sites.is_empty() || !self.refused.is_empty()
     }
 
     /// How many candidate chains the rule read, and how many of them it presented.
@@ -279,6 +344,47 @@ impl Plan {
         let presented = u64::try_from(self.chains.len()).unwrap_or(u64::MAX);
         let refused = u64::try_from(self.refused.len()).unwrap_or(u64::MAX);
         (presented + refused, presented)
+    }
+
+    /// Read-only proof-obligation drafts derived from this plan's already-decided chains,
+    /// `StringConcatFactory` sites, and refused candidates (JV-D).
+    pub(crate) fn proof_obligations(&self) -> Vec<crate::proof_obligation::ProofObligationDraft> {
+        let mut out =
+            Vec::with_capacity(self.chains.len() + self.indy_sites.len() + self.refused.len());
+        for chain in self.chains.values() {
+            out.push(crate::proof_obligation::ProofObligationDraft::proved(
+                RULE,
+                Some(chain.head),
+                chain_positions(chain),
+                format!(
+                    "verified {} concatenation chain ({} append(s))",
+                    chain.class,
+                    chain.appends.len()
+                ),
+            ));
+        }
+        for (&bci, site) in &self.indy_sites {
+            out.push(crate::proof_obligation::ProofObligationDraft::proved(
+                RULE,
+                Some(bci),
+                vec![bci],
+                format!(
+                    "verified StringConcatFactory dynamic concatenation ({} part(s))",
+                    site.parts.len()
+                ),
+            ));
+        }
+        for refused in &self.refused {
+            let record = refused.record();
+            out.push(crate::proof_obligation::ProofObligationDraft::unproved(
+                RULE,
+                Some(refused.head),
+                vec![refused.head],
+                record.code,
+                record.message,
+            ));
+        }
+        out
     }
 
     /// The owning records this plan publishes under `publication`, in BCI order, within the phase's
@@ -1012,7 +1118,7 @@ fn verify_four_conditional_strings(
     )?;
     // This certificate deliberately owns one complete method. A statement before, within or
     // after the chain would need a separate evaluation-position proof.
-    if all.len() != 33 || canonical.unreachable().len() != 0 {
+    if all.len() != 33 || !canonical.unreachable().is_empty() {
         return Ok(None);
     }
     // At most 64 value readers chase at most 16 Phi levels; each level scans the Phi
@@ -3150,6 +3256,119 @@ fn keeps_its_conversion(parameter: &Type) -> bool {
         // text `+` would write.
         _ => false,
     }
+}
+
+const REF_INVOKE_STATIC: u8 = 6;
+const INDY_CONCAT_OWNER: &[u8] = b"java/lang/invoke/StringConcatFactory";
+const INDY_MAKE_CONCAT: &[u8] = b"makeConcat";
+const INDY_MAKE_CONCAT_DESCRIPTOR: &[u8] = b"(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;";
+const INDY_MAKE_CONCAT_WITH_CONSTANTS: &[u8] = b"makeConcatWithConstants";
+const INDY_MAKE_CONCAT_WITH_CONSTANTS_DESCRIPTOR: &[u8] = b"(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;";
+
+/// Verifies whether one `invokedynamic` site is a supported `StringConcatFactory` concatenation
+/// (P3 2c.22).
+///
+/// Admits only:
+/// - `java/lang/invoke/StringConcatFactory.makeConcatWithConstants` (`REF_invokeStatic`) with
+///   exactly one bootstrap argument — a lossless `CONSTANT_String` recipe containing no `\u{0002}`
+///   and the same count of `\u{0001}` placeholders as the dynamic site descriptor's parameter count;
+/// - `java/lang/invoke/StringConcatFactory.makeConcat` (`REF_invokeStatic`) with zero bootstrap
+///   arguments.
+///
+/// Both forms require the dynamic site descriptor to return `Ljava/lang/String;`. Any other shape
+/// returns `Ok(None)` so the caller falls through to the existing dynamic-site path (lambda or A04
+/// refusal).
+pub(crate) fn verify_indy_site(
+    site: &DynamicSite,
+    bootstrap: &[BootstrapMethodFacts],
+    pool: &[CpEntryFacts],
+    budget: &mut Budget,
+    at: u32,
+) -> Result<Option<IndyConcatSite>, StopReason> {
+    poll(budget, Some(at))?;
+    charge(budget, CountedBudgetDimension::AnalysisSteps, 1, Some(at))?;
+    let Some(entry) = bootstrap.get(usize::from(site.bootstrap_index())) else {
+        return Ok(None);
+    };
+    let Ok(CpEntryKind::MethodHandle {
+        reference_kind,
+        reference_index,
+    }) = cp_entry(pool, entry.method_ref).map(|entry| &entry.kind)
+    else {
+        return Ok(None);
+    };
+    if *reference_kind != REF_INVOKE_STATIC {
+        return Ok(None);
+    }
+    let Ok(CpEntryKind::MethodRef {
+        owner,
+        name,
+        descriptor,
+        ..
+    }) = cp_entry(pool, *reference_index).map(|entry| &entry.kind)
+    else {
+        return Ok(None);
+    };
+    if owner.0.as_slice() != INDY_CONCAT_OWNER {
+        return Ok(None);
+    }
+    let with_constants = match (name.0.as_slice(), descriptor.0.as_slice()) {
+        (INDY_MAKE_CONCAT_WITH_CONSTANTS, INDY_MAKE_CONCAT_WITH_CONSTANTS_DESCRIPTOR) => true,
+        (INDY_MAKE_CONCAT, INDY_MAKE_CONCAT_DESCRIPTOR) => false,
+        _ => return Ok(None),
+    };
+    let Some((parameters, Some(Type::Reference(return_type)))) =
+        parse_method_bytes(&site.raw_descriptor().0)
+    else {
+        return Ok(None);
+    };
+    if return_type != "java.lang.String" {
+        return Ok(None);
+    }
+    let parts = if with_constants {
+        let [recipe_cp] = entry.arguments.as_slice() else {
+            return Ok(None);
+        };
+        let Ok(CpEntryKind::String { value, .. }) =
+            cp_entry(pool, *recipe_cp).map(|entry| &entry.kind)
+        else {
+            return Ok(None);
+        };
+        let Some(recipe) = value.to_unicode() else {
+            return Ok(None);
+        };
+        let mut literal = String::new();
+        let mut parts = Vec::new();
+        let mut dynamic_count = 0usize;
+        for ch in recipe.chars() {
+            poll(budget, Some(at))?;
+            charge(budget, CountedBudgetDimension::AnalysisSteps, 1, Some(at))?;
+            match ch {
+                '\u{0002}' => return Ok(None),
+                '\u{0001}' => {
+                    if !literal.is_empty() {
+                        parts.push(IndyConcatPart::Literal(std::mem::take(&mut literal)));
+                    }
+                    parts.push(IndyConcatPart::Dynamic(dynamic_count));
+                    dynamic_count += 1;
+                }
+                other => literal.push(other),
+            }
+        }
+        if !literal.is_empty() {
+            parts.push(IndyConcatPart::Literal(literal));
+        }
+        if dynamic_count != parameters.len() {
+            return Ok(None);
+        }
+        parts
+    } else {
+        if !entry.arguments.is_empty() {
+            return Ok(None);
+        }
+        (0..parameters.len()).map(IndyConcatPart::Dynamic).collect()
+    };
+    Ok(Some(IndyConcatSite { parameters, parts }))
 }
 
 /// The Java source spelling of an internal name.

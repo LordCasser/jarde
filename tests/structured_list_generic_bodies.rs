@@ -154,7 +154,7 @@ fn method_text_or_empty<'a>(report: &'a ClassSourceReport, method_name: &[u8]) -
         .unwrap_or("")
 }
 
-fn raw_body<'a>(method: &'a ClassSourceMethod) -> &'a RecoveryReport {
+fn raw_body(method: &ClassSourceMethod) -> &RecoveryReport {
     match &method.outcome {
         ClassSourceOutcome::Recovered { report, .. } => report,
         other => panic!(

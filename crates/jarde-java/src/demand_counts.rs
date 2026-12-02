@@ -38,10 +38,12 @@ const REGION_DETAILS: usize = 1;
 const RULE_DETAILS: usize = 2;
 #[cfg(test)]
 const NAME_DETAILS: usize = 3;
+#[cfg(test)]
+const PROOF_OBLIGATIONS: usize = 4;
 
 /// How many counters this port keeps.
 #[cfg(test)]
-const COUNTERS: usize = 4;
+const COUNTERS: usize = 5;
 
 // Every counter of the thread reading it, in the order the indices above name them.
 #[cfg(test)]
@@ -58,6 +60,7 @@ fn index(kind: RecoveryEvidenceKind) -> Option<usize> {
         RecoveryEvidenceKind::RuleDetails => Some(RULE_DETAILS),
         RecoveryEvidenceKind::NameDetails => Some(NAME_DETAILS),
         RecoveryEvidenceKind::ReadDetails => None,
+        RecoveryEvidenceKind::ProofObligations => Some(PROOF_OBLIGATIONS),
     }
 }
 
@@ -88,6 +91,7 @@ pub(crate) struct Built {
     pub(crate) region_details: u64,
     pub(crate) rule_details: u64,
     pub(crate) name_details: u64,
+    pub(crate) proof_obligations: u64,
 }
 
 #[cfg(test)]
@@ -99,6 +103,7 @@ impl Built {
             region_details: later.region_details - self.region_details,
             rule_details: later.rule_details - self.rule_details,
             name_details: later.name_details - self.name_details,
+            proof_obligations: later.proof_obligations - self.proof_obligations,
         }
     }
 
@@ -110,6 +115,7 @@ impl Built {
             RecoveryEvidenceKind::RuleDetails => self.rule_details,
             RecoveryEvidenceKind::NameDetails => self.name_details,
             RecoveryEvidenceKind::ReadDetails => 0,
+            RecoveryEvidenceKind::ProofObligations => self.proof_obligations,
         }
     }
 }
@@ -124,6 +130,7 @@ pub(crate) fn snapshot() -> Built {
             region_details: read[REGION_DETAILS],
             rule_details: read[RULE_DETAILS],
             name_details: read[NAME_DETAILS],
+            proof_obligations: read[PROOF_OBLIGATIONS],
         }
     })
 }

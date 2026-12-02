@@ -294,7 +294,7 @@ fn source_jar(classes: &[(String, Vec<u8>)], name: &str) -> (ClassSourceReport, 
     (report, observed())
 }
 
-fn channel<'a>(receipts: &'a [Receipt], kind: ProjectionKind) -> Vec<&'a Receipt> {
+fn channel(receipts: &[Receipt], kind: ProjectionKind) -> Vec<&Receipt> {
     receipts
         .iter()
         .filter(|receipt| receipt.channel == kind)

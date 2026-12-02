@@ -1489,7 +1489,7 @@ fn class_source_defaults_to_the_source_map_needed_by_derived_ranges() {
         let categories = report["evidence"]["categories"]
             .as_array()
             .expect("the status list is fixed-size");
-        assert_eq!(categories.len(), 5, "one entry per category: {report}");
+        assert_eq!(categories.len(), 6, "one entry per category: {report}");
         for category in categories {
             let expected = if category["kind"] == "source_map" {
                 map_state

@@ -206,6 +206,49 @@ impl Plan {
         !self.claimed.is_empty() || !self.refusals.is_empty()
     }
 
+    /// Read-only proof-obligation drafts derived from this plan's already-decided field accesses
+    /// (JV-D).
+    pub(crate) fn proof_obligations(
+        &self,
+        presented: &BTreeSet<u32>,
+    ) -> Vec<crate::proof_obligation::ProofObligationDraft> {
+        let mut out = Vec::with_capacity(self.claimed.len() + self.refusals.len());
+        for (evidence, _) in self.claimed.values() {
+            if presented.contains(&evidence.bci) {
+                out.push(crate::proof_obligation::ProofObligationDraft::proved(
+                    RULE,
+                    Some(evidence.bci),
+                    vec![evidence.bci],
+                    format!(
+                        "verified field access {}.{}",
+                        crate::facts::display_jvm_bytes(&evidence.owner),
+                        crate::facts::display_jvm_bytes(&evidence.name)
+                    ),
+                ));
+            } else {
+                let refusal = FieldRefusal::not_emitted(evidence.bci);
+                out.push(crate::proof_obligation::ProofObligationDraft::unproved(
+                    RULE,
+                    Some(evidence.bci),
+                    vec![evidence.bci],
+                    refusal.code,
+                    refusal.message,
+                ));
+            }
+        }
+        for (evidence, refusal) in &self.refusals {
+            let record = FieldRefusal::of(refusal, evidence.bci);
+            out.push(crate::proof_obligation::ProofObligationDraft::unproved(
+                RULE,
+                Some(evidence.bci),
+                vec![evidence.bci],
+                record.code,
+                record.message,
+            ));
+        }
+        out
+    }
+
     /// The owning records this plan publishes under `publication`, in BCI order, within the phase's
     /// remaining allowance.
     pub(crate) fn materialize(

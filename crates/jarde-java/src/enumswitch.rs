@@ -1013,7 +1013,7 @@ pub(crate) fn prove_enum_switch_map_initializer_group(
                 return shape("a selected table mapping value is not an integer constant");
             };
             if !used_pushes.contains(&key_bci)
-                || !seen_keys.insert(i64::from(*key))
+                || !seen_keys.insert(*key)
                 || !seen_constants.insert(constant.0.as_slice().to_vec())
             {
                 return shape(&format!(
@@ -1206,7 +1206,7 @@ pub(crate) fn prove_enum_switch_map_initializer_group(
             }
             table_store_bcis.push(store_bci);
             entries.push(EnumSwitchMapEntry {
-                key: i64::from(*key),
+                key: *key,
                 constant: constant.0.as_slice().to_vec(),
                 constant_field_bci: constant_bci,
                 ordinal_bci,
@@ -1397,6 +1397,35 @@ impl Plan {
             let refusal = EnumSwitchRefusal::of(refusal, *at);
             Gap::at(refusal.code, *at, refusal.message)
         })
+    }
+
+    /// Read-only proof-obligation drafts derived from this plan's already-decided enum switches
+    /// (JV-D).
+    pub(crate) fn proof_obligations(&self) -> Vec<crate::proof_obligation::ProofObligationDraft> {
+        let mut out = Vec::with_capacity(self.claimed.len() + self.refusals.len());
+        for (&at, (table, _)) in &self.claimed {
+            out.push(crate::proof_obligation::ProofObligationDraft::proved(
+                RULE,
+                Some(at),
+                vec![at],
+                format!(
+                    "verified enum switch dispatch table read {}.{}",
+                    crate::facts::display_jvm_bytes(&table.owner),
+                    crate::facts::display_jvm_bytes(&table.name)
+                ),
+            ));
+        }
+        for (at, refusal) in &self.refusals {
+            let record = EnumSwitchRefusal::of(refusal, *at);
+            out.push(crate::proof_obligation::ProofObligationDraft::unproved(
+                RULE,
+                Some(*at),
+                vec![*at],
+                record.code,
+                record.message,
+            ));
+        }
+        out
     }
 
     /// The owning records this plan publishes under `publication`, in BCI order, within the phase's

@@ -116,7 +116,7 @@ fn method<'a>(
         .unwrap_or_else(|| panic!("missing physical method {name}{descriptor}"))
 }
 
-fn body<'a>(method: &'a ClassSourceMethod) -> &'a RecoveryReport {
+fn body(method: &ClassSourceMethod) -> &RecoveryReport {
     match &method.outcome {
         ClassSourceOutcome::Recovered { report, .. } => report,
         other => panic!("the physical method has a recovery report: {other:?}"),

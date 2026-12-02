@@ -532,6 +532,47 @@ impl Sites {
         Ok(records)
     }
 
+    /// Read-only proof-obligation drafts derived from this plan's already-decided construction
+    /// sites and refusals (JV-D).
+    pub(crate) fn proof_obligations(
+        &self,
+        committed: &field::CommittedPresentations,
+    ) -> Vec<crate::proof_obligation::ProofObligationDraft> {
+        let mut out = Vec::with_capacity(self.sites.len() + self.refusals.len());
+        for site in &self.sites {
+            let mut positions = vec![site.head, site.constructor];
+            positions.extend(site.arguments.iter().copied());
+            if conditional_site_presented(site, committed) {
+                out.push(crate::proof_obligation::ProofObligationDraft::proved(
+                    NEW_RULE,
+                    Some(site.head),
+                    positions,
+                    format!("verified object construction at BCI {}", site.head),
+                ));
+            } else {
+                let refusal = NewRefusal::conditional_not_emitted(site);
+                out.push(crate::proof_obligation::ProofObligationDraft::unproved(
+                    NEW_RULE,
+                    Some(site.head),
+                    positions,
+                    refusal.code,
+                    refusal.message,
+                ));
+            }
+        }
+        for refused in &self.refusals {
+            let record = NewRefusal::of(&refused.refusal, refused.head);
+            out.push(crate::proof_obligation::ProofObligationDraft::unproved(
+                NEW_RULE,
+                Some(refused.head),
+                vec![refused.head],
+                record.code,
+                record.message,
+            ));
+        }
+        out
+    }
+
     /// The owning records this plan publishes under `publication`, in BCI order, within the phase's
     /// remaining allowance.
     pub(crate) fn materialize(
@@ -3105,6 +3146,36 @@ impl Prologues {
                 let shape = InitRefusal::of(refusal, Some(*bci));
                 Some(Gap::at(shape.code, *bci, shape.message))
             }
+        }
+    }
+
+    /// Read-only proof-obligation draft derived from this constructor-prologue verdict (JV-D).
+    pub(crate) fn proof_obligation(&self) -> Option<crate::proof_obligation::ProofObligationDraft> {
+        if !self.answered() {
+            return None;
+        }
+        let record = self.record();
+        let positions = record.bci.into_iter().collect();
+        if record.presented {
+            Some(crate::proof_obligation::ProofObligationDraft::proved(
+                INIT_RULE,
+                record.bci,
+                positions,
+                match &record.class {
+                    Some(class) => format!("verified constructor prologue for {class}"),
+                    None => "verified constructor prologue".to_owned(),
+                },
+            ))
+        } else if let Some(refusal) = record.refusal {
+            Some(crate::proof_obligation::ProofObligationDraft::unproved(
+                INIT_RULE,
+                record.bci,
+                positions,
+                refusal.code,
+                refusal.message,
+            ))
+        } else {
+            None
         }
     }
 

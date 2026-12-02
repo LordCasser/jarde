@@ -53,13 +53,8 @@ jobs:
           -A clippy::cloned_ref_to_slice_refs
           -A clippy::collapsible_if
           -A clippy::type_complexity
-          -A clippy::len_zero
           -A clippy::needless_borrow
-          -A clippy::useless_conversion
           -A clippy::large_enum_variant
-          -A clippy::question_mark
-          -A clippy::manual_range_patterns
-          -A clippy::needless_lifetimes
           -D warnings
 
       - name: Test bounded workspace runner

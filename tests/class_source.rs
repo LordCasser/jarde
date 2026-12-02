@@ -2102,8 +2102,7 @@ fn test_name_and_type_index(bytes: &[u8], name: &[u8], descriptor: &[u8]) -> u16
         candidates
             .into_iter()
             .find_map(|(candidate, name_index, descriptor_index)| {
-                (utf8[usize::from(name_index)] == name
-                    && utf8[usize::from(descriptor_index)] == descriptor)
+                (utf8[name_index] == name && utf8[descriptor_index] == descriptor)
                     .then_some(candidate)
             })
             .expect("the name-and-type entry exists in the pool"),
@@ -2149,7 +2148,7 @@ fn test_method_reference(bytes: &[u8], owner: &[u8], name: &[u8], descriptor: &[
                 cursor += 3;
                 index += 1;
             }
-            9 | 10 | 11 => {
+            9..=11 => {
                 references[index] = Some((
                     test_u16(bytes, cursor + 1) as u16,
                     test_u16(bytes, cursor + 3) as u16,
@@ -3915,7 +3914,7 @@ fn anonymous_superclass_refuses_unproved_mixed_parameter_roles() {
     );
     let replacement = b"(ILjava/lang/String;)V";
     assert_eq!(
-        usize::try_from(test_u16(&reordered, descriptor_offset + 1)).unwrap(),
+        test_u16(&reordered, descriptor_offset + 1),
         replacement.len()
     );
     reordered[descriptor_offset + 3..descriptor_offset + 3 + replacement.len()]
@@ -3951,11 +3950,7 @@ fn anonymous_superclass_refuses_multiple_sites_and_multiple_capture_fields() {
     let second_class_index = test_class_index(&multi_site, b"TwoMixedSites$2");
     let second_class_offset = test_cp_entry_offset(&multi_site, second_class_index);
     assert_eq!(multi_site[second_class_offset], 7);
-    test_put_u16(
-        &mut multi_site,
-        second_class_offset + 1,
-        usize::try_from(first_name_index).expect("the name index fits u16"),
-    );
+    test_put_u16(&mut multi_site, second_class_offset + 1, first_name_index);
     let snapshot = open(zip_of(&[
         (b"TwoMixedSites.class", &multi_site),
         (
@@ -9761,11 +9756,7 @@ fn anonymous_superclass_refuses_two_declaration_initializer_sites_in_one_method(
     let second_class_index = test_class_index(&multi_site, b"TwoDeclSites$2");
     let second_class_offset = test_cp_entry_offset(&multi_site, second_class_index);
     assert_eq!(multi_site[second_class_offset], 7);
-    test_put_u16(
-        &mut multi_site,
-        second_class_offset + 1,
-        usize::try_from(first_name_index).expect("the name index fits u16"),
-    );
+    test_put_u16(&mut multi_site, second_class_offset + 1, first_name_index);
     let patched = class_source_of(
         &open(zip_of(&[
             (b"TwoDeclSites.class", &multi_site),
@@ -9804,11 +9795,7 @@ fn anonymous_superclass_refuses_a_child_body_allocating_the_anonymous_class_itse
     let class_offset = test_cp_entry_offset(ANONYMOUS_SUPER_ARGS_CHILD, string_builder_class_index);
     let mut child = ANONYMOUS_SUPER_ARGS_CHILD.to_vec();
     assert_eq!(child[class_offset], 7);
-    test_put_u16(
-        &mut child,
-        class_offset + 1,
-        usize::try_from(self_name_index).expect("the name index fits u16"),
-    );
+    test_put_u16(&mut child, class_offset + 1, self_name_index);
     let root = class_source_of(
         &open(zip_of(&[
             (b"AnonymousSuperArgs.class", ANONYMOUS_SUPER_ARGS_ROOT),

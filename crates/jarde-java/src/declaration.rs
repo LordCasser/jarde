@@ -152,6 +152,32 @@ impl Plan {
     /// The declaration's own record, when the request selected rule records and the phase can pay
     /// for it: the one owning record of this rule, built after the artifact was committed.
     ///
+    /// Read-only proof-obligation draft derived from this member-declaration verdict (JV-D).
+    pub(crate) fn proof_obligation(&self) -> Option<crate::proof_obligation::ProofObligationDraft> {
+        if let Some(declaration) = &self.declaration {
+            Some(crate::proof_obligation::ProofObligationDraft::proved(
+                RULE,
+                None,
+                Vec::new(),
+                format!(
+                    "verified member declaration ({:?}) for {}",
+                    declaration.form, self.identity
+                ),
+            ))
+        } else if let Some(refusal) = &self.refusal {
+            let record = DeclarationRefusal::of(refusal, &self.identity);
+            Some(crate::proof_obligation::ProofObligationDraft::unproved(
+                RULE,
+                None,
+                Vec::new(),
+                record.code,
+                record.message,
+            ))
+        } else {
+            None
+        }
+    }
+
     /// The declaration states no driver position of its own — it is a verdict about the member — so
     /// a driver range neither selects nor drops it.
     pub(crate) fn materialize(

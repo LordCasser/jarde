@@ -685,16 +685,14 @@ fn declaration(name: &[u8], descriptor: &[u8]) -> &'static str {
 }
 
 fn recovered_class(engine: &Engine, fixture: &Fixture) -> String {
-    let mut source = String::from(
-        "public final class RecoveredNumericComparisons {\n".to_owned()
-            + "    static int calls;\n"
-            + "    static void resetCalls() { calls = 0; }\n"
-            + "    static int calls() { return calls; }\n"
-            + "    static long left(long value) { calls = calls * 10 + 1; return value; }\n"
-            + "    static long right(long value) { calls = calls * 10 + 2; return value; }\n"
-            + "    static long throwingLeft(long value) { calls = calls * 10 + 1; throw new IllegalStateException(\"left\"); }\n"
-            + "    static long throwingRight(long value) { calls = calls * 10 + 2; throw new IllegalStateException(\"right\"); }\n",
-    );
+    let mut source = "public final class RecoveredNumericComparisons {\n".to_owned()
+        + "    static int calls;\n"
+        + "    static void resetCalls() { calls = 0; }\n"
+        + "    static int calls() { return calls; }\n"
+        + "    static long left(long value) { calls = calls * 10 + 1; return value; }\n"
+        + "    static long right(long value) { calls = calls * 10 + 2; return value; }\n"
+        + "    static long throwingLeft(long value) { calls = calls * 10 + 1; throw new IllegalStateException(\"left\"); }\n"
+        + "    static long throwingRight(long value) { calls = calls * 10 + 2; throw new IllegalStateException(\"right\"); }\n";
     for &(name, descriptor, _) in DIRECT.iter().chain(EFFECTS.iter()) {
         let report = recover(engine, fixture, name, descriptor);
         assert!(report.produced(), "{}", report.text);

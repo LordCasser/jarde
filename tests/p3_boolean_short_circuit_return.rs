@@ -1,7 +1,7 @@
 //! Proved 0/1 short-circuit return chains keep Java's evaluation order as `&&` and `||`.
 
 use jarde::*;
-use std::{fs, path::PathBuf, process::Command, slice, time::SystemTime};
+use std::{fs, process::Command, slice, time::SystemTime};
 
 const CLASS: &[u8] = include_bytes!("fixtures/p3-boolean-short-circuit-return/v8/BoolValue.class");
 const EXPECTED: &str = include_str!("fixtures/p3-boolean-short-circuit-return/expected.txt");
@@ -98,7 +98,7 @@ fn run_class_source(source: &str, label: &str) -> String {
         String::from_utf8_lossy(&run.stderr)
     );
     let output = String::from_utf8(run.stdout).expect("output is UTF-8");
-    let _ = fs::remove_dir_all(PathBuf::from(root));
+    let _ = fs::remove_dir_all(root);
     output
 }
 

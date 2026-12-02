@@ -1074,7 +1074,7 @@ fn physical_invokes(bytes: &[u8], name: &[u8], descriptor: &[u8]) -> Vec<InvokeS
     .expect("the public bytecode inspector reads the selected body");
     let mut sites = Vec::new();
     for instruction in &inspection.instructions {
-        if !matches!(instruction.opcode, 0xb6 | 0xb7 | 0xb8 | 0xb9) {
+        if !matches!(instruction.opcode, 0xb6..=0xb9) {
             continue;
         }
         let index = instruction

@@ -8024,9 +8024,7 @@ pub fn static_fold_stored_type_anchor(
     source_bcis: &std::collections::BTreeSet<u32>,
     target_binary: &[u8],
 ) -> Option<u32> {
-    let Some(ssa) = ssa else {
-        return None;
-    };
+    let ssa = ssa?;
     for bci in source_bcis {
         let Some(store) = ssa
             .blocks()

@@ -246,6 +246,38 @@ impl Plan {
         Ok(candidate)
     }
 
+    /// Read-only proof-obligation draft derived from this plan's already-decided verdict (JV-D).
+    pub(crate) fn proof_obligation(&self) -> crate::proof_obligation::ProofObligationDraft {
+        let positions = self.call_bci.into_iter().chain(self.cast).collect();
+        if self.presented {
+            crate::proof_obligation::ProofObligationDraft::proved(
+                RULE,
+                self.call_bci,
+                positions,
+                match &self.forwarded {
+                    Some(target) => format!("verified bridge forward to {target}"),
+                    None => "verified bridge method forward".to_owned(),
+                },
+            )
+        } else if let Some(refusal) = &self.refusal {
+            crate::proof_obligation::ProofObligationDraft::unproved(
+                RULE,
+                self.call_bci,
+                positions,
+                refusal.code,
+                refusal.message.clone(),
+            )
+        } else {
+            crate::proof_obligation::ProofObligationDraft::unproved(
+                RULE,
+                self.call_bci,
+                positions,
+                "jre_bridge_unproved",
+                "bridge forward was not presented".to_owned(),
+            )
+        }
+    }
+
     /// The verdict's own record, when the request selected rule records and the phase can pay for
     /// it: the one owning record of this rule, built after the artifact was committed.
     ///

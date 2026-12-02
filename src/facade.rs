@@ -3049,7 +3049,7 @@ impl Engine {
                 != (ACC_ANNOTATION | ACC_INTERFACE | ACC_ABSTRACT)
             || flags & ACC_ENUM != 0
             || annotation_facts.stopped_at.is_some()
-            || annotation_facts.fields.len() != 0
+            || !annotation_facts.fields.is_empty()
             || annotation_facts.methods.len() != 1
         {
             return Ok((
@@ -4253,7 +4253,7 @@ impl Engine {
             || parent_facts.field_count != 0
             || !parent_facts.fields.is_empty()
             || parent_facts.methods.len() != 2
-            || parent_report.fields.len() != 0
+            || !parent_report.fields.is_empty()
             || parent_report.methods.len() != parent_facts.methods.len()
             || !matches!(parent_report.execution, ExecutionReport::Complete { .. })
             || site.method.owner != *parent_definition
@@ -15794,7 +15794,7 @@ fn project_generic_call_components(
                 }
             }
         }
-        return Err(stop.into());
+        return Err(stop);
     }
     // Identify every input that can participate in this transaction before the first metered
     // graph operation. The invokes and AST inventory are already captured, so this is a narrow
@@ -15860,7 +15860,7 @@ fn project_generic_call_components(
                 }
             }
         }
-        return Err(stop.into());
+        return Err(stop);
     }
     if !use_facts.complete {
         for input in &mut inputs {
@@ -21058,7 +21058,7 @@ fn project_class_source_static_member_family(
         || !matches!(child.execution, ExecutionReport::Complete { .. })
         || root.declaration.is_none()
         || child.declaration.is_none()
-        || child.fields.len() != 0
+        || !child.fields.is_empty()
     {
         return Ok(Err("static family physical proof is incomplete".to_owned()));
     }
@@ -21510,14 +21510,18 @@ fn project_class_source_generic_static_member_family(
             || read.facts.methods.len() != 3
             || read.facts.interfaces.len() != 1
             || read.facts.attributes.len() != 2
-            || child.declaration.as_ref().unwrap().annotation_uses.len() != 0
-            || child
+            || !child
+                .declaration
+                .as_ref()
+                .unwrap()
+                .annotation_uses
+                .is_empty()
+            || !child
                 .declaration
                 .as_ref()
                 .unwrap()
                 .annotation_refusals
-                .len()
-                != 0
+                .is_empty()
             || read
                 .facts
                 .super_class
@@ -21631,8 +21635,8 @@ fn project_class_source_generic_static_member_family(
             || parsed_field.ty != SignatureType::TypeVariable(b"T".to_vec())
             || field_report.declaration.is_none()
             || field_report.markers.len() != 1
-            || field_report.annotations.attributes.len() != 0
-            || field_report.type_annotations.attributes.len() != 0
+            || !field_report.annotations.attributes.is_empty()
+            || !field_report.type_annotations.attributes.is_empty()
         {
             return Err(refused(
                 "field Signature or physical declaration differs from T value",
@@ -21666,7 +21670,7 @@ fn project_class_source_generic_static_member_family(
         )?;
         if typed.access_flags != 0x0001
             || typed.attributes.len() != 2
-            || parsed_method.type_parameters.len() != 0
+            || !parsed_method.type_parameters.is_empty()
             || parsed_method.parameters.len() != 1
             || parsed_method.result != Some(SignatureType::Base(b'I'))
             || !parsed_method.throws.is_empty()
@@ -21810,10 +21814,10 @@ fn project_class_source_generic_static_member_family(
                 && matches!(analysis.execution, ExecutionReport::Complete { .. })
                 && report.produced() && report.quality == Quality::Structured && report.fallbacks.is_empty())
             || typed_report.declaration.is_none()
-            || typed_report.annotations.attributes.len() != 0
+            || !typed_report.annotations.attributes.is_empty()
             || typed_report.markers.len() != 1
-            || typed_report.parameter_annotations.attributes.len() != 0
-            || typed_report.type_annotations.attributes.len() != 0
+            || !typed_report.parameter_annotations.attributes.is_empty()
+            || !typed_report.type_annotations.attributes.is_empty()
         {
             return Err(refused(
                 "typed compareTo physical body or declaration is incomplete",

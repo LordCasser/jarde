@@ -97,7 +97,7 @@ fn method<'a>(
         })
         .unwrap_or_else(|| panic!("missing method {name}{descriptor}"))
 }
-fn recovery<'a>(m: &'a ClassSourceMethod) -> &'a RecoveryReport {
+fn recovery(m: &ClassSourceMethod) -> &RecoveryReport {
     match &m.outcome {
         ClassSourceOutcome::Recovered { report, .. } => report,
         other => panic!("method was not analyzed: {other:?}"),

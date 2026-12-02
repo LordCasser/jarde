@@ -87,7 +87,7 @@ fn source_default(snapshot: &ArtifactSnapshot, request: &ClassSourceRequest) -> 
     }
 }
 
-fn target<'a>(report: &'a ClassSourceReport) -> (&'a ClassSourceMethod, &'a RecoveryReport) {
+fn target(report: &ClassSourceReport) -> (&ClassSourceMethod, &RecoveryReport) {
     let method = report
         .methods
         .iter()
@@ -529,10 +529,8 @@ fn conditional_constructor_range_excluding_all_new_bcis_keeps_summary_and_text()
         .iter()
         .find(|instruction| instruction.bci == selected_bci)
         .expect("the selected mapped BCI is a physical instruction");
-    let excluded_range = BytecodeRange::new(
-        selected_bci,
-        selected_bci + u32::from(selected_instruction.width),
-    );
+    let excluded_range =
+        BytecodeRange::new(selected_bci, selected_bci + selected_instruction.width);
     let ranged = source_with_evidence(
         &snapshot,
         &request,

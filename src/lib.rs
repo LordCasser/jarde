@@ -66,9 +66,9 @@ pub use jarde_java::{
     BytecodeRange, ClassSourceMap, ClassSourceMapGap, ClassSourceMapGapKind, ClassSourceMapState,
     ClassSourceMetadataKind, ClassSourceMetadataOrigin, EvidenceCategory, EvidenceState, IrTable,
     LambdaCapture, LambdaForm, LambdaRecord, LambdaRefusal, MethodFacts, Precondition,
-    RecoveryContent, RecoveryEvidence, RecoveryEvidenceKind, RecoveryEvidenceRequest,
-    RecoveryFacts, RecoveryOutcome, RecoveryReport, RecoveryRequest, RegionRecord, RuleVersion,
-    SourceMap, SourceTarget, StopReason, recover,
+    ProofObligationOutcome, ProofObligationRecord, RecoveryContent, RecoveryEvidence,
+    RecoveryEvidenceKind, RecoveryEvidenceRequest, RecoveryFacts, RecoveryOutcome, RecoveryReport,
+    RecoveryRequest, RegionRecord, RuleVersion, SourceMap, SourceTarget, StopReason, recover,
 };
 
 pub mod bulk;

@@ -104,7 +104,7 @@ fn source_complete(
     }
 }
 
-fn target<'a>(report: &'a ClassSourceReport) -> (&'a ClassSourceMethod, &'a RecoveryReport) {
+fn target(report: &ClassSourceReport) -> (&ClassSourceMethod, &RecoveryReport) {
     let method = report
         .methods
         .iter()

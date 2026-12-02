@@ -261,9 +261,7 @@ pub(crate) fn local_declaration_source_type_name(
         }) {
             continue;
         }
-        let Some(last) = path.last() else {
-            return None;
-        };
+        let last = path.last()?;
         if path.len() < 2
             || last.binary_name != target.owner
             || last.definition != target.definition
@@ -291,13 +289,10 @@ pub(crate) fn local_declaration_source_type_name(
             let [outer, member] = pair else {
                 unreachable!("a two-element window has two elements")
             };
-            let Some(suffix) = member
+            let suffix = member
                 .source_name
                 .strip_prefix(&outer.source_name)
-                .and_then(|rest| rest.strip_prefix('.'))
-            else {
-                return None;
-            };
+                .and_then(|rest| rest.strip_prefix('.'))?;
             if member.enclosing_binary_name.as_ref() != Some(&outer.binary_name)
                 || !is_java_identifier(suffix)
             {
@@ -1923,7 +1918,7 @@ pub(crate) fn prove_debug_generic_locals(
         let Some(store) = code.instructions.iter().find(|fact| fact.bci == write.bci) else {
             continue;
         };
-        if write.bci.checked_add(u32::from(store.width)) != Some(start)
+        if write.bci.checked_add(store.width) != Some(start)
             || !matches!(operations.get(write.bci), Some(Operation::Store { slot }) if *slot == variable.slot())
         {
             continue;
@@ -4115,6 +4110,8 @@ pub(crate) fn direct_reference_write_type(
                 _ => None,
             }
         }
+        Operation::InvokeDynamic(site) => return_type_bytes(&site.raw_descriptor().0)
+            .filter(|ty| matches!(ty, Type::Reference(_))),
         Operation::Field {
             access: FieldAccess::Read,
             descriptor,

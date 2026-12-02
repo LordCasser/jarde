@@ -425,7 +425,7 @@ fn news<'a>(report: &'a ClassSourceReport, name: &str) -> &'a [jarde_java::init:
 }
 
 /// The one refusal one member's records state, and the record's own code.
-fn refusal<'a>(records: &'a [jarde_java::init::NewRecord], head: u32) -> (&'static str, &'a str) {
+fn refusal(records: &[jarde_java::init::NewRecord], head: u32) -> (&'static str, &str) {
     let record = records
         .iter()
         .find(|record| record.head == head)

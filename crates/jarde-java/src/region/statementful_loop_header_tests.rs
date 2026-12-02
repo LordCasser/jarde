@@ -184,10 +184,7 @@ fn make_walker<'a>(
     }
 }
 
-fn loop_at<'a>(
-    view: &'a NormalFlowView,
-    header_bci: u32,
-) -> (&'a CanonicalBlockId, &'a BTreeSet<usize>, usize) {
+fn loop_at(view: &NormalFlowView, header_bci: u32) -> (&CanonicalBlockId, &BTreeSet<usize>, usize) {
     (0..view.len())
         .find_map(|node| {
             let natural = view.loop_entered_at(node)?;

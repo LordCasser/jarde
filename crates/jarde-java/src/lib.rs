@@ -91,6 +91,7 @@ pub mod normal_flow;
 pub mod observation;
 pub mod pass;
 pub mod port;
+pub mod proof_obligation;
 pub mod region;
 pub mod report;
 pub mod source_map;
@@ -136,6 +137,7 @@ pub use field::{FieldRecord, FieldRefusal};
 pub use init::{InitRecord, InitRefusal, NewRecord, NewRefusal};
 pub use lambda::{LambdaCapture, LambdaForm, LambdaRecord, LambdaRefusal, type_of_component};
 pub use pass::{IrTable, Pass, Precondition, RuleVersion, SourceTarget};
+pub use proof_obligation::{ProofObligationOutcome, ProofObligationRecord};
 pub use report::{
     CallerPreviewRequest, CapturedOuterReadInput, CapturedParameterReadInput, OuterSuperCallInput,
     RecoveryContent, RecoveryOutcome, RecoveryReport, RecoveryRequest, RegionRecord,

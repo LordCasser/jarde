@@ -494,6 +494,9 @@ fn records(report: &RecoveryReport, kind: RecoveryEvidenceKind) -> Vec<String> {
         // therefore stated over the four categories this layer materializes, and that boundary is
         // this file's own, not the library's.
         RecoveryEvidenceKind::ReadDetails => Vec::new(),
+        RecoveryEvidenceKind::ProofObligations => {
+            report.proof_obligations.iter().map(document).collect()
+        }
     }
 }
 

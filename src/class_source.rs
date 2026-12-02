@@ -582,7 +582,7 @@ impl GenericCallProjectionState {
         if let Err(error) = budget.charge(CountedBudgetDimension::OutputBytes, rendered_bytes) {
             markers.truncate(old_marker_count);
             self.markers = markers;
-            return Err(error.into());
+            return Err(error);
         }
         let text = prefix_method_annotations(
             match placed {
@@ -684,7 +684,7 @@ impl GenericCallProjectionState {
         if let Err(error) = budget.charge(CountedBudgetDimension::OutputBytes, rendered_bytes) {
             all_markers.truncate(old_marker_count);
             self.markers = all_markers;
-            return Err(error.into());
+            return Err(error);
         }
         let text = prefix_method_annotations(
             block_member(
@@ -6174,9 +6174,7 @@ pub(crate) fn member_family_source_text(
         }
         // A source-target refusal records no body: no member is placed there, so the projection
         // states no edit at all.
-        let Some(body) = body else {
-            return None;
-        };
+        let body = body?;
         let has_body = !body.fields.is_empty() || !body.methods.is_empty();
         let (child_text, child_derived) = {
             let prepared = prepared_narrow_member(&member);

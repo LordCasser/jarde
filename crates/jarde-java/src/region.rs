@@ -8063,9 +8063,7 @@ impl<'a> Walker<'a> {
             };
             // The jumping arm is nothing but its bridge block: the one-transfer
             // run the re-elected join no longer stands for.
-            let Some(bridge_block) = run_single_block(run) else {
-                return None;
-            };
+            let bridge_block = run_single_block(run)?;
             if self.view.index_of(bridge_block) != Some(bridge) {
                 return None;
             }
@@ -8075,9 +8073,7 @@ impl<'a> Walker<'a> {
             if self.visited.contains(&nested_node) || frame.boundary == Some(nested_node) {
                 return None;
             }
-            let Some(nested_of) = self.view.loop_entered_at(nested_node) else {
-                return None;
-            };
+            let nested_of = self.view.loop_entered_at(nested_node)?;
             let nested_blocks = nested_of.blocks();
             if !nested_blocks.is_subset(blocks) {
                 return None;
@@ -13151,7 +13147,7 @@ impl<'a> Walker<'a> {
             || terminal.bci() != row.end_bci
             || terminal.opcode() != decoded_opcode
             || decoded_width == 0
-            || tail_end != row.end_bci.saturating_add(u32::from(decoded_width))
+            || tail_end != row.end_bci.saturating_add(decoded_width)
             || self.operations.get(terminal.bci()) != Some(&Operation::Return)
             || !(0xac..=0xb0).contains(&terminal.opcode())
             || terminal.reads().len() != 1
@@ -13309,7 +13305,7 @@ impl<'a> Walker<'a> {
             }
         }
         if !loop_nodes.contains(&header_node)
-            || self.view.successors(tail_node).len() != 0
+            || !self.view.successors(tail_node).is_empty()
             || self.view.predecessors(tail_node).is_empty()
             || self
                 .view
@@ -13440,7 +13436,7 @@ impl<'a> Walker<'a> {
                     .instructions
                     .iter()
                     .find(|instruction| instruction.bci == only.bci())
-                    .map(|instruction| instruction.bci + u32::from(instruction.width))
+                    .map(|instruction| instruction.bci + instruction.width)
                     .unwrap_or(0)
             || !matches!(self.operations.get(only.bci()), Some(Operation::Transfer))
             || self.view.successor_ids(bridge).as_slice() != [join.clone()]
@@ -13925,10 +13921,7 @@ impl<'a> Walker<'a> {
         frame: &Frame,
         expected: &BTreeSet<usize>,
     ) -> Result<Option<(Vec<Region>, Option<CanonicalBlockId>)>, StopReason> {
-        let (mut regions, mut next) = match self.region_at(start, frame) {
-            Ok(result) => result,
-            Err(stop) => return Err(stop),
-        };
+        let (mut regions, mut next) = self.region_at(start, frame)?;
         for _ in 0..expected.len() {
             let Some(at) = next.as_ref() else {
                 break;
@@ -13940,10 +13933,7 @@ impl<'a> Walker<'a> {
             {
                 break;
             }
-            let (tail, following) = match self.region_at(at, frame) {
-                Ok(result) => result,
-                Err(stop) => return Err(stop),
-            };
+            let (tail, following) = self.region_at(at, frame)?;
             if following.as_ref() == Some(at) || tail.is_empty() {
                 return Ok(None);
             }
@@ -19915,7 +19905,7 @@ impl<'a> Walker<'a> {
         let Some(inner_header) = self.view.id_of(inner_header_node).cloned() else {
             return Ok(None);
         };
-        if self.view.predecessors(handler_node).len() != 0
+        if !self.view.predecessors(handler_node).is_empty()
             || self.view.successors(handler_node).len() != 1
             || inner_header_node == outer_header_node
             || !outer_nodes.contains(&inner_header_node)
@@ -20007,7 +19997,7 @@ impl<'a> Walker<'a> {
                     .instructions
                     .iter()
                     .find(|instruction| instruction.bci == only.bci())
-                    .map(|instruction| instruction.bci + u32::from(instruction.width))
+                    .map(|instruction| instruction.bci + instruction.width)
                     .unwrap_or(0)
                 || !matches!(self.operations.get(only.bci()), Some(Operation::Transfer))
                 || !only.reads().is_empty()
@@ -23139,9 +23129,7 @@ impl<'a> Walker<'a> {
             }
             let preheader_block = self.view.id_of(*preheader)?;
             let initial_instructions = self.ssa.block(preheader_block)?.instructions();
-            let Some(initial) = initial_instructions.last() else {
-                return None;
-            };
+            let initial = initial_instructions.last()?;
             if !matches!(
                 self.operations.get(initial.bci()),
                 Some(Operation::Store { slot: target }) if *target == slot
@@ -23171,7 +23159,7 @@ impl<'a> Walker<'a> {
             else {
                 return None;
             };
-            let Some(producer) = self
+            let producer = self
                 .ssa
                 .block(producer_block)
                 .filter(|_| producer_block == preheader_block)
@@ -23180,10 +23168,7 @@ impl<'a> Walker<'a> {
                         .instructions()
                         .iter()
                         .find(|instruction| instruction.bci() == *producer_bci)
-                })
-            else {
-                return None;
-            };
+                })?;
             let [store_use] = self.ssa.value(stack_input).uses() else {
                 return None;
             };
@@ -30444,7 +30429,7 @@ mod tests {
             StopReason::Budget {
                 dimension: jarde_reader::budget::BudgetDimension::AnalysisSteps,
                 consumed: 0,
-                requested: u64::try_from(proof_steps).expect("measured proof charge fits u64"),
+                requested: proof_steps,
                 written: 0,
                 limit: proof_limit,
                 at: Some(header.bci()),

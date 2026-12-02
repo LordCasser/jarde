@@ -487,7 +487,7 @@ fn is_direct_parameter_load(
 }
 
 /// The SSA record of one instruction, read from the table's own blocks.
-fn instruction_at<'a>(ssa: &'a SsaTable, bci: u32) -> Option<&'a SsaInstruction> {
+fn instruction_at(ssa: &SsaTable, bci: u32) -> Option<&SsaInstruction> {
     ssa.blocks()
         .iter()
         .flat_map(|block| block.instructions())

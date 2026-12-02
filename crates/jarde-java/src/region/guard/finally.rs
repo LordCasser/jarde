@@ -6511,7 +6511,7 @@ fn flag_cleanup_copy(
     else {
         return None;
     };
-    if tail.len() != 0 && tail.len() != 7 {
+    if !tail.is_empty() && tail.len() != 7 {
         return None;
     }
     let [
@@ -6971,7 +6971,8 @@ pub(super) fn prove_flag_conditional_finally(
     };
     // The two copies are the same length: the read-modify-write core alone, or the core with the
     // same seven-instruction guarded-throw tail in both. Anything else is not this lowering.
-    if normal_tail.len() != handler_tail.len() || (normal_tail.len() != 0 && normal_tail.len() != 7)
+    if normal_tail.len() != handler_tail.len()
+        || (!normal_tail.is_empty() && normal_tail.len() != 7)
     {
         return Ok(None);
     }
@@ -7344,7 +7345,7 @@ fn local_null_cleanup_copy(
     let [test_load, branch, receiver_load, close, tail @ ..] = copy else {
         return None;
     };
-    if tail.len() != 0 && tail.len() != 7 {
+    if !tail.is_empty() && tail.len() != 7 {
         return None;
     }
     if facts.op(*test_load) != Some(&Operation::Load { slot })
@@ -7673,7 +7674,8 @@ pub(super) fn prove_local_null_conditional_finally(
     // The two copies are the same length: the four guarded-call instructions alone, or the core
     // with the same seven-instruction guarded-throw tail in both. Anything else is not this
     // lowering.
-    if normal_tail.len() != handler_tail.len() || (normal_tail.len() != 0 && normal_tail.len() != 7)
+    if normal_tail.len() != handler_tail.len()
+        || (!normal_tail.is_empty() && normal_tail.len() != 7)
     {
         return Ok(None);
     }
@@ -10616,7 +10618,7 @@ pub(super) fn prove_shared_join_finally(
             .map(|row| row.ordinal)
             .collect::<Vec<_>>()
             != expected
-            || (expected.len() > 0
+            || (!expected.is_empty()
                 && (matches!(facts.op(bci), Some(Operation::Return))
                     || (matches!(facts.op(bci), Some(Operation::Transfer))
                         && !(binding_row.is_some() && bci < named.end_bci))))
@@ -13010,7 +13012,7 @@ pub(crate) fn shared_finally_candidate(
     current: &CanonicalBlockId,
     budget: &mut Budget,
 ) -> Result<Option<Plan>, StopReason> {
-    if !FINALLY.admits(profile) || !matches!(handlers.len(), 1 | 2 | 3 | 4 | 5) {
+    if !FINALLY.admits(profile) || !matches!(handlers.len(), 1..=5) {
         return Ok(None);
     }
     if handlers.len() == 1 {

@@ -34,23 +34,31 @@
    - `crates/jarde-java/src/region.rs`（`implicit_tail_latch_origin`）：按 JVMS §6.5 允许 `try` 包裹循环尾跳转块上已由 `frame.named_catch_rows` 认领的异常边，闭合 Loop5 BCI `103` 缺口；
    - `crates/jarde-java/src/method_build/lower.rs`（`Builder::block`）：保留合并基本块内非终结直落 `goto`/`goto_w` 派生来源，闭合 Loop3 BCI `88` 缺口；
    - 两项均经冻结回归与改名/改值/位移变形重编译运行验证通过。
-4. **Clippy 机械清债（CI 例外表 `29 → 11`）**：
-   - 清零并从 `.github/workflows/ci.yml` 永久移除 18 项 Clippy 例外，更新 `docs/clippy-debt.md`。
+4. **Clippy 机械清债（CI 例外表 `29 → 6`）**：
+   - 两波累计清零并从 `.github/workflows/ci.yml` 永久移除 23 项 Clippy 例外（第一波 18 项 + 第二波 `len_zero`/`manual_range_patterns`/`needless_lifetimes`/`question_mark`/`useless_conversion` 5 项），更新 `docs/clippy-debt.md`。
 5. **`JV-B`（Artifact 级 `.java` 源码树与机器可读 Manifest 交付）**：
    - 新增库侧薄交付适配 `src/source_tree.rs`（`Engine::export_source_tree`、`SourceTreeRequest`、`SourceTreeManifest`、`SourceTreePathPolicy`），复用于现有 `list_class_declarations`、`list_class_candidates`、`class_source` 与 `ArtifactSnapshot::read_entry`，不新建调度器或恢复器；
    - 支持 CLASS/JAR/WAR、嵌套容器、MR-JAR、重复类（默认物理消歧不静默覆盖，亦支持严格拒冲突）、已证嵌套类折叠映射、非 BMP MUTF-8 类名、显式可选预算计费资源复制、严格路径穿越拒绝与诚实停止/I/O 失败传播；
    - 新增薄 CLI 命令 `jarde-cli source-tree` 与 JSON `Operation::SourceTree`，由 `tests/jvb_source_tree_delivery.rs` 与 `crates/jarde-cli/tests/source_tree_cli.rs` 验证通过。
+6. **`2c.22` / `JV-C.2`（现代 `StringConcatFactory` 恢复）**：
+   - 在 `crates/jarde-java/src/{concat.rs,report.rs,method_build/lower.rs,types/locals.rs}` 实现 `StringConcatFactory.makeConcatWithConstants` 与 `makeConcat` 到既有 `ExprKind::Concat`（`+`）的结构化证明与降低，零新增区域/表达式；严格保持 `\u{0002}`、多余引导参数、占位失配的既有 A04（`jre_lambda_bootstrap`）拒绝，不误判 lambda，不改动 `--release 8` `StringBuilder` 链，`RECOVERY_SEMANTICS` 升至 `84`；
+   - 由 `tests/recover_indy_string_concat.rs`（6/6）以未改 major 的真实 `javac 23` / `--release 17` / `--release 8` 与合法 Java 11 `makeConcat` 类完成整类重编、`java -Xverify:all` 运行等价、完整 `SourceMap` BCI 覆盖、同源变形及负例/取消验证。
+7. **`JV-D`（`RecoveryEvidence` 只读 Proof-Obligation 观察）**：
+   - 新增 `crates/jarde-java/src/proof_obligation.rs`（`ProofObligationOutcome::{Proved, Unproved}`、`ProofObligationRecord`），在 `RecoveryEvidenceKind` 扩展第 6 类 `ProofObligations`（`"proof_obligations"`），在 commit 后 `EvidencePhase` 从既有规则计划与区域 fallback 派生只读观察，不新建 shadow SSA、不重跑证明、不改变核心正文/诊断/计费，严格遵守 D3 预算计费与截断/停止及 `BytecodeRange`/`expected_artifact` 合同；
+   - 由 `tests/jvd_proof_obligations.rs`（3/3）及 `d1_evidence_selection`（8/8）、`d3_artifact_binding`（16/16）、`d5_semantic_comparison`（4/4）验证未观测、拒绝、截断、取消、同 BCI 不同物理方法身份与多选单一致。
+8. **`JV-A`（三编译器 Profile 语义回归矩阵）**：
+   - 新增 `tests/jva_compiler_profile_matrix.rs`，显式分离 `native-javac8`（Corretto `1.8.0_432`，缺工具计入 `skipped_missing_tool` 而非通过）、`modern-javac-release8`（`javac --release 8`）与 `modern-javac-native`（未改 major 的现代原生 `javac`），固定输入 digest 与编译器版本，隔离 classpath 原样重编并执行 `-Xverify:all` 运行值/异常/副作用与反射元数据对照；
+   - 覆盖多参数捕获顺序与词法上下文、`<clinit>`/字段/构造委托初始化序、泛型接口/合成桥与反射签名、异常/短路/拼接副作用序、多使用点方法引用与同类多 lambda 工厂，以及显式单列的 A04 负例、JEP 181 边界与取消/证据选择门禁。
 
 ---
 
 ## 3. 剩余待推进路线（按优先级拆独立闭环）
 
-1. **`JV-A`（Compiler Profile 语义回归扩展）**：将 native javac8 与现代 javac `--release 8` 隔离重编对照系统化纳入现有回归，覆盖同 helper 多使用点、捕获顺序与反射签名。
-2. **`JV-C`（现代 Java 源码恢复子集）**：
-   - 先做 `StringConcatFactory.makeConcatWithConstants` / `makeConcat`（对应 `present-proved-java-structure` 2c.22，不依赖 record/sealed）；
-   - 随后依次推进 `record` / `sealed` 声明、switch expression、Java 21 pattern 子集（须真实 Java 17/21 产物与版本门验收）。
-3. **`JV-D`（Proof-Obligation 观察）**：在现有 `RecoveryEvidence` / `RuleDetails` 预算合同上补充只读证明观察，不重跑证明、不改变核心计费与正文。
-4. **剩余技术债增量收敛**：
-   - `.github/workflows/ci.yml` 剩余 11 项 Clippy 例外（高密度/结构项：`too_many_arguments`、`needless_borrow`、`type_complexity`、`collapsible_if`、`cloned_ref_to_slice_refs`、`len_zero`、`useless_conversion`、`large_enum_variant`、`question_mark`、`needless_lifetimes`、`manual_range_patterns`）；
+1. **`JV-C`（现代 Java 源码恢复子集）**：
+   - `2c.22` / `JV-C.2`（`StringConcatFactory`）已完成；
+   - 随后依次推进 `record` / `sealed` 声明、switch expression、Java 21 pattern 子集（须真实 Java 17/21 产物与版本门验收），以及 JEP 181（Java 11+）`REF_invokeVirtual` 私有实例 lambda helper 伴生体处理。
+2. **剩余技术债增量收敛**：
+   - `.github/workflows/ci.yml` 剩余 6 项 Clippy 例外（高密度/结构项：`too_many_arguments`、`needless_borrow`、`type_complexity`、`collapsible_if`、`cloned_ref_to_slice_refs`、`large_enum_variant`）；
+   - `src/facade.rs:10060` 开放域单 `.class` 下 `plan_class_source_lambda_inline` 返回 `Some` 时未回退到 `$jarde` 重命名（实测 `JV-A` 暴露的既有边界，按独立闭环拆分处理）；
    - `crates/jarde-java/src/report.rs` 剩余 102 处 `#[doc(hidden)]` 收窄与 `src/facade.rs` 生产逻辑按职责拆分；
-   - `openspec/changes/present-proved-java-structure/tasks.md` 剩余 9 项 Java 8 边角语法（`2b.6`、`2c.22`、`2.13`、`2.11`、`2.16b`、`2c.30`、`3.1`、`3.2`、`5.2`）。
+   - `openspec/changes/present-proved-java-structure/tasks.md` 剩余 7 项 Java 8 边角语法（`2b.6`、`2.13`、`2.11`、`2.16b`、`3.1`、`3.2`、`5.2`）。

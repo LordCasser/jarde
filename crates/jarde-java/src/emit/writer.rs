@@ -1011,10 +1011,7 @@ pub fn render_narrow_member_unit(member: NarrowMemberUnit<'_>) -> Option<NestedC
         if let Some(staged) = staged_methods.iter().find(|row| row.index == method_index) {
             let staged = &staged.declaration;
             if identity.name.0 == b"<init>" && capture_field_index.is_none() {
-                let Some(local_start) = constructor_declaration_name_start(staged.text, old_name)
-                else {
-                    return None;
-                };
+                let local_start = constructor_declaration_name_start(staged.text, old_name)?;
                 let mut projected_text = staged.text.to_owned();
                 let mut projected_derived = staged.derived.to_vec();
                 let local_end = local_start + old_name.len();
@@ -1303,10 +1300,7 @@ fn render_folded_member_unit(member: FoldedMemberUnit<'_>) -> Option<NestedClass
         if method_identity.name.0 == b"<init>" {
             let mut staged_text = source_text.to_owned();
             let mut staged_derived = source_derived.to_vec();
-            let Some(local_start) = constructor_declaration_name_start(&staged_text, old_name)
-            else {
-                return None;
-            };
+            let local_start = constructor_declaration_name_start(&staged_text, old_name)?;
             let local_end = local_start + old_name.len();
             staged_text.replace_range(local_start..local_end, simple_name);
             staged_derived.push(MemberFamilyDerivedProjection {
@@ -1330,9 +1324,7 @@ fn render_folded_member_unit(member: FoldedMemberUnit<'_>) -> Option<NestedClass
                 // the facade staged after this list move by exactly the bytes dropped, plus
                 // the rename's own delta.
                 let list_start = local_start + simple_name.len() + "(".len();
-                let Some(drop) = top_level_parameter_end(&staged_text, list_start) else {
-                    return None;
-                };
+                let drop = top_level_parameter_end(&staged_text, list_start)?;
                 let name_delta = simple_name.len() as isize - old_name.len() as isize;
                 staged_text.replace_range(list_start..drop, "");
                 shift_derived_ranges(
@@ -1343,9 +1335,7 @@ fn render_folded_member_unit(member: FoldedMemberUnit<'_>) -> Option<NestedClass
                 // The hidden capture write keeps the declaration header through the `{` after the
                 // parameter list. A newline in that header, an unmatched list, or a missing `{`
                 // refuses the fold instead of publishing a cut-off range.
-                let Some(header_end) = constructor_header_end(&staged_text, list_start) else {
-                    return None;
-                };
+                let header_end = constructor_header_end(&staged_text, list_start)?;
                 if staged_text.as_bytes()[local_start..header_end - 1].contains(&b'\n') {
                     return None;
                 }

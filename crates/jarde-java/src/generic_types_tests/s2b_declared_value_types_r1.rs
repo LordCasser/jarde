@@ -1106,7 +1106,7 @@ fn method_local_stores(ir: &MethodIr) -> Vec<(u32, u16)> {
         .iter()
         .zip(code.operands())
         .filter_map(|(instruction, operands)| {
-            matches!(instruction.opcode, 0x36..=0x3a | 0x3b..=0x4e)
+            matches!(instruction.opcode, 0x36..=0x4e)
                 .then(|| operands.local.map(|local| (instruction.bci, local.index)))
                 .flatten()
         })

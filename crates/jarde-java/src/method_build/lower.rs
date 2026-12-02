@@ -6525,10 +6525,7 @@ impl<'a> Builder<'a> {
                 // rest — written with the same `StmtKind::Try` a proved copy's own
                 // presentation is, the mid cleanup as its `finally` body.
                 if let Some(finally) = inner_finally {
-                    let finally_body = match self.body_range(finally.normal_cleanup()) {
-                        Ok(statements) => statements,
-                        Err(stop) => return Err(stop),
-                    };
+                    let finally_body = self.body_range(finally.normal_cleanup())?;
                     let split = finally.split().min(declarations.len());
                     let inner_resources = declarations.split_off(split);
                     let inner_origin = plan
@@ -9117,10 +9114,7 @@ impl<'a> Builder<'a> {
             {
                 return None;
             }
-            let Some(iterator_variable) = self.reuse.variable_at(*iterator_slot, init_store_bci)
-            else {
-                return None;
-            };
+            let iterator_variable = self.reuse.variable_at(*iterator_slot, init_store_bci)?;
             let named_catch_slot = if self
                 .declarations
                 .placements
@@ -12586,6 +12580,15 @@ impl<'a> Builder<'a> {
                 if consumed {
                     return Ok(());
                 }
+                if self.chains.indy_at(at).is_some() {
+                    return self.fallback(
+                        self.quoted_bcis(at),
+                        format!(
+                            "nothing in this method reads the string concatenation at BCI {at}, so the invocation the site makes has no place in the body"
+                        ),
+                        at,
+                    );
+                }
                 match self.lambda_expr(at, instruction, site, false) {
                     Ok(_) => Ok(()),
                     Err(reason) => self.fallback(vec![at], &reason, at),
@@ -14716,6 +14719,9 @@ impl<'a> Builder<'a> {
                                 "no names record for the dynamic site at BCI {bci}"
                             ).into());
                         };
+                        if let Some(plan) = self.chains.indy_at(bci) {
+                            return self.indy_concat_expr(bci, instruction, site, plan, at, depth);
+                        }
                         // A value is being rendered *because* something consumes it.
                         self.lambda_expr(bci, instruction, site, true)
                     }
@@ -18432,6 +18438,11 @@ impl<'a> Builder<'a> {
                 | Operation::ArrayLength
                 | Operation::NewArray { .. },
             ) => true,
+            // A verified `StringConcatFactory` site renders each dynamic stack operand directly
+            // into its `+` expression in left-to-right order (P3 2c.22). Every other dynamic site
+            // stays `false` so unverified or lambda sites keep their existing statement deferral
+            // boundary.
+            Some(Operation::InvokeDynamic(_)) => self.chains.indy_at(bci).is_some(),
             _ => false,
         }
     }
@@ -19205,6 +19216,97 @@ impl<'a> Builder<'a> {
                 set.plus_derived(Origin::derived(*bci))
             });
         Ok(Expr::new(ExprKind::Concat { parts }, origin))
+    }
+
+    /// Renders one verified `java/lang/invoke/StringConcatFactory` `invokedynamic` site as the
+    /// existing `+` concatenation expression ([`ExprKind::Concat`], P3 2c.22).
+    ///
+    /// Dynamic operands are rendered in exact left-to-right stack order and checked at `at`
+    /// (P3-R8). When the site produces a single dynamic `String` operand with no surrounding
+    /// recipe literals (such as `"" + s` compiled to recipe `\u{0001}`), an explicit empty `""`
+    /// part is prepended so `null` still converts to `"null"` instead of returning bare `arg0`.
+    pub(crate) fn indy_concat_expr(
+        &mut self,
+        bci: u32,
+        instruction: &SsaInstruction,
+        site: &DynamicSite,
+        plan: &concat::IndyConcatSite,
+        at: u32,
+        depth: usize,
+    ) -> Result<Expr, ValueRenderFailure> {
+        let operands = stack_operands(instruction);
+        if operands.len() != plan.parameters.len() {
+            return Err(format!(
+                "the dynamic concatenation at BCI {bci} reads {} stack operand(s), but its descriptor declares {}",
+                operands.len(),
+                plan.parameters.len(),
+            )
+            .into());
+        }
+        let site_origin = OriginSet::new(Origin::direct(bci).with_cp(site.cp()));
+        let string_type = Type::Reference("java.lang.String".to_owned());
+        let object_type = Type::Reference("java.lang.Object".to_owned());
+        let mut parts: Vec<ConcatPart> = Vec::with_capacity(plan.parts.len());
+        for part in &plan.parts {
+            match part {
+                concat::IndyConcatPart::Literal(text) => {
+                    let literal = Expr::new(ExprKind::Str(text.clone()), site_origin.clone());
+                    parts.push(ConcatPart::new(string_type.clone(), literal));
+                }
+                concat::IndyConcatPart::Dynamic(index) => {
+                    let parameter = &plan.parameters[*index];
+                    let (_, value) = operands[*index];
+                    let mut rendered = self.render_value(value, at, depth + 1)?.derived_from(bci);
+                    if parameter == &Type::Boolean {
+                        if !(self.boolean_literal(value)
+                            || self.boolean_proven(value, at)
+                            || rendered.presented == Some(Type::Boolean))
+                        {
+                            return Err(format!(
+                                "the dynamic concatenation at BCI {bci} takes `boolean` for operand {index}, and this layer has no evidence that the value it reads at BCI {at} is a boolean"
+                            )
+                            .into());
+                        }
+                        rendered = boolean_spelling(rendered);
+                    }
+                    rendered = meeting_position(
+                        rendered,
+                        parameter,
+                        &format!(
+                            "the dynamic concatenation at BCI {bci} takes `{}` for operand {index}",
+                            parameter.spell()
+                        ),
+                        Widening::Text,
+                    )?;
+                    // A `String` parameter whose rendered expression carries no `String` static
+                    // type (such as `null`) cannot start a Java `+` chain on its own without
+                    // `"" +`: mark the part as `Object` so the emitter opens string context.
+                    let part_parameter = if parameter == &string_type
+                        && rendered.presented.as_ref() != Some(&string_type)
+                    {
+                        object_type.clone()
+                    } else {
+                        parameter.clone()
+                    };
+                    parts.push(ConcatPart::new(part_parameter, rendered));
+                }
+            }
+        }
+        if parts.is_empty() {
+            return Ok(Expr::new(ExprKind::Str(String::new()), site_origin));
+        }
+        if matches!(plan.parts.as_slice(), [concat::IndyConcatPart::Dynamic(_)])
+            && parts[0].is_a_string()
+        {
+            parts.insert(
+                0,
+                ConcatPart::new(
+                    string_type,
+                    Expr::new(ExprKind::Str(String::new()), site_origin.clone()),
+                ),
+            );
+        }
+        Ok(Expr::new(ExprKind::Concat { parts }, site_origin))
     }
 
     /// Renders one dynamic call site as a lambda or a method reference — or refuses it and records

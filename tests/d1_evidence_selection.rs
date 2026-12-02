@@ -191,6 +191,7 @@ fn evidence_agrees(report: &RecoveryReport) -> bool {
         }
         RecoveryEvidenceKind::NameDetails => report.aliased_names.len(),
         RecoveryEvidenceKind::ReadDetails => 0,
+        RecoveryEvidenceKind::ProofObligations => report.proof_obligations.len(),
     };
     RecoveryEvidenceKind::ALL.into_iter().all(|kind| {
         let held = held(kind) as u64;
@@ -217,6 +218,7 @@ fn optional_records(report: &RecoveryReport) -> usize {
         + usize::from(report.declaration.is_some())
         + report.source_map.len()
         + report.aliased_names.len()
+        + report.proof_obligations.len()
         + report.rules.len()
 }
 

@@ -751,7 +751,7 @@ fn divide_before_protected_call_stays_fallback() {
     assert!(
         matches!(
             opcode_at(&patched, "test", DIVIDE_DESCRIPTOR, body),
-            0xb6 | 0xb7 | 0xb8 | 0xb9
+            0xb6..=0xb9
         ),
         "the protected range must open on the call that consumes the division"
     );
@@ -915,7 +915,7 @@ fn stored_outside_divide_stays_fallback() {
     assert!(
         matches!(
             opcode_at(&patched, "test", DIVIDE_DESCRIPTOR, call),
-            0xb6 | 0xb7 | 0xb8 | 0xb9
+            0xb6..=0xb9
         ),
         "the load is followed by the protected call"
     );
@@ -1572,7 +1572,7 @@ fn protect_from_the_negation(bytes: &[u8], method: &str, descriptor: &str) -> Ve
 }
 
 fn is_invoke(opcode: u8) -> bool {
-    matches!(opcode, 0xb6 | 0xb7 | 0xb8 | 0xb9)
+    matches!(opcode, 0xb6..=0xb9)
 }
 
 /// `goto` at BCI 0, target the instruction that used to be first. Branch offsets are unchanged
@@ -1989,7 +1989,7 @@ fn adjust_first_frame(info: &mut [u8], delta: u32) {
         info[2] = u8::try_from(64 + updated).expect("frame");
         return;
     }
-    if matches!(frame, 247 | 248 | 249 | 250 | 251 | 252 | 253 | 254 | 255) {
+    if matches!(frame, 247..=255) {
         let offset = u32::from(u16::from_be_bytes([info[3], info[4]]));
         info[3..5].copy_from_slice(&u16::try_from(offset + delta).expect("offset").to_be_bytes());
     }

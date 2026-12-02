@@ -97,6 +97,6 @@ Rust/Clippy1.99.1 的完整 workspace/all-targets/all-features 严格检查已�
 
 同一代码另通过受影响的688个原生测试：feature-enabled 根层选定6项、p3_scope12项、shared prepared callee4项、Java库621项、两个S2b套件45项；默认栈、源码冻结、target清理。全量双seed执行属于后续独立回归门，不由Clippy或本组选定测试替代。
 
-## 2026-11-30 机械项清债（CI 例外表 29 → 11）
+## 2026-11-30 机械项清债（CI 例外表 29 → 6）
 
-清零并从 `.github/workflows/ci.yml` 永久移除 18 项 Clippy 例外（`map_clone`、`unneeded_struct_pattern`、`filter_map_bool_then`、`replace_box`、`map_identity`、`redundant_slicing`、`unnecessary_mut_passed`、`comparison_to_empty`、`redundant_locals`、`unnecessary_to_owned`、`unnecessary_get_then_check`、`if_same_then_else`、`redundant_guards`、`unnecessary_unwrap`、`single_element_loop`、`needless_option_as_deref`、`filter_next`、`op_ref`），剩余 11 项高密度/结构性例外继续留在 CI 例外表中按所属模块增量收敛。
+第一波清零并从 `.github/workflows/ci.yml` 永久移除 18 项 Clippy 例外（`map_clone`、`unneeded_struct_pattern`、`filter_map_bool_then`、`replace_box`、`map_identity`、`redundant_slicing`、`unnecessary_mut_passed`、`comparison_to_empty`、`redundant_locals`、`unnecessary_to_owned`、`unnecessary_get_then_check`、`if_same_then_else`、`redundant_guards`、`unnecessary_unwrap`、`single_element_loop`、`needless_option_as_deref`、`filter_next`、`op_ref`）；第二波继续清零并永久移除 5 项机械例外（`len_zero`、`manual_range_patterns`、`needless_lifetimes`、`question_mark`、`useless_conversion`）。剩余 6 项高密度/结构性例外（`too_many_arguments`、`cloned_ref_to_slice_refs`、`collapsible_if`、`type_complexity`、`needless_borrow`、`large_enum_variant`）留在 CI 例外表中按所属模块增量收敛。

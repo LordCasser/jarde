@@ -119,7 +119,7 @@ pub const ARTIFACT_SCHEMA: u16 = 14;
 /// superclass children and inline `<clinit>` `$VALUES` enums prove under both JDK 8 and
 /// JDK 23 `--release 8`; member-inner call and generic-diamond proofs drop literal `make`/`V`/`T`
 /// names.
-pub const RECOVERY_SEMANTICS: u16 = 83;
+pub const RECOVERY_SEMANTICS: u16 = 84;
 
 /// Actual Java and optional facade implementations participating in this recovery.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

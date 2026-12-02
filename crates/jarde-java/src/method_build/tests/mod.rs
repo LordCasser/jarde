@@ -10858,7 +10858,7 @@ fn cf12_switch_scope_id(canonical: &CanonicalCfg, bci: u32) -> CanonicalBlockId 
     matches.into_iter().next().expect("one checked match")
 }
 
-fn cf12_switch_scope_source_block<'a>(ssa: &'a SsaTable, source_bci: u32) -> &'a CanonicalBlockId {
+fn cf12_switch_scope_source_block(ssa: &SsaTable, source_bci: u32) -> &CanonicalBlockId {
     let mut matches = ssa
         .blocks()
         .iter()
@@ -10874,7 +10874,7 @@ fn cf12_switch_scope_source_block<'a>(ssa: &'a SsaTable, source_bci: u32) -> &'a
     block.block()
 }
 
-fn cf12_switch_break_mut<'a>(region: &'a mut Region, source_bci: u32) -> Option<&'a mut Region> {
+fn cf12_switch_break_mut(region: &mut Region, source_bci: u32) -> Option<&mut Region> {
     match region {
         Region::SwitchBreak {
             source_bci: found, ..
@@ -10918,10 +10918,7 @@ fn cf12_switch_break_mut<'a>(region: &'a mut Region, source_bci: u32) -> Option<
     }
 }
 
-fn cf12_switch_break_in_regions<'a>(
-    regions: &'a mut [Region],
-    source_bci: u32,
-) -> Option<&'a mut Region> {
+fn cf12_switch_break_in_regions(regions: &mut [Region], source_bci: u32) -> Option<&mut Region> {
     regions
         .iter_mut()
         .find_map(|region| cf12_switch_break_mut(region, source_bci))
@@ -10941,7 +10938,6 @@ fn cf12_region_blocks(regions: &[Region]) -> Vec<CanonicalBlockId> {
     let mut blocks = regions
         .iter()
         .flat_map(Region::blocks)
-        .into_iter()
         .cloned()
         .collect::<Vec<_>>();
     blocks.sort();
@@ -11377,11 +11373,7 @@ enum Cf12OutputKind {
     Fallback,
 }
 
-fn find_cf12_output<'a>(
-    statements: &'a [Stmt],
-    source_bci: u32,
-    wanted: Cf12OutputKind,
-) -> Option<&'a Stmt> {
+fn find_cf12_output(statements: &[Stmt], source_bci: u32, wanted: Cf12OutputKind) -> Option<&Stmt> {
     for statement in statements {
         let matches = match (&statement.kind, wanted) {
             (StmtKind::Break { label: None }, Cf12OutputKind::Break) => {

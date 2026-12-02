@@ -90,6 +90,7 @@ use crate::pass::{
     ACCESSOR, BRIDGE, CONCAT, DECLARATION, ENUMSWITCH, FIELD, INIT, LAMBDA, NEW, RuleVersion,
     SourceTarget,
 };
+use crate::proof_obligation::{ProofObligationDraft, ProofObligationRecord};
 use crate::region::{FallbackReason, Recovered, Region};
 use crate::reuse;
 use crate::source_map::{OriginSet, SourceMap};
@@ -2033,10 +2034,7 @@ fn allocates_an_anonymous_child(
 /// The `new` expression one presentation wrote at `allocation_bci`: the node the anonymous
 /// emission itself matches — the allocation's own type with the BCI on the expression's primary
 /// anchor or on one of its derived ones.
-fn allocation_expression<'a>(
-    statements: &'a [crate::ast::Stmt],
-    allocation_bci: u32,
-) -> Option<&'a Expr> {
+fn allocation_expression(statements: &[crate::ast::Stmt], allocation_bci: u32) -> Option<&Expr> {
     let mut statements: Vec<&crate::ast::Stmt> = statements.iter().collect();
     let mut expressions: Vec<&Expr> = Vec::new();
     while let Some(statement) = statements.pop() {
@@ -4445,8 +4443,7 @@ pub(crate) fn class_source_declared_header_consumers(
             continue;
         }
         let consumed = if field {
-            let Some(opcode @ (0xb2 | 0xb3 | 0xb4 | 0xb5)) =
-                class_source_instruction_opcode(ast, bci, budget)?
+            let Some(opcode @ 0xb2..=0xb5) = class_source_instruction_opcode(ast, bci, budget)?
             else {
                 return Ok(false);
             };
@@ -9031,11 +9028,11 @@ fn for_each_statement_value_expression<'a>(
 
 /// Locates the lambda expression one site wrote: its primary anchor is the `invokedynamic`
 /// instruction's own BCI and constant-pool entry, which no other node claims as its primary.
-fn locate_lambda_expression<'a>(
-    statements: &'a [crate::ast::Stmt],
+fn locate_lambda_expression(
+    statements: &[crate::ast::Stmt],
     use_site: u32,
     site_cp: u16,
-) -> Option<&'a crate::ast::Expr> {
+) -> Option<&crate::ast::Expr> {
     let mut found = None;
     for_each_statement_expression(statements, &mut |expression| {
         if found.is_none()
@@ -10248,6 +10245,9 @@ pub struct RecoveryReport {
     pub artifact: RecoveryArtifact,
     /// The names the presentation decided, when the run reached the naming step.
     pub aliased_names: Vec<crate::names::RenderedName>,
+    /// Read-only proof-obligation observations materialized only when
+    /// [`RecoveryEvidenceKind::ProofObligations`] is selected (JV-D).
+    pub proof_obligations: Vec<ProofObligationRecord>,
     /// The same naming table's whole parameter spellings for a class-source declaration.
     /// This handoff is not serialized as recovery evidence.
     #[serde(skip)]
@@ -13208,7 +13208,7 @@ fn recover_inner(
             );
         }
     };
-    let chains = match concat::plan_with_ordered_field_operands(
+    let mut chains = match concat::plan_with_ordered_field_operands(
         ssa,
         canonical,
         &operations,
@@ -13229,6 +13229,22 @@ fn recover_inner(
             );
         }
     };
+    if let Err(stop) = chains.plan_indy_sites(
+        ssa,
+        &operations,
+        request.ir.bootstrap_methods(),
+        request.ir.constant_pool(),
+        budget,
+    ) {
+        return stopped(
+            method,
+            profile,
+            runtime_profile.clone(),
+            &selection,
+            stop,
+            budget,
+        );
+    }
     let reserved_for_arrays = chains.owned();
     let array_composition = init::ArrayCompositionContext {
         chains: &chains,
@@ -15051,6 +15067,115 @@ fn recover_inner(
         };
     evidence.materialized(RecoveryEvidenceKind::NameDetails, reached);
 
+    // Read-only proof-obligation observations (JV-D): derived strictly from the already-decided
+    // plans and region fallback outcomes without re-running analysis, never built unless
+    // `ProofObligations` is selected, and materialized through the same D3 `EvidencePhase` budget.
+    let (proof_obligations, reached) =
+        if attaches && selection.requests(RecoveryEvidenceKind::ProofObligations) {
+            let mut drafts: Vec<ProofObligationDraft> = Vec::new();
+            for site in &program.lambdas {
+                let mut positions = vec![site.use_site];
+                positions.extend(site.captures.iter().filter_map(|capture| capture.bci));
+                if let Some(refusal) = &site.refusal {
+                    drafts.push(ProofObligationDraft::unproved(
+                        crate::lambda::RULE,
+                        Some(site.use_site),
+                        positions,
+                        refusal.code,
+                        refusal.message.clone(),
+                    ));
+                } else {
+                    drafts.push(ProofObligationDraft::proved(
+                        crate::lambda::RULE,
+                        Some(site.use_site),
+                        positions,
+                        match site.form {
+                            Some(crate::lambda::LambdaForm::MethodReference) => {
+                                "verified dynamic site presented as method reference"
+                            }
+                            _ => "verified dynamic site presented as lambda",
+                        },
+                    ));
+                }
+            }
+            drafts.extend(chains.proof_obligations());
+            for site in &program.accessors {
+                if let Some(refusal) = &site.refusal {
+                    drafts.push(ProofObligationDraft::unproved(
+                        crate::accessor::RULE,
+                        Some(site.call_site),
+                        vec![site.call_site],
+                        refusal.code,
+                        refusal.message.clone(),
+                    ));
+                } else if site.presented {
+                    drafts.push(ProofObligationDraft::proved(
+                        crate::accessor::RULE,
+                        Some(site.call_site),
+                        vec![site.call_site],
+                        format!("verified synthetic accessor at BCI {}", site.call_site),
+                    ));
+                }
+            }
+            if let Some(plan) = bridge.as_ref() {
+                drafts.push(plan.proof_obligation());
+            }
+            drafts.extend(sites.proof_obligations(&committed_presentations));
+            drafts.extend(fields.proof_obligations(committed_presentations.field_positions()));
+            drafts.extend(enums.proof_obligations());
+            if let Some(draft) = prologues.proof_obligation() {
+                drafts.push(draft);
+            }
+            if let Some(draft) = declaration.proof_obligation() {
+                drafts.push(draft);
+            }
+            if let Some(proof) = dead_loop_handler.as_ref() {
+                drafts.push(ProofObligationDraft::proved(
+                    crate::pass::FINALLY.rule(),
+                    Some(proof.handler.bci()),
+                    vec![proof.handler.bci()],
+                    "verified loop-transfer catch-all with no throwable protected instruction",
+                ));
+            }
+            for region in &recovered.regions {
+                if region.is_structured() {
+                    continue;
+                }
+                let blocks: Vec<u32> = region.blocks().iter().map(|block| block.bci()).collect();
+                let bci = blocks.first().copied();
+                let reasons = region.fallbacks();
+                let (code, message) = reasons.first().map_or_else(
+                    || {
+                        (
+                            "jre_region_unproved",
+                            "region could not be structured under bounded rules".to_owned(),
+                        )
+                    },
+                    |reason| (reason.code(), reason.message()),
+                );
+                drafts.push(ProofObligationDraft::unproved(
+                    region
+                        .rule()
+                        .unwrap_or_else(|| crate::pass::STRAIGHT.rule()),
+                    bci,
+                    blocks,
+                    code,
+                    message,
+                ));
+            }
+            drafts.sort_by_key(ProofObligationDraft::sort_key);
+            phase.materialize(
+                budget,
+                drafts
+                    .into_iter()
+                    .filter(|draft| draft.matches_range(range)),
+                |draft| draft.into_record(member),
+            )
+        } else {
+            (Vec::new(), Materialized::None)
+        };
+    evidence.materialized(RecoveryEvidenceKind::ProofObligations, reached);
+
     // The source map: the last category, because it is the only one that replays the whole decided
     // AST. The committing pass wrote the text and owns no table; this pass writes no text and
     // verifies every byte it re-writes against the artifact the committing pass produced.
@@ -15133,6 +15258,7 @@ fn recover_inner(
         declaration: declaration_record,
         fallbacks,
         aliased_names,
+        proof_obligations,
         parameter_names: (0..request.facts.method().parameters())
             .map(|slot| {
                 parameter_types
@@ -16179,6 +16305,7 @@ impl EvidencePayload for RecoveryReport {
             // The read evidence a presentation consumed is published beside this report by the entry
             // that performed the read: this layer materializes none of it yet.
             RecoveryEvidenceKind::ReadDetails => 0,
+            RecoveryEvidenceKind::ProofObligations => count_of(self.proof_obligations.len()),
         }
     }
 }
@@ -19293,6 +19420,7 @@ fn stopped_report(
         // verdict states that the artifact the request named could not be checked against one.
         artifact: RecoveryArtifact::not_produced(selection.expected_artifact()),
         aliased_names: Vec::new(),
+        proof_obligations: Vec::new(),
         parameter_names: Vec::new(),
         diagnostics,
     }
@@ -19352,6 +19480,7 @@ fn refused(
         // publishes no binding and compares nothing.
         artifact: RecoveryArtifact::not_produced(selection.expected_artifact()),
         aliased_names: Vec::new(),
+        proof_obligations: Vec::new(),
         parameter_names: Vec::new(),
         diagnostics: vec![stop_diagnostic(&reason)],
     }

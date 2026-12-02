@@ -582,9 +582,7 @@ pub fn generic_call_load_source<'a>(
     }
     let mut sites = body_values.iter().filter(|site| site.bci == load_bci);
     let site = sites.next()?;
-    if sites.next().is_some()
-        || !matches!(site.opcode, 0x15..=0x19 | 0x1a..=0x2d)
-        || site.stack_writes.len() != 1
+    if sites.next().is_some() || !matches!(site.opcode, 0x15..=0x2d) || site.stack_writes.len() != 1
     {
         return None;
     }
@@ -1033,8 +1031,7 @@ pub(crate) fn prove_generic_call_source_site(
                 reject_generic_call_site!();
             };
             if expression.primary.method.as_ref() != Some(&caller.method)
-                || usize::try_from(*argument_count).ok()
-                    != Some(producer.argument_value_facts.len())
+                || *argument_count != producer.argument_value_facts.len()
                 || value_fact.replaced_by.is_some()
                 || value_fact.uses.as_slice() != [Some(invoke.bci)]
                 || !matches!(value_fact.definition, Definition::Instruction { bci, .. } if bci == producer.bci)
@@ -1955,7 +1952,7 @@ pub fn field_read_consumer_expressible(
         // Invocations: the receiver is the deepest operand of a receiver-bearing call; anything
         // else is an argument, safe only at a position the callee descriptor types as exactly
         // `java.lang.Object` or the field's own erasure.
-        0xb6 | 0xb7 | 0xb8 | 0xb9 => {
+        0xb6..=0xb9 => {
             let Some(deepest) = deepest_stack_depth(consumer_reads_stack) else {
                 return false;
             };
@@ -2743,7 +2740,7 @@ pub fn scan_member_uses(
                 }
                 _ => scan.complete = false,
             }
-        } else if matches!(opcode, 0xb2 | 0xb3 | 0xb4 | 0xb5) {
+        } else if matches!(opcode, 0xb2..=0xb5) {
             let K::FieldRef {
                 owner,
                 name,
@@ -5131,7 +5128,7 @@ pub fn prove_generic_call_overload_site(
             };
             if expression.primary.method.as_ref() != Some(&caller.method)
                 || source_identifier(&producer.name).as_deref() != Some(name.as_str())
-                || usize::try_from(*argument_count).ok() != Some(producer_site.arguments.len())
+                || *argument_count != producer_site.arguments.len()
                 || fact.replaced_by.is_some()
                 || fact.uses.as_slice() != [Some(invoke.bci)]
                 || fact.value != producer_result.value
@@ -5567,7 +5564,7 @@ pub fn prove_raw_same_class_void_incoming(
                         }
                         None => {
                             local_decl.len() != 1
-                                || local_decl[0].scope_anchors.len() != 0
+                                || !local_decl[0].scope_anchors.is_empty()
                                 || local_decl[0].bci >= argument_load_bci
                                 || !source_type_matches
                                 || !generic_call_local_definition_matches_declaration(
@@ -6412,7 +6409,7 @@ pub fn generic_call_ast_inventory_matches(
         if invoke.physical_caller != *caller || invoke.owner.as_slice() != class_internal {
             continue;
         }
-        if !matches!(invoke.opcode, 0xb6 | 0xb7 | 0xb8 | 0xb9) {
+        if !matches!(invoke.opcode, 0xb6..=0xb9) {
             return Ok(false);
         }
         expected_count = expected_count.saturating_add(1);

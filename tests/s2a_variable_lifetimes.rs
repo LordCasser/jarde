@@ -182,7 +182,7 @@ fn declaration_name(line: &str, type_name: &str) -> Option<String> {
     }
 }
 
-fn typed_declarations<'a>(text: &'a str, type_names: &[&str]) -> Vec<(usize, String, bool)> {
+fn typed_declarations(text: &str, type_names: &[&str]) -> Vec<(usize, String, bool)> {
     text.lines()
         .enumerate()
         .filter_map(|(index, line)| {

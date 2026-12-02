@@ -62,7 +62,7 @@ fn class_source_of(snapshot: &ArtifactSnapshot) -> ClassSourceReport {
     }
 }
 
-fn update<'a>(report: &'a ClassSourceReport) -> &'a ClassSourceMethod {
+fn update(report: &ClassSourceReport) -> &ClassSourceMethod {
     report
         .methods
         .iter()

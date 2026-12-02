@@ -152,25 +152,29 @@ pub enum RecoveryEvidenceKind {
     NameDetails,
     /// The read evidence this presentation consumed — not materialized by this entry yet.
     ReadDetails,
+    /// Read-only proof-obligation observations derived strictly from the same run's already-decided
+    /// rule plans and fallback outcomes (JV-D).
+    ProofObligations,
 }
 
 impl RecoveryEvidenceKind {
     /// Every category, in the order the report's status list states them.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::SourceMap,
         Self::RegionDetails,
         Self::RuleDetails,
         Self::NameDetails,
         Self::ReadDetails,
+        Self::ProofObligations,
     ];
 
-    /// Every category a request may select: all five.
+    /// Every category a request may select: all six.
     ///
-    /// Four are materialized by this layer's own report, and `ReadDetails` by the entry that
+    /// Five are materialized by this layer's own report, and `ReadDetails` by the entry that
     /// performed the read; the report states that one through
     /// [`crate::RecoveryReport::read_details_materialized`]. A request that selects any of them is
     /// answered, which is what [`RecoveryEvidenceRequest::check`] reads this list for.
-    pub const SUPPORTED: [Self; 5] = Self::ALL;
+    pub const SUPPORTED: [Self; 6] = Self::ALL;
 
     /// The category's own name, as the request states it in a document.
     pub fn spell(self) -> &'static str {
@@ -180,6 +184,7 @@ impl RecoveryEvidenceKind {
             Self::RuleDetails => "rule_details",
             Self::NameDetails => "name_details",
             Self::ReadDetails => "read_details",
+            Self::ProofObligations => "proof_obligations",
         }
     }
 
@@ -199,6 +204,7 @@ impl RecoveryEvidenceKind {
             Self::RuleDetails => 2,
             Self::NameDetails => 3,
             Self::ReadDetails => 4,
+            Self::ProofObligations => 5,
         }
     }
 }
@@ -464,8 +470,8 @@ pub struct EvidenceCategory {
 pub struct RecoveryEvidence {
     /// The selection this run was presented under, echoed from the request.
     requested: RecoveryEvidenceRequest,
-    /// One entry per category, always [`RecoveryEvidenceKind::ALL`]'s five, in that order.
-    categories: [EvidenceCategory; 5],
+    /// One entry per category, always [`RecoveryEvidenceKind::ALL`]'s six, in that order.
+    categories: [EvidenceCategory; 6],
 }
 
 impl RecoveryEvidence {
@@ -504,7 +510,7 @@ impl RecoveryEvidence {
     }
 
     /// Every entry, in [`RecoveryEvidenceKind::ALL`] order.
-    pub fn categories(&self) -> &[EvidenceCategory; 5] {
+    pub fn categories(&self) -> &[EvidenceCategory; 6] {
         &self.categories
     }
 

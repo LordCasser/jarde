@@ -87,7 +87,7 @@ fn source(snapshot: &ArtifactSnapshot, class: &str, all: bool) -> ClassSourceRep
     }
 }
 
-fn target<'a>(report: &'a ClassSourceReport) -> (&'a ClassSourceMethod, &'a RecoveryReport) {
+fn target(report: &ClassSourceReport) -> (&ClassSourceMethod, &RecoveryReport) {
     let method = report
         .methods
         .iter()
