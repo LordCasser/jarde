@@ -804,7 +804,7 @@ fn member_states(
             .expect("the bounded task limits"),
     );
     match Engine::new()
-        .class_source(slice::from_ref(snapshot), &request, &mut limited)
+        .class_source(slice::from_ref(snapshot), request, &mut limited)
         .expect("a bounded class-source request is answered")
     {
         OperationOutcome::Performed(report) => report
@@ -1535,7 +1535,14 @@ fn whole_shared_catch_preserves_identity_and_exception_metadata() {
             std::fs::write(dir.join("SharedCatchDriver.java"), driver).unwrap();
             let mut compiler = Command::new("javac");
             compiler
-                .args(["--release", "8", "-g:none", "-proc:none", "-sourcepath"])
+                .args([
+                    "--release",
+                    "8",
+                    "-g:none",
+                    "-proc:none",
+                    "-XDrawDiagnostics",
+                    "-sourcepath",
+                ])
                 .arg(&empty_sourcepath)
                 .arg("-cp")
                 .arg(&dir)
@@ -1557,7 +1564,8 @@ fn whole_shared_catch_preserves_identity_and_exception_metadata() {
                     "refused method has no returned statement"
                 );
                 assert!(
-                    String::from_utf8_lossy(&compiled.stderr).contains("missing return statement")
+                    String::from_utf8_lossy(&compiled.stderr)
+                        .contains("compiler.err.missing.ret.stmt")
                 );
                 assert_eq!(
                     run_of(&report, "sharedHandler").content,
@@ -1598,7 +1606,7 @@ fn whole_shared_catch_preserves_identity_and_exception_metadata() {
         std::fs::write(dir.join("ScopeRefusals.class"), bytes).unwrap();
         std::fs::write(dir.join("ScopeRefusals.java"), &report.text).unwrap();
         let result = Command::new("javac")
-            .args(["--release", "8", "-g:none", "-cp"])
+            .args(["--release", "8", "-g:none", "-XDrawDiagnostics", "-cp"])
             .arg(&dir)
             .arg("-d")
             .arg(&dir)
@@ -1610,7 +1618,7 @@ fn whole_shared_catch_preserves_identity_and_exception_metadata() {
             !result.status.success(),
             "{leg}: refused methods do not become compilable"
         );
-        assert!(String::from_utf8_lossy(&result.stderr).contains("missing return statement"));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("compiler.err.missing.ret.stmt"));
         for name in ["savedAcrossFinally", "handlerComputed"] {
             assert_eq!(
                 run_of(&report, name).content,

@@ -590,12 +590,13 @@ fn a_page_limited_query_publishes_one_item_and_decodes_the_whole_first_unit() {
     assert_eq!(page.page.returned_items, 1);
     assert!(page.page.has_more, "the prefix is not the whole range");
     assert_eq!(page.coverage.scanned_items, 1);
-    // The frozen D08 baseline at entry granularity: a one-item page stops after the unit that filled
-    // it, so it visits fewer entries and reads fewer bytes than the whole range — and it still visits
-    // more than the one item it published.
+    // Both the one-item page and the full scan open the 2-entry root directory once (`WalkedLinear`
+    // reuses that active container handle for entry reads), while the page still stops before
+    // reading the second entry's bytes.
+    assert_eq!(page_usage.archive_entries, 2);
     assert!(
-        page_usage.archive_entries < full_usage.archive_entries,
-        "the page stops before the end of the range"
+        page_usage.archive_entries <= full_usage.archive_entries,
+        "the page must not scan more directory entries than the full range"
     );
     assert!(page_usage.read_bytes < full_usage.read_bytes);
 

@@ -2,6 +2,1247 @@
 
 use super::*;
 
+pub(crate) type IterableForEachCandidate = (
+    StmtKind,
+    OriginSet,
+    Vec<usize>,
+    String,
+    Option<LocalVariable>,
+);
+pub(crate) type ArrayForEachCandidate = (StmtKind, OriginSet, bool, Vec<usize>);
+
+#[derive(Clone, Copy)]
+pub(crate) struct SnapshotUpdateTarget {
+    pub(crate) old: ValueId,
+    pub(crate) updated: ValueId,
+    pub(crate) after: u32,
+}
+
+pub(crate) struct DeferredProducerCollector<'a> {
+    pub(crate) into: &'a mut Vec<u32>,
+    pub(crate) seen: &'a mut BTreeSet<ValueId>,
+    pub(crate) stable_loads: &'a mut BTreeSet<u32>,
+}
+
+pub(crate) enum LambdaPublishOutcome {
+    Presented {
+        form: LambdaForm,
+        typed_reference: bool,
+    },
+    Refused(Refusal),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ClosedNumeric {
+    FiniteNonzero,
+    Finite,
+    MayBeInfinite,
+    MayBeNan,
+}
+
+impl ClosedNumeric {
+    fn from_finite_literal(zero: bool) -> Self {
+        if zero {
+            Self::Finite
+        } else {
+            Self::FiniteNonzero
+        }
+    }
+
+    fn from_floating_literal(value: SpecialValuePresentation, zero: bool) -> Self {
+        match value {
+            SpecialValuePresentation::Finite => Self::from_finite_literal(zero),
+            SpecialValuePresentation::PositiveInfinity
+            | SpecialValuePresentation::NegativeInfinity => Self::MayBeInfinite,
+            SpecialValuePresentation::CanonicalNan | SpecialValuePresentation::UnpresentableNan => {
+                Self::MayBeNan
+            }
+        }
+    }
+
+    fn floating_arithmetic(op: ArithmeticOp, left: Self, right: Self) -> Self {
+        use ArithmeticOp::*;
+        use ClosedNumeric::*;
+        match (op, left, right) {
+            (_, MayBeNan, _) | (_, _, MayBeNan) => MayBeNan,
+            (Divide, _, FiniteNonzero) => MayBeInfinite,
+            (Remainder, Finite | FiniteNonzero, FiniteNonzero) => Finite,
+            (Divide | Remainder, _, _)
+            | (Add | Subtract, MayBeInfinite, MayBeInfinite)
+            | (Multiply, MayBeInfinite, _)
+            | (Multiply, _, MayBeInfinite) => MayBeNan,
+            _ => MayBeInfinite,
+        }
+    }
+}
+
+/// The Java spelling of one raw callee name at an invocation site, for this run's source target.
+/// Java 9+ made a lone `_` a keyword, so a raw `_` callee cannot be written as a call under the
+/// Java 17 target: the site takes the caller's existing gap/fallback path with the target named.
+/// The Java 7/8 targets keep the faithful `_`. Every other name follows `source_method_name`
+/// unchanged. Declarations, physical decoding and lambda method references have their own owners.
+fn invocation_method_name(
+    profile: SourceTarget,
+    raw: &JvmBytes,
+    bci: u32,
+    what: &str,
+) -> Result<String, String> {
+    if raw.0 == b"_" && profile.java_release() >= 9 {
+        return Err(format!(
+            "the {what} at BCI {bci} names the raw method `_`, which the Java {} source target cannot write as an invocation",
+            profile.java_release()
+        ));
+    }
+    crate::names::source_method_name(raw).ok_or_else(|| {
+        format!(
+            "the {what} at BCI {bci} has raw method name {:?}, which has no faithful Java method spelling",
+            raw.0
+        )
+    })
+}
+
+/// Spells the physical class label in a Java 21 type or record pattern. The array spelling comes
+/// from the descriptor; only its reference element, if any, follows the stated member-class path.
+fn type_switch_label(
+    label: &JvmBytes,
+    source_names: crate::names::SourceClassNames<'_>,
+    pool_spelled_members: bool,
+    allow_object: bool,
+) -> Option<String> {
+    if !allow_object && label.0 == b"java/lang/Object" {
+        // A type pattern unconditional for the selector's type cannot coexist with default.
+        return None;
+    }
+    let dimensions = label.0.iter().take_while(|&&byte| byte == b'[').count();
+    let element = if dimensions == 0 {
+        label.0.as_slice()
+    } else {
+        let array = spell_class_operand(label)?;
+        let Some(element) = label.0[dimensions..]
+            .strip_prefix(b"L")
+            .and_then(|raw| raw.strip_suffix(b";"))
+        else {
+            return Some(array);
+        };
+        element
+    };
+    let (path, root) = source_names.stated_path(element)?;
+    // A member of the current family needs the enclosing source unit to emit its declaration.
+    // Under pool-spelled/standalone presentation, same-family nested labels cannot be folded.
+    if pool_spelled_members
+        && element != root.as_slice()
+        && let Some(current) = source_names.current_class
+        && source_names.stated_path(current)?.1 == root
+    {
+        return None;
+    }
+    // A type in the enclosing scope can capture even a fully qualified package prefix.
+    if let Some((first, _)) = path.split_once('.')
+        && root.contains(&b'/')
+        && let Some(current) = source_names.current_class
+        && (current.rsplit(|&byte| byte == b'/').next() == Some(first.as_bytes())
+            || source_names.inner_classes.iter().any(|row| {
+                row.outer_class.as_deref() == Some(current)
+                    && row
+                        .inner_name
+                        .as_ref()
+                        .and_then(JvmBytes::to_unicode)
+                        .as_deref()
+                        == Some(first)
+            }))
+    {
+        return None;
+    }
+    // A local or anonymous declaration does not have a Java type path outside its original scope.
+    if source_names
+        .inner_classes
+        .iter()
+        .any(|row| row.class == root && row.outer_class.is_none())
+    {
+        return None;
+    }
+    // The Java 8 spelling routine accepts `_`. Modern restricted type identifiers can occur in a
+    // package name, but not in the type portion of this path.
+    let package_len = root.iter().filter(|&&byte| byte == b'/').count();
+    if !path.split('.').enumerate().all(|(index, part)| {
+        crate::names::is_java_identifier(part)
+            && (index < package_len
+                || !matches!(part, "var" | "yield" | "record" | "sealed" | "permits"))
+    }) {
+        return None;
+    }
+    Some(format!("{path}{}", "[]".repeat(dimensions)))
+}
+
+fn no_signature(
+    attributes: &[jarde_reader::classfile::AttributeShell],
+    at: Option<u32>,
+    budget: &mut Budget,
+) -> Result<bool, StopReason> {
+    for attribute in attributes {
+        charge(budget, CountedBudgetDimension::AnalysisSteps, 1, at)?;
+        if attribute.name.raw().0 == b"Signature" {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn method_has_no_signature(
+    methods: Option<&[jarde_reader::classfile::MemberHeader]>,
+    member: Option<&jarde_reader::model::PhysicalMethodId>,
+    at: Option<u32>,
+    budget: &mut Budget,
+) -> Result<bool, StopReason> {
+    if let (Some(methods), Some(member)) = (methods, member) {
+        for method in methods {
+            charge(budget, CountedBudgetDimension::AnalysisSteps, 1, at)?;
+            if method.name.raw() == &member.name && method.descriptor.raw() == &member.descriptor {
+                return no_signature(&method.attributes, at, budget);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Spells a record component binding's JVM field descriptor into its source spelling and
+/// builder-side semantic [`Type`].
+fn pattern_binding_type(
+    descriptor: &JvmBytes,
+    source_names: crate::names::SourceClassNames<'_>,
+    pool_spelled_members: bool,
+) -> Option<(String, Type)> {
+    match descriptor.0.as_slice() {
+        b"B" => Some(("byte".to_owned(), Type::Byte)),
+        b"C" => Some(("char".to_owned(), Type::Char)),
+        b"D" => Some(("double".to_owned(), Type::Double)),
+        b"F" => Some(("float".to_owned(), Type::Float)),
+        b"I" => Some(("int".to_owned(), Type::Int)),
+        b"J" => Some(("long".to_owned(), Type::Long)),
+        b"S" => Some(("short".to_owned(), Type::Short)),
+        b"Z" => Some(("boolean".to_owned(), Type::Boolean)),
+        raw => {
+            let internal = if raw.starts_with(b"L") && raw.ends_with(b";") && raw.len() > 2 {
+                JvmBytes(raw[1..raw.len() - 1].to_vec())
+            } else if raw.starts_with(b"[") {
+                JvmBytes(raw.to_vec())
+            } else {
+                return None;
+            };
+            let spelled = type_switch_label(&internal, source_names, pool_spelled_members, true)?;
+            let semantic = spell_class_operand(&internal)?;
+            Some((spelled, Type::Reference(semantic)))
+        }
+    }
+}
+
+fn pattern_component_labels_valid(
+    components: &[crate::typeswitch::RecordComponentProof],
+    source_names: crate::names::SourceClassNames<'_>,
+    pool_spelled_members: bool,
+) -> bool {
+    components.iter().all(|component| match component {
+        crate::typeswitch::RecordComponentProof::Binding(binding) => {
+            pattern_binding_type(&binding.descriptor, source_names, pool_spelled_members).is_some()
+        }
+        crate::typeswitch::RecordComponentProof::Record {
+            class_name,
+            components,
+            ..
+        } => {
+            type_switch_label(class_name, source_names, pool_spelled_members, false).is_some()
+                && pattern_component_labels_valid(components, source_names, pool_spelled_members)
+        }
+    })
+}
+
+fn pattern_proof_labels_valid(
+    pattern: &crate::typeswitch::PatternSwitchProof,
+    source_names: crate::names::SourceClassNames<'_>,
+    pool_spelled_members: bool,
+) -> bool {
+    let allow_top_level_object = pattern.default_arm.is_none();
+    pattern.arms.iter().all(|arm| match &arm.pattern {
+        crate::typeswitch::ArmPatternProof::Type { label, .. } => type_switch_label(
+            label,
+            source_names,
+            pool_spelled_members,
+            allow_top_level_object,
+        )
+        .is_some(),
+        crate::typeswitch::ArmPatternProof::Record {
+            class_name,
+            components,
+            ..
+        } => {
+            type_switch_label(class_name, source_names, pool_spelled_members, false).is_some()
+                && pattern_component_labels_valid(components, source_names, pool_spelled_members)
+        }
+    })
+}
+
+/// Bind the source declaration before Region claims a restart loop or synthetic MatchException
+/// record-pattern body. An enclosing or inherited member type, or a type parameter in a Signature,
+/// can shadow a label's package prefix.
+pub(crate) fn guarded_type_switch_for_source(
+    ir: &jarde_jvm::method_ir::MethodIr,
+    method: &crate::facts::MethodFacts,
+    record_pattern_targets: &[crate::report::RecordPatternTargetInput],
+    sealed_selectors: &[crate::report::SealedSelectorInput],
+    pool_spelled_members: bool,
+    budget: &mut Budget,
+) -> Result<Option<crate::typeswitch::BodyProof>, StopReason> {
+    let Some(proof) = general_type_switch_for_source(
+        ir,
+        method,
+        record_pattern_targets,
+        sealed_selectors,
+        pool_spelled_members,
+        budget,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(proof.cyclic_blocks().is_some().then_some(proof))
+}
+
+/// Bind a generalized or record-pattern Java 21 `SwitchBootstraps.typeSwitch` body (cyclic or
+/// acyclic) against the declaring class's source-name scope so no inherited/enclosing member or
+/// type parameter can shadow any arm's type label.
+pub(crate) fn general_type_switch_for_source(
+    ir: &jarde_jvm::method_ir::MethodIr,
+    method: &crate::facts::MethodFacts,
+    record_pattern_targets: &[crate::report::RecordPatternTargetInput],
+    sealed_selectors: &[crate::report::SealedSelectorInput],
+    pool_spelled_members: bool,
+    budget: &mut Budget,
+) -> Result<Option<crate::typeswitch::BodyProof>, StopReason> {
+    let proof = match crate::typeswitch::prove_general_type_switch_body(ir, budget)? {
+        Some(proof) => proof,
+        None => {
+            let Some(proof) = crate::typeswitch::prove_record_pattern_switch_body(
+                ir,
+                record_pattern_targets,
+                sealed_selectors,
+                budget,
+            )?
+            else {
+                return Ok(None);
+            };
+            proof
+        }
+    };
+    let (Some(physical), Some(class), Some(attributes)) = (
+        ir.declaration(),
+        method.declaring_class(),
+        ir.class_attributes(),
+    ) else {
+        return Ok(None);
+    };
+    let at = Some(proof.dispatch_bci);
+    charge(
+        budget,
+        CountedBudgetDimension::AnalysisSteps,
+        class.inner_classes().len() as u64,
+        at,
+    )?;
+    let labels_valid = match proof.pattern() {
+        Some(pattern) => {
+            pattern_proof_labels_valid(pattern, class.source_names(), pool_spelled_members)
+        }
+        None => !proof.all_labels().iter().any(|label| {
+            type_switch_label(label, class.source_names(), pool_spelled_members, false).is_none()
+        }),
+    };
+    if method.access_flags() != Some(physical.access_flags())
+        || method.parameters() != physical.parameter_slots()
+        || method.raw_name() != physical.name()
+        || method.raw_descriptor() != physical.descriptor()
+        || class.raw_name() != physical.class_name()
+        || class.access_flags() != physical.class_access_flags()
+        || class.inner_classes() != physical.inner_classes()
+        || (!class.is_interface()
+            && ir
+                .direct_super_class()
+                .is_none_or(|name| name.0 != b"java/lang/Object"))
+        || !ir.direct_interfaces().is_empty()
+        || class
+            .inner_classes()
+            .iter()
+            .any(|row| row.class == class.raw_name().0)
+        || !no_signature(attributes, at, budget)?
+        || !method_has_no_signature(ir.class_methods(), Some(physical.identity()), at, budget)?
+        || !labels_valid
+    {
+        return Ok(None);
+    }
+    Ok(Some(proof))
+}
+
+fn build_type_switch(
+    proof: &crate::typeswitch::BodyProof,
+    canonical: &CanonicalCfg,
+    regions: &[Region],
+    inputs: &Inputs<'_>,
+    budget: &mut Budget,
+) -> Result<Option<Program>, StopReason> {
+    if proof.general().is_some() || proof.pattern().is_some() {
+        return Ok(None);
+    }
+    let at = Some(proof.dispatch_bci);
+    poll(budget, at)?;
+    let arms = proof.arms();
+    let owned = regions.iter().all(Region::is_structured)
+        && regions.iter().any(|region| {
+            matches!(region, Region::Switch { branch_bci, .. } if *branch_bci == proof.dispatch_bci)
+        })
+        && regions.iter().flat_map(Region::blocks).collect::<BTreeSet<_>>()
+            == canonical.blocks().iter().map(|block| block.id()).collect()
+        && inputs.parameters == 1;
+    let slot = proof.selector_parameter_slot;
+    if !owned
+        || inputs.has_receiver
+        || inputs.return_type != Some(Type::Int)
+        || !matches!(inputs.parameter_types.get(&slot), Some(Type::Reference(name)) if name == "java.lang.Object")
+    {
+        return Ok(None);
+    }
+    let Some(selector_name) = inputs.names.whole(slot) else {
+        return Ok(None);
+    };
+    let null_result = match &proof.null_path {
+        crate::typeswitch::NullPath::Throws { .. } => None,
+        crate::typeswitch::NullPath::Returns(result) => Some(result),
+    };
+    // Keep the one-arm stopping conditions unchanged while charging each additional certified arm
+    // for its name and source-label projection.
+    if arms.len() > 1 {
+        charge(
+            budget,
+            CountedBudgetDimension::AnalysisSteps,
+            u64::try_from(arms.len() - 1).unwrap_or(u64::MAX),
+            at,
+        )?;
+    }
+    if null_result.is_some() {
+        charge(budget, CountedBudgetDimension::AnalysisSteps, 1, at)?;
+    }
+    let mut rendered_arms = Vec::with_capacity(arms.len());
+    for arm in arms {
+        let Some(ty) = type_switch_label(
+            &arm.label,
+            inputs.source_names,
+            inputs.pool_spelled_members,
+            false,
+        ) else {
+            return Ok(None);
+        };
+        let binding = match inputs
+            .reuse
+            .variable_at(arm.binding_slot, arm.binding_store_bci)
+            .and_then(|variable| inputs.names.text(variable))
+        {
+            Some(name) if name != selector_name.text() => name.to_owned(),
+            _ => inputs.names.free_name_with("matched", || {
+                charge(budget, CountedBudgetDimension::AnalysisSteps, 1, at)
+            })?,
+        };
+        rendered_arms.push((ty, binding));
+    }
+
+    // The class envelope can keep a method Signature whose source parameter has an intersection
+    // bound, even though the JVM parameter is Object. Give that selector its proved static type.
+    let erased_selector =
+        method_has_no_signature(inputs.class_methods, inputs.physical_method, at, budget)?;
+
+    let direct = [
+        proof.selector_eval_bci,
+        proof.dispatch_bci,
+        proof.default.eval_bci,
+        proof.return_bci,
+    ];
+    charge(
+        budget,
+        CountedBudgetDimension::IrItems,
+        4 + arms.len() as u64
+            + u64::from(null_result.is_some())
+            + u64::from(!erased_selector)
+            + proof.owned_bcis.len() as u64,
+        at,
+    )?;
+    let direct_origin = |bci| {
+        let origin = Origin::direct(bci);
+        match inputs
+            .code
+            .instructions
+            .iter()
+            .find(|instruction| instruction.bci == bci)
+            .and_then(|instruction| instruction.constant_pool_index)
+        {
+            Some(cp) => origin.with_cp(cp),
+            None => origin,
+        }
+    };
+    let mut rendered_arms: Vec<crate::ast::TypeSwitchArm> = arms
+        .iter()
+        .zip(rendered_arms)
+        .map(|(arm, (ty, binding))| crate::ast::TypeSwitchArm {
+            label: crate::ast::TypeSwitchLabel::Type {
+                ty,
+                binding,
+                guard: None,
+            },
+            value: Expr::new(
+                ExprKind::Integer(arm.result.value),
+                OriginSet::new(direct_origin(arm.result.eval_bci)),
+            ),
+        })
+        .collect();
+    if let Some(null_result) = null_result {
+        let position = arms
+            .iter()
+            .position(|arm| null_result.eval_bci < arm.result.eval_bci)
+            .unwrap_or(arms.len());
+        rendered_arms.insert(
+            position,
+            crate::ast::TypeSwitchArm {
+                label: crate::ast::TypeSwitchLabel::Null,
+                value: Expr::new(
+                    ExprKind::Integer(null_result.value),
+                    OriginSet::new(direct_origin(null_result.eval_bci)),
+                ),
+            },
+        );
+    }
+    let mut origin = OriginSet::new(direct_origin(proof.dispatch_bci));
+    for instruction in &inputs.code.instructions {
+        let bci = instruction.bci;
+        poll(budget, Some(bci))?;
+        if !proof.owned_bcis.contains(&bci)
+            || direct.contains(&bci)
+            || arms.iter().any(|arm| arm.result.eval_bci == bci)
+            || null_result.is_some_and(|result| result.eval_bci == bci)
+        {
+            continue;
+        }
+        let derived = Origin::derived(bci);
+        origin = origin.plus_derived(match instruction.constant_pool_index {
+            Some(cp) => derived.with_cp(cp),
+            None => derived,
+        });
+    }
+    let selector_origin = OriginSet::new(direct_origin(proof.selector_eval_bci));
+    let mut selector = Expr::new(
+        ExprKind::Local(selector_name.text().to_owned()),
+        selector_origin,
+    );
+    if !erased_selector {
+        selector = Expr::direct(
+            ExprKind::Cast {
+                ty: Type::Reference("java.lang.Object".to_owned()),
+                value: Box::new(selector),
+                source_type_name: None,
+            },
+            proof.selector_eval_bci,
+        );
+    }
+    let value = Expr::new(
+        ExprKind::TypeSwitch {
+            selector: Box::new(selector),
+            arms: rendered_arms,
+            default: Some(Box::new(Expr::new(
+                ExprKind::Integer(proof.default.value),
+                OriginSet::new(direct_origin(proof.default.eval_bci)),
+            ))),
+        },
+        origin,
+    );
+    let program = Program {
+        stmts: vec![Stmt::new(
+            StmtKind::Return { value: Some(value) },
+            OriginSet::new(direct_origin(proof.return_bci)),
+        )],
+        statements: 1,
+        ragged: false,
+        field_increments: BTreeMap::new(),
+        lambdas: Vec::new(),
+        accessors: Vec::new(),
+        array_constructor_sites: Vec::new(),
+        lambda_refusals: Vec::new(),
+        accessor_refusals: Vec::new(),
+        lambdas_presented: 0,
+        accessors_presented: 0,
+    };
+    Ok(Some(program))
+}
+
+impl Builder<'_> {
+    fn lower_type_switch_guard(
+        &mut self,
+        guard: &crate::typeswitch::GuardExprProof,
+    ) -> Result<Expr, ValueRenderFailure> {
+        match guard {
+            crate::typeswitch::GuardExprProof::Test {
+                compare_bci,
+                op,
+                taken_is_true,
+            } => {
+                let Some(instruction) = self.instructions.get(compare_bci).copied() else {
+                    return Err(format!(
+                        "missing SSA instruction for typeSwitch guard at BCI {compare_bci}"
+                    )
+                    .into());
+                };
+                let operands = stack_operands(instruction);
+                let expr = condition(*op, &operands, self, *compare_bci, *taken_is_true)?;
+                Ok(expr.presenting(Type::Boolean))
+            }
+            crate::typeswitch::GuardExprProof::And(left, right) => {
+                let left_expr = self.lower_type_switch_guard(left)?;
+                let right_expr = self.lower_type_switch_guard(right)?;
+                let origin = left_expr.origin.clone();
+                Ok(logical_expression(
+                    BinaryOp::LogicalAnd,
+                    left_expr,
+                    right_expr,
+                    origin,
+                ))
+            }
+            crate::typeswitch::GuardExprProof::Or(left, right) => {
+                let left_expr = self.lower_type_switch_guard(left)?;
+                let right_expr = self.lower_type_switch_guard(right)?;
+                let origin = left_expr.origin.clone();
+                Ok(logical_expression(
+                    BinaryOp::LogicalOr,
+                    left_expr,
+                    right_expr,
+                    origin,
+                ))
+            }
+        }
+    }
+
+    fn render_type_switch_result(
+        &mut self,
+        arm: &crate::typeswitch::ExprArm,
+        return_type: &Type,
+    ) -> Result<Expr, ValueRenderFailure> {
+        if *return_type == Type::Boolean {
+            if !self.boolean_value(arm.value_id, arm.consumer_bci) {
+                return Err(format!(
+                    "typeSwitch arm at BCI {} does not prove a boolean result",
+                    arm.eval_bci
+                )
+                .into());
+            }
+            let expr = self.render_value(arm.value_id, arm.consumer_bci, 0)?;
+            return Ok(match expr.kind {
+                ExprKind::Integer(0) => {
+                    Expr::new(ExprKind::Boolean(false), expr.origin).presenting(Type::Boolean)
+                }
+                ExprKind::Integer(1) => {
+                    Expr::new(ExprKind::Boolean(true), expr.origin).presenting(Type::Boolean)
+                }
+                _ => expr.presenting(Type::Boolean),
+            });
+        }
+        self.render_value(arm.value_id, arm.consumer_bci, 0)
+    }
+
+    fn build_general_type_switch(
+        &mut self,
+        proof: &crate::typeswitch::BodyProof,
+        general: &crate::typeswitch::GeneralProof,
+        canonical: &CanonicalCfg,
+        regions: &[Region],
+    ) -> Result<Option<Program>, StopReason> {
+        let at = Some(proof.dispatch_bci);
+        poll(self.budget, at)?;
+        let owned = if general.has_cycle {
+            matches!(regions, [Region::GuardedTypeSwitch { blocks, branch_bci }]
+                if *branch_bci == proof.dispatch_bci && *blocks == general.blocks)
+        } else {
+            regions.iter().all(Region::is_structured)
+                && regions.iter().any(|region| {
+                    matches!(region, Region::Switch { branch_bci, .. } if *branch_bci == proof.dispatch_bci)
+                })
+                && regions.iter().flat_map(Region::blocks).collect::<BTreeSet<_>>()
+                    == canonical.blocks().iter().map(|block| block.id()).collect()
+        };
+        let slot = proof.selector_parameter_slot;
+        let Some(return_type) = self.return_type.clone() else {
+            return Ok(None);
+        };
+        if !owned
+            || self.has_receiver
+            || !matches!(self.parameter_types.get(&slot), Some(Type::Reference(name)) if name == "java.lang.Object")
+        {
+            return Ok(None);
+        }
+        let Some(selector_name) = self.names.whole(slot).map(|n| n.text().to_owned()) else {
+            return Ok(None);
+        };
+
+        let checkpoint = self.checkpoint();
+        let mut rendered_arms: Vec<crate::ast::TypeSwitchArm> =
+            Vec::with_capacity(general.arms.len() + usize::from(general.null_arm.is_some()));
+        let mut used_bindings: BTreeSet<String> = BTreeSet::from([selector_name.clone()]);
+        for arm in &general.arms {
+            let Some(ty) = type_switch_label(
+                &arm.label,
+                self.source_names,
+                self.pool_spelled_members,
+                false,
+            ) else {
+                self.restore(checkpoint);
+                return Ok(None);
+            };
+            let Some(semantic_ty) = spell_class_operand(&arm.label) else {
+                self.restore(checkpoint);
+                return Ok(None);
+            };
+            let binding = match self
+                .reuse
+                .variable_at(arm.binding_slot, arm.binding_store_bci)
+                .and_then(|variable| self.names.text(variable))
+            {
+                Some(name) if name != selector_name.as_str() => name.to_owned(),
+                _ => {
+                    let mut candidate = self.names.free_name_with("matched", || {
+                        charge(self.budget, CountedBudgetDimension::AnalysisSteps, 1, at)
+                    })?;
+                    let mut suffix = 1usize;
+                    while used_bindings.contains(&candidate) {
+                        candidate = format!("matched{suffix}");
+                        suffix += 1;
+                    }
+                    candidate
+                }
+            };
+            used_bindings.insert(binding.clone());
+
+            self.type_switch_bindings.clear();
+            self.type_switch_bindings.push((
+                arm.binding_slot,
+                arm.binding_value,
+                binding.clone(),
+                Type::Reference(semantic_ty),
+            ));
+            let guard = match &arm.guard {
+                Some(guard_proof) => match self.lower_type_switch_guard(guard_proof) {
+                    Ok(expr) => Some(Box::new(expr)),
+                    Err(ValueRenderFailure::Stop(stop)) => {
+                        self.type_switch_bindings.clear();
+                        return Err(stop);
+                    }
+                    Err(ValueRenderFailure::Refusal(_)) => {
+                        self.type_switch_bindings.clear();
+                        self.restore(checkpoint);
+                        return Ok(None);
+                    }
+                },
+                None => None,
+            };
+            let value = match self.render_type_switch_result(&arm.result, &return_type) {
+                Ok(expr) => expr,
+                Err(ValueRenderFailure::Stop(stop)) => {
+                    self.type_switch_bindings.clear();
+                    return Err(stop);
+                }
+                Err(ValueRenderFailure::Refusal(_)) => {
+                    self.type_switch_bindings.clear();
+                    self.restore(checkpoint);
+                    return Ok(None);
+                }
+            };
+            self.type_switch_bindings.clear();
+            rendered_arms.push(crate::ast::TypeSwitchArm {
+                label: crate::ast::TypeSwitchLabel::Type { ty, binding, guard },
+                value,
+            });
+        }
+
+        if let Some(null_arm) = &general.null_arm {
+            let null_value = match self.render_type_switch_result(null_arm, &return_type) {
+                Ok(expr) => expr,
+                Err(ValueRenderFailure::Stop(stop)) => return Err(stop),
+                Err(ValueRenderFailure::Refusal(_)) => {
+                    self.restore(checkpoint);
+                    return Ok(None);
+                }
+            };
+            let pos = general
+                .null_arm_before_index
+                .unwrap_or(rendered_arms.len())
+                .min(rendered_arms.len());
+            rendered_arms.insert(
+                pos,
+                crate::ast::TypeSwitchArm {
+                    label: crate::ast::TypeSwitchLabel::Null,
+                    value: null_value,
+                },
+            );
+        }
+
+        let default_value = match self.render_type_switch_result(&general.default_arm, &return_type)
+        {
+            Ok(expr) => expr,
+            Err(ValueRenderFailure::Stop(stop)) => return Err(stop),
+            Err(ValueRenderFailure::Refusal(_)) => {
+                self.restore(checkpoint);
+                return Ok(None);
+            }
+        };
+
+        charge(
+            self.budget,
+            CountedBudgetDimension::IrItems,
+            4 + rendered_arms.len() as u64 + proof.owned_bcis.len() as u64,
+            at,
+        )?;
+        let direct_origin = |bci| {
+            let origin = Origin::direct(bci);
+            match self
+                .code
+                .instructions
+                .iter()
+                .find(|instruction| instruction.bci == bci)
+                .and_then(|instruction| instruction.constant_pool_index)
+            {
+                Some(cp) => origin.with_cp(cp),
+                None => origin,
+            }
+        };
+        let selector = Expr::new(
+            ExprKind::Local(selector_name),
+            OriginSet::new(direct_origin(proof.selector_eval_bci)),
+        )
+        .presenting(Type::Reference("java.lang.Object".to_owned()));
+
+        let mut anchored: BTreeSet<u32> = BTreeSet::from([proof.dispatch_bci, proof.return_bci]);
+        crate::report::collect_expression_anchors(&selector, &mut anchored);
+        for arm in &rendered_arms {
+            for expr in arm.expressions() {
+                crate::report::collect_expression_anchors(expr, &mut anchored);
+            }
+        }
+        crate::report::collect_expression_anchors(&default_value, &mut anchored);
+
+        let mut origin = OriginSet::new(direct_origin(proof.dispatch_bci));
+        for instruction in &self.code.instructions {
+            let bci = instruction.bci;
+            poll(self.budget, Some(bci))?;
+            if !proof.owned_bcis.contains(&bci) || anchored.contains(&bci) {
+                continue;
+            }
+            let derived = Origin::derived(bci);
+            origin = origin.plus_derived(match instruction.constant_pool_index {
+                Some(cp) => derived.with_cp(cp),
+                None => derived,
+            });
+        }
+        let value = Expr::new(
+            ExprKind::TypeSwitch {
+                selector: Box::new(selector),
+                arms: rendered_arms,
+                default: Some(Box::new(default_value)),
+            },
+            origin,
+        )
+        .presenting(return_type);
+        let program = Program {
+            stmts: vec![Stmt::new(
+                StmtKind::Return { value: Some(value) },
+                OriginSet::new(direct_origin(proof.return_bci)),
+            )],
+            statements: 1,
+            ragged: false,
+            field_increments: BTreeMap::new(),
+            lambdas: self.lambdas.clone(),
+            accessors: self.accessors.clone(),
+            array_constructor_sites: self.array_constructor_sites.clone(),
+            lambda_refusals: self.lambda_refusals.clone(),
+            accessor_refusals: self.accessor_refusals.clone(),
+            lambdas_presented: self.lambdas_presented,
+            accessors_presented: self.accessors_presented,
+        };
+        Ok(Some(program))
+    }
+
+    fn allocate_pattern_binding_name(
+        &mut self,
+        binding: &crate::typeswitch::PatternBindingProof,
+        arm_used_bindings: &mut BTreeSet<String>,
+        at: Option<u32>,
+    ) -> Result<String, StopReason> {
+        if let Some(name) = self
+            .reuse
+            .variable_at(binding.slot, binding.store_bci)
+            .and_then(|variable| self.names.text(variable))
+            && !arm_used_bindings.contains(name)
+        {
+            let chosen = name.to_owned();
+            arm_used_bindings.insert(chosen.clone());
+            return Ok(chosen);
+        }
+        let mut suffix = 0usize;
+        loop {
+            let base = if suffix == 0 {
+                "matched".to_owned()
+            } else {
+                format!("matched{suffix}")
+            };
+            let candidate = self.names.free_name_with(&base, || {
+                charge(self.budget, CountedBudgetDimension::AnalysisSteps, 1, at)
+            })?;
+            if arm_used_bindings.insert(candidate.clone()) {
+                return Ok(candidate);
+            }
+            suffix += 1;
+        }
+    }
+
+    fn lower_record_components(
+        &mut self,
+        components: &[crate::typeswitch::RecordComponentProof],
+        arm_used_bindings: &mut BTreeSet<String>,
+        at: Option<u32>,
+    ) -> Result<Option<Vec<crate::ast::RecordComponentPattern>>, StopReason> {
+        let mut out = Vec::with_capacity(components.len());
+        for component in components {
+            match component {
+                crate::typeswitch::RecordComponentProof::Binding(binding) => {
+                    let Some((ty, semantic_ty)) = pattern_binding_type(
+                        &binding.descriptor,
+                        self.source_names,
+                        self.pool_spelled_members,
+                    ) else {
+                        return Ok(None);
+                    };
+                    let name =
+                        self.allocate_pattern_binding_name(binding, arm_used_bindings, at)?;
+                    self.type_switch_bindings.push((
+                        binding.slot,
+                        binding.value,
+                        name.clone(),
+                        semantic_ty,
+                    ));
+                    out.push(crate::ast::RecordComponentPattern::Type { ty, binding: name });
+                }
+                crate::typeswitch::RecordComponentProof::Record {
+                    class_name,
+                    components: nested,
+                    ..
+                } => {
+                    let Some(ty) = type_switch_label(
+                        class_name,
+                        self.source_names,
+                        self.pool_spelled_members,
+                        false,
+                    ) else {
+                        return Ok(None);
+                    };
+                    let Some(lowered_nested) =
+                        self.lower_record_components(nested, arm_used_bindings, at)?
+                    else {
+                        return Ok(None);
+                    };
+                    out.push(crate::ast::RecordComponentPattern::Record {
+                        ty,
+                        components: lowered_nested,
+                    });
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    fn build_pattern_type_switch(
+        &mut self,
+        proof: &crate::typeswitch::BodyProof,
+        pattern: &crate::typeswitch::PatternSwitchProof,
+        canonical: &CanonicalCfg,
+        regions: &[Region],
+    ) -> Result<Option<Program>, StopReason> {
+        let at = Some(proof.dispatch_bci);
+        poll(self.budget, at)?;
+        let owned = matches!(regions, [Region::GuardedTypeSwitch { blocks, branch_bci }]
+            if *branch_bci == proof.dispatch_bci && *blocks == pattern.blocks)
+            || (!pattern.has_cycle
+                && !pattern.has_exception_handlers
+                && pattern.synthetic_default_match_exception_bci.is_none()
+                && regions.iter().all(Region::is_structured)
+                && regions.iter().any(|region| {
+                    matches!(region, Region::Switch { branch_bci, .. } if *branch_bci == proof.dispatch_bci)
+                })
+                && regions.iter().flat_map(Region::blocks).collect::<BTreeSet<_>>()
+                    == canonical.blocks().iter().map(|block| block.id()).collect());
+        let slot = proof.selector_parameter_slot;
+        let Some(return_type) = self.return_type.clone() else {
+            return Ok(None);
+        };
+        let Some(expected_selector_name) = crate::names::source_class_name(&pattern.selector_class)
+        else {
+            return Ok(None);
+        };
+        if !owned
+            || self.has_receiver
+            || !matches!(
+                self.parameter_types.get(&slot),
+                Some(Type::Reference(name)) if name == &expected_selector_name
+            )
+        {
+            return Ok(None);
+        }
+        let Some(selector_name) = self.names.whole(slot).map(|n| n.text().to_owned()) else {
+            return Ok(None);
+        };
+        let mut param_names: BTreeSet<String> = BTreeSet::new();
+        for &param_slot in self.parameter_types.keys() {
+            if let Some(name) = self.names.whole(param_slot) {
+                param_names.insert(name.text().to_owned());
+            }
+        }
+        param_names.insert(selector_name.clone());
+
+        let checkpoint = self.checkpoint();
+        let allow_top_level_object = pattern.default_arm.is_none();
+        let mut rendered_arms: Vec<crate::ast::TypeSwitchArm> =
+            Vec::with_capacity(pattern.arms.len() + usize::from(pattern.null_arm.is_some()));
+
+        for arm in &pattern.arms {
+            let mut arm_used_bindings = param_names.clone();
+            self.type_switch_bindings.clear();
+            let label_without_guard = match &arm.pattern {
+                crate::typeswitch::ArmPatternProof::Type { label, binding, .. } => {
+                    let Some(ty) = type_switch_label(
+                        label,
+                        self.source_names,
+                        self.pool_spelled_members,
+                        allow_top_level_object,
+                    ) else {
+                        self.type_switch_bindings.clear();
+                        self.restore(checkpoint);
+                        return Ok(None);
+                    };
+                    let Some(semantic_ty) = spell_class_operand(label) else {
+                        self.type_switch_bindings.clear();
+                        self.restore(checkpoint);
+                        return Ok(None);
+                    };
+                    let name =
+                        self.allocate_pattern_binding_name(binding, &mut arm_used_bindings, at)?;
+                    self.type_switch_bindings.push((
+                        binding.slot,
+                        binding.value,
+                        name.clone(),
+                        Type::Reference(semantic_ty),
+                    ));
+                    crate::ast::TypeSwitchLabel::Type {
+                        ty,
+                        binding: name,
+                        guard: None,
+                    }
+                }
+                crate::typeswitch::ArmPatternProof::Record {
+                    class_name,
+                    components,
+                    ..
+                } => {
+                    let Some(ty) = type_switch_label(
+                        class_name,
+                        self.source_names,
+                        self.pool_spelled_members,
+                        false,
+                    ) else {
+                        self.type_switch_bindings.clear();
+                        self.restore(checkpoint);
+                        return Ok(None);
+                    };
+                    let Some(lowered_components) =
+                        self.lower_record_components(components, &mut arm_used_bindings, at)?
+                    else {
+                        self.type_switch_bindings.clear();
+                        self.restore(checkpoint);
+                        return Ok(None);
+                    };
+                    crate::ast::TypeSwitchLabel::Record {
+                        ty,
+                        components: lowered_components,
+                        guard: None,
+                    }
+                }
+            };
+
+            let guard = match &arm.guard {
+                Some(guard_proof) => match self.lower_type_switch_guard(guard_proof) {
+                    Ok(expr) => Some(Box::new(expr)),
+                    Err(ValueRenderFailure::Stop(stop)) => {
+                        self.type_switch_bindings.clear();
+                        return Err(stop);
+                    }
+                    Err(ValueRenderFailure::Refusal(_)) => {
+                        self.type_switch_bindings.clear();
+                        self.restore(checkpoint);
+                        return Ok(None);
+                    }
+                },
+                None => None,
+            };
+            let value = match self.render_type_switch_result(&arm.result, &return_type) {
+                Ok(expr) => expr,
+                Err(ValueRenderFailure::Stop(stop)) => {
+                    self.type_switch_bindings.clear();
+                    return Err(stop);
+                }
+                Err(ValueRenderFailure::Refusal(_)) => {
+                    self.type_switch_bindings.clear();
+                    self.restore(checkpoint);
+                    return Ok(None);
+                }
+            };
+            self.type_switch_bindings.clear();
+
+            let label = match label_without_guard {
+                crate::ast::TypeSwitchLabel::Type { ty, binding, .. } => {
+                    crate::ast::TypeSwitchLabel::Type { ty, binding, guard }
+                }
+                crate::ast::TypeSwitchLabel::Record { ty, components, .. } => {
+                    crate::ast::TypeSwitchLabel::Record {
+                        ty,
+                        components,
+                        guard,
+                    }
+                }
+                crate::ast::TypeSwitchLabel::Null => crate::ast::TypeSwitchLabel::Null,
+            };
+            rendered_arms.push(crate::ast::TypeSwitchArm { label, value });
+        }
+
+        if let Some(null_arm) = &pattern.null_arm {
+            let null_value = match self.render_type_switch_result(null_arm, &return_type) {
+                Ok(expr) => expr,
+                Err(ValueRenderFailure::Stop(stop)) => return Err(stop),
+                Err(ValueRenderFailure::Refusal(_)) => {
+                    self.restore(checkpoint);
+                    return Ok(None);
+                }
+            };
+            let pos = pattern
+                .null_arm_before_index
+                .unwrap_or(rendered_arms.len())
+                .min(rendered_arms.len());
+            rendered_arms.insert(
+                pos,
+                crate::ast::TypeSwitchArm {
+                    label: crate::ast::TypeSwitchLabel::Null,
+                    value: null_value,
+                },
+            );
+        }
+
+        let default_value = match &pattern.default_arm {
+            Some(default_arm) => match self.render_type_switch_result(default_arm, &return_type) {
+                Ok(expr) => Some(Box::new(expr)),
+                Err(ValueRenderFailure::Stop(stop)) => return Err(stop),
+                Err(ValueRenderFailure::Refusal(_)) => {
+                    self.restore(checkpoint);
+                    return Ok(None);
+                }
+            },
+            None => None,
+        };
+
+        let pattern_nodes: usize = rendered_arms
+            .iter()
+            .map(|arm| match &arm.label {
+                crate::ast::TypeSwitchLabel::Record { components, .. } => {
+                    1 + components
+                        .iter()
+                        .map(crate::ast::RecordComponentPattern::node_count)
+                        .sum::<usize>()
+                }
+                _ => 1,
+            })
+            .sum();
+        charge(
+            self.budget,
+            CountedBudgetDimension::IrItems,
+            4 + pattern_nodes as u64 + proof.owned_bcis.len() as u64,
+            at,
+        )?;
+        let direct_origin = |bci| {
+            let origin = Origin::direct(bci);
+            match self
+                .code
+                .instructions
+                .iter()
+                .find(|instruction| instruction.bci == bci)
+                .and_then(|instruction| instruction.constant_pool_index)
+            {
+                Some(cp) => origin.with_cp(cp),
+                None => origin,
+            }
+        };
+        let selector = Expr::new(
+            ExprKind::Local(selector_name),
+            OriginSet::new(direct_origin(proof.selector_eval_bci)),
+        )
+        .presenting(Type::Reference(expected_selector_name));
+
+        let mut anchored: BTreeSet<u32> = BTreeSet::from([proof.dispatch_bci, proof.return_bci]);
+        crate::report::collect_expression_anchors(&selector, &mut anchored);
+        for arm in &rendered_arms {
+            for expr in arm.expressions() {
+                crate::report::collect_expression_anchors(expr, &mut anchored);
+            }
+        }
+        if let Some(default_expr) = &default_value {
+            crate::report::collect_expression_anchors(default_expr, &mut anchored);
+        }
+
+        let mut origin = OriginSet::new(direct_origin(proof.dispatch_bci));
+        for instruction in &self.code.instructions {
+            let bci = instruction.bci;
+            poll(self.budget, Some(bci))?;
+            if !proof.owned_bcis.contains(&bci) || anchored.contains(&bci) {
+                continue;
+            }
+            let derived = Origin::derived(bci);
+            origin = origin.plus_derived(match instruction.constant_pool_index {
+                Some(cp) => derived.with_cp(cp),
+                None => derived,
+            });
+        }
+        let value = Expr::new(
+            ExprKind::TypeSwitch {
+                selector: Box::new(selector),
+                arms: rendered_arms,
+                default: default_value,
+            },
+            origin,
+        )
+        .presenting(return_type);
+        let program = Program {
+            stmts: vec![Stmt::new(
+                StmtKind::Return { value: Some(value) },
+                OriginSet::new(direct_origin(proof.return_bci)),
+            )],
+            statements: 1,
+            ragged: false,
+            field_increments: BTreeMap::new(),
+            lambdas: self.lambdas.clone(),
+            accessors: self.accessors.clone(),
+            array_constructor_sites: self.array_constructor_sites.clone(),
+            lambda_refusals: self.lambda_refusals.clone(),
+            accessor_refusals: self.accessor_refusals.clone(),
+            lambdas_presented: self.lambdas_presented,
+            accessors_presented: self.accessors_presented,
+        };
+        Ok(Some(program))
+    }
+}
+
 /// Builds the statements of one method from its regions.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build(
@@ -12,6 +1253,11 @@ pub(crate) fn build(
     regions: &[Region],
     budget: &mut Budget,
 ) -> Result<Program, StopReason> {
+    if let Some(proof) = inputs.type_switch
+        && let Some(program) = build_type_switch(proof, canonical, regions, &inputs, budget)?
+    {
+        return Ok(program);
+    }
     // This guard-tail shape is executable only when its nested boolean value renders in full.
     // A child quote followed by the sibling's unconditional false return would be compilable but
     // would silently change the true path. Retain one atomic method quote on any build refusal.
@@ -64,12 +1310,14 @@ pub(crate) fn build(
         operations,
         inputs.code,
         inputs.fields,
-        inputs.class_fields,
-        inputs.declaring_class,
-        inputs.has_receiver,
-        inputs.parameters,
-        inputs.parameter_types,
-        inputs.return_type.as_ref(),
+        LongAssignmentMethodInfo {
+            class_fields: inputs.class_fields,
+            declaring_class: inputs.declaring_class,
+            has_receiver: inputs.has_receiver,
+            parameters: inputs.parameters,
+            parameter_types: inputs.parameter_types,
+            return_type: inputs.return_type.as_ref(),
+        },
         budget,
     )?;
     let write_accessor_assignment = WriteAccessorAssignment::prove(
@@ -135,11 +1383,13 @@ pub(crate) fn build(
         regions,
         ssa,
         operations,
-        inputs.names,
-        inputs.reuse,
+        LocalAssignmentMethodEnv {
+            names: inputs.names,
+            reuse: inputs.reuse,
+            parameters: inputs.parameters,
+            parameter_types: inputs.parameter_types,
+        },
         &mut declarations,
-        inputs.parameters,
-        inputs.parameter_types,
         budget,
     )?;
     let mut builder = Builder {
@@ -169,6 +1419,7 @@ pub(crate) fn build(
         declared_types: inputs.declared_types,
         captured_outer_reads: inputs.captured_outer_reads,
         outer_super_calls: inputs.outer_super_calls,
+        direct_super_init_calls: inputs.direct_super_init_calls,
         source_names: inputs.source_names,
         pool_spelled_members: inputs.pool_spelled_members,
         declaring_class: inputs.declaring_class,
@@ -245,11 +1496,29 @@ pub(crate) fn build(
         body_span: None,
         nested_pair: None,
         finally_return: None,
+        finally_inline_saved_return: false,
+        abrupt_dead_save: None,
+        finally_skip_bcis: BTreeSet::new(),
         multi_return_finally: None,
         segmented_null_lead: None,
         finally_catch_pop: None,
         shared_finally: None,
+        type_switch_bindings: Vec::new(),
     };
+    if let Some(proof) = inputs.type_switch {
+        if let Some(general) = proof.general()
+            && let Some(program) =
+                builder.build_general_type_switch(proof, general, canonical, regions)?
+        {
+            return Ok(program);
+        }
+        if let Some(pattern) = proof.pattern()
+            && let Some(program) =
+                builder.build_pattern_type_switch(proof, pattern, canonical, regions)?
+        {
+            return Ok(program);
+        }
+    }
     let declaration_checkpoint = builder.checkpoint();
     if let Some(reason) = builder.declarations.incomplete.get(&Vec::new()).cloned() {
         // An access outside every claimed region has no narrower complete closure. Refuse the
@@ -283,9 +1552,12 @@ pub(crate) fn build(
                 builder.ssa,
                 builder.operations,
                 builder.fields,
-                builder.class_fields,
-                builder.declaring_class,
-                &legacy_returns,
+                &builder.compounds,
+                PostfixProveScope {
+                    class_fields: builder.class_fields,
+                    declaring_class: builder.declaring_class,
+                    legacy_returns: &legacy_returns,
+                },
                 builder.budget,
             )?
         } else {
@@ -297,7 +1569,8 @@ pub(crate) fn build(
         }
         builder.postfix = builder.prove_snapshots(&proved_returns)?;
         builder.postfix.absorb(returns);
-        builder.prepare_conditional_regions(regions)?;
+        builder.validate_compound_array_updates()?;
+        builder.prepare_conditional_regions(regions, inputs.physical_method)?;
         builder.prepare_deferred_bindings()?;
         // A slot whose uses span more than one top-level region is declared wherever every one
         // of them can see it: at the start of the body, before the first region's text.
@@ -588,15 +1861,17 @@ pub(crate) fn build(
     // computed value, an interleaved effect) is left exactly where the bytes put it.
     crate::ctor_order::present_prologue_first(
         &mut builder.stmts,
-        builder.ssa,
-        builder.operations,
-        builder.fields,
-        inputs.class_fields,
-        inputs.class_methods,
-        inputs.declaring_class,
-        inputs.prologues,
-        inputs.parameters,
-        inputs.has_receiver,
+        crate::ctor_order::PrologueOrderContext {
+            ssa: builder.ssa,
+            operations: builder.operations,
+            fields: builder.fields,
+            class_fields: inputs.class_fields,
+            class_methods: inputs.class_methods,
+            declaring: inputs.declaring_class,
+            prologues: inputs.prologues,
+            parameters: inputs.parameters,
+            has_receiver: inputs.has_receiver,
+        },
         builder.budget,
     )?;
     prune_proved_iterator_ancestor_declarations(
@@ -1017,7 +2292,10 @@ pub(crate) fn published_local_assignments(
                     pending.extend(lengths.iter().map(Node::Expression));
                     pending.extend(initializers.iter().flatten().map(Node::Expression));
                 }
-                ExprKind::Lambda { body, .. }
+                ExprKind::Lambda {
+                    body: crate::ast::LambdaBody::Expression(body),
+                    ..
+                }
                 | ExprKind::MethodReference {
                     qualifier: body, ..
                 }
@@ -1029,6 +2307,12 @@ pub(crate) fn published_local_assignments(
                 | ExprKind::Cast { value: body, .. }
                 | ExprKind::Not { value: body }
                 | ExprKind::Neg { value: body } => pending.push(Node::Expression(body)),
+                // A lambda's block is a nested lexical boundary; its statements are walked as
+                // statements.
+                ExprKind::Lambda {
+                    body: crate::ast::LambdaBody::Block(stmts),
+                    ..
+                } => pending.extend(stmts.iter().map(Node::Statement)),
                 ExprKind::Index { array, index }
                 | ExprKind::Binary {
                     left: array,
@@ -1047,6 +2331,30 @@ pub(crate) fn published_local_assignments(
                         Node::Expression(when_true),
                         Node::Expression(when_false),
                     ]);
+                }
+                ExprKind::IntegerSwitch {
+                    selector,
+                    arms,
+                    default,
+                } => {
+                    pending.push(Node::Expression(selector));
+                    pending.extend(arms.iter().map(|arm| Node::Expression(&arm.value)));
+                    pending.push(Node::Expression(default));
+                }
+                ExprKind::TypeSwitch {
+                    selector,
+                    arms,
+                    default,
+                } => {
+                    pending.push(Node::Expression(selector));
+                    pending.extend(
+                        arms.iter()
+                            .flat_map(|arm| arm.expressions())
+                            .map(Node::Expression),
+                    );
+                    if let Some(default) = default {
+                        pending.push(Node::Expression(default));
+                    }
                 }
                 ExprKind::Concat { parts } => {
                     pending.extend(parts.iter().map(|part| Node::Expression(&part.value)))
@@ -1103,14 +2411,19 @@ pub(crate) fn has_early_return_tail(region: &Region) -> bool {
                     .any(|catch| has_early_return_tail(catch.body()))
         }
         Region::Guard {
-            body: Some(body),
+            body,
             finally_body,
+            enclosing_catch,
             ..
         } => {
-            has_early_return_tail(body)
+            body.as_ref()
+                .is_some_and(|body| has_early_return_tail(body))
                 || finally_body
                     .as_ref()
                     .is_some_and(|cleanup| has_early_return_tail(cleanup))
+                || enclosing_catch
+                    .as_ref()
+                    .is_some_and(|clause| has_early_return_tail(clause.body()))
         }
         _ => false,
     }
@@ -1494,6 +2807,7 @@ pub(crate) struct Builder<'a> {
     pub(crate) declared_types: Option<&'a crate::report::DeclaredGenericTypes>,
     pub(crate) captured_outer_reads: &'a [crate::report::CapturedOuterReadInput],
     pub(crate) outer_super_calls: &'a [crate::report::OuterSuperCallInput],
+    pub(crate) direct_super_init_calls: &'a [crate::report::DirectSuperInitCallInput],
     /// The declaring class's own `InnerClasses` member names, in the dotted spelling the
     /// structural-reflection refusal compares the literal's class against.
     pub(crate) source_names: crate::names::SourceClassNames<'a>,
@@ -1703,6 +3017,15 @@ pub(crate) struct Builder<'a> {
     pub(crate) nested_pair: Option<NestedPairBraces>,
     /// The unique save instruction and physical return of that bounded body.
     pub(crate) finally_return: Option<(u32, u32)>,
+    /// Whether `finally_return` should be lowered inline via `shared_saved_return` (eliding the
+    /// temporary save local) instead of emitting the save store and reading back the local.
+    pub(crate) finally_inline_saved_return: bool,
+    /// Optional dead save store right before an unconditional abrupt `finally` whose side-effecting
+    /// operand is emitted directly without declaring an unread local.
+    pub(crate) abrupt_dead_save: Option<u32>,
+    /// Physical BCIs inside a structured `finally` block that belong to a normal-completion tail
+    /// and must be skipped while lowering `finally_body`.
+    pub(crate) finally_skip_bcis: BTreeSet<u32>,
     /// Two proved saves in separate arms of the one bounded Test5 body, with the gap the early
     /// return occupies between the two protected segments, derived from the certificate's own
     /// segments.
@@ -1716,6 +3039,9 @@ pub(crate) struct Builder<'a> {
     /// The one synthetic Region::Try nested in a proved shared catch-all guard. Its two child
     /// bodies use different physical slices and saved returns, but emit one existing Try AST.
     pub(crate) shared_finally: Option<SharedFinallyBuild>,
+    /// Active pattern variable bindings while lowering one arm of a Java 21
+    /// `SwitchBootstraps.typeSwitch` expression (`slot`, SSA binding `ValueId`, source name, type).
+    pub(crate) type_switch_bindings: Vec<(u16, ValueId, String, Type)>,
 }
 
 /// The saved-return facts the segmented null-lead's builder reads while its body is written.
@@ -1750,6 +3076,14 @@ pub(crate) struct SharedFinallyBuild {
     pub(crate) segmented: Option<((u32, u32), u32)>,
     pub(crate) empty_catch: bool,
     pub(crate) two_catch: Option<((u32, u32), (u32, u32))>,
+    /// Physical exit-stub cleanup/transfer BCIs skipped while lowering `try` and `catch` bodies
+    /// for a fragmented `SharedFinally`, cleared before lowering the single rendered `finally` body.
+    pub(crate) fragmented_skip_bcis: Vec<u32>,
+    /// Proved void-return stub BCIs in a fragmented `SharedFinally` that may sit at or after the
+    /// last protected segment (`>= span.1`) and must not be filtered out by `body_span`.
+    pub(crate) fragmented_allowed_bcis: Vec<u32>,
+    /// Optional saved-value `(save_store_bci, return_bci)` pairs for fragmented `SharedFinally`.
+    pub(crate) fragmented_saved_returns: Vec<(u32, u32)>,
 }
 
 /// The nested synchronized pair whose braces the instruction walk opens and closes while a
@@ -1828,6 +3162,9 @@ pub(crate) struct BuildCheckpoint {
     pub(crate) field_chain_refused: BTreeSet<u32>,
     pub(crate) body_span: Option<(u32, u32)>,
     pub(crate) finally_return: Option<(u32, u32)>,
+    pub(crate) finally_inline_saved_return: bool,
+    pub(crate) abrupt_dead_save: Option<u32>,
+    pub(crate) finally_skip_bcis: BTreeSet<u32>,
     pub(crate) multi_return_finally: Option<MultiReturnFinallyBody>,
     pub(crate) segmented_null_lead: Option<SegmentedNullLeadCompletion>,
     pub(crate) finally_catch_pop: Option<u32>,
@@ -1914,6 +3251,184 @@ impl Builder<'_> {
         Ok(plan)
     }
 
+    /// Reconcile proved array compound and expression-position array updates against finalized
+    /// `self.postfix` snapshots and strict evaluation-order / slot-stability invariants.
+    /// Any update whose postfix `iinc` dependency was not claimed or whose array/index locals
+    /// would be reordered across an overwrite or effect is cleanly revoked so `sequential_copy`
+    /// can emit an exact single-evaluation sequence.
+    pub(crate) fn validate_compound_array_updates(&mut self) -> Result<(), StopReason> {
+        let stores_to_revoke: Vec<u32> = self
+            .compounds
+            .update_postfix_iincs
+            .iter()
+            .filter_map(|(&store, iincs)| {
+                iincs
+                    .iter()
+                    .any(|iinc| !self.postfix.owns(*iinc))
+                    .then_some(store)
+            })
+            .collect();
+        for store in stores_to_revoke {
+            if let Some(duplicate) = self.compounds.revoke_update(store) {
+                self.revoke_postfix_snapshots_for_consumer(duplicate);
+            }
+        }
+
+        loop {
+            let mut revoked_any = false;
+            let candidates: Vec<(ValueId, ArrayExprUpdate)> = self
+                .compounds
+                .expr_updates
+                .iter()
+                .map(|(&value, update)| (value, update.clone()))
+                .collect();
+            for (saved_value, update) in candidates {
+                poll(self.budget, Some(update.store))?;
+                charge(
+                    self.budget,
+                    CountedBudgetDimension::AnalysisSteps,
+                    1,
+                    Some(update.store),
+                )?;
+                if !self.array_expr_update_valid_at_consumer(&update)? {
+                    if let Some(duplicate) = self.compounds.revoke_expr_update(saved_value) {
+                        self.revoke_postfix_snapshots_for_consumer(duplicate);
+                    }
+                    revoked_any = true;
+                }
+            }
+            if !revoked_any {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn array_expr_update_valid_at_consumer(
+        &mut self,
+        update: &ArrayExprUpdate,
+    ) -> Result<bool, StopReason> {
+        if update
+            .postfix_iincs
+            .iter()
+            .any(|iinc| !self.postfix.owns(*iinc))
+        {
+            return Ok(false);
+        }
+        // Walk from direct consumer `C` through any non-binding expression instructions to the
+        // actual render point `render_at` (either a statement or a `binding_producer` such as a
+        // call that `prepare_deferred_bindings` will materialize before any later independent
+        // boundary).
+        let Some(ssa_block) = self.ssa.block(&update.block) else {
+            return Ok(false);
+        };
+        let mut render_at = update.consumer;
+        let mut depth = 0usize;
+        while self.expression_value_instruction(render_at) {
+            if depth > MAX_VALUE_DEPTH {
+                return Ok(false);
+            }
+            depth += 1;
+            poll(self.budget, Some(render_at))?;
+            charge(
+                self.budget,
+                CountedBudgetDimension::AnalysisSteps,
+                1,
+                Some(render_at),
+            )?;
+            let Some(cur_inst) = self.instructions.get(&render_at).copied() else {
+                return Ok(false);
+            };
+            let Some((_, out)) = one_stack_output(cur_inst) else {
+                return Ok(false);
+            };
+            if self.binding_producer(out, self.ssa.value(out)).is_some() {
+                break;
+            }
+            let [next_use] = self.ssa.value(out).uses() else {
+                return Ok(false);
+            };
+            let Some(next_bci) = next_use.bci() else {
+                return Ok(false);
+            };
+            if next_use.block() != &update.block || next_bci <= render_at {
+                return Ok(false);
+            }
+            let Some(cur_pos) = position_in_block(ssa_block, render_at) else {
+                return Ok(false);
+            };
+            let Some(next_pos) = position_in_block(ssa_block, next_bci) else {
+                return Ok(false);
+            };
+            if next_pos <= cur_pos {
+                return Ok(false);
+            }
+            for mid in &ssa_block.instructions()[cur_pos + 1..next_pos] {
+                let mid_bci = mid.bci();
+                poll(self.budget, Some(mid_bci))?;
+                charge(
+                    self.budget,
+                    CountedBudgetDimension::AnalysisSteps,
+                    1,
+                    Some(mid_bci),
+                )?;
+                if !is_pure_between_store_and_consumer(self.operations, mid_bci)
+                    && !self.compounds.owns_expr_instruction(mid_bci)
+                    && !self.postfix.owns(mid_bci)
+                {
+                    return Ok(false);
+                }
+            }
+            render_at = next_bci;
+        }
+
+        // Strict slot-stability gate: every non-postfix local read inside the array/index prefix
+        // or compound RHS must still denote the exact same SSA value at both `C` and `render_at`.
+        for &dep_bci in update
+            .lvalue_dependencies
+            .iter()
+            .chain(update.rhs_dependencies.iter())
+        {
+            if self.postfix.owns(dep_bci) {
+                continue;
+            }
+            let Some(Operation::Load { slot }) = self.operations.get(dep_bci) else {
+                continue;
+            };
+            let Some(load_inst) = self.instructions.get(&dep_bci).copied() else {
+                return Ok(false);
+            };
+            let Some(old) = local_read(load_inst, *slot) else {
+                return Ok(false);
+            };
+            if !self.slot_name_denotes_the_same_value(*slot, old, update.consumer)
+                || !self.slot_name_denotes_the_same_value(*slot, old, render_at)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn revoke_postfix_snapshots_for_consumer(&mut self, consumer: u32) {
+        let keys: Vec<ValueId> = self
+            .postfix
+            .snapshots
+            .iter()
+            .filter_map(|(&value, snapshot)| (snapshot.consumer == consumer).then_some(value))
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        for key in keys {
+            if let Some(removed) = self.postfix.snapshots.remove(&key) {
+                for anchor in removed.anchors {
+                    self.postfix.owned.remove(&anchor);
+                }
+            }
+        }
+    }
+
     /// Every instruction another proved plan already presents, plus the return-position postfix
     /// plan's own set.
     ///
@@ -1926,6 +3441,7 @@ impl Builder<'_> {
             if self.compounds.owns_copy(bci)
                 || self.compounds.owns_read(bci)
                 || self.compounds.keeps_inline(bci)
+                || self.compounds.owns_expr_instruction(bci)
                 || self.increments().owns(bci)
                 || self.unit_field_updates.owns(bci)
                 || self.array_initializers.owns(bci)
@@ -1986,13 +3502,16 @@ impl Builder<'_> {
     pub(crate) fn snapshot_consumer(
         &mut self,
         block: &jarde_jvm::method_ir::SsaBlock,
-        old: ValueId,
-        updated: ValueId,
-        after: u32,
+        target: SnapshotUpdateTarget,
         absorbed: &BTreeSet<u32>,
         plan: &PostfixUpdates,
         forbidden: &BTreeSet<u32>,
     ) -> Result<Option<SnapshotConsumer>, StopReason> {
+        let SnapshotUpdateTarget {
+            old,
+            updated,
+            after,
+        } = target;
         let uses = self.ssa.value(old).uses();
         let [consumer] = uses else {
             return Ok(None);
@@ -2134,11 +3653,32 @@ impl Builder<'_> {
                     continue;
                 }
                 let absorbed = anchors.iter().copied().collect::<BTreeSet<_>>();
-                let Some(consumer) =
-                    self.snapshot_consumer(block, loaded, updated, at, &absorbed, plan, forbidden)?
+                let Some(consumer) = self.snapshot_consumer(
+                    block,
+                    SnapshotUpdateTarget {
+                        old: loaded,
+                        updated,
+                        after: at,
+                    },
+                    &absorbed,
+                    plan,
+                    forbidden,
+                )?
                 else {
                     continue;
                 };
+                // Allow a stack-copy instruction as consumer only when owned by `self.compounds`
+                // (e.g. a proved array compound `dup2`). Leaving unclaimed stack copies unconsumed
+                // here allows non-compound `dup2` with postfix indices to route cleanly through
+                // `copy_inputs` + `sequential_copy`.
+                if self
+                    .instructions
+                    .get(&consumer.bci)
+                    .is_some_and(|instruction| !instruction.copies().is_empty())
+                    && !self.compounds.owns_copy(consumer.bci)
+                {
+                    continue;
+                }
                 // Every other read of the pre-update value must be one of two bounded forms: a read
                 // whose own statement runs **before** the increment (it reads the slot where the
                 // text still holds the pre-update value), or a read the very instruction that
@@ -2471,8 +4011,17 @@ impl Builder<'_> {
                     continue;
                 }
                 let absorbed = anchors.iter().copied().collect::<BTreeSet<_>>();
-                let Some(consumer) =
-                    self.snapshot_consumer(block, old, sum, store_bci, &absorbed, plan, forbidden)?
+                let Some(consumer) = self.snapshot_consumer(
+                    block,
+                    SnapshotUpdateTarget {
+                        old,
+                        updated: sum,
+                        after: store_bci,
+                    },
+                    &absorbed,
+                    plan,
+                    forbidden,
+                )?
                 else {
                     continue;
                 };
@@ -2685,6 +4234,9 @@ impl<'a> Builder<'a> {
         self.switch_break_targets = checkpoint.switch_break_targets;
         self.body_span = None;
         self.finally_return = None;
+        self.finally_inline_saved_return = false;
+        self.abrupt_dead_save = None;
+        self.finally_skip_bcis.clear();
         self.multi_return_finally = None;
         self.segmented_null_lead = None;
         self.finally_catch_pop = None;
@@ -2700,6 +4252,9 @@ impl<'a> Builder<'a> {
             field_chain_refused: self.field_chain_refused.clone(),
             body_span: self.body_span,
             finally_return: self.finally_return,
+            finally_inline_saved_return: self.finally_inline_saved_return,
+            abrupt_dead_save: self.abrupt_dead_save,
+            finally_skip_bcis: self.finally_skip_bcis.clone(),
             multi_return_finally: self.multi_return_finally,
             segmented_null_lead: self.segmented_null_lead,
             finally_catch_pop: self.finally_catch_pop,
@@ -2716,6 +4271,9 @@ impl<'a> Builder<'a> {
         self.field_chain_refused = checkpoint.field_chain_refused;
         self.body_span = checkpoint.body_span;
         self.finally_return = checkpoint.finally_return;
+        self.finally_inline_saved_return = checkpoint.finally_inline_saved_return;
+        self.abrupt_dead_save = checkpoint.abrupt_dead_save;
+        self.finally_skip_bcis = checkpoint.finally_skip_bcis;
         self.multi_return_finally = checkpoint.multi_return_finally;
         self.segmented_null_lead = checkpoint.segmented_null_lead;
         self.finally_catch_pop = checkpoint.finally_catch_pop;
@@ -2787,6 +4345,11 @@ impl<'a> Builder<'a> {
             let mut dependencies = BTreeSet::new();
             for (_, operand) in stack_operands(branch) {
                 self.conditional_dependencies(operand, &mut dependencies, &mut BTreeSet::new(), 0)?;
+            }
+            if block != outer && self.block_requires_statement_snapshot(block, *bci) {
+                return Err(ConditionalValueBuildError::Refused(format!(
+                    "test BCI {bci} loads a local before an overwrite and requires a statement-level snapshot"
+                )));
             }
             if dependencies
                 .iter()
@@ -3043,6 +4606,11 @@ impl<'a> Builder<'a> {
             } else {
                 BTreeSet::new()
             };
+            if index != 0 && self.block_requires_statement_snapshot(block, *bci) {
+                return Err(ConditionalValueBuildError::Refused(format!(
+                    "test BCI {bci} loads a local before an overwrite and requires a statement-level snapshot"
+                )));
+            }
             if dependencies
                 .iter()
                 .any(|source| self.block_of.get(source) != Some(block))
@@ -3102,6 +4670,7 @@ impl<'a> Builder<'a> {
     pub(crate) fn prepare_conditional_regions(
         &mut self,
         regions: &[Region],
+        physical_method: Option<&jarde_reader::model::PhysicalMethodId>,
     ) -> Result<(), StopReason> {
         let mut index = 0;
         while index < regions.len() {
@@ -3111,7 +4680,16 @@ impl<'a> Builder<'a> {
                 index += 2;
                 continue;
             }
-            self.prepare_conditional_region(&regions[index], None)?;
+            let terminal_member = match &regions[index..] {
+                [
+                    Region::If {
+                        join: Some(join), ..
+                    },
+                    Region::Straight { blocks },
+                ] if blocks.as_slice() == std::slice::from_ref(join) => physical_method,
+                _ => None,
+            };
+            self.prepare_conditional_region_in_context(&regions[index], None, terminal_member)?;
             index += 1;
         }
         Ok(())
@@ -3341,10 +4919,19 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    pub(crate) fn prepare_conditional_region(
+    fn prepare_conditional_region(
         &mut self,
         region: &Region,
         allowed_exception_row: Option<u32>,
+    ) -> Result<(), StopReason> {
+        self.prepare_conditional_region_in_context(region, allowed_exception_row, None)
+    }
+
+    fn prepare_conditional_region_in_context(
+        &mut self,
+        region: &Region,
+        allowed_exception_row: Option<u32>,
+        terminal_member: Option<&jarde_reader::model::PhysicalMethodId>,
     ) -> Result<(), StopReason> {
         match region {
             Region::Sequence { regions } => {
@@ -3421,20 +5008,18 @@ impl<'a> Builder<'a> {
                 )?;
                 match attempt {
                     ConditionalValueAttempt::Proved(proof) => {
-                        match self.build_conditional_value(&proof, then_arm, else_arm) {
-                            Ok(expression) => {
-                                self.conditional_values.insert(proof.phi, expression);
-                                self.conditional_branches
-                                    .insert(*branch_bci, ConditionalBranchPlan::Folded(proof.phi));
-                            }
+                        let plan = match self.plan_conditional_value(
+                            &proof,
+                            [then_arm, else_arm],
+                            terminal_member,
+                        ) {
+                            Ok(plan) => plan,
                             Err(ConditionalValueBuildError::Refused(reason)) => {
-                                self.conditional_branches.insert(
-                                    *branch_bci,
-                                    ConditionalBranchPlan::Refused(reason, None),
-                                );
+                                ConditionalBranchPlan::Refused(reason, None)
                             }
                             Err(ConditionalValueBuildError::Stop(stop)) => return Err(stop),
-                        }
+                        };
+                        self.conditional_branches.insert(*branch_bci, plan);
                     }
                     ConditionalValueAttempt::Refused(_) => {}
                 }
@@ -3483,20 +5068,27 @@ impl<'a> Builder<'a> {
             }
             Region::Guard {
                 plan,
-                body: Some(body),
+                body,
                 finally_body,
+                enclosing_catch,
                 ..
             } => {
-                let body_exception_row =
-                    if let guard::Shape::NullableResourceFinally { row_ordinal, .. } = plan.shape()
-                    {
-                        Some(*row_ordinal)
-                    } else {
-                        allowed_exception_row
-                    };
-                self.prepare_conditional_region(body, body_exception_row)?;
+                if let Some(body) = body {
+                    let body_exception_row =
+                        if let guard::Shape::NullableResourceFinally { row_ordinal, .. } =
+                            plan.shape()
+                        {
+                            Some(*row_ordinal)
+                        } else {
+                            allowed_exception_row
+                        };
+                    self.prepare_conditional_region(body, body_exception_row)?;
+                }
                 if let Some(cleanup) = finally_body {
                     self.prepare_conditional_region(cleanup, allowed_exception_row)?;
+                }
+                if let Some(clause) = enclosing_catch {
+                    self.prepare_conditional_region(clause.body(), allowed_exception_row)?;
                 }
             }
             Region::ShortCircuitValue { consumer, tail, .. } => {
@@ -3552,10 +5144,10 @@ impl<'a> Builder<'a> {
             }
             Region::Straight { .. }
             | Region::Fallback { .. }
-            | Region::Guard { body: None, .. }
             | Region::LoopBreak { .. }
             | Region::LoopContinue { .. }
             | Region::SwitchBreak { .. }
+            | Region::GuardedTypeSwitch { .. }
             | Region::EntrySplitLoop { .. } => {}
         }
         Ok(())
@@ -3660,6 +5252,12 @@ impl<'a> Builder<'a> {
                 )
                 .into());
             }
+            let view = ShortCircuitBlockView {
+                block: &test.block,
+                instruction_index: &instruction_index,
+                ssa: self.ssa,
+                operations: self.operations,
+            };
             for (_, operand) in &operands {
                 poll(self.budget, Some(test.branch_bci))?;
                 charge(
@@ -3668,17 +5266,11 @@ impl<'a> Builder<'a> {
                     1,
                     Some(test.branch_bci),
                 )?;
-                if !short_circuit_test_sources(
-                    *operand,
-                    &test.block,
-                    &instruction_index,
-                    self.ssa,
-                    self.operations,
-                    &mut dependencies,
-                    &mut active,
-                    0,
-                    test.branch_bci,
-                ) {
+                let mut trace = ShortCircuitTraceState {
+                    dependencies: &mut dependencies,
+                    active: &mut active,
+                };
+                if !short_circuit_test_sources(&view, &mut trace, *operand, 0, test.branch_bci) {
                     return Err(format!("the stack operands of compound test BCI {} do not have a closed same-block expression", test.branch_bci).into());
                 }
             }
@@ -3719,6 +5311,13 @@ impl<'a> Builder<'a> {
                     return Err(format!(
                         "compound test block {} has instructions after its branch",
                         test.block.bci()
+                    )
+                    .into());
+                }
+                if self.block_requires_statement_snapshot(&test.block, test.branch_bci) {
+                    return Err(format!(
+                        "compound test BCI {} loads a local before an overwrite and requires a statement-level snapshot",
+                        test.branch_bci
                     )
                     .into());
                 }
@@ -4017,6 +5616,11 @@ impl<'a> Builder<'a> {
                 Some(*bci),
             )
             .map_err(ConditionalValueBuildError::Stop)?;
+            if index != 0 && self.block_requires_statement_snapshot(block, *bci) {
+                return Err(ConditionalValueBuildError::Refused(format!(
+                    "the short-circuit test at BCI {bci} loads a local before an overwrite and requires a statement-level snapshot"
+                )));
+            }
             let test = self.test_expr(*bci, false)?.derived_from(*bci);
             expressions.insert(
                 block.clone(),
@@ -4242,7 +5846,10 @@ impl<'a> Builder<'a> {
             )));
         }
         let mut origin = OriginSet::new(Origin::direct(at));
-        for bci in self.short_circuit_value_quote(region, proof.test_bcis[0], false) {
+        for bci in self
+            .short_circuit_value_quote(region, proof.test_bcis[0], false)
+            .map_err(ConditionalValueBuildError::Stop)?
+        {
             if bci < at {
                 origin = origin.plus_derived(Origin::derived(bci));
             }
@@ -4403,15 +6010,46 @@ impl<'a> Builder<'a> {
         prepared
     }
 
-    /// Builds a conditional only after its two entire straight arms have been accounted for by the
-    /// expressions the Phi inputs name. Extra statements, unknown types and any child this renderer
-    /// refuses keep the whole region quoted.
+    fn plan_conditional_value(
+        &mut self,
+        proof: &ConditionalValueProof,
+        arms: [&Region; 2],
+        terminal_member: Option<&jarde_reader::model::PhysicalMethodId>,
+    ) -> Result<ConditionalBranchPlan, ConditionalValueBuildError> {
+        let draft = self.build_conditional_value_draft(proof, arms)?;
+        if draft.expression.presented.is_none() {
+            if let Some(member) = terminal_member
+                && let Some(split) = self
+                    .plan_conditional_return_split(proof, arms, draft, member)
+                    .map_err(ConditionalValueBuildError::Stop)?
+            {
+                return Ok(ConditionalBranchPlan::SplitReturn(Box::new(split)));
+            }
+            return Err(Self::conditional_type_refusal(proof));
+        }
+        let expression = self.finish_conditional_value(proof, arms, draft)?;
+        self.conditional_values.insert(proof.phi, expression);
+        Ok(ConditionalBranchPlan::Folded(proof.phi))
+    }
+
     pub(crate) fn build_conditional_value(
         &mut self,
         proof: &ConditionalValueProof,
         then_arm: &Region,
         else_arm: &Region,
     ) -> Result<Expr, ConditionalValueBuildError> {
+        let arms = [then_arm, else_arm];
+        let draft = self.build_conditional_value_draft(proof, arms)?;
+        self.finish_conditional_value(proof, arms, draft)
+    }
+
+    /// The conditional's syntax is available once both whole arms are closed expressions. Type
+    /// selection happens before a statement split can claim the unresolved draft.
+    fn build_conditional_value_draft(
+        &mut self,
+        proof: &ConditionalValueProof,
+        [then_arm, else_arm]: [&Region; 2],
+    ) -> Result<ConditionalValueDraft, ConditionalValueBuildError> {
         let mut true_sources = BTreeSet::new();
         let mut false_sources = BTreeSet::new();
         self.conditional_dependencies(proof.when_true, &mut true_sources, &mut BTreeSet::new(), 0)?;
@@ -4453,11 +6091,36 @@ impl<'a> Builder<'a> {
         } else {
             None
         };
-        let Some(ty) = expression.presented.clone().or(contextual_type) else {
-            return Err(ConditionalValueBuildError::Refused(format!(
-                "the two values joined at BCI {} do not have a conditional Java type this run can prove",
-                proof.consumer_bci
-            )));
+        let expression = match contextual_type {
+            Some(ty) => expression.presenting(ty),
+            None => expression,
+        };
+        Ok(ConditionalValueDraft {
+            expression,
+            test,
+            arm_sources: [true_sources, false_sources],
+        })
+    }
+
+    fn conditional_type_refusal(proof: &ConditionalValueProof) -> ConditionalValueBuildError {
+        ConditionalValueBuildError::Refused(format!(
+            "the two values joined at BCI {} do not have a conditional Java type this run can prove",
+            proof.consumer_bci
+        ))
+    }
+
+    fn finish_conditional_value(
+        &self,
+        proof: &ConditionalValueProof,
+        arms: [&Region; 2],
+        ConditionalValueDraft {
+            expression,
+            test,
+            arm_sources,
+        }: ConditionalValueDraft,
+    ) -> Result<Expr, ConditionalValueBuildError> {
+        let Some(ty) = expression.presented else {
+            return Err(Self::conditional_type_refusal(proof));
         };
         let mut origin = expression.origin;
         origin = origin.plus_derived(Origin::derived(proof.branch_bci));
@@ -4466,12 +6129,12 @@ impl<'a> Builder<'a> {
         for bci in test.origin.bcis() {
             origin = origin.plus_derived(Origin::derived(bci));
         }
-        for bci in true_sources.iter().chain(&false_sources) {
+        for bci in arm_sources.iter().flatten() {
             origin = origin.plus_derived(Origin::derived(*bci));
         }
         // Transfers are structural evidence of the two arms. They do not become child expressions,
         // so retain their BCI anchors on the conditional node itself.
-        for arm in [then_arm, else_arm] {
+        for arm in arms {
             if let Region::Straight { blocks } = arm {
                 for block in blocks {
                     if let Some(ssa_block) = self.ssa.block(block) {
@@ -4488,6 +6151,151 @@ impl<'a> Builder<'a> {
             }
         }
         Ok(Expr::new(expression.kind, origin).presenting(ty))
+    }
+
+    fn plan_conditional_return_split(
+        &mut self,
+        proof: &ConditionalValueProof,
+        arms: [&Region; 2],
+        draft: ConditionalValueDraft,
+        member: &jarde_reader::model::PhysicalMethodId,
+    ) -> Result<Option<ConditionalReturnSplit>, StopReason> {
+        let at = proof.consumer_bci;
+        if !matches!(&self.return_type, Some(Type::Reference(name)) if name == "java.lang.Object")
+            || !member.descriptor.0.ends_with(b")Ljava/lang/Object;")
+            || draft.test.presented != Some(Type::Boolean)
+        {
+            return Ok(None);
+        }
+        let ExprKind::Conditional {
+            when_true,
+            when_false,
+            ..
+        } = draft.expression.kind
+        else {
+            return Ok(None);
+        };
+        if !matches!((&when_true.presented, &when_false.presented),
+            (Some(Type::Reference(left)), Some(Type::Reference(right))) if left != right)
+            || [&when_true, &when_false].iter().any(|arm| {
+                matches!(
+                    arm.kind,
+                    ExprKind::Lambda { .. }
+                        | ExprKind::MethodReference { .. }
+                        | ExprKind::New { diamond: true, .. }
+                        | ExprKind::Conditional { .. }
+                )
+            })
+        {
+            return Ok(None);
+        }
+        if !prove_terminal_conditional_return(proof, self.canonical, self.ssa, self.budget)? {
+            return Ok(None);
+        }
+
+        // Only the same physical member's declaration can establish that Object is the source
+        // return type. A Signature may instead name a type variable whose erasure is Object.
+        let mut erased_result = false;
+        for method in self.class_methods.into_iter().flatten() {
+            charge(
+                self.budget,
+                CountedBudgetDimension::AnalysisSteps,
+                1,
+                Some(at),
+            )?;
+            if method.name.raw() == &member.name && method.descriptor.raw() == &member.descriptor {
+                erased_result = true;
+                for attribute in &method.attributes {
+                    charge(
+                        self.budget,
+                        CountedBudgetDimension::AnalysisSteps,
+                        1,
+                        Some(at),
+                    )?;
+                    if attribute.name.raw().0 == b"Signature" {
+                        return Ok(None);
+                    }
+                }
+                break;
+            }
+        }
+        if !erased_result {
+            return Ok(None);
+        }
+
+        let mut arm_blocks = BTreeSet::new();
+        let mut returns = Vec::with_capacity(2);
+        for ((arm, value), mut dependencies) in arms
+            .into_iter()
+            .zip([*when_true, *when_false])
+            .zip(draft.arm_sources)
+        {
+            let Region::Straight { blocks } = arm else {
+                return Ok(None);
+            };
+            let mut origin = OriginSet::new(Origin::direct(at));
+            for block in blocks {
+                charge(
+                    self.budget,
+                    CountedBudgetDimension::AnalysisSteps,
+                    1,
+                    Some(at),
+                )?;
+                if block.is_clone() {
+                    return Ok(None);
+                }
+                let Some(block) = self.ssa.block(block) else {
+                    return Ok(None);
+                };
+                arm_blocks.insert(block.block().clone());
+                for instruction in block.instructions() {
+                    let bci = instruction.bci();
+                    // Account for the physical lookup and the origin set's linear deduplication.
+                    let steps =
+                        1 + self.code.instructions.len().ilog2() as usize + origin.derived().len();
+                    charge(
+                        self.budget,
+                        CountedBudgetDimension::AnalysisSteps,
+                        steps as u64,
+                        Some(bci),
+                    )?;
+                    dependencies.remove(&bci);
+                    let anchor = Origin::derived(bci);
+                    let anchor = match self
+                        .physical_instruction_origin(bci, instruction.opcode())
+                        .cp()
+                    {
+                        Some(cp) => anchor.with_cp(cp),
+                        None => anchor,
+                    };
+                    origin = origin.plus_derived(anchor);
+                }
+            }
+            // Dependencies that were evaluated outside this arm cannot be moved into its return.
+            if !dependencies.is_empty() {
+                return Ok(None);
+            }
+            returns.push(Stmt::new(StmtKind::Return { value: Some(value) }, origin));
+        }
+        for block in self.canonical.blocks() {
+            charge(
+                self.budget,
+                CountedBudgetDimension::AnalysisSteps,
+                1,
+                Some(at),
+            )?;
+            if !block.protected().is_empty()
+                && (block.id() == &proof.branch || arm_blocks.contains(block.id()))
+            {
+                return Ok(None);
+            }
+        }
+        let [when_true, when_false]: [Stmt; 2] = returns.try_into().expect("two straight arms");
+        Ok(Some(ConditionalReturnSplit {
+            consumer_bci: at,
+            arms: [when_true, when_false],
+            arm_blocks,
+        }))
     }
 
     pub(crate) fn reference_conditional_store_type(
@@ -5010,6 +6818,26 @@ impl<'a> Builder<'a> {
                 poll(self.budget, Some(bci)).map_err(ConditionalValueBuildError::Stop)?;
                 charge(self.budget, CountedBudgetDimension::IrItems, 1, Some(bci))
                     .map_err(ConditionalValueBuildError::Stop)?;
+                if let Some(Operation::Load { slot }) = self.operations.get(bci)
+                    && !self.postfix.owns(bci)
+                    && !self.compounds.owns_read(bci)
+                    && !self.compounds.keeps_inline(bci)
+                    && !self.compounds.owns_expr_instruction(bci)
+                    && !self.chains.owns(bci)
+                    && !self.field_copies.owns(bci)
+                    && !self.sites.owns(bci)
+                    && !self.array_initializers.owns(bci)
+                    && !self
+                        .static_prefix_return
+                        .as_ref()
+                        .is_some_and(|prefix| prefix.owns(bci))
+                    && let Some(old) = local_read(instruction, *slot)
+                    && !self.slot_holds_value_at_block_exit(block, *slot, old)
+                {
+                    return Err(ConditionalValueBuildError::Refused(format!(
+                        "the conditional arm at BCI {bci} loads local {slot} before an overwrite and requires a statement-level snapshot"
+                    )));
+                }
                 if dependencies.contains(&bci)
                     || matches!(self.operations.get(bci), Some(Operation::Transfer))
                 {
@@ -5020,6 +6848,81 @@ impl<'a> Builder<'a> {
                 )));
             }
         }
+        Ok(())
+    }
+
+    fn emit_conditional_return_split(
+        &mut self,
+        region: &Region,
+        path: &RegionPath,
+        at: u32,
+        split: ConditionalReturnSplit,
+    ) -> Result<(), StopReason> {
+        if self.settled.contains(&split.consumer_bci) {
+            let bcis = self.region_quote(region, at);
+            return self.fallback(bcis, "the conditional return is already presented", at);
+        }
+        for index in 0..2 {
+            if let Some(reason) = self
+                .declarations
+                .incomplete
+                .get(&child(path, index))
+                .cloned()
+            {
+                let bcis = self.region_quote(region, at);
+                return self.fallback(bcis, reason, at);
+            }
+        }
+        // The prefix and test block have now published their effects and any saved condition
+        // input. Render the test in that live context, just as the ordinary if does.
+        let cond = match self.test_expr(at, false) {
+            Ok(cond) if cond.presented == Some(Type::Boolean) => cond.derived_from(at),
+            Ok(_) => {
+                let bcis = self.region_quote(region, at);
+                return self.fallback(
+                    bcis,
+                    "the conditional test no longer presents a boolean",
+                    at,
+                );
+            }
+            Err(reason) => {
+                let bcis = self.region_quote(region, at);
+                return self.fallback(bcis, reason, at);
+            }
+        };
+        if !self.undeclared.is_empty() {
+            let mut names = Vec::new();
+            let mut bcis = Vec::new();
+            stated_by_expression(&cond, &mut names, &mut bcis);
+            for arm in &split.arms {
+                stated_by_statement(arm, &mut names, &mut bcis);
+            }
+            if let Some(name) = names
+                .into_iter()
+                .find(|name| self.undeclared.contains(name))
+            {
+                let bcis = self.region_quote(region, at);
+                return self.fallback(
+                    bcis,
+                    format!("the conditional return reads undeclared local `{name}`"),
+                    at,
+                );
+            }
+        }
+        let [when_true, when_false] = split.arms;
+        let mut then_body = Vec::new();
+        self.push_into(&mut then_body, when_true)?;
+        let mut else_body = Vec::new();
+        self.push_into(&mut else_body, when_false)?;
+        self.push(Stmt::new(
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            },
+            OriginSet::new(Origin::direct(at)),
+        ))?;
+        self.settled.insert(split.consumer_bci);
         Ok(())
     }
 
@@ -5128,14 +7031,14 @@ impl<'a> Builder<'a> {
         {
             let (outer_branch, outer_branch_bci) = &tests[0];
             if let Some(incomplete) = self.declarations.incomplete.get(path).cloned() {
-                let bcis = self.short_circuit_value_quote(region, 0, true);
+                let bcis = self.short_circuit_value_quote(region, 0, true)?;
                 return self.fallback(bcis, &incomplete, *outer_branch_bci);
             }
             // A candidate Region owns the whole control-flow closure even when its value proof
             // fails. Quote that closure before emitting any prefix or test effects; otherwise a
             // near miss can leave only the join's consumer visible and lose its producers.
             if !self.short_circuit_statements.contains_key(consumer) {
-                let bcis = self.short_circuit_value_quote(region, 0, true);
+                let bcis = self.short_circuit_value_quote(region, 0, true)?;
                 return self.fallback(bcis, reason.message(), *outer_branch_bci);
             }
             self.declare_at(path)?;
@@ -5145,7 +7048,7 @@ impl<'a> Builder<'a> {
             if undeclared_local(&statement, &self.undeclared).is_some()
                 || self.settled.contains(consumer_bci)
             {
-                let bcis = self.short_circuit_value_quote(region, 0, true);
+                let bcis = self.short_circuit_value_quote(region, 0, true)?;
                 return self.fallback(bcis, reason.message(), *outer_branch_bci);
             }
             for block in prefix {
@@ -5181,17 +7084,20 @@ impl<'a> Builder<'a> {
             let at = bcis.first().copied().unwrap_or(0);
             return self.fallback(bcis, &reason, at);
         }
-        let mut finally_checkpoint = matches!(region, Region::Guard { plan, body, .. }
-        if body.is_some()
-            || plan.nested_finally().is_some()
-            || matches!(
-                plan.shape(),
-                guard::Shape::Finally {
-                    completion: guard::FinallyCompletion::Throws { .. },
-                    ..
-                }
-            ))
-        .then(|| self.finally_checkpoint());
+        let mut finally_checkpoint =
+            matches!(region, Region::Guard { plan, body, finally_body, .. }
+            if body.is_some()
+                || finally_body.is_some()
+                || plan.nested_finally().is_some()
+                || matches!(
+                    plan.shape(),
+                    guard::Shape::Finally {
+                        completion: guard::FinallyCompletion::Throws { .. }
+                            | guard::FinallyCompletion::AbruptTerminal { .. },
+                        ..
+                    }
+                ))
+            .then(|| self.finally_checkpoint());
         if let Err(stop) = self.declare_at(path) {
             if let Some(checkpoint) = finally_checkpoint.take() {
                 self.restore_finally(checkpoint);
@@ -5199,6 +7105,17 @@ impl<'a> Builder<'a> {
             return Err(stop);
         }
         match region {
+            Region::GuardedTypeSwitch { blocks, branch_bci } => {
+                let mut bcis = Vec::new();
+                for block in blocks {
+                    bcis.extend(self.fallback_instruction_bcis(block)?);
+                }
+                self.fallback(
+                    bcis,
+                    "guarded type switch has no source lowering",
+                    *branch_bci,
+                )
+            }
             Region::EntrySplitLoop { .. } => self.entry_split_loop_region(region),
             Region::Sequence { regions } => {
                 for (index, region) in regions.iter().enumerate() {
@@ -5249,6 +7166,15 @@ impl<'a> Builder<'a> {
                         // that expression.
                         return Ok(());
                     }
+                    Some(ConditionalBranchPlan::SplitReturn(split)) => {
+                        self.test_effects(branch, *branch_bci)?;
+                        return self.emit_conditional_return_split(
+                            region,
+                            path,
+                            *branch_bci,
+                            *split,
+                        );
+                    }
                     Some(ConditionalBranchPlan::Refused(reason, Some(bcis))) => {
                         return self.fallback(bcis, &reason, *branch_bci);
                     }
@@ -5270,11 +7196,15 @@ impl<'a> Builder<'a> {
                 // The condition's text is tested *by* the branch: the `if` statement is the branch,
                 // and the condition node presents it. One BCI reaching two nodes with the two
                 // provenances is exactly what the segment table records as it writes.
-                let cond = cond.derived_from(*branch_bci);
+                let mut cond = cond.derived_from(*branch_bci);
                 let mut then_body = Vec::new();
                 self.arm(then_arm, &mut then_body, &child(path, 0))?;
                 let mut else_body = Vec::new();
                 self.arm(else_arm, &mut else_body, &child(path, 1))?;
+                // A plain `instanceof` test whose true arm casts and stores the same tested
+                // object is the Java 16+ pattern binding; the declaration then folds into the
+                // test and keeps its own BCIs as the test's anchors.
+                self.bind_instanceof_pattern(&mut cond, &mut then_body, then_arm, *branch_bci)?;
                 let mut origin = OriginSet::new(Origin::direct(*branch_bci));
                 // An empty arm may be a real, owned goto to this if's join. It emits no Java
                 // statement, so the if that presents that edge carries the goto's BCI.
@@ -5644,84 +7574,114 @@ impl<'a> Builder<'a> {
                 // declarations from the arms are visible. An arm may declare the local the join's
                 // value reads (the shape `int local1 = arg0 + 1; … return local1;` has), so the
                 // question "did this body declare it" can only be answered once the arms exist.
+                // Render the `return`s only now, after all producer refusals and successful
+                // declarations from the arms are visible. An arm may declare the local the join's
+                // value reads (the shape `int local1 = arg0 + 1; … return local1;` has), so the
+                // question "did this body declare it" can only be answered once the arms exist.
+                let mut expression_returned = false;
                 if let Some((join_bci, values)) = joined {
                     let mut returns = Vec::with_capacity(values.len());
                     for (value, at) in values {
-                        let value = match self.return_expr(value, at, join_bci) {
-                            Ok(value) => value,
+                        match self.return_expr(value, at, join_bci).map(|value| {
+                            Stmt::new(
+                                StmtKind::Return { value: Some(value) },
+                                OriginSet::new(Origin::direct(join_bci)),
+                            )
+                        }) {
+                            Ok(statement) => returns.push(statement),
                             Err(reason) => {
                                 let bcis = self.region_quote(region, *branch_bci);
                                 return self.fallback(bcis, &reason, *branch_bci);
                             }
-                        };
-                        returns.push(Stmt::new(
-                            StmtKind::Return { value: Some(value) },
-                            OriginSet::new(Origin::direct(join_bci)),
-                        ));
+                        }
                     }
                     if let Some((name, _)) = returns
                         .iter()
-                        .find_map(|statement| undeclared_local(statement, &self.undeclared))
+                        .find_map(|value| undeclared_local(value, &self.undeclared))
                     {
                         let bcis = self.region_quote(region, *branch_bci);
-                        return self.fallback(
-                            bcis,
-                            format!(
-                                "the switch expression's arm return reads `{name}`, but its declaration was refused"
-                            ),
+                        return self.fallback(bcis, format!("the switch expression's arm return reads `{name}`, but its declaration was refused"), *branch_bci);
+                    }
+                    // Java 14+: the same proof — every arm a straight line leaving one `int`
+                    // constant, one independent default, one `ireturn` join — is one arrow `switch`
+                    // expression over the values just rendered. Anything else keeps the per-arm
+                    // `return`s the Java 7/8 text needs; either way the join's instruction is
+                    // skipped ([`Self::settled`]).
+                    let expression = if self.profile.java_release() >= 17 {
+                        self.integer_switch_expression(
+                            &value,
+                            groups,
+                            &arms,
+                            &returns,
+                            join.as_ref(),
                             *branch_bci,
-                        );
+                        )?
+                    } else {
+                        None
+                    };
+                    match expression {
+                        Some(expression) => {
+                            self.push(Stmt::new(
+                                StmtKind::Return {
+                                    value: Some(expression),
+                                },
+                                OriginSet::new(Origin::direct(join_bci)),
+                            ))?;
+                            expression_returned = true;
+                        }
+                        None => {
+                            for (arm, statement) in arms.iter_mut().zip(returns) {
+                                self.push_into(&mut arm.body, statement)?;
+                            }
+                        }
                     }
-                    for (arm, statement) in arms.iter_mut().zip(returns) {
-                        self.push_into(&mut arm.body, statement)?;
-                    }
-                    // The join's own `return` is the statement every arm now ends in: walking it
-                    // again would write the arm's value at the join, where the phi — not the arm's
-                    // own instruction — is what the bytecode holds.
                     self.settled.insert(join_bci);
                 }
-                let mut origin = OriginSet::new(Origin::direct(*branch_bci));
-                // A straight case's final goto to this switch's join becomes the case's Java
-                // break. Only that eliminated transfer is source evidence of this switch.
-                for group in groups {
-                    let (Some(join), Region::Straight { blocks }) =
-                        (join.as_ref(), group.arm.as_ref())
-                    else {
-                        continue;
-                    };
-                    let Some(block) = blocks.last() else {
-                        continue;
-                    };
-                    let Some(instruction) = self
-                        .ssa
-                        .block(block)
-                        .and_then(|block| block.instructions().last())
-                    else {
-                        continue;
-                    };
-                    if group.fall_through
-                        || !matches!(
-                            self.operations.get(instruction.bci()),
-                            Some(Operation::Transfer)
-                        )
-                    {
-                        continue;
+                if !expression_returned {
+                    let mut origin = OriginSet::new(Origin::direct(*branch_bci));
+                    // A straight case's final goto to this switch's join becomes the case's Java
+                    // break. Only that eliminated transfer is source evidence of this switch.
+                    for group in groups {
+                        let (Some(join), Region::Straight { blocks }) =
+                            (join.as_ref(), group.arm.as_ref())
+                        else {
+                            continue;
+                        };
+                        let Some(block) = blocks.last() else {
+                            continue;
+                        };
+                        let Some(instruction) = self
+                            .ssa
+                            .block(block)
+                            .and_then(|block| block.instructions().last())
+                        else {
+                            continue;
+                        };
+                        if group.fall_through
+                            || !matches!(
+                                self.operations.get(instruction.bci()),
+                                Some(Operation::Transfer)
+                            )
+                        {
+                            continue;
+                        }
+                        charge(
+                            self.budget,
+                            CountedBudgetDimension::AnalysisSteps,
+                            u64::try_from(self.canonical.edges().len()).unwrap_or(u64::MAX),
+                            Some(instruction.bci()),
+                        )?;
+                        if self.canonical.edges().iter().any(|edge| {
+                            edge.from() == block
+                                && edge.to() == join
+                                && edge.kind() == CanonicalEdgeKind::Normal
+                        }) {
+                            origin = origin.plus_derived(Origin::derived(instruction.bci()));
+                        }
                     }
-                    charge(
-                        self.budget,
-                        CountedBudgetDimension::AnalysisSteps,
-                        u64::try_from(self.canonical.edges().len()).unwrap_or(u64::MAX),
-                        Some(instruction.bci()),
-                    )?;
-                    if self.canonical.edges().iter().any(|edge| {
-                        edge.from() == block
-                            && edge.to() == join
-                            && edge.kind() == CanonicalEdgeKind::Normal
-                    }) {
-                        origin = origin.plus_derived(Origin::derived(instruction.bci()));
-                    }
+                    self.push(Stmt::new(StmtKind::Switch { value, arms }, origin))?;
                 }
-                self.push(Stmt::new(StmtKind::Switch { value, arms }, origin))
+                Ok(())
             }
             Region::Loop { .. } => self.loop_region(region, path),
             Region::SwitchBreak {
@@ -5983,6 +7943,9 @@ impl<'a> Builder<'a> {
             || !self.iterator_declaration_consumers.is_empty()
             || self.body_span.is_some()
             || self.finally_return.is_some()
+            || self.finally_inline_saved_return
+            || self.abrupt_dead_save.is_some()
+            || !self.finally_skip_bcis.is_empty()
             || self.multi_return_finally.is_some()
             || self.segmented_null_lead.is_some()
             || self.finally_catch_pop.is_some()
@@ -6470,6 +8433,7 @@ impl<'a> Builder<'a> {
             plan,
             body: structured_body,
             finally_body: structured_finally_body,
+            enclosing_catch,
         } = region
         else {
             unreachable!("guard_region is dispatched only for Region::Guard")
@@ -6490,11 +8454,17 @@ impl<'a> Builder<'a> {
                 trail,
                 ..
             } => {
+                // JLS §14.20.3: resource declarations are scoped strictly to the try-with-resources
+                // header and body. Snapshot `self.declared` before opening the header and restore
+                // it before lowering any `finally`, enclosing `catch`, or post-TWR statements so a
+                // reused local slot never leaks out of the resource block scope.
+                let twr_outer_declared = self.declared.clone();
                 let mut declarations = Vec::with_capacity(resources.len());
                 for resource in resources {
                     match self.resource_declaration(resource) {
                         Ok(declaration) => declarations.push(declaration),
                         Err(reason) => {
+                            self.declared = twr_outer_declared;
                             let at = resource.close_bci();
                             let bcis = self.region_quote(region, at);
                             return self.fallback(bcis, &reason, at);
@@ -6505,7 +8475,26 @@ impl<'a> Builder<'a> {
                 // instructions run: the closes the normal path performs are *not* written
                 // here — the compiler writes them for the resource the header declares,
                 // which is what makes each close run exactly once per path.
-                let mut body = self.body_range(plan.body())?;
+                let mut body = if let Some(inner) = structured_body.as_deref() {
+                    let mut body = Vec::new();
+                    let previous_body_span = self.body_span;
+                    self.body_span = Some(plan.body());
+                    let walked = self.arm(inner, &mut body, &child(path, 0));
+                    self.body_span = previous_body_span;
+                    if let Err(stop) = walked {
+                        self.declared = twr_outer_declared;
+                        return Err(stop);
+                    }
+                    body
+                } else {
+                    match self.body_range(plan.body()) {
+                        Ok(statements) => statements,
+                        Err(stop) => {
+                            self.declared = twr_outer_declared;
+                            return Err(stop);
+                        }
+                    }
+                };
                 // The body's own `return`, when the normal path ends the method in one:
                 // written inside the braces — the inner statement's own when the body
                 // holds a proved `finally`, the statement's own otherwise.
@@ -6513,6 +8502,7 @@ impl<'a> Builder<'a> {
                     let statement = match self.guarded_return(*return_bci) {
                         Ok(statement) => statement,
                         Err(reason) => {
+                            self.declared = twr_outer_declared;
                             let bcis = self.region_quote(region, *return_bci);
                             return self.fallback(bcis, &reason, *return_bci);
                         }
@@ -6525,7 +8515,13 @@ impl<'a> Builder<'a> {
                 // rest — written with the same `StmtKind::Try` a proved copy's own
                 // presentation is, the mid cleanup as its `finally` body.
                 if let Some(finally) = inner_finally {
-                    let finally_body = self.body_range(finally.normal_cleanup())?;
+                    let finally_body = match self.body_range(finally.normal_cleanup()) {
+                        Ok(statements) => statements,
+                        Err(stop) => {
+                            self.declared = twr_outer_declared;
+                            return Err(stop);
+                        }
+                    };
                     let split = finally.split().min(declarations.len());
                     let inner_resources = declarations.split_off(split);
                     let inner_origin = plan
@@ -6549,6 +8545,7 @@ impl<'a> Builder<'a> {
                         inner_origin,
                     )];
                 }
+                self.declared = twr_outer_declared;
                 // The `finally` clause the statement itself carries: the header keeps its
                 // own resources and the clause's body renders after the braces, from the
                 // normal copy the lowering placed past the close chain — the same
@@ -6559,12 +8556,32 @@ impl<'a> Builder<'a> {
                     finally_body = Some(self.body_range(finally.normal_cleanup())?);
                 }
                 // The clause the proof carried: the `catch` a compiler wound around the
-                // whole lowering. Its header spells the row's class and the name the
-                // parameter's slot carries; its body is the handler's one straight block,
-                // written as ordinary statements with the binding store left to the header
-                // — the same discipline a `try`/`catch` statement's own clauses follow.
+                // whole lowering, lowered either from its recovered structured `CatchClause` or
+                // directly from its straight-line handler block.
                 let mut catches = Vec::new();
-                if let Some(clause) = plan.enclosing() {
+                if let Some(clause) = enclosing_catch.as_deref() {
+                    let (ty, name) = match self.catch_header(clause) {
+                        Ok(header) => header,
+                        Err(reason) => {
+                            let at = clause.handler().bci();
+                            let bcis = self.region_quote(region, at);
+                            return self.fallback(bcis, &reason, at);
+                        }
+                    };
+                    let outer_declared = self.declared.clone();
+                    self.declared
+                        .insert(LocalVariable::whole(clause.parameter()));
+                    self.clause_parameters.insert(clause.handler().bci());
+                    let mut handler = Vec::new();
+                    let walked = self.arm(clause.body(), &mut handler, &child(path, 2));
+                    self.declared = outer_declared;
+                    walked?;
+                    catches.push(crate::ast::CatchClause {
+                        ty,
+                        name,
+                        body: handler,
+                    });
+                } else if let Some(clause) = plan.enclosing() {
                     let (ty, name) = match self.enclosing_catch_header(clause) {
                         Ok(header) => header,
                         Err(reason) => {
@@ -6869,15 +8886,51 @@ impl<'a> Builder<'a> {
                     guard::FinallyCompletion::SavedReturn { save, returns } => {
                         Some((*save, *returns))
                     }
-                    // A void completion saves no stack value and joins no named catch:
-                    // the body's own statements and the cleanup copy are the whole shape.
+                    // A void, throw-only, or abrupt-terminal completion saves no returned value
+                    // read back after `finally`.
                     guard::FinallyCompletion::Joined { .. }
                     | guard::FinallyCompletion::Void { .. }
-                    | guard::FinallyCompletion::Throws { .. } => None,
+                    | guard::FinallyCompletion::Throws { .. }
+                    | guard::FinallyCompletion::AbruptTerminal { .. } => None,
                 };
                 let at = saved_return.map_or(plan.body().0, |(_, returns)| returns);
                 let nested_cleanup = plan.nested_finally();
-                let body = if let guard::FinallyCompletion::Throws { throw_bci } = completion {
+                let structured_finally = plan.structured_finally();
+                let outer_declared = structured_finally.map(|_| self.declared.clone());
+                let body = if structured_finally.is_some()
+                    && let Some(inner) = structured_body
+                {
+                    let outer = std::mem::take(&mut self.stmts);
+                    let prev_span = self.body_span;
+                    let prev_return = self.finally_return;
+                    let prev_inline = self.finally_inline_saved_return;
+                    let prev_dead_save = self.abrupt_dead_save;
+                    let prev_catch_pop = self.finally_catch_pop;
+                    self.body_span = Some(plan.body());
+                    self.finally_return = saved_return;
+                    self.finally_inline_saved_return = saved_return.is_some();
+                    self.abrupt_dead_save = match completion {
+                        guard::FinallyCompletion::AbruptTerminal { dead_save, .. } => *dead_save,
+                        _ => None,
+                    };
+                    self.finally_catch_pop = None;
+                    let walked = self.region(inner, &child(path, 0));
+                    self.body_span = prev_span;
+                    self.finally_return = prev_return;
+                    self.finally_inline_saved_return = prev_inline;
+                    self.abrupt_dead_save = prev_dead_save;
+                    self.finally_catch_pop = prev_catch_pop;
+                    let body = std::mem::replace(&mut self.stmts, outer);
+                    if let Err(stop) = walked {
+                        self.restore_finally(
+                            finally_checkpoint
+                                .take()
+                                .expect("structured finally checkpoint"),
+                        );
+                        return Err(stop);
+                    }
+                    body
+                } else if let guard::FinallyCompletion::Throws { throw_bci } = completion {
                     let body = match self.body_range(plan.body()) {
                         Ok(body) => body,
                         Err(stop) => {
@@ -6962,7 +9015,8 @@ impl<'a> Builder<'a> {
                         guard::FinallyCompletion::Joined { catch_pop, .. } => Some(*catch_pop),
                         guard::FinallyCompletion::SavedReturn { .. }
                         | guard::FinallyCompletion::Void { .. }
-                        | guard::FinallyCompletion::Throws { .. } => None,
+                        | guard::FinallyCompletion::Throws { .. }
+                        | guard::FinallyCompletion::AbruptTerminal { .. } => None,
                     };
                     let walked = self.region(inner, &child(path, 0));
                     self.body_span = None;
@@ -6998,7 +9052,42 @@ impl<'a> Builder<'a> {
                     body.push(return_stmt);
                     body
                 };
-                let finally_body = if let Some(nested) = nested_cleanup {
+                if let Some(saved) = outer_declared.as_ref() {
+                    self.declared = saved.clone();
+                }
+                let finally_body = if let Some(sf) = structured_finally
+                    && let Some(cleanup_region) = structured_finally_body.as_deref()
+                {
+                    let outer = std::mem::take(&mut self.stmts);
+                    let prev_span = self.body_span;
+                    let prev_return = self.finally_return;
+                    let prev_inline = self.finally_inline_saved_return;
+                    let prev_dead_save = self.abrupt_dead_save;
+                    let prev_skip = std::mem::replace(
+                        &mut self.finally_skip_bcis,
+                        sf.skipped_finally_bcis.iter().copied().collect(),
+                    );
+                    self.body_span = Some(*cleanup);
+                    self.finally_return = None;
+                    self.finally_inline_saved_return = false;
+                    self.abrupt_dead_save = None;
+                    let walked = self.region(cleanup_region, &child(path, 1));
+                    self.body_span = prev_span;
+                    self.finally_return = prev_return;
+                    self.finally_inline_saved_return = prev_inline;
+                    self.abrupt_dead_save = prev_dead_save;
+                    self.finally_skip_bcis = prev_skip;
+                    let finally_body = std::mem::replace(&mut self.stmts, outer);
+                    if let Err(stop) = walked {
+                        self.restore_finally(
+                            finally_checkpoint
+                                .take()
+                                .expect("structured finally checkpoint"),
+                        );
+                        return Err(stop);
+                    }
+                    finally_body
+                } else if let Some(nested) = nested_cleanup {
                     let inner_body = match self.body_range(nested.inner_body()) {
                         Ok(body) => body,
                         Err(stop) => {
@@ -7050,13 +9139,19 @@ impl<'a> Builder<'a> {
                         }
                     }
                 };
+                if let Some(saved) = outer_declared {
+                    self.declared = saved;
+                }
                 let nested_complete = saved_return.is_some()
                     || matches!(completion, guard::FinallyCompletion::Void { .. })
                     || matches!(completion, guard::FinallyCompletion::Throws { .. })
+                    || matches!(completion, guard::FinallyCompletion::AbruptTerminal { .. })
                     || body.iter().any(|statement| {
                         matches!(&statement.kind, StmtKind::Try { catches, .. } if catches.len() == 1)
                     });
-                if !nested_complete || body.iter().chain(&finally_body).any(statement_has_fallback)
+                if !nested_complete
+                    || (structured_finally.is_some() && finally_body.is_empty())
+                    || body.iter().chain(&finally_body).any(statement_has_fallback)
                 {
                     let bcis = self.region_quote(region, at);
                     if let Some(checkpoint) = finally_checkpoint.take() {
@@ -7082,8 +9177,13 @@ impl<'a> Builder<'a> {
                     origin,
                 );
                 if (structured_body.is_some()
+                    || structured_finally_body.is_some()
                     || nested_cleanup.is_some()
-                    || matches!(completion, guard::FinallyCompletion::Throws { .. }))
+                    || matches!(
+                        completion,
+                        guard::FinallyCompletion::Throws { .. }
+                            | guard::FinallyCompletion::AbruptTerminal { .. }
+                    ))
                     && (undeclared_local(&statement, &self.undeclared).is_some()
                         || finally_checkpoint.as_ref().is_some_and(|checkpoint| {
                             self.stmts[checkpoint.stmts.len()..]
@@ -7663,6 +9763,9 @@ impl<'a> Builder<'a> {
                     segmented: Some((cleanup[0], *early_return)),
                     empty_catch: false,
                     two_catch: None,
+                    fragmented_skip_bcis: Vec::new(),
+                    fragmented_allowed_bcis: Vec::new(),
+                    fragmented_saved_returns: Vec::new(),
                 });
                 let built = self.region(inner, &nested_path);
                 self.shared_finally = None;
@@ -7679,7 +9782,7 @@ impl<'a> Builder<'a> {
                         && undeclared_local(statement, &self.undeclared).is_none()
                 }) && self.stmts[mark..].iter().any(|statement| {
                     matches!(&statement.kind, StmtKind::Try { finally_body: Some(body), catches, .. }
-                        if body.len() == 1 && catches.len() == 1)
+                        if !body.is_empty() && catches.len() == 1)
                 });
                 if !complete {
                     let bcis = self.region_quote(region, plan.body().0);
@@ -7745,6 +9848,9 @@ impl<'a> Builder<'a> {
                     segmented: None,
                     empty_catch: false,
                     two_catch: Some(((catches[0].0.bci(), catches[0].0.bci()), *saved_return)),
+                    fragmented_skip_bcis: Vec::new(),
+                    fragmented_allowed_bcis: Vec::new(),
+                    fragmented_saved_returns: Vec::new(),
                 });
                 let built = self.region(inner, &nested_path);
                 self.shared_finally = None;
@@ -8069,6 +10175,25 @@ impl<'a> Builder<'a> {
                 }
                 let nested_path = child(path, 0);
                 let mark = self.stmts.len();
+                let (fragmented_skip_bcis, fragmented_allowed_bcis, fragmented_saved_returns) =
+                    if let Some(frag) = plan.fragmented_shared_finally() {
+                        let allowed = frag
+                            .try_stubs
+                            .iter()
+                            .chain(frag.catch_stubs.iter())
+                            .filter(|stub| stub.target.is_none() && stub.saved_return.is_none())
+                            .map(|stub| stub.transfer_bci)
+                            .collect();
+                        let saved = frag
+                            .try_stubs
+                            .iter()
+                            .chain(frag.catch_stubs.iter())
+                            .filter_map(|stub| stub.saved_return)
+                            .collect();
+                        (frag.skipped_body_bcis.clone(), allowed, saved)
+                    } else {
+                        (Vec::new(), Vec::new(), Vec::new())
+                    };
                 self.shared_finally = Some(SharedFinallyBuild {
                     path: nested_path.clone(),
                     protected: plan.body(),
@@ -8079,6 +10204,9 @@ impl<'a> Builder<'a> {
                     segmented: None,
                     empty_catch,
                     two_catch: None,
+                    fragmented_skip_bcis,
+                    fragmented_allowed_bcis,
+                    fragmented_saved_returns,
                 });
                 let built = self.region(inner, &nested_path);
                 self.shared_finally = None;
@@ -8095,7 +10223,7 @@ impl<'a> Builder<'a> {
                         && undeclared_local(statement, &self.undeclared).is_none()
                 }) && self.stmts[mark..].iter().any(|statement| {
                     matches!(&statement.kind, StmtKind::Try { finally_body: Some(body), catches, .. }
-                        if body.len() == 1 && catches.len() == 1)
+                        if !body.is_empty() && catches.len() == 1)
                 });
                 if !complete {
                     let bcis = self.region_quote(region, plan.body().0);
@@ -8157,9 +10285,10 @@ impl<'a> Builder<'a> {
         // anything is written: a clause whose type or parameter cannot be named leaves the
         // whole region quoted rather than writing half a `try` with a header the text cannot
         // state.
+        let shared_catch_end = shared.as_ref().map(|s| s.catch_body.1);
         let mut headers = Vec::with_capacity(catches.len());
         for clause in catches {
-            match self.catch_header(clause) {
+            match self.catch_header_with_end(clause, shared_catch_end) {
                 Ok(header) => headers.push(header),
                 Err(reason) => {
                     let at = clause.handler().bci();
@@ -8178,6 +10307,15 @@ impl<'a> Builder<'a> {
         let mut body_statements = Vec::new();
         let outer = std::mem::replace(&mut self.settled, lead);
         let previous_finally = (self.body_span, self.finally_return);
+        let prev_skip_bcis = shared
+            .as_ref()
+            .filter(|s| !s.fragmented_skip_bcis.is_empty())
+            .map(|s| {
+                let prev = self.finally_skip_bcis.clone();
+                self.finally_skip_bcis
+                    .extend(s.fragmented_skip_bcis.iter().copied());
+                prev
+            });
         if let Some(shared) = &shared {
             self.body_span = Some(shared.protected);
             self.finally_return = match &shared.completion {
@@ -8191,7 +10329,12 @@ impl<'a> Builder<'a> {
         self.body_span = previous_finally.0;
         self.finally_return = previous_finally.1;
         self.settled = outer;
-        walked?;
+        if let Err(stop) = walked {
+            if let Some(prev) = prev_skip_bcis {
+                self.finally_skip_bcis = prev;
+            }
+            return Err(stop);
+        }
         let mut written = Vec::with_capacity(catches.len());
         for (index, (clause, (ty, name))) in catches.iter().zip(headers).enumerate() {
             let outer_declared = self.declared.clone();
@@ -8233,7 +10376,12 @@ impl<'a> Builder<'a> {
             };
             self.body_span = previous_finally.0;
             self.finally_return = previous_finally.1;
-            walked?;
+            if let Err(stop) = walked {
+                if let Some(prev) = prev_skip_bcis {
+                    self.finally_skip_bcis = prev;
+                }
+                return Err(stop);
+            }
             // P3 2.2's third negative: a clause whose body walk wrote **no** statement
             // while the body's own region still holds instructions the header and the
             // control flow do not account for is not an empty catch. The handler body is
@@ -8316,6 +10464,9 @@ impl<'a> Builder<'a> {
                 origin = origin.plus_derived(Origin::derived(bci));
             }
         }
+        if let Some(prev) = prev_skip_bcis {
+            self.finally_skip_bcis = prev;
+        }
         let finally_body = if let Some(shared) = &shared {
             for bci in &shared.facts {
                 origin = origin.plus_derived(Origin::derived(*bci));
@@ -8369,6 +10520,422 @@ impl<'a> Builder<'a> {
     /// own statements and the join's quoted instruction. Half the shape would be worse than neither
     /// half — a `return` appended to some arms and not others, or a join skipped for a value no arm
     /// was given the statement to return.
+    /// The `switch` **expression** one proved integer switch writes as, over the arm values the
+    /// join's `return`s already rendered: every arm a straight line that leaves exactly one `int`
+    /// constant and nothing else, exactly one independent default arm, ordinary keys that fit an
+    /// `int`, an `int` selector, an `int` method result, and a join whose one instruction is that
+    /// `ireturn`. `None` keeps the per-arm `return` shape.
+    fn integer_switch_expression(
+        &mut self,
+        selector: &Expr,
+        groups: &[SwitchGroup],
+        arms: &[SwitchArm],
+        rendered: &[Stmt],
+        join: Option<&CanonicalBlockId>,
+        branch_bci: u32,
+    ) -> Result<Option<Expr>, StopReason> {
+        let Some(join) = join else {
+            return Ok(None);
+        };
+        // The join's one instruction is the method's own `return` of one value
+        // ([`Self::switch_join_return`]); the method's result type states it is an `int`.
+        if self.return_type.as_ref() != Some(&Type::Int)
+            || selector.presented.as_ref() != Some(&Type::Int)
+            || groups.is_empty()
+            || arms.len() != groups.len()
+            || rendered.len() != groups.len()
+            || arms.iter().any(|arm| !arm.body.is_empty())
+        {
+            return Ok(None);
+        }
+        let defaults = groups.iter().filter(|group| group.default).count();
+        if defaults != 1
+            || groups.iter().any(|group| {
+                group.fall_through
+                    || if group.default {
+                        !group.keys.is_empty()
+                    } else {
+                        group.keys.is_empty()
+                    }
+            })
+        {
+            return Ok(None);
+        }
+        let Some(default_arm) = groups.iter().position(|group| group.default) else {
+            return Ok(None);
+        };
+        let Some(join_bci) = self.switch_join_return(join) else {
+            return Ok(None);
+        };
+        let mut expression_arms = Vec::with_capacity(groups.len() - 1);
+        let mut default: Option<Box<Expr>> = None;
+        let mut origin =
+            OriginSet::new(Origin::direct(branch_bci)).plus_derived(Origin::derived(join_bci));
+        for (index, (group, statement)) in groups.iter().zip(rendered).enumerate() {
+            let StmtKind::Return { value: Some(value) } = &statement.kind else {
+                return Ok(None);
+            };
+            // The arm's physical shape: one block whose instructions are the one `int` constant
+            // (the value the join returns) and, at most, the `goto` to the join; its only exit is
+            // the normal edge to the join. The value's own text and anchors are the ones the
+            // join's `return` rendered.
+            // Every instruction of the arm — the push and its `goto` — is evidence of the
+            // expression, beside the selector and the arm values' own anchors.
+            let Some(arm_bcis) = self.switch_arm_is_constant(group, value, join)? else {
+                return Ok(None);
+            };
+            // Every instruction of the arm — the push and its `goto` — is evidence of the
+            // expression, beside the selector and the arm values' own anchors.
+            for bci in arm_bcis {
+                origin = origin.plus_derived(Origin::derived(bci));
+            }
+            if index == default_arm {
+                default = Some(Box::new(value.clone()));
+            } else {
+                let Some(keys) = group
+                    .keys
+                    .iter()
+                    .map(|key| i32::try_from(*key).ok())
+                    .collect::<Option<Vec<i32>>>()
+                else {
+                    return Ok(None);
+                };
+                expression_arms.push(crate::ast::IntegerSwitchArm {
+                    keys,
+                    value: value.clone(),
+                });
+            }
+        }
+        let Some(default) = default else {
+            return Ok(None);
+        };
+        Ok(Some(Expr::new(
+            ExprKind::IntegerSwitch {
+                selector: Box::new(selector.clone()),
+                arms: expression_arms,
+                default,
+            },
+            origin,
+        )))
+    }
+
+    /// Whether one switch arm is exactly the straight block that pushes the `int` constant
+    /// `value` spells and transfers straight to the join: one block, whose instructions are that
+    /// push alone or the push followed by the transfer, and whose single outgoing edge is the
+    /// normal edge to the join. Answers the arm's instruction BCIs when it is.
+    fn switch_arm_is_constant(
+        &mut self,
+        group: &SwitchGroup,
+        value: &Expr,
+        join: &CanonicalBlockId,
+    ) -> Result<Option<Vec<u32>>, StopReason> {
+        let ExprKind::Integer(constant) = value.kind else {
+            return Ok(None);
+        };
+        let Ok(constant) = i32::try_from(constant) else {
+            return Ok(None);
+        };
+        let Region::Straight { blocks } = group.arm.as_ref() else {
+            return Ok(None);
+        };
+        let [block] = blocks.as_slice() else {
+            return Ok(None);
+        };
+        let Some(names) = self.ssa.block(block) else {
+            return Ok(None);
+        };
+        let instructions = names.instructions();
+        let (push, transfer) = match instructions {
+            [push] => (push, None),
+            [push, transfer] => (push, Some(transfer)),
+            _ => return Ok(None),
+        };
+        if !matches!(
+            self.operations.get(push.bci()),
+            Some(Operation::Push(ConstantValue::Int(pushed)))
+                if *pushed == i64::from(constant)
+        ) {
+            return Ok(None);
+        }
+        if transfer.is_some_and(|transfer| {
+            !matches!(
+                self.operations.get(transfer.bci()),
+                Some(Operation::Transfer)
+            )
+        }) {
+            return Ok(None);
+        }
+        // The edge scan below is analysis work, billed like the statement path's own scan:
+        // one step per edge of the CFG it walks.
+        charge(
+            self.budget,
+            CountedBudgetDimension::AnalysisSteps,
+            u64::try_from(self.canonical.edges().len()).unwrap_or(u64::MAX),
+            Some(push.bci()),
+        )?;
+        let mut outgoing = self
+            .canonical
+            .edges()
+            .iter()
+            .filter(|edge| edge.from() == block);
+        let Some(edge) = outgoing.next() else {
+            return Ok(None);
+        };
+        Ok((outgoing.next().is_none()
+            && edge.kind() == CanonicalEdgeKind::Normal
+            && edge.to() == join)
+            .then(|| {
+                instructions
+                    .iter()
+                    .map(|instruction| instruction.bci())
+                    .collect()
+            }))
+    }
+
+    /// Turns a proved `instanceof` test plus the success arm's own cast-and-store of the same
+    /// object into the Java 16+ pattern binding `value instanceof T name`.
+    ///
+    /// The shape, all from this run's SSA and IR: the test's operand is one `aload` of a
+    /// `java.lang.Object` parameter whose local value is the entry definition (never stored),
+    /// the `instanceof` and the arm's `checkcast` name the same class, the arm's first three
+    /// instructions are the reload of that same local value, the `checkcast` and the `astore`,
+    /// that block is entered only by the normal edge from the test, the arm's first statement is
+    /// the declaration the store produced (its value a cast of the tested name to the same
+    /// type), and the declared name is not read in the else arm. Anything else leaves the AST
+    /// and its origins as they are. A stop of the one edge scan is propagated.
+    fn bind_instanceof_pattern(
+        &mut self,
+        cond: &mut Expr,
+        then_body: &mut Vec<Stmt>,
+        then_arm: &Region,
+        branch_bci: u32,
+    ) -> Result<(), StopReason> {
+        let Some(candidate) =
+            self.instanceof_pattern_candidate(cond, then_body, then_arm, branch_bci)?
+        else {
+            return Ok(());
+        };
+        then_body.remove(0);
+        let ExprKind::InstanceOf { binding, .. } = &mut cond.kind else {
+            unreachable!("the candidate was read from an instanceof test");
+        };
+        *binding = Some(candidate.name);
+        let mut origin =
+            std::mem::replace(&mut cond.origin, OriginSet::new(Origin::direct(branch_bci)));
+        for bci in candidate.origins {
+            origin = origin.plus_derived(Origin::derived(bci));
+        }
+        cond.origin = origin;
+        Ok(())
+    }
+
+    fn instanceof_pattern_candidate(
+        &mut self,
+        cond: &Expr,
+        then_body: &[Stmt],
+        then_arm: &Region,
+        branch_bci: u32,
+    ) -> Result<Option<InstanceofPatternCandidate>, StopReason> {
+        if self.profile.java_release() < 17 {
+            return Ok(None);
+        }
+        let ExprKind::InstanceOf {
+            value,
+            ty,
+            binding: None,
+        } = &cond.kind
+        else {
+            return Ok(None);
+        };
+        let ExprKind::Local(tested) = &value.kind else {
+            return Ok(None);
+        };
+        // The branch reads the `instanceof` result; that instruction reads the tested object;
+        // that object is one `aload` of a parameter local still holding its entry value.
+        let Some(tested_object) = self
+            .instructions
+            .get(&branch_bci)
+            .and_then(|instruction| stack_operands(instruction).last().map(|(_, value)| *value))
+        else {
+            return Ok(None);
+        };
+        let Definition::Instruction {
+            block: test_block,
+            bci: test_bci,
+        } = self.ssa.value(tested_object).def()
+        else {
+            return Ok(None);
+        };
+        let Some(Operation::InstanceOf { ty: test_ty }) = self.operations.get(*test_bci) else {
+            return Ok(None);
+        };
+        let Some(operand) = self
+            .instructions
+            .get(test_bci)
+            .and_then(|instruction| stack_operands(instruction).last().map(|(_, value)| *value))
+        else {
+            return Ok(None);
+        };
+        let Definition::Instruction { bci: load_bci, .. } = self.ssa.value(operand).def() else {
+            return Ok(None);
+        };
+        let Some(Operation::Load { slot }) = self.operations.get(*load_bci) else {
+            return Ok(None);
+        };
+        let Some(local) = self
+            .instructions
+            .get(load_bci)
+            .and_then(|instruction| local_read(instruction, *slot))
+        else {
+            return Ok(None);
+        };
+        if !matches!(
+            self.ssa.value(local).def(),
+            Definition::Entry {
+                slot: Slot::Local(entry),
+                ..
+            } if *entry == *slot
+        ) || *slot >= self.parameters
+            || !matches!(
+                self.parameter_types.get(slot),
+                Some(Type::Reference(declared)) if declared == "java.lang.Object"
+            )
+            || test_ty.0 == b"java/lang/Object"
+        {
+            return Ok(None);
+        }
+        // The success arm's entry block: reload of the same local value, the same cast, the store.
+        // An arm that opens on a nested `if` keeps that cast in its own straight prefix.
+        let Some(entry) = region_entry_block(then_arm) else {
+            return Ok(None);
+        };
+        let Some(instructions) = self.ssa.block(entry).map(|block| block.instructions()) else {
+            return Ok(None);
+        };
+        let [reload, cast, store, uses @ ..] = instructions else {
+            return Ok(None);
+        };
+        // The bound local's first read follows the store in the same block: a `goto` to a join
+        // would move the use out of this arm, which is the `!(… instanceof …)` shape and no
+        // binding of this arm's own.
+        if uses.first().is_some_and(|next| {
+            matches!(self.operations.get(next.bci()), Some(Operation::Transfer))
+        }) {
+            return Ok(None);
+        }
+        let (
+            Some(Operation::Load { slot: reload_slot }),
+            Some(Operation::CheckCast { ty: cast_ty }),
+            Some(Operation::Store { .. }),
+        ) = (
+            self.operations.get(reload.bci()),
+            self.operations.get(cast.bci()),
+            self.operations.get(store.bci()),
+        )
+        else {
+            return Ok(None);
+        };
+        if reload_slot != slot
+            || !self
+                .instructions
+                .get(&reload.bci())
+                .is_some_and(|instruction| local_read(instruction, *slot) == Some(local))
+            || cast_ty != test_ty
+        {
+            return Ok(None);
+        }
+        // The chain is one value, read from the three instructions' own operands: the cast
+        // reads the reload's stack write, the store reads the cast's stack write, and the store
+        // binds exactly one local past the parameters (never over one of them).
+        let stack_write = |instruction: &SsaInstruction| {
+            instruction
+                .writes()
+                .iter()
+                .find(|(slot, _)| matches!(slot, Slot::Stack(_)))
+                .map(|(_, value)| *value)
+        };
+        let stack_read = |instruction: &SsaInstruction| {
+            stack_operands(instruction).last().map(|(_, value)| *value)
+        };
+        let Some(reloaded) = stack_write(reload) else {
+            return Ok(None);
+        };
+        let Some(casted) = stack_write(cast) else {
+            return Ok(None);
+        };
+        let [(Slot::Local(bound_slot), bound)] = store.writes() else {
+            return Ok(None);
+        };
+        if stack_read(cast) != Some(reloaded)
+            || stack_read(store) != Some(casted)
+            || *bound_slot < self.parameters
+        {
+            return Ok(None);
+        }
+        let bound = *bound;
+        // The bound local's scope is the success arm: every use of the stored value is a real
+        // instruction inside the arm's own blocks; a phi or a use outside it refuses the binding.
+        let arm_blocks = then_arm.blocks();
+        if self
+            .ssa
+            .value(bound)
+            .uses()
+            .iter()
+            .any(|use_| use_.bci().is_none() || !arm_blocks.contains(&use_.block()))
+        {
+            return Ok(None);
+        }
+        // The block is the test's own success successor and nothing else enters it.
+        charge(
+            self.budget,
+            CountedBudgetDimension::AnalysisSteps,
+            u64::try_from(self.canonical.edges().len()).unwrap_or(u64::MAX),
+            Some(*test_bci),
+        )?;
+        let mut incoming = self
+            .canonical
+            .edges()
+            .iter()
+            .filter(|edge| edge.to() == entry);
+        let Some(edge) = incoming.next() else {
+            return Ok(None);
+        };
+        if incoming.next().is_some()
+            || edge.from() != test_block
+            || edge.kind() != CanonicalEdgeKind::Normal
+        {
+            return Ok(None);
+        }
+        // The arm's first statement is the store's own declaration of the cast of the tested name.
+        let Some(StmtKind::Declare {
+            name,
+            value: Some(declared),
+            ..
+        }) = then_body.first().map(|statement| &statement.kind)
+        else {
+            return Ok(None);
+        };
+        let ExprKind::Cast {
+            ty: declared_ty,
+            value: declared_value,
+            ..
+        } = &declared.kind
+        else {
+            return Ok(None);
+        };
+        if !matches!(&declared_value.kind, ExprKind::Local(read) if read == tested)
+            || *declared_ty != Type::Reference(ty.clone())
+            || then_body[0].origin.primary().bci() != store.bci()
+            || declared.origin.primary().bci() != cast.bci()
+        {
+            return Ok(None);
+        }
+        Ok(Some(InstanceofPatternCandidate {
+            name: name.clone(),
+            origins: vec![reload.bci(), cast.bci(), store.bci()],
+        }))
+    }
+
     pub(crate) fn switch_join(
         &self,
         join: Option<&CanonicalBlockId>,
@@ -8642,6 +11209,14 @@ impl<'a> Builder<'a> {
     /// other local is named by: a body compiled without debug metadata states no name, and the slot's
     /// own ordinal (`localN`, `argN`) is what the text writes then. No name is invented for it.
     pub(crate) fn catch_header(&self, clause: &CatchClause) -> Result<(String, String), String> {
+        self.catch_header_with_end(clause, None)
+    }
+
+    pub(crate) fn catch_header_with_end(
+        &self,
+        clause: &CatchClause,
+        shared_catch_end: Option<u32>,
+    ) -> Result<(String, String), String> {
         let crate::guard::CatchTypes::Named(indices) = clause.types() else {
             return Ok((
                 "java.lang.Throwable".to_owned(),
@@ -8673,6 +11248,49 @@ impl<'a> Builder<'a> {
             })?;
             types.push(ty);
         }
+        // JLS §14.20 multi-catch legality: all union alternatives must be pairwise disjoint
+        // (neither is a subtype of the other, with complete superclass proofs) and the catch
+        // parameter is implicitly `final` (no second store inside the catch body).
+        if types.len() >= 2 {
+            let handler_bci = clause.handler().bci();
+            for (i, source) in types.iter().enumerate() {
+                for (j, target) in types.iter().enumerate() {
+                    if i == j {
+                        continue;
+                    }
+                    if source == target {
+                        return Err(format!(
+                            "multi-catch at BCI {handler_bci} repeats catch type `{source}` (violates JLS §14.20)"
+                        ));
+                    }
+                    let mut saw_incompatible = false;
+                    let mut saw_non_disjoint = false;
+                    for proof in self.reference_relations {
+                        if proof.bci == handler_bci
+                            && proof.source == *source
+                            && proof.target == *target
+                        {
+                            if proof.relation == crate::report::ReferenceRelation::Incompatible {
+                                saw_incompatible = true;
+                            } else {
+                                saw_non_disjoint = true;
+                            }
+                        }
+                    }
+                    if !saw_incompatible || saw_non_disjoint {
+                        return Err(format!(
+                            "multi-catch types `{source}` and `{target}` at BCI {handler_bci} are not proved disjoint under JLS §14.20"
+                        ));
+                    }
+                }
+            }
+            if self.catch_parameter_is_reassigned(clause, shared_catch_end) {
+                return Err(format!(
+                    "multi-catch parameter slot {} at BCI {handler_bci} is reassigned inside the catch body (violates JLS §14.20 implicit final)",
+                    clause.parameter()
+                ));
+            }
+        }
         // The slot of a clause's parameter is never split (P3 3.4): the header writes the
         // declaration, so the slot it takes stays one variable, and a run that somehow split it
         // states no name here rather than writing one of its two variables' names for both.
@@ -8684,6 +11302,37 @@ impl<'a> Builder<'a> {
             ));
         };
         Ok((types.join(" | "), name.to_owned()))
+    }
+
+    fn catch_parameter_is_reassigned(
+        &self,
+        clause: &CatchClause,
+        shared_catch_end: Option<u32>,
+    ) -> bool {
+        let handler_bci = clause.handler().bci();
+        let parameter = clause.parameter();
+        for block in clause.body().blocks() {
+            let Some(ssa_block) = self.ssa.block(block) else {
+                continue;
+            };
+            for instruction in ssa_block.instructions() {
+                let bci = instruction.bci();
+                if bci == handler_bci {
+                    continue;
+                }
+                if shared_catch_end.is_some_and(|end| bci >= end) {
+                    continue;
+                }
+                if instruction
+                    .writes()
+                    .iter()
+                    .any(|(slot, _)| *slot == Slot::Local(parameter))
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// The header of the `catch` a whole-construct row carried: the one class its row names, and
@@ -8892,16 +11541,7 @@ impl<'a> Builder<'a> {
         kind: &StmtKind,
         regions: &[Region],
         loop_region: &Region,
-    ) -> Result<
-        Option<(
-            StmtKind,
-            OriginSet,
-            Vec<usize>,
-            String,
-            Option<LocalVariable>,
-        )>,
-        StopReason,
-    > {
+    ) -> Result<Option<IterableForEachCandidate>, StopReason> {
         let StmtKind::While { cond, body, .. } = kind else {
             return Ok(None);
         };
@@ -9126,9 +11766,11 @@ impl<'a> Builder<'a> {
                     self.regions,
                     path,
                     *iterator_slot,
-                    self.operations,
-                    &self.instructions,
-                    self.ssa,
+                    crate::types::locals::CatchSlotLookup {
+                        operations: self.operations,
+                        instructions: &self.instructions,
+                        ssa: self.ssa,
+                    },
                     self.budget,
                     test_bci,
                 ) {
@@ -9140,19 +11782,23 @@ impl<'a> Builder<'a> {
                 }
             };
             let (declaration_index, ancestor_owner) = match iterator_declaration_for_loop(
-                &self.declarations,
-                &self.declared,
-                self.names,
-                self.reuse,
-                &self.stmts,
-                path,
-                iterator_name,
-                *iterator_slot,
-                named_catch_slot,
-                init_index,
-                init_bci,
-                [init_store_bci, test_load_bci, next_load_bci],
-                init_store_bci,
+                IteratorDeclEnv {
+                    declarations: &self.declarations,
+                    declared: &self.declared,
+                    names: self.names,
+                    reuse: self.reuse,
+                },
+                IteratorLoopCandidate {
+                    statements: &self.stmts,
+                    path,
+                    iterator_name,
+                    slot: *iterator_slot,
+                    named_catch_slot,
+                    init_index,
+                    init_call_bci: init_bci,
+                    access_bcis: [init_store_bci, test_load_bci, next_load_bci],
+                    init_store_bci,
+                },
                 self.budget,
             ) {
                 Ok(Some(owner)) => owner,
@@ -9571,7 +12217,7 @@ impl<'a> Builder<'a> {
         path: &[u32],
         kind: &StmtKind,
         regions: &[Region],
-    ) -> Result<Option<(StmtKind, OriginSet, bool, Vec<usize>)>, StopReason> {
+    ) -> Result<Option<ArrayForEachCandidate>, StopReason> {
         if !matches!(kind, StmtKind::For { .. })
             || !self.stmts.last().is_some_and(|stmt| {
                 matches!(
@@ -10663,10 +13309,60 @@ impl<'a> Builder<'a> {
         let block_start_stmts = self.stmts.len();
         let mut pending_inline_transfers = Vec::new();
         for (index, instruction) in instructions.iter().enumerate() {
-            if (self.shared_finally.is_some()
+            if self.finally_skip_bcis.contains(&instruction.bci()) {
+                continue;
+            }
+            if self.abrupt_dead_save == Some(instruction.bci()) {
+                let save_bci = instruction.bci();
+                if let [(_, value)] = stack_operands(instruction).as_slice() {
+                    let invoke_bci = match self.ssa.value(*value).def() {
+                        Definition::Instruction { bci, .. }
+                            if matches!(self.operations.get(*bci), Some(Operation::Invoke(_))) =>
+                        {
+                            Some(*bci)
+                        }
+                        _ => None,
+                    };
+                    if let Some(producer_bci) = invoke_bci {
+                        match self.render_value(*value, save_bci, 0) {
+                            Ok(expr) => {
+                                let origin = OriginSet::new(Origin::direct(producer_bci))
+                                    .plus_derived(Origin::derived(save_bci));
+                                self.push(Stmt::new(StmtKind::Expr(expr), origin))?;
+                            }
+                            Err(reason) => self.fallback(vec![save_bci], reason, save_bci)?,
+                        }
+                    } else if self.return_type.is_some() {
+                        match self.shared_saved_return(save_bci, save_bci) {
+                            Ok(statement) => self.push(statement)?,
+                            Err(reason) => self.fallback(vec![save_bci], reason, save_bci)?,
+                        }
+                    } else {
+                        self.fallback(
+                            vec![save_bci],
+                            "dead save before abrupt finally has no void statement form",
+                            save_bci,
+                        )?;
+                    }
+                } else {
+                    self.fallback(
+                        vec![save_bci],
+                        "dead save before abrupt finally reads no stack value",
+                        save_bci,
+                    )?;
+                }
+                continue;
+            }
+            if ((self.shared_finally.is_some() || self.finally_inline_saved_return)
                 && self
                     .finally_return
                     .is_some_and(|(save, _)| save == instruction.bci()))
+                || self.shared_finally.as_ref().is_some_and(|shared| {
+                    shared
+                        .fragmented_saved_returns
+                        .iter()
+                        .any(|(save, _)| *save == instruction.bci())
+                })
                 || self.multi_return_finally.is_some_and(|body| {
                     body.returns
                         .iter()
@@ -10724,6 +13420,19 @@ impl<'a> Builder<'a> {
                         .any(|instruction| instruction.bci() == *save)
                 })
             })
+            .or_else(|| {
+                self.shared_finally.as_ref().and_then(|shared| {
+                    shared
+                        .fragmented_saved_returns
+                        .iter()
+                        .copied()
+                        .find(|(save, _)| {
+                            instructions
+                                .iter()
+                                .any(|instruction| instruction.bci() == *save)
+                        })
+                })
+            })
             .or(self.finally_return)
             .or_else(|| {
                 let completion = self.segmented_null_lead?;
@@ -10742,6 +13451,7 @@ impl<'a> Builder<'a> {
                 .segmented_null_lead
                 .is_some_and(|completion| completion.returns[0] == (save, return_bci));
             let returned = if self.shared_finally.is_some()
+                || self.finally_inline_saved_return
                 || self.multi_return_finally.is_some()
                 || early_literal
             {
@@ -10797,44 +13507,80 @@ impl<'a> Builder<'a> {
         }
         let mut candidates = Vec::new();
         let mut rejections = Vec::new();
-        let folded = self.regions.first().and_then(|region| {
-            let Region::If { branch_bci, .. } = region else {
-                return None;
-            };
-            match self.conditional_branches.get(branch_bci) {
-                Some(ConditionalBranchPlan::Folded(phi))
-                    if self.conditional_values.contains_key(phi) =>
-                {
-                    Some(*phi)
-                }
-                _ => None,
+        let mut absorbed_conditional_blocks = BTreeSet::new();
+        if !self.conditional_branches.is_empty()
+            || !self.compound_conditions_ready.is_empty()
+            || !self.short_circuit_statements.is_empty()
+            || !self.two_exit_returns.is_empty()
+        {
+            for region in self.regions {
+                self.collect_absorbed_conditional_blocks(region, &mut absorbed_conditional_blocks);
             }
-        });
+        }
+        let terminal_split_branch = match self.regions.iter().rev().nth(1) {
+            Some(Region::If { branch_bci, .. }) => Some(*branch_bci),
+            _ => None,
+        };
+        let folded_ifs: Vec<(usize, ValueId)> = self
+            .regions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, region)| {
+                let Region::If { branch_bci, .. } = region else {
+                    return None;
+                };
+                match self.conditional_branches.get(branch_bci) {
+                    Some(ConditionalBranchPlan::Folded(phi))
+                        if self.conditional_values.contains_key(phi) =>
+                    {
+                        Some((index, *phi))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
         // Plan the bounded carries before their input producers. Only an accepted binding plan
         // below becomes a terminal position for its inputs; a provisional proof never
         // changes their consumer walk.
         let mut pending_carries = BTreeMap::new();
-        if folded.is_some() {
+        if !folded_ifs.is_empty() {
             for (value, facts) in self.ssa.values_with_ids() {
                 poll(self.budget, None)?;
                 charge(self.budget, CountedBudgetDimension::IrItems, 1, None)?;
-                if facts.ty() != &Value::Int
-                    || facts.uses().len() != 3
+                if matches!(
+                    facts.ty(),
+                    Value::Top
+                        | Value::Uninitialized { .. }
+                        | Value::UninitializedThis
+                        | Value::ReturnAddress
+                ) || facts.uses().len() != 3
                     || self.crosses_a_proved_cut(value)
                 {
                     continue;
                 }
-                if let Some(carry) = prove_forward_conditional_carry(
-                    value,
-                    self.regions,
-                    folded,
-                    self.canonical,
-                    self.ssa,
-                    self.operations,
-                    self.code,
-                    self.budget,
-                )? {
-                    pending_carries.insert(value, carry);
+                if let Definition::Instruction { bci, .. } = facts.def()
+                    && (self.sites.owns(*bci)
+                        || self.chains.owns(*bci)
+                        || self.array_initializers.controls_binding(*bci))
+                {
+                    continue;
+                }
+                for &(if_index, phi) in &folded_ifs {
+                    if let Some(carry) = prove_forward_conditional_carry(
+                        value,
+                        &self.regions[if_index..],
+                        Some(phi),
+                        ForwardCarryIr {
+                            canonical: self.canonical,
+                            ssa: self.ssa,
+                            operations: self.operations,
+                            code: self.code,
+                        },
+                        self.budget,
+                    )? {
+                        pending_carries.insert(value, carry);
+                        break;
+                    }
                 }
             }
         }
@@ -10869,13 +13615,40 @@ impl<'a> Builder<'a> {
                 Definition::Instruction { bci, .. }
                     if self.compounds.owns_read(*bci)
                         || self.compounds.keeps_inline(*bci)
+                        || self.compounds.owns_expr_instruction(*bci)
                         || self.postfix.owns(*bci)
                         || self.chains.owns(*bci)
                         || self.static_prefix_return.as_ref().is_some_and(|prefix| prefix.owns(*bci))
             ) {
                 continue;
             }
-            let Some((producer, anchor, last)) = self.binding_producer(value, value_facts) else {
+            let Definition::Instruction { bci, block } = value_facts.def() else {
+                continue;
+            };
+            let bci = *bci;
+            // A split owns the closed producer runs inside each arm. Saving an arm producer at
+            // the physical join would move it across the branch or leave an unused declaration.
+            if let Some(branch) = terminal_split_branch
+                && let Some(ConditionalBranchPlan::SplitReturn(split)) =
+                    self.conditional_branches.get(&branch)
+                && split.arm_blocks.contains(block)
+            {
+                continue;
+            }
+            let binding = self.binding_producer(value, value_facts);
+            let folding = if matches!(value_facts.ty(), Value::Float | Value::Double) {
+                let special = match self.operations.get(bci) {
+                    Some(Operation::Push(constant)) => {
+                        binding.is_some() || self.folding_candidate(value, constant)?
+                    }
+                    _ => false,
+                };
+                special || self.generated_nan_operand(value)?
+            } else {
+                false
+            };
+            let Some((producer, anchor, last)) = binding.or(folding.then_some((bci, bci, bci)))
+            else {
                 continue;
             };
             if self.compound_refused_producers.contains(&producer) {
@@ -10901,6 +13674,7 @@ impl<'a> Builder<'a> {
             {
                 continue;
             };
+            let mut overwritten_local_snapshot = false;
             if let Some(Operation::Load { slot }) = self.operations.get(producer)
                 && !self.copy_inputs.contains_key(&value)
             {
@@ -10908,27 +13682,37 @@ impl<'a> Builder<'a> {
                 let Some(reader) = self.terminal_consumer(value, 0, None)? else {
                     continue;
                 };
+                let Some(old) = local_read(instruction, slot) else {
+                    continue;
+                };
+                // O(1) stable fast-path first: when the slot still holds the exact value read by
+                // this load at its terminal consumer, no snapshot binding is needed (zero heap
+                // allocations or tree scans).
+                if self.slot_name_denotes_the_same_value(slot, old, reader) {
+                    continue;
+                }
                 // Preserve the direct-use path. An indirect load needs a closed proof of the
-                // whole terminal tree and every parameter Store it depends on; a path alone
-                // would publish a dead saved declaration when a sibling operand refuses.
+                // whole terminal tree and every local write it depends on; a path alone would
+                // publish a dead saved declaration when a sibling operand refuses.
                 let chain_alive = self
                     .ssa
                     .value(value)
                     .uses()
                     .iter()
                     .any(|use_| use_.bci() == Some(reader));
-                if chain_alive {
-                    let Some(old) = local_read(instruction, slot) else {
-                        continue;
-                    };
-                    if self.slot_name_denotes_the_same_value(slot, old, reader) {
-                        continue;
-                    }
-                } else if !self.nested_parameter_snapshot(value, producer, reader)?
+                if !chain_alive
+                    && !self.nested_parameter_snapshot(value, producer, reader)?
                     && !self.source_local_snapshot(value, producer, reader)?
+                    && !self.indirect_overwritten_local_snapshot(
+                        value,
+                        producer,
+                        reader,
+                        &absorbed_conditional_blocks,
+                    )?
                 {
                     continue;
                 }
+                overwritten_local_snapshot = true;
             }
             if self.copy_inputs.contains_key(&value) {
                 if std::env::var("JARDE_TRACE_BINDINGS").is_ok() {
@@ -10957,7 +13741,7 @@ impl<'a> Builder<'a> {
                             continue;
                         }
                     }
-                    candidates.push((value, producer, anchor));
+                    candidates.push((value, producer, anchor, folding));
                 } else {
                     // No complete same-region consumer closure: the value is not this branch's
                     // candidate. Skipping it leaves every consumer the handling it would have
@@ -11025,18 +13809,11 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let owned_exit = self.guarded_return_exit(producer, last, reader);
-            // A floating constant that feeds a fold-vulnerable operation is a candidate for the
-            // fold boundary, not for ordering: the interval between it and its consumer holding
-            // no independent statement is exactly the closed-constant shape the save exists for.
-            let folding = matches!(
-                self.operations.get(producer),
-                Some(
-                    Operation::Push(ConstantValue::Float(_))
-                        | Operation::Push(ConstantValue::Double(_))
-                )
-            );
+            // A fold boundary can be necessary even in a transparent interval.
             match self.has_independent_boundary(value, last, reader, owned_exit)? {
-                Some(true) | Some(false) if folding || forward_carry => {
+                Some(true) | Some(false)
+                    if folding || forward_carry || overwritten_local_snapshot =>
+                {
                     if let Some(carry) = pending_carry {
                         charge(
                             self.budget,
@@ -11047,9 +13824,9 @@ impl<'a> Builder<'a> {
                         poll(self.budget, Some(anchor))?;
                         self.forward_conditional_carries.insert(value, carry);
                     }
-                    candidates.push((value, producer, anchor));
+                    candidates.push((value, producer, anchor, folding));
                 }
-                Some(true) => candidates.push((value, producer, anchor)),
+                Some(true) => candidates.push((value, producer, anchor, folding)),
                 Some(false) => {}
                 None => rejections.push(BindingRejection {
                     value,
@@ -11066,32 +13843,18 @@ impl<'a> Builder<'a> {
         // outer declaration only when the interval between them contains no independent effect.
         // Keeping both across such an effect is necessary: each value must be materialized at its
         // own execution point. A rejected outer producer is absent from this set, so its inner
-        // candidate remains available for the conservative fallback. A folding candidate is never
-        // covered that way: the outer declaration's initializer would be a closed constant
-        // expression again, which is the fold the save exists to prevent — each real operation in
-        // the tree keeps its own saved operand.
+        // candidate remains available for the conservative fallback. A folding candidate stays
+        // saved because absorption would make the outer initializer a constant expression again.
         let candidate_producers: BTreeSet<u32> = candidates
             .iter()
-            .map(|(_, producer, _)| *producer)
-            .collect();
-        let folding_producers: BTreeSet<u32> = candidates
-            .iter()
-            .map(|(_, producer, _)| *producer)
-            .filter(|producer| {
-                matches!(
-                    self.operations.get(*producer),
-                    Some(
-                        Operation::Push(ConstantValue::Float(_))
-                            | Operation::Push(ConstantValue::Double(_))
-                    )
-                )
-            })
+            .map(|(_, producer, _, _)| *producer)
             .collect();
         let mut retained = Vec::with_capacity(candidates.len());
-        for candidate @ (value, producer, _) in candidates {
-            // This producer was deliberately saved before the conditional. A join-local
+        for (value, producer, anchor, folding) in candidates {
+            let candidate = (value, producer, anchor);
+            // A conditional carry was deliberately saved before the conditional. A join-local
             // boundary walk cannot justify absorbing it into another saved initializer.
-            if self.forward_conditional_carries.contains_key(&value) {
+            if folding || self.forward_conditional_carries.contains_key(&value) {
                 retained.push(candidate);
                 continue;
             }
@@ -11105,15 +13868,22 @@ impl<'a> Builder<'a> {
                 retained.push(candidate);
                 continue;
             };
-            if folding_producers.contains(&producer) {
-                retained.push(candidate);
-                continue;
-            }
+            let load_overwritten_before_reader = matches!(
+                self.operations.get(producer),
+                Some(Operation::Load { slot })
+                    if self
+                        .instructions
+                        .get(&producer)
+                        .copied()
+                        .and_then(|instruction| local_read(instruction, *slot))
+                        .is_some_and(|old| !self.slot_name_denotes_the_same_value(*slot, old, reader))
+            );
             if candidate_producers.contains(&reader)
-                && !matches!(
-                    self.has_independent_boundary(value, producer, reader, None)?,
-                    Some(false)
-                )
+                && (load_overwritten_before_reader
+                    || !matches!(
+                        self.has_independent_boundary(value, producer, reader, None)?,
+                        Some(false)
+                    ))
             {
                 retained.push(candidate);
                 continue;
@@ -11206,7 +13976,9 @@ impl<'a> Builder<'a> {
             }
             !matches!(self.ssa.value(*source).def(), Definition::Instruction { bci, .. }
                 if self.field_copies.owns(*bci) || self.compounds.owns_read(*bci)
-                    || self.compounds.keeps_inline(*bci) || self.chains.owns(*bci))
+                    || self.compounds.keeps_inline(*bci)
+                    || self.compounds.owns_expr_instruction(*bci)
+                    || self.chains.owns(*bci))
         })
     }
 
@@ -11471,118 +14243,235 @@ impl<'a> Builder<'a> {
             Some(Operation::PrimitiveConversion { .. }) => true,
             Some(Operation::InstanceOf { .. }) => true,
             Some(Operation::CheckCast { .. }) => !self.bridge_owns(producer),
-            // A special floating constant is a supported producer for one reason only: the real
-            // JVM operation that consumes it would otherwise be recovered as a closed Java constant
-            // expression, and the compiler's fold of that expression is not provably the operation
-            // the class file ran (`fneg` of the canonical NaN is the recorded case). Saving the
-            // operand into the existing non-final named value keeps the operation at run time.
             Some(Operation::Push(constant)) => {
-                (self.copy_inputs.contains_key(&value)
+                self.copy_inputs.contains_key(&value)
                     && match constant {
                         ConstantValue::String(_) | ConstantValue::Class { .. } => true,
                         ConstantValue::Float(bits) => !ConstantValue::float_is_finite(*bits),
                         ConstantValue::Double(bits) => !ConstantValue::double_is_finite(*bits),
                         _ => false,
-                    })
-                    || self.folding_candidate(value_facts, constant)
+                    }
             }
             _ => false,
         };
         supported.then_some((producer, producer, producer))
     }
 
-    /// Whether one floating constant's value has to become a saved non-final local for the real
-    /// JVM operation that consumes it to stay a runtime operation.
-    ///
-    /// Three facts have to meet, and all three are read, never guessed. The constant must be one
-    /// of the admitted special values: a finite literal round-trips its hex spelling exactly and
-    /// IEEE arithmetic over finite constants folds to the bits the JVM computed, so finite leaves
-    /// never gain a local. The value's one consumer must be a floating negation or arithmetic —
-    /// the constructions whose recovered text closes over the constant tree. And that tree must
-    /// close over floating constants and floating operations alone: a tree with any other leaf (a
-    /// local, a call, a merge, a conversion) is not a compile-time constant at all, and the
-    /// operation it feeds is already runtime text that gains nothing from a local.
+    /// A special floating constant can reach a real arithmetic operation through floating
+    /// casts without breaking Java constant-expression closure (JLS 15.29). Follow its only
+    /// stack use through those casts, then prove the operation's entire operand tree. A saved
+    /// non-final operand keeps the casts and the operation at runtime.
     pub(crate) fn folding_candidate(
-        &self,
-        value_facts: &SsaValue,
+        &mut self,
+        mut value: ValueId,
         constant: &ConstantValue,
-    ) -> bool {
+    ) -> Result<bool, StopReason> {
         let special = match constant {
             ConstantValue::Float(bits) => !ConstantValue::float_is_finite(*bits),
             ConstantValue::Double(bits) => !ConstantValue::double_is_finite(*bits),
-            _ => return false,
+            _ => false,
         };
         if !special {
-            return false;
+            return Ok(false);
         }
-        let uses = value_facts.uses();
-        let [use_] = uses else {
-            return false;
-        };
-        let Some(use_bci) = use_.bci() else {
-            return false;
-        };
-        if !matches!(
-            self.operations.get(use_bci),
-            Some(Operation::Negate) | Some(Operation::Arithmetic { .. })
-        ) {
-            return false;
+        for _ in 0..=MAX_VALUE_DEPTH {
+            let [use_] = self.ssa.value(value).uses() else {
+                return Ok(false);
+            };
+            let Some(bci) = use_.bci() else {
+                return Ok(false);
+            };
+            let Some(instruction) = self.instructions.get(&bci).copied() else {
+                return Ok(false);
+            };
+            match self.operations.get(bci) {
+                Some(Operation::PrimitiveConversion {
+                    source: Type::Float | Type::Double,
+                    target: Type::Float | Type::Double,
+                }) if single_stack_read(instruction).is_some_and(|(_, input)| input == value) => {
+                    self.charge_folding_query(bci)?;
+                    let Some(output) = instruction.writes().iter().find_map(|(slot, written)| {
+                        matches!(slot, Slot::Stack(_)).then_some(*written)
+                    }) else {
+                        return Ok(false);
+                    };
+                    value = output;
+                }
+                Some(Operation::Negate | Operation::Arithmetic { .. }) => {
+                    self.charge_folding_query(bci)?;
+                    let operands = stack_operands(instruction);
+                    let mut seen = BTreeMap::new();
+                    for (_, operand) in &operands {
+                        if self.closed_numeric_tree(*operand, &mut seen, 0)?.is_none() {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(!operands.is_empty());
+                }
+                _ => return Ok(false),
+            }
         }
-        let Some(use_instruction) = self.instructions.get(&use_bci) else {
-            return false;
-        };
-        let operands = stack_operands(use_instruction);
-        if operands.is_empty() {
-            return false;
-        }
-        let mut seen = BTreeSet::new();
-        operands
-            .iter()
-            .all(|(_, operand)| self.closed_floating_constant_tree(*operand, &mut seen, 0))
+        Ok(false)
     }
 
-    /// Whether the value tree closing over one operation's operands is made of floating constants
-    /// and floating `Negate`/`Arithmetic` operations alone, within [`MAX_VALUE_DEPTH`].
-    ///
-    /// This is the bounded constant-tree judgment the fold boundary is taken with: the walk reads
-    /// only what each value's own definition states, refuses at anything it cannot prove constant
-    /// (an entry, a merge, a caught value, a local, a call, a conversion, another width), and so
-    /// states "this recovered text would be one compile-time constant" or nothing.
-    pub(crate) fn closed_floating_constant_tree(
-        &self,
-        value: ValueId,
-        seen: &mut BTreeSet<ValueId>,
-        depth: usize,
-    ) -> bool {
-        if depth > MAX_VALUE_DEPTH {
-            return false;
-        }
-        // A value visited once already has its subtree's answer pending; a shared subtree is
-        // re-entered only after its first walk completed, so a repeat is the closed shape it was
-        // first found to be.
-        if !seen.insert(value) {
-            return true;
-        }
-        let Definition::Instruction { bci, .. } = self.ssa.value(value).def() else {
-            return false;
+    /// Save one operand where closed arithmetic can first introduce NaN. A subtree that
+    /// can already yield NaN has its own fold boundary. Infinities from finite operands
+    /// have the same bits if folded, but an operation consuming them can introduce NaN.
+    fn generated_nan_operand(&mut self, value: ValueId) -> Result<bool, StopReason> {
+        let [use_] = self.ssa.value(value).uses() else {
+            return Ok(false);
         };
-        match self.operations.get(*bci) {
-            Some(
-                Operation::Push(ConstantValue::Float(_))
-                | Operation::Push(ConstantValue::Double(_)),
-            ) => true,
-            Some(Operation::Negate | Operation::Arithmetic { .. }) => {
-                let Some(instruction) = self.instructions.get(bci) else {
-                    return false;
+        let Some(bci) = use_.bci() else {
+            return Ok(false);
+        };
+        let Some(instruction) = self.instructions.get(&bci).copied() else {
+            return Ok(false);
+        };
+        let (reader, right) = match self.operations.get(bci) {
+            Some(Operation::Arithmetic { .. }) => {
+                let [(_, left), (_, right)] = stack_operands(instruction)[..] else {
+                    return Ok(false);
                 };
-                let operands = stack_operands(instruction);
-                !operands.is_empty()
-                    && operands.iter().all(|(_, operand)| {
-                        self.closed_floating_constant_tree(*operand, seen, depth + 1)
-                    })
+                if left != value {
+                    return Ok(false);
+                }
+                (bci, right)
             }
-            _ => false,
+            _ if self.unclaimed_stack_copy(instruction) => {
+                self.charge_folding_query(bci)?;
+                let Some(reader) = self.shared_folding_consumer(instruction, value) else {
+                    return Ok(false);
+                };
+                (reader, value)
+            }
+            _ => return Ok(false),
+        };
+        let Some(Operation::Arithmetic { op }) = self.operations.get(reader) else {
+            return Ok(false);
+        };
+        self.charge_folding_query(reader)?;
+        let mut seen = BTreeMap::new();
+        let Some(left) = self.closed_numeric_tree(value, &mut seen, 0)? else {
+            return Ok(false);
+        };
+        let Some(right) = self.closed_numeric_tree(right, &mut seen, 0)? else {
+            return Ok(false);
+        };
+        Ok(left != ClosedNumeric::MayBeNan
+            && right != ClosedNumeric::MayBeNan
+            && ClosedNumeric::floating_arithmetic(*op, left, right) == ClosedNumeric::MayBeNan)
+    }
+
+    /// When both operands are copies of one value, request its original producer. The
+    /// existing copy save proof still has to place that producer before all its readers.
+    fn shared_folding_consumer(&self, instruction: &SsaInstruction, value: ValueId) -> Option<u32> {
+        let mut copies = instruction
+            .copies()
+            .iter()
+            .filter_map(|(output, input)| (*input == value).then_some(*output));
+        let (Some(left), Some(right), None) = (copies.next(), copies.next(), copies.next()) else {
+            return None;
+        };
+        let ([left], [right]) = (self.ssa.value(left).uses(), self.ssa.value(right).uses()) else {
+            return None;
+        };
+        left.bci().filter(|bci| Some(*bci) == right.bci())
+    }
+
+    fn charge_folding_query(&mut self, bci: u32) -> Result<(), StopReason> {
+        poll(self.budget, Some(bci))?;
+        charge(self.budget, CountedBudgetDimension::IrItems, 1, Some(bci))
+    }
+
+    /// Numeric literals, primitive casts and numeric operations can close the tree.
+    /// Classify possible non-finite results by operation and types, without computing values.
+    fn closed_numeric_tree(
+        &mut self,
+        value: ValueId,
+        seen: &mut BTreeMap<(ValueId, usize), ClosedNumeric>,
+        depth: usize,
+    ) -> Result<Option<ClosedNumeric>, StopReason> {
+        if depth > MAX_VALUE_DEPTH {
+            return Ok(None);
         }
+        let facts = self.ssa.value(value);
+        let Definition::Instruction { bci, .. } = *facts.def() else {
+            return Ok(None);
+        };
+        // A success at one depth does not prove that the subtree fits at another depth.
+        if let Some(&class) = seen.get(&(value, depth)) {
+            return Ok(Some(class));
+        }
+        self.charge_folding_query(bci)?;
+        let class = match self.operations.get(bci) {
+            Some(Operation::Push(ConstantValue::Int(value))) => {
+                ClosedNumeric::from_finite_literal(*value == 0)
+            }
+            Some(Operation::Push(ConstantValue::Long(value))) => {
+                ClosedNumeric::from_finite_literal(*value == 0)
+            }
+            Some(Operation::Push(ConstantValue::Float(bits))) => {
+                ClosedNumeric::from_floating_literal(
+                    ConstantValue::float_presentation(*bits),
+                    bits & 0x7fff_ffff == 0,
+                )
+            }
+            Some(Operation::Push(ConstantValue::Double(bits))) => {
+                ClosedNumeric::from_floating_literal(
+                    ConstantValue::double_presentation(*bits),
+                    bits & 0x7fff_ffff_ffff_ffff == 0,
+                )
+            }
+            Some(operation @ (Operation::Negate | Operation::PrimitiveConversion { .. })) => {
+                let Some((_, operand)) = self
+                    .instructions
+                    .get(&bci)
+                    .and_then(|instruction| single_stack_read(instruction))
+                else {
+                    return Ok(None);
+                };
+                let Some(input) = self.closed_numeric_tree(operand, seen, depth + 1)? else {
+                    return Ok(None);
+                };
+                match operation {
+                    Operation::PrimitiveConversion {
+                        source: Type::Double,
+                        target: Type::Float,
+                    } => input.max(ClosedNumeric::MayBeInfinite),
+                    _ if matches!(facts.ty(), Value::Float | Value::Double) => input,
+                    _ => ClosedNumeric::Finite,
+                }
+            }
+            Some(
+                operation @ (Operation::Arithmetic { .. }
+                | Operation::Shift { .. }
+                | Operation::Bitwise { .. }),
+            ) => {
+                let Some(instruction) = self.instructions.get(&bci).copied() else {
+                    return Ok(None);
+                };
+                let [(_, left), (_, right)] = stack_operands(instruction)[..] else {
+                    return Ok(None);
+                };
+                let Some(left) = self.closed_numeric_tree(left, seen, depth + 1)? else {
+                    return Ok(None);
+                };
+                let Some(right) = self.closed_numeric_tree(right, seen, depth + 1)? else {
+                    return Ok(None);
+                };
+                match operation {
+                    Operation::Arithmetic { op }
+                        if matches!(facts.ty(), Value::Float | Value::Double) =>
+                    {
+                        ClosedNumeric::floating_arithmetic(*op, left, right)
+                    }
+                    _ => ClosedNumeric::Finite,
+                }
+            }
+            _ => return Ok(None),
+        };
+        seen.insert((value, depth), class);
+        Ok(Some(class))
     }
 
     /// Whether a value's same-block interval contains an instruction outside the expression that
@@ -11646,6 +14535,7 @@ impl<'a> Builder<'a> {
                 || consumer_bcis.contains(&bci)
                 || owned_monitor_exit == Some(bci)
                 || self.postfix.owns(bci)
+                || self.compounds.owns_expr_instruction(bci)
                 || self.transparent_between(instruction)
             {
                 continue;
@@ -11802,6 +14692,10 @@ impl<'a> Builder<'a> {
         // absorbs, exactly as it names a conditional value's own tree.
         if let Some(snapshot) = self.postfix.snapshot_at(value) {
             bcis.extend(snapshot.anchors.iter().copied());
+            return Ok(true);
+        }
+        if let Some(update) = self.compounds.expr_update_for_value(value) {
+            bcis.extend(update.all_quote_bcis());
             return Ok(true);
         }
         let definition = self.ssa.value(value).def().clone();
@@ -12017,11 +14911,28 @@ impl<'a> Builder<'a> {
         Ok(false)
     }
 
+    /// Whether this physical anchor already finished its saved-value decision on this pass.
+    ///
+    /// A named `try` writes the lead before the protected range, then walks that same block again.
+    /// The plan and the rejection both stay after the first decision, so the second walk would
+    /// publish the committed value or its refusal again. `settled` is not enough by itself: a
+    /// counted `for` update, a switch join and a short-circuit consumer are marked before their
+    /// own statement exists. Only the binding recorded at this anchor, or the refusal already
+    /// recorded for its value, proves the decision was actually made.
+    fn settled_binding_resolved(&self, at: u32, value: ValueId) -> bool {
+        self.settled.contains(&at)
+            && (self
+                .bindings
+                .get(&value)
+                .is_some_and(|binding| binding.anchor == at)
+                || self.binding_refused.contains(&value))
+    }
+
     /// Appends the statement one instruction became, if it became one.
     pub(crate) fn instruction(&mut self, instruction: &SsaInstruction) -> Result<(), StopReason> {
         poll(self.budget, Some(instruction.bci()))?;
         let at = instruction.bci();
-        if self.compounds.returned_owned.contains(&at) {
+        if self.compounds.owns_expr_instruction(at) {
             return Ok(());
         }
         if self
@@ -12056,9 +14967,17 @@ impl<'a> Builder<'a> {
         {
             return Ok(());
         }
-        if self
-            .body_span
-            .is_some_and(|span| at < span.0 || at >= span.1)
+        if self.finally_skip_bcis.contains(&at) {
+            return Ok(());
+        }
+        let fragmented_allowed = self
+            .shared_finally
+            .as_ref()
+            .is_some_and(|shared| shared.fragmented_allowed_bcis.contains(&at));
+        if !fragmented_allowed
+            && self
+                .body_span
+                .is_some_and(|span| at < span.0 || at >= span.1)
         {
             return Ok(());
         }
@@ -12078,10 +14997,12 @@ impl<'a> Builder<'a> {
                 self.close_nested_pair(None)?;
             }
         }
-        if let Some(pair) = self.nested_pair.as_ref() {
-            if pair.span.0 <= at && at < pair.span.1 && !(pair.body.0 <= at && at < pair.body.1) {
-                return Ok(());
-            }
+        if let Some(pair) = self.nested_pair.as_ref()
+            && pair.span.0 <= at
+            && at < pair.span.1
+            && !(pair.body.0 <= at && at < pair.body.1)
+        {
+            return Ok(());
         }
         // The statement's early return owns the gap between its two protected segments: the
         // instructions the certificate's own segments leave between them produce no statement of
@@ -12092,9 +15013,15 @@ impl<'a> Builder<'a> {
             return Ok(());
         }
         if let Some(rejection) = self.binding_rejections.get(&at).cloned() {
+            if self.settled_binding_resolved(at, rejection.value) {
+                return Ok(());
+            }
             return self.reject_binding(rejection);
         }
         if let Some(plan) = self.binding_plans.get(&at).cloned() {
+            if self.settled_binding_resolved(at, plan.value) {
+                return Ok(());
+            }
             if self.bind_value(plan)? {
                 return Ok(());
             }
@@ -12337,9 +15264,10 @@ impl<'a> Builder<'a> {
                         let bcis = self.quoted_bcis(at);
                         return self.fallback(bcis, &reason, at);
                     }
-                };                let Some((slot, written)) = write else {
+                };
+                let Some((slot, written)) = write else {
                     // No local slot takes the result: the call is a statement of its own.
-                    let origin = self.call_statement_origin(at)?;
+                    let origin = self.call_statement_origin(at, call.origin.primary().clone())?;
                     return self.push(Stmt::new(
                         StmtKind::Expr(call),
                         origin,
@@ -12406,24 +15334,6 @@ impl<'a> Builder<'a> {
                         OriginSet::new(Origin::direct(at)),
                     ));
                 }
-                if let Some(update) = self.compounds.returned.get(&at) {
-                    charge(
-                        self.budget, CountedBudgetDimension::IrItems,
-                        u64::try_from(update.dependencies.len()).unwrap_or(u64::MAX), Some(at),
-                    )?;
-                    let update = update.clone();
-                    let value = match self.returned_array_expression(&update, at) {
-                        Ok(value) => value,
-                        Err(reason) => {
-                            let quote = self.returned_array_quote(&update)?;
-                            return self.fallback(quote, &reason, at);
-                        }
-                    };
-                    return self.push(Stmt::new(
-                        StmtKind::Return { value: Some(value) },
-                        OriginSet::new(Origin::direct(at)),
-                    ));
-                }
                 if let Some(bcis) = self.postfix.refusal_at(at) {
                     let bcis = bcis.to_vec();
                     return self.fallback(
@@ -12435,11 +15345,20 @@ impl<'a> Builder<'a> {
                     );
                 }
                 let value = match stack_operands(instruction).last().copied() {
-                    Some((_, value)) => match self.return_expr(value, at, at) {
+                    Some((slot, value)) => match self.return_expr(value, at, at) {
                         Ok(value) => Some(value),
-                        Err(reason) => {
-                            let bcis = self.quoted_bcis(at);
-                            return self.fallback(bcis, &reason, at);
+                        Err(ValueRenderFailure::Stop(stop)) => return Err(stop),
+                        Err(ValueRenderFailure::Refusal(reason)) => {
+                            let mut bcis = self.quoted_bcis(at);
+                            if instruction.opcode() == 0xac
+                                && let Some(mut sources) = self.constant_return_sources(value, slot, at)?
+                            {
+                                for bci in &bcis {
+                                    sources.remove(bci);
+                                }
+                                bcis.extend(sources);
+                            }
+                            return self.fallback(bcis, reason, at);
                         }
                     },
                     None => None,
@@ -12784,6 +15703,120 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Physical sources of a refused `ireturn` whose incoming stack values are all direct int
+    /// constants. Match the Phi by identity and each operand by its defining predecessor's exit
+    /// slot. The quote is extended only after every incoming edge has been accounted for.
+    fn constant_return_sources(
+        &mut self,
+        value: ValueId,
+        slot: Slot,
+        at: u32,
+    ) -> Result<Option<BTreeSet<u32>>, StopReason> {
+        let Definition::Phi {
+            block: join,
+            slot: phi_slot,
+        } = self.ssa.value(value).def()
+        else {
+            return Ok(None);
+        };
+        if self.return_type != Some(Type::Int)
+            || *phi_slot != slot
+            || join.bci() != at
+            || self.block_of.get(&at) != Some(join)
+        {
+            return Ok(None);
+        }
+        let mut bill = |dimension, count: usize| {
+            charge(
+                self.budget,
+                dimension,
+                u64::try_from(count).unwrap_or(u64::MAX),
+                Some(at),
+            )
+        };
+        let items = CountedBudgetDimension::IrItems;
+        bill(items, self.ssa.phis().len())?;
+        let Some(phi) = self.ssa.phis().iter().find(|phi| phi.value() == value) else {
+            return Ok(None);
+        };
+        if phi.inputs().len() < 2 {
+            return Ok(None);
+        }
+        let mut inputs = BTreeMap::new();
+        bill(items, phi.inputs().len())?;
+        for input in phi.inputs() {
+            let PhiInput::Value(input) = input else {
+                return Ok(None);
+            };
+            let Definition::Instruction { block, .. } = self.ssa.value(*input).def() else {
+                return Ok(None);
+            };
+            if inputs.insert(block, *input).is_some() {
+                return Ok(None);
+            }
+        }
+
+        let mut incoming = BTreeSet::new();
+        bill(
+            CountedBudgetDimension::AnalysisSteps,
+            self.canonical.edges().len(),
+        )?;
+        for edge in self.canonical.edges() {
+            if inputs.contains_key(edge.from()) {
+                if edge.to() != join
+                    || edge.kind() != CanonicalEdgeKind::Normal
+                    || !incoming.insert(edge.from())
+                {
+                    return Ok(None);
+                }
+            } else if edge.to() == join {
+                return Ok(None);
+            }
+        }
+        if incoming.len() != inputs.len() {
+            return Ok(None);
+        }
+
+        let mut sources = BTreeSet::new();
+        bill(items, self.ssa.blocks().len())?;
+        for names in self.ssa.blocks() {
+            let Some(input) = inputs.remove(names.block()) else {
+                continue;
+            };
+            let instructions = names.instructions();
+            let [push, tail @ ..] = instructions else {
+                return Ok(None);
+            };
+            if tail.len() > 1 {
+                return Ok(None);
+            }
+            bill(items, instructions.len())?;
+            if push.writes() != [(slot, input)]
+                || !matches!(
+                    self.operations.get(push.bci()),
+                    Some(Operation::Push(ConstantValue::Int(_)))
+                )
+            {
+                return Ok(None);
+            }
+            bill(items, names.exit().len())?;
+            if !names.exit().contains(&(slot, input)) {
+                return Ok(None);
+            }
+            sources.insert(push.bci());
+            if let [transfer] = tail {
+                if !matches!(
+                    self.operations.get(transfer.bci()),
+                    Some(Operation::Transfer)
+                ) {
+                    return Ok(None);
+                }
+                sources.insert(transfer.bci());
+            }
+        }
+        Ok(inputs.is_empty().then_some(sources))
+    }
+
     /// The expression one `return` writes, typed by the member's own return descriptor.
     ///
     /// A method whose descriptor returns `Z` returns a **boolean** (P3-R5's reading, in the return
@@ -13126,6 +16159,26 @@ impl<'a> Builder<'a> {
     /// through a phi's operands) is exactly what this does **not** do: a variable no evidence
     /// proves is not a boolean local, however boolean the shape of its flow looks.
     pub(crate) fn boolean_local(&self, value: ValueId, at: u32) -> bool {
+        if !self.type_switch_bindings.is_empty()
+            && let Definition::Instruction { bci, .. } = self.ssa.value(value).def()
+            && let Some(Operation::Load { slot }) = self.operations.get(*bci)
+            && let Some(instruction) = self.instructions.get(bci).copied()
+            && let Some(read) = local_read(instruction, *slot)
+        {
+            let mut resolved_read = read;
+            while let Some(next) = self.ssa.value(resolved_read).replaced_by() {
+                resolved_read = next;
+            }
+            if self
+                .type_switch_bindings
+                .iter()
+                .any(|(b_slot, b_val, _, b_ty)| {
+                    *slot == *b_slot && resolved_read == *b_val && *b_ty == Type::Boolean
+                })
+            {
+                return true;
+            }
+        }
         read_variable(self.ssa, self.operations, self.reuse, value, at)
             .is_some_and(|variable| self.decided_boolean(variable))
     }
@@ -13418,18 +16471,6 @@ impl<'a> Builder<'a> {
                 )
                 .presenting(Type::Int)
             }
-            PostfixTarget::Array { array, index } => {
-                let array = self.render_value(*array, at, 1)?;
-                let index = self.render_value(*index, at, 1)?;
-                Expr::direct(
-                    ExprKind::Index {
-                        array: Box::new(array),
-                        index: Box::new(index),
-                    },
-                    read,
-                )
-                .presenting(Type::Int)
-            }
         };
         let origin = update.anchors.iter().fold(
             OriginSet::new(Origin::direct(update.store)),
@@ -13446,24 +16487,32 @@ impl<'a> Builder<'a> {
         Ok(self.adapt_return(expression, at)?)
     }
 
-    pub(crate) fn returned_array_expression(
+    pub(crate) fn array_expr_update_expression(
         &mut self,
-        update: &ReturnedArrayUpdate,
+        update: &ArrayExprUpdate,
         at: u32,
+        depth: usize,
     ) -> Result<Expr, ValueRenderFailure> {
         let array = self
-            .render_value(update.array, at, 0)?
+            .render_value(update.array, at, depth + 1)?
             .derived_from(update.duplicate);
         let index = self
-            .render_value(update.index, at, 0)?
+            .render_value(update.index, at, depth + 1)?
             .derived_from(update.duplicate);
         let Some(index_type) = index.presented.as_ref() else {
-            return Err(
-                "the returned int array update index has no Java primitive type evidence".into(),
-            );
+            return Err(format!(
+                "the {} array expression update index has no Java primitive type evidence",
+                update.element.as_type().spell()
+            )
+            .into());
         };
         if !primitive_conversion_source_matches(&Type::Int, index_type) {
-            return Err(format!("the returned int array update index is presented as `{}` rather than an int-compatible Java primitive", index_type.spell()).into());
+            return Err(format!(
+                "the {} array expression update index is presented as `{}` rather than an int-compatible Java primitive",
+                update.element.as_type().spell(),
+                index_type.spell()
+            )
+            .into());
         }
         let target = Expr::direct(
             ExprKind::Index {
@@ -13472,63 +16521,67 @@ impl<'a> Builder<'a> {
             },
             update.read,
         )
-        .presenting(Type::Int);
-        let value = self.render_value(update.rhs, at, 0)?;
-        let Some(value_type) = value.presented.as_ref() else {
-            return Err(
-                "the returned int array update right side has no Java primitive type evidence"
-                    .into(),
-            );
-        };
-        if !primitive_conversion_source_matches(&Type::Int, value_type) {
-            return Err(format!("the returned int array update right side is presented as `{}` rather than an int-compatible Java primitive", value_type.spell()).into());
-        }
-        let origin = [
+        .presenting(update.element.as_type());
+        let mut origin = [
             update.duplicate,
             update.read,
-            update.add,
-            update.returned_duplicate,
+            update.op_bci,
+            update.value_copy,
         ]
         .into_iter()
         .fold(
             OriginSet::new(Origin::direct(update.store)),
             |origin, bci| origin.plus_derived(Origin::derived(bci)),
         );
-        let expression = Expr::new(
-            ExprKind::ArrayAssign {
-                target: Box::new(target),
-                op: AssignOp::Add,
-                value: Box::new(value),
-            },
-            origin,
-        )
-        .presenting(Type::Int);
-        Ok(self.adapt_return(expression, at)?)
-    }
-
-    pub(crate) fn returned_array_quote(
-        &mut self,
-        update: &ReturnedArrayUpdate,
-    ) -> Result<Vec<u32>, StopReason> {
-        charge(
-            self.budget,
-            CountedBudgetDimension::IrItems,
-            u64::try_from(update.dependencies.len().saturating_add(6)).unwrap_or(u64::MAX),
-            Some(update.returns),
-        )?;
-        Ok(update
-            .dependencies
-            .iter()
-            .copied()
-            .chain([
-                update.duplicate,
-                update.read,
-                update.add,
-                update.returned_duplicate,
-                update.store,
-                update.returns,
-            ])
-            .collect())
+        if let Some(narrow) = update.narrow {
+            origin = origin.plus_derived(Origin::derived(narrow));
+        }
+        let kind = match update.kind {
+            ArrayExprKind::Postfix(direction) => {
+                for &bci in &update.rhs_dependencies {
+                    origin = origin.plus_derived(Origin::derived(bci));
+                }
+                ExprKind::PostfixUpdate {
+                    target: Box::new(target),
+                    direction,
+                }
+            }
+            ArrayExprKind::Prefix(direction) => {
+                for &bci in &update.rhs_dependencies {
+                    origin = origin.plus_derived(Origin::derived(bci));
+                }
+                ExprKind::PrefixUpdate {
+                    target: Box::new(target),
+                    direction,
+                }
+            }
+            ArrayExprKind::Compound { rhs, op } => {
+                let value = self.render_value(rhs, at, depth + 1)?;
+                let rhs_category = update.element.rhs_presented_category(op);
+                let Some(value_type) = value.presented.as_ref() else {
+                    return Err(format!(
+                        "the {} array expression update right side has no Java primitive type evidence",
+                        update.element.as_type().spell()
+                    )
+                    .into());
+                };
+                if !primitive_conversion_source_matches(&rhs_category, value_type) {
+                    return Err(format!(
+                        "the {} array expression update right side is presented as `{}` rather than `{}`-compatible",
+                        update.element.as_type().spell(),
+                        value_type.spell(),
+                        rhs_category.spell()
+                    )
+                    .into());
+                }
+                ExprKind::ArrayAssign {
+                    target: Box::new(target),
+                    op,
+                    value: Box::new(value),
+                }
+            }
+        };
+        Ok(Expr::new(kind, origin).presenting(update.element.as_type()))
     }
 
     /// If rendering fails after ownership was proved, one refusal names the entire suppressed
@@ -14072,6 +17125,234 @@ impl<'a> Builder<'a> {
         in_use == Some(denotes)
     }
 
+    /// Whether `slot` still holds `denotes` at the exit of `block` (ignoring increments absorbed by
+    /// proved postfix snapshots and eliminated local-assignment stores).
+    pub(crate) fn slot_holds_value_at_block_exit(
+        &self,
+        block: &CanonicalBlockId,
+        slot: u16,
+        denotes: ValueId,
+    ) -> bool {
+        let Some(ssa_block) = self.ssa.block(block) else {
+            return false;
+        };
+        let mut in_use = ssa_block
+            .entry()
+            .iter()
+            .find_map(|(candidate, value)| match candidate {
+                Slot::Local(candidate) if *candidate == slot => Some(*value),
+                _ => None,
+            });
+        let exit_at = ssa_block
+            .instructions()
+            .last()
+            .map_or(u32::MAX, |instruction| instruction.bci().saturating_add(1));
+        for instruction in ssa_block.instructions() {
+            if self
+                .postfix
+                .absorbs_increment(slot, denotes, instruction.bci(), exit_at)
+            {
+                continue;
+            }
+            if self.eliminated_store_at(slot, instruction.bci()) {
+                continue;
+            }
+            for (written, value) in instruction.writes() {
+                if matches!(written, Slot::Local(written) if *written == slot) {
+                    in_use = Some(*value);
+                }
+            }
+        }
+        in_use == Some(denotes)
+    }
+
+    /// Whether `block` contains an unowned local `Load` whose slot is overwritten before `at` and
+    /// therefore requires a statement-level snapshot declaration rather than folding into an
+    /// outer short-circuit expression.
+    pub(crate) fn block_requires_statement_snapshot(
+        &self,
+        block: &CanonicalBlockId,
+        at: u32,
+    ) -> bool {
+        let Some(ssa_block) = self.ssa.block(block) else {
+            return false;
+        };
+        for instruction in ssa_block.instructions() {
+            let bci = instruction.bci();
+            if bci >= at {
+                break;
+            }
+            let Some(Operation::Load { slot }) = self.operations.get(bci) else {
+                continue;
+            };
+            if self.postfix.owns(bci)
+                || self.compounds.owns_read(bci)
+                || self.compounds.keeps_inline(bci)
+                || self.compounds.owns_expr_instruction(bci)
+                || self.chains.owns(bci)
+                || self.field_copies.owns(bci)
+                || self.sites.owns(bci)
+                || self.array_initializers.owns(bci)
+                || self
+                    .static_prefix_return
+                    .as_ref()
+                    .is_some_and(|prefix| prefix.owns(bci))
+            {
+                continue;
+            }
+            if let Some(old) = local_read(instruction, *slot)
+                && !self.slot_name_denotes_the_same_value(*slot, old, at)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Collects canonical blocks whose instructions have already been absorbed into a folded
+    /// conditional/short-circuit expression so deferred-binding snapshot proofs never hoist
+    /// declarations out of gated blocks.
+    fn collect_absorbed_conditional_blocks(
+        &self,
+        region: &Region,
+        out: &mut BTreeSet<CanonicalBlockId>,
+    ) {
+        match region {
+            Region::Sequence { regions } => {
+                for region in regions {
+                    self.collect_absorbed_conditional_blocks(region, out);
+                }
+            }
+            Region::If {
+                branch_bci,
+                then_arm,
+                else_arm,
+                ..
+            } => {
+                if matches!(
+                    self.conditional_branches.get(branch_bci),
+                    Some(ConditionalBranchPlan::Folded(_) | ConditionalBranchPlan::SplitReturn(_))
+                ) {
+                    out.extend(then_arm.blocks().into_iter().cloned());
+                    out.extend(else_arm.blocks().into_iter().cloned());
+                } else {
+                    self.collect_absorbed_conditional_blocks(then_arm, out);
+                    self.collect_absorbed_conditional_blocks(else_arm, out);
+                }
+            }
+            Region::CompoundIf {
+                tests,
+                then_arm,
+                else_arm,
+                ..
+            } => {
+                if tests
+                    .first()
+                    .is_some_and(|root| self.compound_conditions_ready.contains(&root.branch_bci))
+                {
+                    for test in tests.iter().skip(1) {
+                        out.insert(test.block.clone());
+                    }
+                }
+                self.collect_absorbed_conditional_blocks(then_arm, out);
+                self.collect_absorbed_conditional_blocks(else_arm, out);
+            }
+            Region::ShortCircuitValue {
+                tests,
+                gateways,
+                true_producer,
+                false_producer,
+                consumer,
+                tail,
+                ..
+            } => {
+                if self.short_circuit_statements.contains_key(consumer) {
+                    for (block, _) in tests.iter().skip(1) {
+                        out.insert(block.clone());
+                    }
+                    for (block, _) in gateways {
+                        out.insert(block.clone());
+                    }
+                    out.insert(true_producer.clone());
+                    out.insert(false_producer.clone());
+                }
+                for region in tail {
+                    self.collect_absorbed_conditional_blocks(region, out);
+                }
+            }
+            Region::TwoExitReturn {
+                tests,
+                gateways,
+                true_return,
+                false_return,
+                ..
+            } => {
+                if tests
+                    .first()
+                    .is_some_and(|(root, _)| self.two_exit_returns.contains_key(root))
+                {
+                    for (block, _) in tests.iter().skip(1) {
+                        out.insert(block.clone());
+                    }
+                    for (block, _) in gateways {
+                        out.insert(block.clone());
+                    }
+                    out.insert(true_return.clone());
+                    out.insert(false_return.clone());
+                }
+            }
+            Region::SharedTailEarlyReturn { tests, .. } => {
+                if tests
+                    .first()
+                    .is_some_and(|(root, _)| self.two_exit_returns.contains_key(root))
+                {
+                    for (block, _) in tests.iter().skip(1) {
+                        out.insert(block.clone());
+                    }
+                }
+            }
+            Region::Switch { groups, .. } | Region::StringSwitch { groups, .. } => {
+                for group in groups {
+                    self.collect_absorbed_conditional_blocks(&group.arm, out);
+                }
+            }
+            Region::Loop { body, .. } => {
+                for region in body {
+                    self.collect_absorbed_conditional_blocks(region, out);
+                }
+            }
+            Region::Try { body, catches, .. } => {
+                self.collect_absorbed_conditional_blocks(body, out);
+                for clause in catches {
+                    self.collect_absorbed_conditional_blocks(clause.body(), out);
+                }
+            }
+            Region::Guard {
+                body,
+                finally_body,
+                enclosing_catch,
+                ..
+            } => {
+                if let Some(body) = body {
+                    self.collect_absorbed_conditional_blocks(body, out);
+                }
+                if let Some(cleanup) = finally_body {
+                    self.collect_absorbed_conditional_blocks(cleanup, out);
+                }
+                if let Some(clause) = enclosing_catch {
+                    self.collect_absorbed_conditional_blocks(clause.body(), out);
+                }
+            }
+            Region::Straight { .. }
+            | Region::Fallback { .. }
+            | Region::LoopBreak { .. }
+            | Region::LoopContinue { .. }
+            | Region::SwitchBreak { .. }
+            | Region::GuardedTypeSwitch { .. }
+            | Region::EntrySplitLoop { .. } => {}
+        }
+    }
+
     /// Whether one local store a proved dance **eliminated** is the store at BCI `at` of local
     /// `slot`.
     ///
@@ -14521,6 +17802,15 @@ impl<'a> Builder<'a> {
                 }
             };
         }
+        if let Some(update) = self.compounds.expr_update_for_value(value).cloned() {
+            return match self.array_expr_update_expression(&update, at, depth) {
+                Ok(expression) => Ok(expression),
+                Err(reason) => {
+                    self.snapshot_quote.extend(update.all_quote_bcis());
+                    Err(reason)
+                }
+            };
+        }
         if self.binding_refused.contains(&value) {
             return Err(format!(
                 "the value at BCI {at} was produced by a saved declaration this run could not commit"
@@ -14870,6 +18160,21 @@ impl<'a> Builder<'a> {
                 "the value at BCI {at} comes from the load at BCI {bci}, whose read of local {slot} this run does not state"
             ).into());
         };
+        if !self.type_switch_bindings.is_empty() {
+            let mut resolved_read = read;
+            while let Some(next) = self.ssa.value(resolved_read).replaced_by() {
+                resolved_read = next;
+            }
+            if let Some((_, _, b_name, b_ty)) = self
+                .type_switch_bindings
+                .iter()
+                .find(|(b_slot, b_val, _, _)| slot == *b_slot && resolved_read == *b_val)
+            {
+                return Ok(
+                    Expr::direct(ExprKind::Local(b_name.clone()), bci).presenting(b_ty.clone())
+                );
+            }
+        }
         if !self.slot_name_denotes_the_same_value(slot, read, at) {
             return Err(format!(
                 "the value at BCI {at} is the value local {slot} held at BCI {bci}, and the slot does not hold it at BCI {at}: the slot's name would read the value the body wrote in between"
@@ -15205,6 +18510,20 @@ impl<'a> Builder<'a> {
             self.reference_relations,
             self.budget,
         )?;
+        // Adjacent identical non-generic reference/array `checkcast` instructions (for example,
+        // JDK 7/8 `javac` emitting an extra cast on `(byte[]) x` inside an `instanceof byte[]`
+        // branch or covariant array store) collapse into a single cast while retaining the outer
+        // `checkcast` BCI as a derived anchor.
+        if matches!(
+            &value.kind,
+            ExprKind::Cast {
+                ty,
+                source_type_name: None,
+                ..
+            } if ty == &target
+        ) {
+            return Ok(value.derived_from(bci));
+        }
         Ok(Expr::new(
             ExprKind::Cast {
                 ty: target,
@@ -15260,6 +18579,7 @@ impl<'a> Builder<'a> {
             ExprKind::InstanceOf {
                 value: Box::new(value),
                 ty,
+                binding: None,
             },
             bci,
         ))
@@ -15282,6 +18602,10 @@ impl<'a> Builder<'a> {
                 "the value at BCI {at} comes from the field access at BCI {bci}, which this run did not prove names the member its receiver's type declares"
             ).into());
         };
+        // Shape and evidence together name one direct getstatic. The qualifier and the field
+        // expression share that single lookup; an instance read keeps `Origin::direct`.
+        let static_origin = (evidence.is_static && shape.receiver.is_none())
+            .then(|| self.physical_instruction_origin(bci, 0xb2));
         let mut receiver = match shape.receiver {
             // The receiver the read dereferences is evaluated where the read's own
             // value is used: a chain of reads is one expression, and its inner
@@ -15297,7 +18621,10 @@ impl<'a> Builder<'a> {
                         crate::facts::display_jvm_bytes(&evidence.owner)
                     )
                 })?;
-                Expr::direct(ExprKind::Path(owner), bci)
+                match static_origin.clone() {
+                    Some(origin) => Expr::new(ExprKind::Path(owner), OriginSet::new(origin)),
+                    None => Expr::direct(ExprKind::Path(owner), bci),
+                }
             }
         };
         if let Some(capture) = self
@@ -15344,22 +18671,34 @@ impl<'a> Builder<'a> {
         {
             let instance = shape.receiver.is_some() && source_receiver_typed;
             let static_field = *access_flags & ACC_STATIC != 0;
-            let mut typed = false;
-            for node in std::iter::once(application)
-                .chain(std::iter::once(ty))
-                .chain(receiver.declared_type.as_ref())
-            {
-                typed |= crate::generic_types::has_source_arguments(types, *node, self.budget)
-                    .map_err(|error| crate::stop::stop_from_error(self.budget, error, Some(bci)))?;
-            }
+            let typed = crate::generic_types::field_has_source_arguments(
+                types,
+                member,
+                receiver.declared_type,
+                self.budget,
+            )
+            .map_err(|error| crate::stop::stop_from_error(self.budget, error, Some(bci)))?;
             if typed && (instance || static_field) {
                 if let Some(value) = shape.receiver {
                     receiver = self.declared_field_receiver(receiver, value, member, bci)?;
                 } else {
-                    let owner = crate::generic_types::spell_declared_type(types, *application, self.budget)
-                            .map_err(|error| crate::stop::stop_from_error(self.budget, error, Some(bci)))?
-                            .ok_or_else(|| format!("the generic static field at BCI {bci} has no bound declaring type spelling"))?;
-                    receiver = Expr::direct(ExprKind::Path(owner), bci);
+                    let owner = crate::generic_types::spell_declared_type(
+                        types,
+                        *application,
+                        self.budget,
+                    )
+                    .map_err(|error| {
+                        crate::stop::stop_from_error(self.budget, error, Some(bci))
+                    })?
+                    .ok_or_else(|| {
+                        format!(
+                            "the generic static field at BCI {bci} has no bound declaring type spelling"
+                        )
+                    })?;
+                    receiver = match static_origin.clone() {
+                        Some(origin) => Expr::new(ExprKind::Path(owner), OriginSet::new(origin)),
+                        None => Expr::direct(ExprKind::Path(owner), bci),
+                    };
                 }
                 declared_type = Some(*ty);
             }
@@ -15369,7 +18708,7 @@ impl<'a> Builder<'a> {
                 receiver: Box::new(receiver),
                 name: evidence.spelled_name(),
             },
-            OriginSet::new(Origin::direct(bci)),
+            OriginSet::new(static_origin.unwrap_or_else(|| Origin::direct(bci))),
         );
         // The read presents the type the field's own descriptor states: `field@1`
         // claimed this member by its pool entry, and the descriptor of that entry is
@@ -15714,6 +19053,27 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The direct origin of one physical instruction, with its CP slot when the exact instruction
+    /// has the expected opcode. `MethodCodeFacts::instructions` is emitted in increasing BCI order,
+    /// so an exact binary search reads the same Reader fact without scanning or building an index.
+    fn physical_instruction_origin(&self, bci: u32, expected_opcode: u8) -> Origin {
+        let cp = self
+            .code
+            .instructions
+            .binary_search_by_key(&bci, |instruction| instruction.bci)
+            .ok()
+            .and_then(|index| {
+                let instruction = &self.code.instructions[index];
+                (instruction.opcode == expected_opcode)
+                    .then_some(instruction.constant_pool_index)
+                    .flatten()
+            });
+        match cp {
+            Some(cp) => Origin::direct(bci).with_cp(cp),
+            None => Origin::direct(bci),
+        }
+    }
+
     /// Renders one invocation, with its receiver and its arguments.
     ///
     /// `bci` is the invocation's own instruction, which is the node's anchor and the BCI the pool
@@ -15754,11 +19114,13 @@ impl<'a> Builder<'a> {
                 arguments.push(self.render_value(*value, at, depth + 1)?);
             }
             let arguments = self.arguments(&proof.target_descriptor.0, arguments, bci)?;
-            let name = crate::names::source_method_name(&proof.target_name).ok_or_else(|| {
-                ValueRenderFailure::from(format!(
-                    "the proved outer-super target at BCI {bci} has no Java method spelling"
-                ))
-            })?;
+            let name = invocation_method_name(
+                self.profile,
+                &proof.target_name,
+                bci,
+                "proved outer-super target",
+            )
+            .map_err(ValueRenderFailure::from)?;
             let receiver = Expr::new(
                 ExprKind::Super {
                     qualifier: Some(proof.outer_source_name.clone()),
@@ -15860,17 +19222,22 @@ impl<'a> Builder<'a> {
                     // The owner is the pool's own name, spelled as Java spells a type: `/` becomes
                     // `.` and `$` is kept. A name with no Java type to be has no receiver to be
                     // either, and the call is refused where it would have been written.
-                    let owner = self
-                        .source_type_path_name(target.raw_owner())
-                        .or_else(|| spell_reference(target.owner()))
-                        .ok_or_else(|| {
+                    let owner = static_call_owner_path(
+                        self.member_inner_targets,
+                        target.raw_owner(),
+                        target.owner(),
+                    )
+                    .ok_or_else(|| {
                         format!(
                             "the call at BCI {bci} names the owner `{}`, which this layer cannot spell as a Java type",
                             target.owner()
                         )
                     })?;
                     (
-                        Some(Box::new(Expr::direct(ExprKind::Path(owner), bci))),
+                        Some(Box::new(Expr::new(
+                            ExprKind::Path(owner),
+                            OriginSet::new(self.physical_instruction_origin(bci, 0xb8)),
+                        ))),
                         operands.as_slice(),
                     )
                 }
@@ -16021,19 +19388,26 @@ impl<'a> Builder<'a> {
                 ..
             }) = self.declared_member_at(bci)?
             {
-                for node in std::iter::once(application).chain(parameters).chain(result) {
-                    typed |= crate::generic_types::has_source_arguments(types, *node, self.budget)
-                        .map_err(|error| {
-                            crate::stop::stop_from_error(self.budget, error, Some(bci))
-                        })?;
-                }
+                typed |= crate::generic_types::method_has_source_arguments(
+                    types,
+                    *application,
+                    parameters,
+                    *result,
+                    self.budget,
+                )
+                .map_err(|error| crate::stop::stop_from_error(self.budget, error, Some(bci)))?;
             }
             if typed {
                 return self.declared_call_expr(bci, target, receiver, args, arguments);
             }
         }
         let mut arguments = self.arguments(&target.raw_descriptor().0, arguments, bci)?;
-        let mut origin = OriginSet::new(Origin::direct(bci));
+        let direct_origin = if target.kind() == InvokeKind::Static {
+            self.physical_instruction_origin(bci, 0xb8)
+        } else {
+            Origin::direct(bci)
+        };
+        let mut origin = OriginSet::new(direct_origin);
         if let Some(varargs_parameter) = declared_varargs_parameter_descriptor(
             target,
             self.declaring_class,
@@ -16077,12 +19451,8 @@ impl<'a> Builder<'a> {
             }
             arguments.extend(elements);
         }
-        let name = crate::names::source_method_name(target.raw_name()).ok_or_else(|| {
-            ValueRenderFailure::from(format!(
-                "the invocation at BCI {bci} has raw method name {:?}, which has no faithful Java method spelling",
-                target.raw_name().0
-            ))
-        })?;
+        let name = invocation_method_name(self.profile, target.raw_name(), bci, "invocation")
+            .map_err(ValueRenderFailure::from)?;
         let call = Expr::new(
             ExprKind::Call {
                 receiver,
@@ -16472,7 +19842,10 @@ impl<'a> Builder<'a> {
                 .ok_or_else(|| {
                     format!("the static declaration at BCI {bci} has no source owner")
                 })?;
-                Expr::direct(ExprKind::Path(owner), bci)
+                Expr::new(
+                    ExprKind::Path(owner),
+                    OriginSet::new(self.physical_instruction_origin(bci, 0xb8)),
+                )
             }
         } else {
             let receiver_value = self
@@ -16580,23 +19953,26 @@ impl<'a> Builder<'a> {
             let argument = self.declared_formal_cast(argument, *parameter, index, bci)?;
             written.push(argument);
         }
-        let name = crate::names::source_method_name(target.raw_name()).ok_or_else(|| {
-            format!("the generic invocation at BCI {bci} has no faithful method spelling")
-        })?;
-        let mut call = Expr::direct(
+        let name =
+            invocation_method_name(self.profile, target.raw_name(), bci, "generic invocation")?;
+        let direct_origin = if target.kind() == InvokeKind::Static {
+            self.physical_instruction_origin(bci, 0xb8)
+        } else {
+            Origin::direct(bci)
+        };
+        let mut call = Expr::new(
             ExprKind::Call {
                 receiver: Some(Box::new(receiver)),
                 name,
                 args: written,
             },
-            bci,
+            OriginSet::new(direct_origin),
         );
-        if let Some(result) = result {
-            if let Some(ty) = erased_type(types, *result, self.budget)
+        if let Some(result) = result
+            && let Some(ty) = erased_type(types, *result, self.budget)
                 .map_err(|error| crate::stop::stop_from_error(self.budget, error, Some(bci)))?
-            {
-                call = call.presenting(ty).declaring(*result);
-            }
+        {
+            call = call.presenting(ty).declaring(*result);
         }
         call.declared_call = true;
         Ok(call)
@@ -16720,19 +20096,7 @@ impl<'a> Builder<'a> {
     /// The source spelling proved for a nested type in this class-source request, if any. Multiple
     /// target sites must agree on the same selected path before it can affect a static owner.
     pub(crate) fn source_type_path_name(&self, binary_name: &JvmBytes) -> Option<String> {
-        let mut selected: Option<&str> = None;
-        for target in self.member_inner_targets {
-            for segment in &target.source_type_path {
-                if &segment.binary_name != binary_name {
-                    continue;
-                }
-                if selected.is_some_and(|previous| previous != segment.source_name) {
-                    return None;
-                }
-                selected = Some(&segment.source_name);
-            }
-        }
-        selected.map(str::to_owned)
+        agreed_member_source_path(self.member_inner_targets, binary_name)
     }
 
     /// Chooses the receiver of a non-constructor `invokespecial` from the same run's facts.
@@ -16979,10 +20343,9 @@ impl<'a> Builder<'a> {
         // recovered conversion instructions (javac emits none for the constant-arm shape).
         if matches!(required, Type::Byte | Type::Short)
             && argument.presented.as_ref() != Some(required)
+            && let Some(argument) = narrow_numeric_conditional_argument(&argument, required, bci)
         {
-            if let Some(argument) = narrow_numeric_conditional_argument(&argument, required, bci) {
-                return Ok(argument);
-            }
+            return Ok(argument);
         }
         if matches!(argument.kind, ExprKind::Null) {
             return match required {
@@ -17304,7 +20667,7 @@ impl<'a> Builder<'a> {
                 return self.fallback(bcis, &reason, at);
             }
         };
-        let origin = self.call_statement_origin(at)?;
+        let origin = self.call_statement_origin(at, call.origin.primary().clone())?;
         self.push(Stmt::new(StmtKind::Expr(call), origin))
     }
 
@@ -17313,8 +20676,12 @@ impl<'a> Builder<'a> {
     /// The discard plan already proved the exact invoke-to-pop pair. Poll and charge that one
     /// physical source dependency before the statement can be pushed; qualifier pops are a
     /// separate shape and are deliberately not read here.
-    pub(crate) fn call_statement_origin(&mut self, call_bci: u32) -> Result<OriginSet, StopReason> {
-        let mut origin = OriginSet::new(Origin::direct(call_bci));
+    pub(crate) fn call_statement_origin(
+        &mut self,
+        call_bci: u32,
+        call_origin: Origin,
+    ) -> Result<OriginSet, StopReason> {
+        let mut origin = OriginSet::new(call_origin);
         if let Some(pop_bci) = self.pops().discards.get(&call_bci).copied() {
             poll(self.budget, Some(pop_bci))?;
             charge(
@@ -17518,8 +20885,10 @@ impl<'a> Builder<'a> {
         instruction: &SsaInstruction,
         target: ConstructorTarget,
     ) -> Result<(), StopReason> {
+        let operands = stack_operands(instruction);
+        let arg_operands = operands.get(1..).unwrap_or(&[]);
         let mut args = Vec::new();
-        for (_, value) in stack_operands(instruction).iter().skip(1) {
+        for (_, value) in arg_operands {
             match self.render_value(*value, at, 0) {
                 Ok(arg) => args.push(arg),
                 Err(reason) => {
@@ -17528,28 +20897,388 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        // `super(…)`/`this(…)` is an invocation like any other: the constructor it names states the
-        // parameter types its arguments are written under.
-        let args = match self.invoke_descriptor(at) {
-            Some(descriptor) => match self.arguments(&descriptor, args, at) {
-                Ok(args) => args,
-                Err(reason) => {
+        let mut declared_call = false;
+        let args = if let Some(types) = self.declared_types
+            && let Some(crate::report::DeclaredGenericMemberTypes::Method {
+                application,
+                parameters,
+                result,
+                ..
+            }) = self.declared_member_at(at)?
+            && {
+                let typed_member = crate::generic_types::method_has_source_arguments(
+                    types,
+                    *application,
+                    parameters,
+                    *result,
+                    self.budget,
+                )
+                .map_err(|error| crate::stop::stop_from_error(self.budget, error, Some(at)))?;
+                let bound_this_call = target == ConstructorTarget::This
+                    && self.block_of.get(&at).is_some_and(|block| {
+                        types
+                            .unique_calls
+                            .iter()
+                            .any(|call| call.bci == at && &call.block == block)
+                    });
+                typed_member || bound_this_call
+            } {
+            match self.declared_constructor_call(at, arg_operands, args) {
+                Ok(args) => {
+                    declared_call = true;
+                    args
+                }
+                Err(ValueRenderFailure::Stop(stop)) => return Err(stop),
+                Err(ValueRenderFailure::Refusal(reason)) => {
                     let bcis = self.quoted_bcis(at);
                     return self.fallback(bcis, &reason, at);
                 }
-            },
-            None => args,
+            }
+        } else {
+            let mut fallback_args = Some(args);
+            let mut direct_super_args = None;
+            if self.declared_types.is_none()
+                && target == ConstructorTarget::Super
+                && let Some(direct_super) = self.direct_super_init_at(at)
+                && let Some(descriptor) = self.invoke_descriptor(at)
+                && descriptor == direct_super.descriptor.0
+                && let Some(original_args) = fallback_args.take()
+            {
+                match self.try_direct_super_constructor_call(
+                    at,
+                    &descriptor,
+                    direct_super,
+                    arg_operands,
+                    original_args,
+                )? {
+                    DirectSuperLowering::Accepted(adapted) => {
+                        declared_call = true;
+                        direct_super_args = Some(adapted);
+                    }
+                    DirectSuperLowering::Refused(original_args) => {
+                        fallback_args = Some(original_args);
+                    }
+                    DirectSuperLowering::Fallback(reason) => {
+                        let bcis = self.quoted_bcis(at);
+                        return self.fallback(bcis, &reason, at);
+                    }
+                }
+            }
+            if let Some(adapted) = direct_super_args {
+                adapted
+            } else {
+                let args = fallback_args.expect("original constructor arguments remain on refusal");
+                // `super(…)`/`this(…)` is an invocation like any other: the constructor it names states the
+                // parameter types its arguments are written under.
+                match self.invoke_descriptor(at) {
+                    Some(descriptor) => match self.arguments(&descriptor, args, at) {
+                        Ok(args) => args,
+                        Err(reason) => {
+                            let bcis = self.quoted_bcis(at);
+                            return self.fallback(bcis, &reason, at);
+                        }
+                    },
+                    None => args,
+                }
+            }
         };
         let mut origin = OriginSet::new(Origin::direct(at));
-        if let Some((_, receiver)) = stack_operands(instruction).first()
+        if let Some((_, receiver)) = operands.first()
             && let Definition::Instruction { bci, .. } = self.ssa.value(*receiver).def()
         {
             origin = origin.plus_derived(Origin::derived(*bci));
         }
-        self.push(Stmt::new(
-            StmtKind::ConstructorCall { target, args },
-            origin,
-        ))
+        let mut stmt = Stmt::new(StmtKind::ConstructorCall { target, args }, origin);
+        stmt.declared_call = declared_call;
+        self.push(stmt)
+    }
+
+    fn direct_super_init_at(
+        &self,
+        bci: u32,
+    ) -> Option<&'a crate::report::DirectSuperInitCallInput> {
+        let mut found = None;
+        for call in self.direct_super_init_calls {
+            if call.bci == bci {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(call);
+            }
+        }
+        found
+    }
+
+    /// Atomically validate and lower one direct-superclass `super(...)` call against its proved
+    /// parameter plan when `declared_types` is absent. Refusal returns the original rendered
+    /// arguments untouched so `constructor_call` degrades cleanly to standard descriptor casts.
+    fn try_direct_super_constructor_call(
+        &mut self,
+        bci: u32,
+        descriptor: &[u8],
+        direct_super: &crate::report::DirectSuperInitCallInput,
+        operands: &[(Slot, ValueId)],
+        arguments: Vec<Expr>,
+    ) -> Result<DirectSuperLowering, StopReason> {
+        use crate::report::DirectSuperInitParam;
+        crate::stop::poll(self.budget, Some(bci))?;
+        charge(
+            self.budget,
+            CountedBudgetDimension::AnalysisSteps,
+            1 + direct_super.parameters.len() as u64,
+            Some(bci),
+        )?;
+        let Some((descriptor_parameters, None)) = lambda::parse_method_bytes(descriptor) else {
+            return Ok(DirectSuperLowering::Refused(arguments));
+        };
+        if descriptor_parameters.len() != direct_super.parameters.len()
+            || arguments.len() != direct_super.parameters.len()
+            || operands.len() != direct_super.parameters.len()
+        {
+            return Ok(DirectSuperLowering::Refused(arguments));
+        }
+
+        // Phase 1: read-only validation of all `n` arguments before moving `arguments`.
+        for (((arg, (_, value)), param), descriptor_type) in arguments
+            .iter()
+            .zip(operands)
+            .zip(&direct_super.parameters)
+            .zip(&descriptor_parameters)
+        {
+            match param {
+                DirectSuperInitParam::Primitive(expected) => {
+                    if matches!(descriptor_type, Type::Reference(_)) || expected != descriptor_type
+                    {
+                        return Ok(DirectSuperLowering::Refused(arguments));
+                    }
+                }
+                DirectSuperInitParam::SameAsPhysicalReference => {
+                    if !matches!(descriptor_type, Type::Reference(_)) {
+                        return Ok(DirectSuperLowering::Refused(arguments));
+                    }
+                }
+                DirectSuperInitParam::NullOnlyReference => {
+                    if !matches!(descriptor_type, Type::Reference(_))
+                        || !matches!(arg.kind, ExprKind::Null)
+                    {
+                        return Ok(DirectSuperLowering::Refused(arguments));
+                    }
+                }
+                DirectSuperInitParam::ExactReference(expected) => {
+                    if !matches!(descriptor_type, Type::Reference(_))
+                        || !matches!(expected, Type::Reference(_))
+                    {
+                        return Ok(DirectSuperLowering::Refused(arguments));
+                    }
+                    if !matches!(arg.kind, ExprKind::Null) {
+                        let exact_presented = arg.presented.as_ref() == Some(expected);
+                        let exact_ssa =
+                            value_type(self.ssa.value(*value).ty()) == Ok(Some(expected.clone()));
+                        let not_functional = !matches!(
+                            arg.kind,
+                            ExprKind::Lambda { .. } | ExprKind::MethodReference { .. }
+                        );
+                        let not_declared_cast = arg.declared_type.is_none()
+                            && !matches!(
+                                arg.kind,
+                                ExprKind::Cast {
+                                    source_type_name: Some(_),
+                                    ..
+                                }
+                            );
+                        if !(exact_presented && exact_ssa && not_functional && not_declared_cast) {
+                            return Ok(DirectSuperLowering::Refused(arguments));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 2: lower every argument now that all `n` positions have verified.
+        let arguments = typed_arguments(descriptor, arguments);
+        let mut written = Vec::with_capacity(arguments.len());
+        for (index, ((arg, param), descriptor_type)) in arguments
+            .into_iter()
+            .zip(&direct_super.parameters)
+            .zip(&descriptor_parameters)
+            .enumerate()
+        {
+            match param {
+                DirectSuperInitParam::Primitive(_)
+                | DirectSuperInitParam::SameAsPhysicalReference => {
+                    match self.invocation_argument(
+                        arg,
+                        descriptor_type,
+                        bci,
+                        &format!(
+                            "the parameter {index} of the invocation at BCI {bci} is declared `{}`",
+                            descriptor_type.spell()
+                        ),
+                    ) {
+                        Ok(adapted) => written.push(adapted),
+                        Err(reason) => return Ok(DirectSuperLowering::Fallback(reason)),
+                    }
+                }
+                DirectSuperInitParam::NullOnlyReference
+                | DirectSuperInitParam::ExactReference(_) => {
+                    written.push(arg);
+                }
+            }
+        }
+        Ok(DirectSuperLowering::Accepted(written))
+    }
+
+    /// Consume the bound declared constructor call plan for `super(...)` / `this(...)`.
+    /// Mirrors [`Self::declared_call_expr`]: every non-null reference argument is verified against
+    /// both its erased descriptor formal and its substituted source formal so physical `checkcast`
+    /// downcasts are never dropped and no new runtime type check is invented.
+    pub(crate) fn declared_constructor_call(
+        &mut self,
+        bci: u32,
+        operands: &[(Slot, ValueId)],
+        arguments: Vec<Expr>,
+    ) -> Result<Vec<Expr>, ValueRenderFailure> {
+        use crate::generic_types::erased_type;
+        use crate::report::{DeclaredCallArgumentSource, DeclaredGenericMemberTypes};
+        let types = self
+            .declared_types
+            .expect("the typed constructor call belongs to this request");
+        let block = self.block_of.get(&bci);
+        let mut planned: Option<&[crate::report::DeclaredCallArgument]> = None;
+        for call in &types.unique_calls {
+            charge(
+                self.budget,
+                CountedBudgetDimension::AnalysisSteps,
+                1,
+                Some(bci),
+            )?;
+            if call.bci == bci && Some(&call.block) == block {
+                planned = Some(&call.arguments);
+                break;
+            }
+        }
+        let Some(planned_arguments) = planned else {
+            return Err(format!(
+                "the generic constructor call at BCI {bci} has no proved source overload target"
+            )
+            .into());
+        };
+        let contract = self.declared_member_at(bci)?;
+        let Some(DeclaredGenericMemberTypes::Method {
+            parameters,
+            erased_parameters,
+            ..
+        }) = contract
+        else {
+            return Err(format!(
+                "the generic constructor call at BCI {bci} has no bound declaration"
+            )
+            .into());
+        };
+        let Some(descriptor) = self.invoke_descriptor(bci) else {
+            return Err(format!(
+                "the generic constructor call at BCI {bci} has no invocation descriptor"
+            )
+            .into());
+        };
+        let Some((descriptor_parameters, _)) = lambda::parse_method_bytes(&descriptor) else {
+            return Err(format!(
+                "the generic constructor call at BCI {bci} has an unreadable method descriptor"
+            )
+            .into());
+        };
+        if planned_arguments.len() != arguments.len()
+            || parameters.len() != planned_arguments.len()
+            || erased_parameters.len() != planned_arguments.len()
+            || operands.len() != planned_arguments.len()
+            || descriptor_parameters.len() != planned_arguments.len()
+        {
+            return Err(format!(
+                "the generic constructor call at BCI {bci} has an incomplete argument inventory"
+            )
+            .into());
+        }
+        let mut written = Vec::with_capacity(arguments.len());
+        charge(
+            self.budget,
+            CountedBudgetDimension::IrItems,
+            arguments.len() as u64,
+            Some(bci),
+        )?;
+        let arguments = typed_arguments(&descriptor, arguments);
+        for (index, ((((argument, (_, value)), parameter), erased), planned)) in arguments
+            .into_iter()
+            .zip(operands)
+            .zip(parameters)
+            .zip(erased_parameters)
+            .zip(planned_arguments)
+            .enumerate()
+        {
+            let descriptor_type = &descriptor_parameters[index];
+            if !matches!(planned.source, DeclaredCallArgumentSource::NullLiteral) {
+                self.original_reference_type(*value, *erased, bci, &argument)?;
+                // The physical checkcast may state the substituted Java formal even when the
+                // erased descriptor formal is wider; both selected bounds must hold.
+                if parameter != erased {
+                    self.original_reference_type(*value, *parameter, bci, &argument)?;
+                }
+            }
+            if !matches!(descriptor_type, Type::Reference(_)) {
+                if planned.cast_to_formal
+                    || !matches!(planned.source, DeclaredCallArgumentSource::Type(_))
+                {
+                    return Err(format!(
+                        "the generic constructor call at BCI {bci} cannot adapt argument {index} to its primitive descriptor"
+                    )
+                    .into());
+                }
+                let DeclaredCallArgumentSource::Type(source) = planned.source else {
+                    unreachable!("the primitive source was proved to be a type");
+                };
+                let source_type = erased_type(types, source, self.budget)
+                    .map_err(|error| crate::stop::stop_from_error(self.budget, error, Some(bci)))?;
+                if source_type.as_ref() != Some(descriptor_type) {
+                    return Err(format!(
+                        "the generic constructor call at BCI {bci} argument {index} does not match its descriptor type"
+                    )
+                    .into());
+                }
+                let argument = self.invocation_argument(
+                    argument,
+                    descriptor_type,
+                    bci,
+                    "generic constructor parameter",
+                )?;
+                if argument.presented.as_ref() != Some(descriptor_type) {
+                    return Err(format!(
+                        "the generic constructor call at BCI {bci} argument {index} does not keep its descriptor type"
+                    )
+                    .into());
+                }
+                written.push(argument);
+                continue;
+            }
+            match planned.source {
+                DeclaredCallArgumentSource::NullLiteral => {
+                    if !matches!(argument.kind, ExprKind::Null) {
+                        return Err(format!(
+                            "the generic constructor call at BCI {bci} argument {index} is not a null literal"
+                        )
+                        .into());
+                    }
+                }
+                DeclaredCallArgumentSource::Type(source) => {
+                    self.declared_argument_source(&argument, source, index, bci)?;
+                }
+            }
+            if !planned.cast_to_formal {
+                written.push(argument);
+                continue;
+            }
+            let argument = self.declared_formal_cast(argument, *parameter, index, bci)?;
+            written.push(argument);
+        }
+        Ok(written)
     }
 
     /// The descriptor of the invocation one BCI holds, as the pool decoded it states it.
@@ -17594,7 +21323,9 @@ impl<'a> Builder<'a> {
             rhs,
             duplicate,
             read,
-            add,
+            op_bci,
+            narrow,
+            element,
             op,
         }) = self.compounds.update_at(at)
         {
@@ -17609,43 +21340,54 @@ impl<'a> Builder<'a> {
                     self.render_value(rhs, at, 0)
                         .map(|value| (array, index, value))
                 });
+            let rhs_category = element.rhs_presented_category(op);
             let (array, index, value) = match rendered {
-                Ok((array, index, value)) if value.presented.as_ref() != Some(&Type::Boolean) => {
+                Ok((array, index, value))
+                    if index
+                        .presented
+                        .as_ref()
+                        .is_some_and(|ty| primitive_conversion_source_matches(&Type::Int, ty))
+                        && value.presented.as_ref().is_some_and(|ty| {
+                            primitive_conversion_source_matches(&rhs_category, ty)
+                        }) =>
+                {
                     (array, index, value)
                 }
-                Ok(_) => {
+                Ok((_, index, value)) => {
                     let bcis = self.quoted_bcis(at);
-                    return self.fallback(
-                        bcis,
-                        format!("the right side of the int array update at BCI {at} is presented as `boolean`"),
-                        at,
-                    );
+                    let detail = if !index
+                        .presented
+                        .as_ref()
+                        .is_some_and(|ty| primitive_conversion_source_matches(&Type::Int, ty))
+                    {
+                        format!(
+                            "the index of the {} array update at BCI {at} is not an int-compatible Java primitive",
+                            element.as_type().spell()
+                        )
+                    } else {
+                        format!(
+                            "the right side of the {} array update at BCI {at} is presented as `{}` rather than `{}`-compatible",
+                            element.as_type().spell(),
+                            value.presented.as_ref().map_or("unknown", |ty| ty.spell()),
+                            rhs_category.spell()
+                        )
+                    };
+                    return self.fallback(bcis, detail, at);
                 }
                 Err(reason) => {
                     let bcis = self.quoted_bcis(at);
                     return self.fallback(bcis, &reason, at);
                 }
             };
-            let assignment_op = match op {
-                ArithmeticOp::Add => AssignOp::Add,
-                ArithmeticOp::Subtract => AssignOp::Subtract,
-                _ => {
-                    let bcis = self.quoted_bcis(at);
-                    return self.fallback(
-                        bcis,
-                        format!(
-                            "the int array update at BCI {at} has an unapproved arithmetic operator"
-                        ),
-                        at,
-                    );
-                }
-            };
-            let origin = compound_origin(at, duplicate, read, add);
+            let mut origin = compound_origin(at, duplicate, read, op_bci);
+            if let Some(narrow) = narrow {
+                origin = origin.plus_derived(Origin::derived(narrow));
+            }
             self.push(Stmt::new(
                 StmtKind::IndexAssign {
                     array,
                     index,
-                    op: assignment_op,
+                    op,
                     value,
                 },
                 origin,
@@ -18010,6 +21752,11 @@ impl<'a> Builder<'a> {
             ))?;
             return Ok(());
         }
+        // Shape and evidence together name one direct putstatic. The qualifier, when this write
+        // has one, and the assignment share that single lookup. A blank static final still has no
+        // receiver; an instance write keeps `Origin::direct`.
+        let static_origin = (evidence.is_static && shape.receiver.is_none())
+            .then(|| self.physical_instruction_origin(at, 0xb3));
         let mut source_receiver_typed = false;
         let mut receiver = if self.fields.simple_static_final_write(at) {
             None
@@ -18034,7 +21781,10 @@ impl<'a> Builder<'a> {
                     }
                 },
                 None => match evidence.spelled_owner() {
-                    Some(owner) => Expr::direct(ExprKind::Path(owner), at),
+                    Some(owner) => match static_origin.clone() {
+                        Some(origin) => Expr::new(ExprKind::Path(owner), OriginSet::new(origin)),
+                        None => Expr::direct(ExprKind::Path(owner), at),
+                    },
                     // A static write's receiver is the owner type itself: a name this layer cannot
                     // spell as a Java type has no receiver to be, and the write is quoted.
                     None => {
@@ -18079,15 +21829,15 @@ impl<'a> Builder<'a> {
         {
             let instance = source_receiver_typed && shape.receiver.is_some();
             let static_field = *access_flags & ACC_STATIC != 0;
-            let mut generic = false;
-            for node in [*application, *ty].into_iter().chain(
+            let generic = crate::generic_types::field_has_source_arguments(
+                types,
+                member,
                 receiver
                     .as_ref()
                     .and_then(|receiver| receiver.declared_type),
-            ) {
-                generic |= crate::generic_types::has_source_arguments(types, node, self.budget)
-                    .map_err(|error| crate::stop::stop_from_error(self.budget, error, Some(at)))?;
-            }
+                self.budget,
+            )
+            .map_err(|error| crate::stop::stop_from_error(self.budget, error, Some(at)))?;
             if generic && (instance || static_field) {
                 let adapted = (|| -> Result<_, ValueRenderFailure> {
                     let receiver = match (shape.receiver, receiver.take()) {
@@ -18095,10 +21845,25 @@ impl<'a> Builder<'a> {
                             Some(self.declared_field_receiver(receiver, input, member, at)?)
                         }
                         (None, Some(_)) => {
-                            let owner = crate::generic_types::spell_declared_type(types, *application, self.budget)
-                                    .map_err(|error| crate::stop::stop_from_error(self.budget, error, Some(at)))?
-                                    .ok_or_else(|| format!("the generic static field at BCI {at} has no bound declaring type spelling"))?;
-                            Some(Expr::direct(ExprKind::Path(owner), at))
+                            let owner = crate::generic_types::spell_declared_type(
+                                types,
+                                *application,
+                                self.budget,
+                            )
+                            .map_err(|error| {
+                                crate::stop::stop_from_error(self.budget, error, Some(at))
+                            })?
+                            .ok_or_else(|| {
+                                format!(
+                                    "the generic static field at BCI {at} has no bound declaring type spelling"
+                                )
+                            })?;
+                            Some(match static_origin.clone() {
+                                Some(origin) => {
+                                    Expr::new(ExprKind::Path(owner), OriginSet::new(origin))
+                                }
+                                None => Expr::direct(ExprKind::Path(owner), at),
+                            })
                         }
                         (_, None) => None,
                     };
@@ -18142,7 +21907,7 @@ impl<'a> Builder<'a> {
                 op: AssignOp::Assign,
                 value,
             },
-            OriginSet::new(Origin::direct(at)),
+            OriginSet::new(static_origin.unwrap_or_else(|| Origin::direct(at))),
         );
         statement.declared_field = typed;
         self.push(statement)
@@ -18477,7 +22242,14 @@ impl<'a> Builder<'a> {
                 bcis.push(pop);
             }
         }
-        self.quoted_qualifier_producer(at, at, &mut bcis, &mut seen, &mut stable_loads, 0, budget)?;
+        {
+            let mut collector = DeferredProducerCollector {
+                into: &mut bcis,
+                seen: &mut seen,
+                stable_loads: &mut stable_loads,
+            };
+            self.quoted_qualifier_producer(at, at, &mut collector, 0, budget)?;
+        }
         if let Some(instruction) = self.instructions.get(&at).copied() {
             for (_, value) in stack_operands(instruction) {
                 // A failed value expression still has to quote the complete, closed construction
@@ -18500,15 +22272,12 @@ impl<'a> Builder<'a> {
                         additional_source_items = additional_source_items.saturating_add(1);
                     }
                 }
-                self.deferred_producers(
-                    value,
-                    at,
-                    &mut bcis,
-                    &mut seen,
-                    &mut stable_loads,
-                    0,
-                    budget,
-                )?;
+                let mut collector = DeferredProducerCollector {
+                    into: &mut bcis,
+                    seen: &mut seen,
+                    stable_loads: &mut stable_loads,
+                };
+                self.deferred_producers(value, at, &mut collector, 0, budget)?;
             }
         }
         if bcis
@@ -18528,24 +22297,22 @@ impl<'a> Builder<'a> {
         &self,
         call: u32,
         reader: u32,
-        into: &mut Vec<u32>,
-        seen: &mut BTreeSet<ValueId>,
-        stable_loads: &mut BTreeSet<u32>,
+        out: &mut DeferredProducerCollector<'_>,
         depth: usize,
         budget: Option<&Budget>,
     ) -> Result<(), StopReason> {
         let Some((pop, value)) = self.pops().qualifier_at(call) else {
             return Ok(());
         };
-        if !into.contains(&pop) {
-            into.push(pop);
+        if !out.into.contains(&pop) {
+            out.into.push(pop);
         }
-        self.deferred_producers(value, reader, into, seen, stable_loads, depth + 1, budget)?;
+        self.deferred_producers(value, reader, out, depth + 1, budget)?;
         if depth <= MAX_VALUE_DEPTH
             && let Definition::Instruction { bci, .. } = self.ssa.value(value).def()
-            && !into.contains(bci)
+            && !out.into.contains(bci)
         {
-            into.push(*bci);
+            out.into.push(*bci);
         }
         Ok(())
     }
@@ -18602,9 +22369,7 @@ impl<'a> Builder<'a> {
         &self,
         value: ValueId,
         reader: u32,
-        into: &mut Vec<u32>,
-        seen: &mut BTreeSet<ValueId>,
-        stable_loads: &mut BTreeSet<u32>,
+        out: &mut DeferredProducerCollector<'_>,
         depth: usize,
         budget: Option<&Budget>,
     ) -> Result<(), StopReason> {
@@ -18614,13 +22379,42 @@ impl<'a> Builder<'a> {
         if depth > MAX_VALUE_DEPTH {
             return Ok(());
         }
-        if !seen.insert(value) {
+        if !out.seen.insert(value) {
+            return Ok(());
+        }
+        if let Some(update) = self.compounds.expr_update_for_value(value) {
+            for bci in update.all_quote_bcis() {
+                if !out.into.contains(&bci) {
+                    if let Some(budget) = budget {
+                        poll(budget, Some(bci))?;
+                    }
+                    out.into.push(bci);
+                }
+            }
             return Ok(());
         }
         let Definition::Instruction { bci, .. } = self.ssa.value(value).def() else {
             return Ok(());
         };
         let bci = *bci;
+        if self.chains.indy_at(bci).is_some() {
+            // This site's expression was deferred to the refused reader. Keep the indy and
+            // its direct literal inputs, which otherwise have no statement of their own.
+            if !out.into.contains(&bci) {
+                out.into.push(bci);
+            }
+            if let Some(instruction) = self.instructions.get(&bci) {
+                for (_, operand) in stack_operands(instruction) {
+                    if let Definition::Instruction { bci: input, .. } =
+                        self.ssa.value(operand).def()
+                        && matches!(self.operations.get(*input), Some(Operation::Push(_)))
+                        && !out.into.contains(input)
+                    {
+                        out.into.push(*input);
+                    }
+                }
+            }
+        }
         if let Some(lambda) = self
             .lambdas
             .iter()
@@ -18632,13 +22426,13 @@ impl<'a> Builder<'a> {
             for producer in
                 std::iter::once(bci).chain(lambda.captures.iter().filter_map(|capture| capture.bci))
             {
-                if into.contains(&producer) {
+                if out.into.contains(&producer) {
                     continue;
                 }
                 if let Some(budget) = budget {
                     poll(budget, Some(producer))?;
                 }
-                into.push(producer);
+                out.into.push(producer);
             }
         }
         if let Some((_, deferred)) = self
@@ -18646,13 +22440,13 @@ impl<'a> Builder<'a> {
             .iter()
             .find(|(deferred_value, _)| *deferred_value == value)
         {
-            let first_visit = !into.contains(deferred);
+            let first_visit = !out.into.contains(deferred);
             if first_visit {
-                into.push(*deferred);
+                out.into.push(*deferred);
                 if let Some(site) = self.sites.site_of(*deferred) {
                     for bci in &site.owned {
-                        if !into.contains(bci) {
-                            into.push(*bci);
+                        if !out.into.contains(bci) {
+                            out.into.push(*bci);
                         }
                     }
                 }
@@ -18661,30 +22455,14 @@ impl<'a> Builder<'a> {
             // (P3 2c.31a): the text that would have written that evaluation is the *reader*'s, which is
             // the very text this quote takes the place of, so the `pop` is named here too.
             for pop in self.pops().pops_of(*deferred) {
-                if !into.contains(&pop) {
-                    into.push(pop);
+                if !out.into.contains(&pop) {
+                    out.into.push(pop);
                 }
             }
-            self.quoted_qualifier_producer(
-                *deferred,
-                reader,
-                into,
-                seen,
-                stable_loads,
-                depth + 1,
-                budget,
-            )?;
+            self.quoted_qualifier_producer(*deferred, reader, out, depth + 1, budget)?;
             if first_visit && let Some(instruction) = self.instructions.get(deferred).copied() {
                 for (_, operand) in stack_operands(instruction) {
-                    self.deferred_producers(
-                        operand,
-                        reader,
-                        into,
-                        seen,
-                        stable_loads,
-                        depth + 1,
-                        budget,
-                    )?;
+                    self.deferred_producers(operand, reader, out, depth + 1, budget)?;
                 }
             }
             return Ok(());
@@ -18694,9 +22472,9 @@ impl<'a> Builder<'a> {
                 && let Some(read) = local_read(instruction, *slot)
             {
                 if self.slot_name_denotes_the_same_value(*slot, read, reader) {
-                    stable_loads.insert(bci);
-                } else if !into.contains(&bci) {
-                    into.push(bci);
+                    out.stable_loads.insert(bci);
+                } else if !out.into.contains(&bci) {
+                    out.into.push(bci);
                 }
                 return Ok(());
             }
@@ -18744,22 +22522,14 @@ impl<'a> Builder<'a> {
                 // that a successful render would attach with `derived_from`.
                 let inline_copy = self.sequential_copy(instruction);
                 if (rides_with_a_named_call || held_by_a_proved_binding || inline_copy)
-                    && !into.contains(&bci)
+                    && !out.into.contains(&bci)
                 {
                     if let Some(budget) = budget {
                         poll(budget, Some(bci))?;
                     }
-                    into.push(bci);
+                    out.into.push(bci);
                 }
-                return self.deferred_producers(
-                    *input,
-                    reader,
-                    into,
-                    seen,
-                    stable_loads,
-                    depth + 1,
-                    budget,
-                );
+                return self.deferred_producers(*input, reader, out, depth + 1, budget);
             }
             // A refused downstream consumer still has to name every ordinary checkcast in the
             // value chain. The cast that reaches the consumer is not itself a producer that writes
@@ -18767,9 +22537,9 @@ impl<'a> Builder<'a> {
             // operand reaches an earlier nested check and then any deferred invocation behind it.
             if matches!(self.operations.get(bci), Some(Operation::CheckCast { .. }))
                 && !self.bridge_owns(bci)
-                && !into.contains(&bci)
+                && !out.into.contains(&bci)
             {
-                into.push(bci);
+                out.into.push(bci);
             }
             // A claimed read is named like a deferred call, and the walk continues through its
             // operands because their producers are behind the same refusal.
@@ -18804,33 +22574,25 @@ impl<'a> Builder<'a> {
                     Some(Operation::InstanceOf { .. }) => true,
                     _ => false,
                 };
-            if writes_no_statement && !into.contains(&bci) {
-                into.push(bci);
+            if writes_no_statement && !out.into.contains(&bci) {
+                out.into.push(bci);
             }
             if let Some(initializer) = self.array_initializers.at_allocation(bci) {
                 for source in &initializer.sources {
-                    if into.contains(source) {
+                    if out.into.contains(source) {
                         continue;
                     }
                     if let Some(budget) = budget {
                         poll(budget, Some(*source))?;
                     }
-                    into.push(*source);
+                    out.into.push(*source);
                 }
             }
             for (_, operand) in stack_operands(instruction) {
                 // The operand of *this* instruction is read where the reader the walk started from
                 // reads it: the walk descends through instructions, but the use point does not move
                 // with it — the renderer's checks are taken at the consumer's position.
-                self.deferred_producers(
-                    operand,
-                    reader,
-                    into,
-                    seen,
-                    stable_loads,
-                    depth + 1,
-                    budget,
-                )?;
+                self.deferred_producers(operand, reader, out, depth + 1, budget)?;
             }
         }
         Ok(())
@@ -18942,7 +22704,9 @@ impl<'a> Builder<'a> {
                 || self.chains.owns(*bci)
                 || self.sites.owns(*bci)
                 || self.settled.contains(bci)
-                || self.compounds.owns_copy(*bci);
+                || self.finally_skip_bcis.contains(bci)
+                || self.compounds.owns_copy(*bci)
+                || self.compounds.owns_expr_instruction(*bci);
             if !(owned
                 || (*bci == handler_bci && self.clause_parameters.contains(&handler_bci))
                 || matches!(self.operations.get(*bci), Some(Operation::Transfer)))
@@ -19006,12 +22770,18 @@ impl<'a> Builder<'a> {
     /// the prefix and every instruction before the outer branch, since an unproved test may have
     /// independent effects or value producers there. Every instruction in the consumer block
     /// stays quoted too: a suffix may depend on state the quoted putstatic did not establish.
+    ///
+    /// A full refusal also quotes the composed continuation the Region claimed as its `tail`:
+    /// the Builder emits nothing of it once the candidate fails. Those blocks are visited only
+    /// here, through [`Self::fallback_instruction_bcis`], so each is charged and cancellable like
+    /// every other refused block. The success path (`include_prefix == false`) derives only the
+    /// value's own regions into the expression origin and visits no continuation.
     pub(crate) fn short_circuit_value_quote(
-        &self,
+        &mut self,
         region: &Region,
         outer_branch_bci: u32,
         include_prefix: bool,
-    ) -> Vec<u32> {
+    ) -> Result<Vec<u32>, StopReason> {
         let Region::ShortCircuitValue {
             prefix,
             tests,
@@ -19019,10 +22789,11 @@ impl<'a> Builder<'a> {
             true_producer,
             false_producer,
             consumer,
+            tail,
             ..
         } = region
         else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let mut bcis = Vec::new();
         let mut blocks: Vec<_> = if include_prefix {
@@ -19071,6 +22842,17 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        // The continuation starts at the consumer block, whose exact instructions the scan
+        // above already collected; only the blocks after it are walked here, under budget.
+        if include_prefix {
+            for continuation in tail {
+                for block in continuation.blocks() {
+                    if block != consumer {
+                        bcis.extend(self.fallback_instruction_bcis(block)?);
+                    }
+                }
+            }
+        }
         for (_, test_bci) in tests {
             let test_bci = *test_bci;
             for bci in self.quoted_bcis(test_bci) {
@@ -19080,7 +22862,8 @@ impl<'a> Builder<'a> {
             }
         }
         bcis.sort_unstable();
-        bcis
+        bcis.dedup();
+        Ok(bcis)
     }
 
     /// Renders one verified concatenation chain as the parts its `+` expression is made of.
@@ -19247,19 +23030,70 @@ impl<'a> Builder<'a> {
         let string_type = Type::Reference("java.lang.String".to_owned());
         let object_type = Type::Reference("java.lang.Object".to_owned());
         let mut parts: Vec<ConcatPart> = Vec::with_capacity(plan.parts.len());
+        let quote_inputs = |builder: &mut Self| -> Result<(), ValueRenderFailure> {
+            let mut sources = BTreeSet::from([bci]);
+            let mut seen = BTreeSet::new();
+            let absorbed = BTreeSet::new();
+            for (_, input) in &operands {
+                builder.collect_dependency_bcis(*input, &absorbed, &mut seen, &mut sources, 0)?;
+            }
+            builder.snapshot_quote.extend(sources);
+            Ok(())
+        };
+        let mut pending_object_conversion = false;
         for part in &plan.parts {
             match part {
                 concat::IndyConcatPart::Literal(text) => {
-                    let literal = Expr::new(ExprKind::Str(text.clone()), site_origin.clone());
+                    let literal = Expr::new(
+                        ExprKind::Str(jarde_reader::model::JvmString::from_unicode(text)),
+                        site_origin.clone(),
+                    );
                     parts.push(ConcatPart::new(string_type.clone(), literal));
                 }
                 concat::IndyConcatPart::Dynamic(index) => {
                     let parameter = &plan.parameters[*index];
                     let (_, value) = operands[*index];
                     let mut rendered = self.render_value(value, at, depth + 1)?.derived_from(bci);
+                    // The JVM evaluates every input before the bootstrap target converts any
+                    // Object. A Java + chain converts each part before evaluating the next.
+                    if pending_object_conversion && !inert_concat_input(&rendered) {
+                        quote_inputs(self)?;
+                        return Err(format!(
+                            "the dynamic concatenation at BCI {bci} could move an earlier object's string conversion before evaluation of operand {index}"
+                        ).into());
+                    }
+                    if matches!(parameter, Type::Reference(name) if name != "java.lang.String" && !name.ends_with("[]"))
+                        && !matches!(&rendered.presented, Some(Type::Reference(name)) if name == "java.lang.String" || name.ends_with("[]"))
+                        && !matches!(rendered.kind, ExprKind::Null)
+                        && !matches!(array_of_value(self.ssa, self.operations, value, 0), Some((_, rank)) if rank > 0)
+                    {
+                        pending_object_conversion = true;
+                    }
                     if parameter == &Type::Boolean {
+                        rendered = match rendered.kind {
+                            ExprKind::Conditional {
+                                test,
+                                when_true,
+                                when_false,
+                            } if matches!(when_true.kind, ExprKind::Integer(1))
+                                && matches!(when_false.kind, ExprKind::Integer(0)) =>
+                            {
+                                Expr::new(test.kind, rendered.origin).presenting(Type::Boolean)
+                            }
+                            ExprKind::Conditional {
+                                test,
+                                when_true,
+                                when_false,
+                            } if matches!(when_true.kind, ExprKind::Integer(0))
+                                && matches!(when_false.kind, ExprKind::Integer(1)) =>
+                            {
+                                Expr::new(ExprKind::Not { value: test }, rendered.origin)
+                                    .presenting(Type::Boolean)
+                            }
+                            _ => rendered,
+                        };
                         if !(self.boolean_literal(value)
-                            || self.boolean_proven(value, at)
+                            || self.boolean_proven(value, bci)
                             || rendered.presented == Some(Type::Boolean))
                         {
                             return Err(format!(
@@ -19292,17 +23126,42 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        if parts.is_empty() {
-            return Ok(Expr::new(ExprKind::Str(String::new()), site_origin));
-        }
-        if matches!(plan.parts.as_slice(), [concat::IndyConcatPart::Dynamic(_)])
-            && parts[0].is_a_string()
+        if !parts
+            .iter()
+            .any(|part| has_runtime_concat_operand(&part.value))
         {
+            return Err(format!(
+                "the dynamic concatenation at BCI {bci} could become an interned Java constant expression"
+            ).into());
+        }
+        let unary_dynamic = matches!(plan.parts.as_slice(), [concat::IndyConcatPart::Dynamic(_)]);
+        // Legacy javac builds a fresh String. Modern javac can erase empty constants and
+        // reach the factory's cached unary conversion even when the original site had peers.
+        let mut surviving = parts.iter().filter(|part| {
+            !matches!(part.parameter, Type::Reference(_))
+                || matches!(&part.value.kind, ExprKind::Str(text) if !text.utf16().is_empty())
+                || has_runtime_concat_operand(&part.value)
+        });
+        if let Some(part) = surviving.next()
+            && matches!(part.parameter, Type::Boolean | Type::Float | Type::Double)
+            && surviving.next().is_none()
+            && unary_dynamic != (self.profile.java_release() >= 9)
+        {
+            quote_inputs(self)?;
+            return Err(format!(
+                "the dynamic concatenation at BCI {bci} could change the reference identity of a cached unary `{}` conversion at source target {}",
+                part.parameter.spell(), self.profile.java_release()
+            ).into());
+        }
+        if unary_dynamic && parts[0].is_a_string() {
             parts.insert(
                 0,
                 ConcatPart::new(
                     string_type,
-                    Expr::new(ExprKind::Str(String::new()), site_origin.clone()),
+                    Expr::new(
+                        ExprKind::Str(jarde_reader::model::JvmString::from_unicode("")),
+                        site_origin.clone(),
+                    ),
                 ),
             );
         }
@@ -19470,9 +23329,7 @@ impl<'a> Builder<'a> {
                     bci,
                     site,
                     evidence,
-                    None,
-                    Some(refusal.clone()),
-                    false,
+                    LambdaPublishOutcome::Refused(refusal.clone()),
                     &unrendered(),
                 );
                 return Err(refusal.message().to_string().into());
@@ -19508,9 +23365,7 @@ impl<'a> Builder<'a> {
                 bci,
                 site,
                 evidence,
-                None,
-                Some(refusal.clone()),
-                false,
+                LambdaPublishOutcome::Refused(refusal.clone()),
                 &unrendered(),
             );
             return Err(refusal.message().to_string().into());
@@ -19536,9 +23391,7 @@ impl<'a> Builder<'a> {
                     bci,
                     site,
                     evidence,
-                    None,
-                    Some(refusal.clone()),
-                    false,
+                    LambdaPublishOutcome::Refused(refusal.clone()),
                     &unrendered(),
                 );
                 return Err(refusal.message().to_string().into());
@@ -19590,9 +23443,7 @@ impl<'a> Builder<'a> {
                         bci,
                         site,
                         evidence,
-                        None,
-                        Some(refusal.clone()),
-                        false,
+                        LambdaPublishOutcome::Refused(refusal.clone()),
                         &unrendered(),
                     );
                     return Err(refusal.message().to_string().into());
@@ -19642,8 +23493,7 @@ impl<'a> Builder<'a> {
             params.reserve(plan.adaptation.parameters.len());
             parameters_rendered.reserve(plan.adaptation.parameters.len());
             for (index, adaptation) in plan.adaptation.parameters.iter().enumerate() {
-                poll(self.budget, Some(bci)).map_err(ValueRenderFailure::Stop)?;
-                let name = self.param_name(index);
+                let name = self.param_name(index, bci)?;
                 let mut value = Expr::new(ExprKind::Local(name.clone()), site_origin.clone())
                     .presenting(adaptation.sam.clone());
                 if adaptation.sam_to_dynamic == TypeConversion::CheckCast {
@@ -19759,7 +23609,7 @@ impl<'a> Builder<'a> {
                 Expr::new(
                     ExprKind::Lambda {
                         params,
-                        body: Box::new(body),
+                        body: crate::ast::LambdaBody::Expression(Box::new(body)),
                     },
                     origin.clone(),
                 )
@@ -19769,9 +23619,10 @@ impl<'a> Builder<'a> {
             bci,
             site,
             evidence,
-            Some(plan.form),
-            None,
-            plan.typed_reference,
+            LambdaPublishOutcome::Presented {
+                form: plan.form,
+                typed_reference: plan.typed_reference,
+            },
             &captured,
         );
         Ok(expr.presenting(factory_type))
@@ -19789,19 +23640,24 @@ impl<'a> Builder<'a> {
         bci: u32,
         site: &DynamicSite,
         evidence: crate::lambda::Evidence,
-        form: Option<LambdaForm>,
-        refusal: Option<Refusal>,
-        typed_reference: bool,
+        outcome: LambdaPublishOutcome,
         captures: &[LambdaCapture],
     ) {
-        let shape = refusal.map(|refusal| LambdaRefusal::of(&refusal, bci));
-        match &shape {
-            Some(shape) => {
-                self.lambda_refusals
-                    .push(Gap::at(shape.code, bci, shape.message.clone()))
+        let (form, typed_reference, shape) = match outcome {
+            LambdaPublishOutcome::Presented {
+                form,
+                typed_reference,
+            } => {
+                self.lambdas_presented += 1;
+                (Some(form), typed_reference, None)
             }
-            None => self.lambdas_presented += 1,
-        }
+            LambdaPublishOutcome::Refused(refusal) => {
+                let shape = LambdaRefusal::of(&refusal, bci);
+                self.lambda_refusals
+                    .push(Gap::at(shape.code, bci, shape.message.clone()));
+                (None, false, Some(shape))
+            }
+        };
         self.lambdas.push(LambdaSite {
             use_site: bci,
             site_cp: site.cp(),
@@ -20015,10 +23871,13 @@ impl<'a> Builder<'a> {
     /// every name the body's own locals carry *and* from every parameter name another lambda of this
     /// body already took (JLS 6.4 forbids a lambda parameter that shadows either). Allocation follows
     /// the order the shapes are written, so the names are a function of the evidence alone.
-    pub(crate) fn param_name(&mut self, index: usize) -> String {
+    pub(crate) fn param_name(&mut self, index: usize, bci: u32) -> Result<String, StopReason> {
         let mut base = format!("p{index}");
         let name = loop {
-            let candidate = self.names.free_name(&base);
+            let candidate = self.names.free_name_with(&base, || {
+                poll(self.budget, Some(bci))?;
+                charge(self.budget, CountedBudgetDimension::IrItems, 1, Some(bci))
+            })?;
             if !self.lambda_params.contains(&candidate)
                 && !self.synthetic_names.contains(&candidate)
             {
@@ -20027,7 +23886,7 @@ impl<'a> Builder<'a> {
             base = format!("{candidate}_");
         };
         self.lambda_params.insert(name.clone());
-        name
+        Ok(name)
     }
 
     /// Appends the quoted bytecode of one region or instruction.
@@ -20965,6 +24824,63 @@ pub(crate) fn narrowed_constant(value: &Expr, required: &Type) -> bool {
     }
 }
 
+/// Tested before descriptor adaptation, so a constant narrowed to `char` is still an integer.
+fn inert_concat_input(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Local(name) => crate::names::is_source_identifier(name) || name == "this",
+        ExprKind::Integer(_)
+        | ExprKind::Boolean(_)
+        | ExprKind::Long(_)
+        | ExprKind::Float(_)
+        | ExprKind::Double(_)
+        | ExprKind::Str(_)
+        | ExprKind::Null => true,
+        _ => false,
+    }
+}
+
+/// A witness in the actual Java spelling that rules out a constant expression (JLS 15.29).
+/// The builder emits mutable local declarations and method parameters. Its `Local` node can
+/// also carry a character literal, so only an identifier witnesses a variable read. A field's
+/// declaration may be external and its value a compile-time constant.
+fn has_runtime_concat_operand(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Local(name) => crate::names::is_source_identifier(name) || name == "this",
+        ExprKind::Binary { left, right, .. } => {
+            has_runtime_concat_operand(left) || has_runtime_concat_operand(right)
+        }
+        ExprKind::Cast { value, .. } | ExprKind::Neg { value } | ExprKind::Not { value } => {
+            has_runtime_concat_operand(value)
+        }
+        ExprKind::Conditional {
+            test,
+            when_true,
+            when_false,
+        } => {
+            has_runtime_concat_operand(test)
+                || has_runtime_concat_operand(when_true)
+                || has_runtime_concat_operand(when_false)
+        }
+        ExprKind::Concat { parts } => parts
+            .iter()
+            .any(|part| has_runtime_concat_operand(&part.value)),
+        ExprKind::Field { receiver, .. } => !matches!(receiver.kind, ExprKind::Path(_)),
+        ExprKind::Call { .. }
+        | ExprKind::New { .. }
+        | ExprKind::NewArray { .. }
+        | ExprKind::Index { .. }
+        | ExprKind::ArrayLength { .. }
+        | ExprKind::InstanceOf { .. }
+        | ExprKind::PostfixUpdate { .. }
+        | ExprKind::PrefixUpdate { .. }
+        | ExprKind::LocalAssign { .. }
+        | ExprKind::ArrayAssign { .. }
+        | ExprKind::ClassLiteral { .. }
+        | ExprKind::Null => true,
+        _ => false,
+    }
+}
+
 /// The `int` **constant** a narrow position takes by constant narrowing, written as the literal
 /// that type's own text has (P3 2c.30).
 ///
@@ -21095,62 +25011,73 @@ pub(crate) fn parameter_descriptors(descriptor: &[u8]) -> Option<Vec<&[u8]>> {
 pub(crate) fn array_of_value(
     ssa: &SsaTable,
     operations: &Operations,
-    value: ValueId,
+    mut value: ValueId,
     depth: usize,
 ) -> Option<(Type, u32)> {
     if depth > MAX_VALUE_DEPTH {
         return None;
     }
-    if let Value::Ref(RefType::Named { name, .. }) = ssa.value(value).ty() {
-        return array_descriptor(name);
-    }
-    let Definition::Instruction { bci, .. } = ssa.value(value).def() else {
-        return None;
-    };
-    let bci = *bci;
-    match operations.get(bci)? {
-        Operation::NewArray {
-            element,
-            dimensions,
-            total_dimensions,
-        } => {
-            if *dimensions == 0 || *dimensions > *total_dimensions {
-                return None;
+    // Peel flat stack `dup` chains iteratively (bounded by total SSA value count so cycles cannot
+    // loop) without burning expression-nesting depth: large array initializers chain hundreds of
+    // `dup` copies of the same allocation.
+    let mut dup_hops = 0usize;
+    let max_dup_hops = ssa.values().len();
+    loop {
+        if let Value::Ref(RefType::Named { name, .. }) = ssa.value(value).ty() {
+            return array_descriptor(name);
+        }
+        let Definition::Instruction { bci, .. } = ssa.value(value).def() else {
+            return None;
+        };
+        let bci = *bci;
+        match operations.get(bci)? {
+            Operation::Duplicate => {
+                if dup_hops >= max_dup_hops {
+                    return None;
+                }
+                dup_hops += 1;
+                let (_, copied) = single_stack_read(instruction_at(ssa, bci)?)?;
+                value = copied;
             }
-            Some((element.clone(), u32::from(*total_dimensions)))
-        }
-        Operation::Duplicate => {
-            let (_, copied) = single_stack_read(instruction_at(ssa, bci)?)?;
-            array_of_value(ssa, operations, copied, depth + 1)
-        }
-        Operation::Load { slot } => {
-            let read = local_read(instruction_at(ssa, bci)?, *slot)?;
-            array_of_value(ssa, operations, read, depth + 1)
-        }
-        // A value a slot holds is the value the instruction that wrote the slot takes: the SSA
-        // states the store's own value, and what it stored is the stack value it read.
-        Operation::Store { .. } => {
-            let stored = store_operand(operations, instruction_at(ssa, bci)?)?;
-            array_of_value(ssa, operations, stored, depth + 1)
-        }
-        // A subscript reads the element the array's own type names (`aaload` states none of its
-        // own): the read's value is one dimension into the array operand, with the array's own
-        // shape deciding the int-sized family where the opcode under-states. The answer keeps the
-        // array's own base element and drops one rank (`[[I` reads an `int[]`, itself `int`'s one
-        // rank deep) — the same reading [`array_element`] gives the enhanced-for's element.
-        Operation::ArrayElementLoad { .. } => {
-            let read = instruction_at(ssa, bci)?;
-            let operands = stack_operands(read);
-            let [(_, array), _] = operands.as_slice() else {
-                return None;
-            };
-            let (element, dimensions) = array_of_value(ssa, operations, *array, depth + 1)?;
-            if dimensions == 0 {
-                return None;
+            Operation::NewArray {
+                element,
+                dimensions,
+                total_dimensions,
+            } => {
+                if *dimensions == 0 || *dimensions > *total_dimensions {
+                    return None;
+                }
+                return Some((element.clone(), u32::from(*total_dimensions)));
             }
-            Some((element, dimensions - 1))
+            Operation::Load { slot } => {
+                let read = local_read(instruction_at(ssa, bci)?, *slot)?;
+                return array_of_value(ssa, operations, read, depth + 1);
+            }
+            // A value a slot holds is the value the instruction that wrote the slot takes: the SSA
+            // states the store's own value, and what it stored is the stack value it read.
+            Operation::Store { .. } => {
+                let stored = store_operand(operations, instruction_at(ssa, bci)?)?;
+                return array_of_value(ssa, operations, stored, depth + 1);
+            }
+            // A subscript reads the element the array's own type names (`aaload` states none of its
+            // own): the read's value is one dimension into the array operand, with the array's own
+            // shape deciding the int-sized family where the opcode under-states. The answer keeps the
+            // array's own base element and drops one rank (`[[I` reads an `int[]`, itself `int`'s one
+            // rank deep) — the same reading [`array_element`] gives the enhanced-for's element.
+            Operation::ArrayElementLoad { .. } => {
+                let read = instruction_at(ssa, bci)?;
+                let operands = stack_operands(read);
+                let [(_, array), _] = operands.as_slice() else {
+                    return None;
+                };
+                let (element, dimensions) = array_of_value(ssa, operations, *array, depth + 1)?;
+                if dimensions == 0 {
+                    return None;
+                }
+                return Some((element, dimensions - 1));
+            }
+            _ => return None,
         }
-        _ => None,
     }
 }
 
@@ -21979,6 +25906,10 @@ impl DiscardedEvaluations {
         self.accounted.contains(&at)
     }
 
+    pub(crate) fn discards_result(&self, call: u32) -> bool {
+        self.discards.contains_key(&call)
+    }
+
     /// The evaluation one static call is written with, when the bytecode evaluated it and popped it:
     /// the `pop`'s BCI and the value it discarded.
     pub(crate) fn qualifier_at(&self, call: u32) -> Option<(u32, ValueId)> {
@@ -22441,7 +26372,18 @@ pub(crate) fn stated_by_expression(expr: &Expr, names: &mut Vec<String>, bcis: &
                 }
             }
         }
-        ExprKind::Lambda { body, .. } => stated_by_expression(body, names, bcis),
+        ExprKind::Lambda {
+            body: crate::ast::LambdaBody::Expression(body),
+            ..
+        } => stated_by_expression(body, names, bcis),
+        ExprKind::Lambda {
+            body: crate::ast::LambdaBody::Block(stmts),
+            ..
+        } => {
+            for stmt in stmts {
+                stated_by_statement(stmt, names, bcis);
+            }
+        }
         ExprKind::MethodReference { qualifier, .. } => {
             stated_by_expression(qualifier, names, bcis);
         }
@@ -22475,6 +26417,37 @@ pub(crate) fn stated_by_expression(expr: &Expr, names: &mut Vec<String>, bcis: &
             stated_by_expression(test, names, bcis);
             stated_by_expression(when_true, names, bcis);
             stated_by_expression(when_false, names, bcis);
+        }
+        ExprKind::IntegerSwitch {
+            selector,
+            arms,
+            default,
+        } => {
+            stated_by_expression(selector, names, bcis);
+            for arm in arms {
+                stated_by_expression(&arm.value, names, bcis);
+            }
+            stated_by_expression(default, names, bcis);
+        }
+        ExprKind::TypeSwitch {
+            selector,
+            arms,
+            default,
+        } => {
+            stated_by_expression(selector, names, bcis);
+            for arm in arms {
+                let mut inner = Vec::new();
+                for expression in arm.expressions() {
+                    stated_by_expression(expression, &mut inner, bcis);
+                }
+                arm.label.for_each_binding(&mut |binding| {
+                    inner.retain(|name| name != binding);
+                });
+                names.extend(inner);
+            }
+            if let Some(default) = default {
+                stated_by_expression(default, names, bcis);
+            }
         }
         ExprKind::Concat { parts } => {
             for part in parts {
@@ -22685,7 +26658,7 @@ pub(crate) fn class_literal_path_is_shadowed(ty: &str, declaring_class: Option<&
     let Some(simple_name) = declaring_class.and_then(|name| name.rsplit('/').next()) else {
         return false;
     };
-    let base = ty.trim_end_matches("[]");
+    let (base, _) = crate::names::peel_array_brackets(ty);
     base != simple_name && base.split('.').next() == Some(simple_name)
 }
 
@@ -23102,6 +27075,37 @@ pub(crate) fn value_type(value: &Value) -> Result<Option<Type>, String> {
     })
 }
 
+/// Source spelling shared by the static-call owner and the construction type when every
+/// matching member-path segment states the same name. A disagreement selects nothing.
+pub(crate) fn agreed_member_source_path(
+    targets: &[crate::report::MemberInnerTargetInput],
+    binary_name: &JvmBytes,
+) -> Option<String> {
+    let mut selected: Option<&str> = None;
+    for target in targets {
+        for segment in &target.source_type_path {
+            if &segment.binary_name != binary_name {
+                continue;
+            }
+            if selected.is_some_and(|previous| previous != segment.source_name) {
+                return None;
+            }
+            selected = Some(segment.source_name.as_str());
+        }
+    }
+    selected.map(str::to_owned)
+}
+
+/// The owner path an ordinary external static call writes into [`ExprKind::Path`].
+/// The agreed member source path wins; otherwise the pool owner is spelled as a Java type.
+pub(crate) fn static_call_owner_path(
+    targets: &[crate::report::MemberInnerTargetInput],
+    raw_owner: &JvmBytes,
+    owner: &str,
+) -> Option<String> {
+    agreed_member_source_path(targets, raw_owner).or_else(|| spell_reference(owner))
+}
+
 /// One reference type as the frames and the class file state it, spelled as Java source.
 ///
 /// Published to the crate because four rules write a type name from a class-file fact — a
@@ -23155,5 +27159,33 @@ pub(crate) fn spell_class_operand(raw: &JvmBytes) -> Option<String> {
         }
     } else {
         crate::names::source_class_name(raw)
+    }
+}
+
+/// What one proved `instanceof` pattern binding names: the bound local and the physical
+/// BCIs its removed declaration covered, so the test that replaces it anchors them.
+struct InstanceofPatternCandidate {
+    name: String,
+    origins: Vec<u32>,
+}
+
+enum DirectSuperLowering {
+    Accepted(Vec<Expr>),
+    Refused(Vec<Expr>),
+    Fallback(String),
+}
+
+/// The first block a region's text walks into: a straight run's own first block, a sequence's
+/// first region's, or the straight prefix a branching region runs before its test.
+fn region_entry_block(region: &Region) -> Option<&CanonicalBlockId> {
+    match region {
+        Region::Straight { blocks } => blocks.first(),
+        Region::Sequence { regions } => regions.first().and_then(region_entry_block),
+        Region::If { prefix, branch, .. } => prefix.first().or(Some(branch)),
+        Region::CompoundIf { prefix, .. } => prefix.first(),
+        Region::ShortCircuitValue { prefix, .. } | Region::TwoExitReturn { prefix, .. } => {
+            prefix.first()
+        }
+        _ => None,
     }
 }

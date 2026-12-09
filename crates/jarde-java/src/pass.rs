@@ -13,7 +13,7 @@
 //! # Source syntax and runtime selection are independent
 //!
 //! [`SourceTarget`] admits output syntax. Runtime profiles belong to the reader and resolver:
-//! source preferences never select MR entries or platform APIs. Only Java 7 and 8 are registered.
+//! source preferences never select MR entries or platform APIs. Registered: Java 7, 8, 17 and 21.
 //!
 //! # Preconditions fail as fallbacks; missing tables stop the run
 //!
@@ -55,16 +55,28 @@ impl TryFrom<SourceTargetWire> for SourceTarget {
 impl SourceTarget {
     pub const JAVA_7: Self = Self { java_release: 7 };
     pub const JAVA_8: Self = Self { java_release: 8 };
+    pub const JAVA_17: Self = Self { java_release: 17 };
+    pub const JAVA_21: Self = Self { java_release: 21 };
+
+    /// Every registered target, in the order the refusal lists them.
+    const REGISTERED: [Self; 4] = [Self::JAVA_7, Self::JAVA_8, Self::JAVA_17, Self::JAVA_21];
 
     /// Reject an unregistered target before starting recovery work.
     pub fn new(java_release: u16) -> jarde_reader::error::Result<Self> {
-        match java_release {
-            7 => Ok(Self::JAVA_7),
-            8 => Ok(Self::JAVA_8),
-            _ => Err(jarde_reader::error::Error::unsupported(
+        match Self::REGISTERED
+            .into_iter()
+            .find(|target| target.java_release == java_release)
+        {
+            Some(target) => Ok(target),
+            None => Err(jarde_reader::error::Error::unsupported(
                 "source_target_unregistered",
                 format!(
-                    "Java source target {java_release} is not registered; supported targets: 7, 8"
+                    "Java source target {java_release} is not registered; supported targets: {}",
+                    Self::REGISTERED
+                        .iter()
+                        .map(|target| target.java_release.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ),
             )),
         }
@@ -649,10 +661,15 @@ mod tests {
     #[test]
     fn source_targets_are_registered_independently_of_runtime_profiles() {
         assert_eq!(JAVA_8.java_release(), 8);
+        assert_eq!(SourceTarget::JAVA_17.java_release(), 17);
+        assert_eq!(SourceTarget::new(17).unwrap(), SourceTarget::JAVA_17);
+        assert_eq!(SourceTarget::new(21).unwrap(), SourceTarget::JAVA_21);
         assert!(LAMBDA.admits(&JAVA_8));
+        assert!(LAMBDA.admits(&SourceTarget::JAVA_17));
+        assert!(LAMBDA.admits(&SourceTarget::JAVA_21));
         assert!(!LAMBDA.admits(&SourceTarget::JAVA_7));
         assert!(STRAIGHT.admits(&SourceTarget::JAVA_7));
-        for release in [0, 6, 9, 17, u16::MAX] {
+        for release in [0, 6, 9, 16, 18, 20, 22, u16::MAX] {
             assert!(SourceTarget::new(release).is_err());
         }
     }

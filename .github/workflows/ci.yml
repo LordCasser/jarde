@@ -46,16 +46,8 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        # The existing debt is inventoried in docs/clippy-debt.md. Keep all other warnings denied.
-        run: >-
-          cargo clippy --workspace --all-targets --all-features --locked --
-          -A clippy::too_many_arguments
-          -A clippy::cloned_ref_to_slice_refs
-          -A clippy::collapsible_if
-          -A clippy::type_complexity
-          -A clippy::needless_borrow
-          -A clippy::large_enum_variant
-          -D warnings
+        # Historical Clippy debt (docs/clippy-debt.md) is retired; enforce bare -D warnings.
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Test bounded workspace runner
         run: python3 -m unittest discover -s .github/scripts -p 'test_bounded_workspace_tests.py' -v

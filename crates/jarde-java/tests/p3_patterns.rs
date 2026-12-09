@@ -1673,20 +1673,17 @@ fn retry_v2_exc_same_payload_proves_field_append_tail_error_value_flow_on_all_la
                 block: argument_block,
                 bci: argument_bci,
             } = ssa.value(argument_value).def()
+                && argument_block == &tail_block
+                && let Some(field_instruction) = code.instructions.iter().find(|instruction| {
+                    instruction.bci == *argument_bci
+                        && instruction.opcode == 0xb4
+                        && ordered_trace_member_ref(pool, instruction).is_some_and(
+                            |(owner, name, _)| owner == b"RetryFixture" && name == b"c",
+                        )
+                })
             {
-                if argument_block == &tail_block {
-                    if let Some(field_instruction) = code.instructions.iter().find(|instruction| {
-                        instruction.bci == *argument_bci
-                            && instruction.opcode == 0xb4
-                            && ordered_trace_member_ref(pool, instruction).is_some_and(
-                                |(owner, name, _)| owner == b"RetryFixture" && name == b"c",
-                            )
-                    }) {
-                        selected_field =
-                            Some((field_instruction, argument_value, append_instruction));
-                        break;
-                    }
-                }
+                selected_field = Some((field_instruction, argument_value, append_instruction));
+                break;
             }
             builder_value = receiver_value;
         }
@@ -7918,19 +7915,17 @@ fn anonymous_super_args_render_traces_each_message_from_its_consumer() {
                 block: arg_block,
                 bci: field_bci,
             } = ssa.value(argument).def()
+                && arg_block == block_id
+                && let Some(field) = code.instructions.iter().find(|i| {
+                    i.bci == *field_bci
+                        && i.opcode == 0xb4
+                        && ordered_trace_member_ref(pool, i).is_some_and(|(owner, name, _)| {
+                            owner == b"AnonymousSuperArgs$1" && name == b"val$captured"
+                        })
+                })
             {
-                if arg_block == block_id {
-                    if let Some(field) = code.instructions.iter().find(|i| {
-                        i.bci == *field_bci
-                            && i.opcode == 0xb4
-                            && ordered_trace_member_ref(pool, i).is_some_and(|(owner, name, _)| {
-                                owner == b"AnonymousSuperArgs$1" && name == b"val$captured"
-                            })
-                    }) {
-                        selected = Some((field, argument, append, receiver));
-                        break;
-                    }
-                }
+                selected = Some((field, argument, append, receiver));
+                break;
             }
             builder = receiver;
         }

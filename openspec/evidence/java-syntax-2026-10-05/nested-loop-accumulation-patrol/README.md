@@ -4,7 +4,7 @@
 
 `sum2d`（`for(i){ for(j){ s += m[i][j]; } }`——**嵌套循环中局部累积**）整方法 not recovered（"local 1 crosses"，anchors 跨 7 BCIs）——幸存文本空 body=**编译失败（缺 return）= 第一不变量不违反（安全）**。jadx 完整解（双层 for++=）。
 
-归 [local-scope 片](../../../changes/preserve-local-scope-across-exception-regions/) **第 8 锚**：**嵌套循环累积**——与第 7 锚（循环×switch 交叉）同 crosses 诊断族、又一控制流形状；**判别点**：单层循环累积（#103 sumSquares `t += x*x`）恢复、嵌套层累积拒（内层循环体的赋值使局部定义-使用切片跨外层）。
+归 [local-scope 片](../../../changes/archive/2026-12-06-preserve-local-scope-across-exception-regions/) **第 8 锚**：**嵌套循环累积**——与第 7 锚（循环×switch 交叉）同 crosses 诊断族、又一控制流形状；**判别点**：单层循环累积（#103 sumSquares `t += x*x`）恢复、嵌套层累积拒（内层循环体的赋值使局部定义-使用切片跨外层）。
 
 ## 健康面（负结果）
 

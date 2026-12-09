@@ -33,7 +33,7 @@
 
 ## 2026-10-15 普通 try List 与整数 carry 局部交付接受
 
-修复产品 `644882d6db69f7d5b0bc1165c035a12b4f7cd8aa` 的[自身CI 38665083468](https://github.com/LordCasser/jarde/actions/runs/38665083468)已由根独立复开：742 checks、4jobs/52steps成功，两seed各365suites、3565通过/0失败/98忽略；native Rust1.99.0、Temurin25.0.4+7、OpenSpec1.11.0 strict367/0、55具名门每seed一次通过。另核primary为main、HEAD/remote main同644882、clean、无target，4886编译来源同最终冻结CLI。[自身CI与检查点归档](changes/recover-ordinary-try-list-generic-bodies/results/own-ci-644882-and-clean-main-root-v1/README.md)329payload逐一复开。普通try List 6/6、forward carry 10/10及strict文档4/4的既定交付关闭；文档提交后再核最终真实HEAD。
+修复产品 `644882d6db69f7d5b0bc1165c035a12b4f7cd8aa` 的[自身CI 38665083468](https://github.com/LordCasser/jarde/actions/runs/38665083468)已由根独立复开：742 checks、4jobs/52steps成功，两seed各365suites、3565通过/0失败/98忽略；native Rust1.99.0、Temurin25.0.4+7、OpenSpec1.11.0 strict367/0、55具名门每seed一次通过。另核primary为main、HEAD/remote main同644882、clean、无target，4886编译来源同最终冻结CLI。[自身CI与检查点归档](changes/archive/2026-12-07-recover-ordinary-try-list-generic-bodies/results/own-ci-644882-and-clean-main-root-v1/README.md)329payload逐一复开。普通try List 6/6、forward carry 10/10及strict文档4/4的既定交付关闭；文档提交后再核最终真实HEAD。
 
 工厂receiver错码与旧f014绿CI按历史保留，不能替代新证据。四工程topic集成、新class-view/interface-proof问题独立推进，主线目前未包含。本次不增加整CF11/CF18/71/612完成计数。
 
@@ -41,11 +41,11 @@
 
 普通try List/整数carry的f014产品已提交推送，但后续双编译器完整工厂receiver样本发现可编译错码：原8/7结果及MVT/MVTA轨迹被恢复成空效果。当前交付未接受，历史focused-v14/workspace-v8/matrix-v3只证明其原输入；forward change 2.2/3.1/3.2重新开放，最终交付仍待完成，不增加CF11/CF18/71/612计数。
 
-root修复先规划已证整数carry，再在保存initializer处结束上游依赖walk；实际保存失败撤销carry并恢复原多消费者primary，Stop原样传播。focused-v18独立接受637/0/3与4886来源；双JDK/default-all完整10方法正例四cells/40maps、6行oracle同原，另2方法receiver赋值负例四cells/全部物理BCI保留ExplanationOnly、四次编译按预期exit1无runtime。原16方法时序probe四cells/64maps/12行及baseline/admission完整16cells的45/33行矩阵已用新CLI验收；v17/v18 CLI逐字同。fresh workspace-forward-v10已独立接受7130/0/196、730 suites，focused-v19为642/0/4，额外本地CI门通过。[最终本地归档](changes/recover-ordinary-try-list-generic-bodies/results/final-local-delivery-root-v4/README.md)3536 payload/十个编译来源已逐一复开。修复产品自身CI/clean-main仍开放，不以f014绿CI代替。
+root修复先规划已证整数carry，再在保存initializer处结束上游依赖walk；实际保存失败撤销carry并恢复原多消费者primary，Stop原样传播。focused-v18独立接受637/0/3与4886来源；双JDK/default-all完整10方法正例四cells/40maps、6行oracle同原，另2方法receiver赋值负例四cells/全部物理BCI保留ExplanationOnly、四次编译按预期exit1无runtime。原16方法时序probe四cells/64maps/12行及baseline/admission完整16cells的45/33行矩阵已用新CLI验收；v17/v18 CLI逐字同。fresh workspace-forward-v10已独立接受7130/0/196、730 suites，focused-v19为642/0/4，额外本地CI门通过。[最终本地归档](changes/archive/2026-12-07-recover-ordinary-try-list-generic-bodies/results/final-local-delivery-root-v4/README.md)3536 payload/十个编译来源已逐一复开。修复产品自身CI/clean-main仍开放，不以f014绿CI代替。
 
 ## 2026-10-12 独立债务：List 近邻控制的完整类失败
 
-真实来源见 [CF11 结构化 List 控制基线](changes/recover-structured-list-generic-bodies/results/controls-combined-baseline-root-v1/README.md)。冻结旧产品 CLI SHA `4df9ff1c96addfcae2814b72687e35f2883b5aba1d19b0b42cdfa9959d091f95`，原始完整类 Java 8/23 编译运行均成功，17 条 oracle 相同。下面两项旧 Jarde 缺陷独立拆分，不扩大当前结构化泛型投影的实现范围，也不以拒绝泛型宣布它们正确。
+真实来源见 [CF11 结构化 List 控制基线](changes/archive/2026-12-07-recover-structured-list-generic-bodies/results/controls-combined-baseline-root-v1/README.md)。冻结旧产品 CLI SHA `4df9ff1c96addfcae2814b72687e35f2883b5aba1d19b0b42cdfa9959d091f95`，原始完整类 Java 8/23 编译运行均成功，17 条 oracle 相同。下面两项旧 Jarde 缺陷独立拆分，不扩大当前结构化泛型投影的实现范围，也不以拒绝泛型宣布它们正确。
 
 - **局部生命期与类型合并**：`rawAliasEscape(List<String>,List<Integer>)` 的两个循环复用 slot 5，LVT 是 `[32,41)` Integer 和 `[74,82)` String；物理 checkcast 为 BCI 27 Integer、69 String。旧正文把两者合成单个 Integer `value` 声明，第二次赋 String，双 JDK 生成完整类编译失败。后续应按真实局部身份/生命期及已有声明计划决定名字与类型，覆盖 debug/no-debug、同槽异型的连续循环；不靠泛型 Signature 或全方法唯一变量名修补。
 - **handler 的 ExplanationOnly 正文**：`handled(List<String>,List<String>)` 有唯一 `[0,47)->50 RuntimeException` handler。旧输出是 unresolved `jarde_refused_body()`，有物理来源缺口；编译失败后没有 runtime 证据。后续按既有异常恢复架构处理该语法及其状态，不把 marker 消失或 generic refusal 当作可编译完整类。
@@ -54,9 +54,9 @@ root修复先规划已证整数carry，再在保存initializer处结束上游依
 
 ## 2026-10-13 上述两项的联合候选验收与交付
 
-[引用生命周期与外层 try 联合证据](changes/recover-debug-reference-lifetimes/results/joint-fullclass-candidate-root-v1/README.md)已由 root 实际接受：双 JDK、debug/none、default/all 的 8 条未手修 Jarde 整类运行各 17 场景逐字同原，11 方法与物理来源完整；另 8 条 Jarde 整类运行各 10 异常边界场景亦同原。上文两项旧缺陷已在该候选上消除，不再把 raw 签名拒绝误记成正文失败。JADX 同输入的 raw alias 编译失败仍作为失败对照保留。
+[引用生命周期与外层 try 联合证据](changes/archive/2026-12-07-recover-debug-reference-lifetimes/results/joint-fullclass-candidate-root-v1/README.md)已由 root 实际接受：双 JDK、debug/none、default/all 的 8 条未手修 Jarde 整类运行各 17 场景逐字同原，11 方法与物理来源完整；另 8 条 Jarde 整类运行各 10 异常边界场景亦同原。上文两项旧缺陷已在该候选上消除，不再把 raw 签名拒绝误记成正文失败。JADX 同输入的 raw alias 编译失败仍作为失败对照保留。
 
-两项均6/6。产品597010的自身CI已独立接受，clean-main检查点bcf426的15个worktree与4860来源恒同已核；证据及关闭文档提交后真实HEAD审计路径见本文末尾交付记录。局部门680/0/3、fresh双seed工作区7094/0/196及finally exact clean保留在[完整工作区归档](changes/recover-debug-reference-lifetimes/results/full-workspace-accepted-root-v3/README.md)。历史workspace-v1的旧同名LVT失败要求已按8个实际同名整类对照修正；workspace-v2只因4个新增夹具未登记指纹而失败，见[原始失败及最小清单差异](changes/recover-debug-reference-lifetimes/results/workspace-v2-fingerprint-failure-root-v1/README.md)，不拼接历史失败为成功。CF11 / CF18 / 71 / 612 完成计数不变。
+两项均6/6。产品597010的自身CI已独立接受，clean-main检查点bcf426的15个worktree与4860来源恒同已核；证据及关闭文档提交后真实HEAD审计路径见本文末尾交付记录。局部门680/0/3、fresh双seed工作区7094/0/196及finally exact clean保留在[完整工作区归档](changes/archive/2026-12-07-recover-debug-reference-lifetimes/results/full-workspace-accepted-root-v3/README.md)。历史workspace-v1的旧同名LVT失败要求已按8个实际同名整类对照修正；workspace-v2只因4个新增夹具未登记指纹而失败，见[原始失败及最小清单差异](changes/archive/2026-12-07-recover-debug-reference-lifetimes/results/workspace-v2-fingerprint-failure-root-v1/README.md)，不拼接历史失败为成功。CF11 / CF18 / 71 / 612 完成计数不变。
 
 `handled` 的参数泛型投影仍是独立下一 MVP：[本地 JADX 测试与算法分析](evidence/java-syntax-2026-10-13/try-list-signature-next-mvp-analysis-root-v1/README.md)。复用已证明的 ordinary try/foreach envelope 和现有 List 用途 census，按精确元素类型统一处理，至少验收 String/Integer；不去掉 raw alias、参数重赋值或重载歧义等既有拒绝门，不把局部 marker 消失当完整类成功。
 
@@ -421,9 +421,9 @@ PY
 - `references` 按符号拼写查询，尚无物理身份直接查引用入口；WAR/Boot 自动 layout policy、现代源码输出、批量/并行/持久索引均不因本次任务链归档而成为已实现。
 - 支持矩阵、路线、benchmark-review 中过期状态与归档链接已随本轮校正；历史 measurements/archives 不改写为当前运行结果。
 
-- 2026-10-12 CF11 预算探针发现既有 `enum_projection_stop_error` 将 `StopReason::Budget.written` 转为 `Error::BudgetExceeded.consumed`、requested固定1。analysis_steps限33427时实际33379，消息consumed12151（输出字节），停止维度和Partial仍准确；需独立审计各预算维度的转换，不能混入List用途证明本片。真实探针见 [add-boundary观察](changes/recover-structured-list-generic-bodies/results/add-boundary-observations-root-v1/README.md)。
+- 2026-10-12 CF11 预算探针发现既有 `enum_projection_stop_error` 将 `StopReason::Budget.written` 转为 `Error::BudgetExceeded.consumed`、requested固定1。analysis_steps限33427时实际33379，消息consumed12151（输出字节），停止维度和Partial仍准确；需独立审计各预算维度的转换，不能混入List用途证明本片。真实探针见 [add-boundary观察](changes/archive/2026-12-07-recover-structured-list-generic-bodies/results/add-boundary-observations-root-v1/README.md)。
 
 
 ## 2026-10-13 两项关联语法 change 的交付关闭
 
-产品 `597010a8cb9992eead8276b2f2a67186ada393d9` 的自身 CI run `38321041720` 已独立接受：4 jobs / 52 steps 全成功，两 seed 各 365 targets、96 batches、3547 passed / 0 failed / 98 ignored，4860 source closure 与产品一致。产品后的 clean-main 检查点 `bcf426e5ef4d2c49c4f1d519c5ef974393b6bf98` 已接受：15 worktrees（14 aux detached）、clean、main ancestor、无 target，4860 source pins。捕获与检查点证据见[逐成员复核归档](changes/recover-debug-reference-lifetimes/results/own-product-ci-597010-and-clean-checkpoint-root-v1/README.md)。据此关闭 `recover-debug-reference-lifetimes` 与 `recover-protected-prefix-loop-sequences` 的 task 2.3；两项均为6/6。历史失败仍按原结果保留，CF11 / CF18 / 71 / 612 完成计数不变。关闭文档提交后的最终 HEAD 审计仍待 root 实际运行，结果路径 `/private/tmp/jarde-reference-prefix-clean-main-final-root-v1/execution.json`。下一 change `recover-ordinary-try-list-generic-bodies` 已规划1/6；44-row baseline已接受，45行补充基线已由root执行auditor-v4独立接受（errors为空，旧44行逐字作为前缀，handled正常完成/effects=2），[251成员归档](changes/recover-ordinary-try-list-generic-bodies/results/baseline-45-supplement-product-597010-root-v1/README.md)已逐成员复开；这仍是旧产品基线，不是新泛型实现通过。
+产品 `597010a8cb9992eead8276b2f2a67186ada393d9` 的自身 CI run `38321041720` 已独立接受：4 jobs / 52 steps 全成功，两 seed 各 365 targets、96 batches、3547 passed / 0 failed / 98 ignored，4860 source closure 与产品一致。产品后的 clean-main 检查点 `bcf426e5ef4d2c49c4f1d519c5ef974393b6bf98` 已接受：15 worktrees（14 aux detached）、clean、main ancestor、无 target，4860 source pins。捕获与检查点证据见[逐成员复核归档](changes/archive/2026-12-07-recover-debug-reference-lifetimes/results/own-product-ci-597010-and-clean-checkpoint-root-v1/README.md)。据此关闭 `recover-debug-reference-lifetimes` 与 `recover-protected-prefix-loop-sequences` 的 task 2.3；两项均为6/6。历史失败仍按原结果保留，CF11 / CF18 / 71 / 612 完成计数不变。关闭文档提交后的最终 HEAD 审计仍待 root 实际运行，结果路径 `/private/tmp/jarde-reference-prefix-clean-main-final-root-v1/execution.json`。下一 change `recover-ordinary-try-list-generic-bodies` 已规划1/6；44-row baseline已接受，45行补充基线已由root执行auditor-v4独立接受（errors为空，旧44行逐字作为前缀，handled正常完成/effects=2），[251成员归档](changes/archive/2026-12-07-recover-ordinary-try-list-generic-bodies/results/baseline-45-supplement-product-597010-root-v1/README.md)已逐成员复开；这仍是旧产品基线，不是新泛型实现通过。

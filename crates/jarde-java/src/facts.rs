@@ -66,6 +66,27 @@ pub const ACC_ANNOTATION: u16 = 0x2000;
 /// The access-flag bit a class or a member sets when it is `abstract`.
 pub const ACC_ABSTRACT: u16 = 0x0400;
 
+/// First JVMS classfile major version introducing enums and annotations (Java 5, JVMS 4.1).
+pub const JAVA_5_MAJOR: u16 = 49;
+
+/// First JVMS classfile major version introducing JPMS `Module` descriptors (Java 9, JVMS 4.7.25).
+pub const JAVA_9_MAJOR: u16 = 53;
+
+/// First JVMS classfile major version finalizing `Record` (Java 16, JVMS 4.7.30).
+pub const JAVA_16_MAJOR: u16 = 60;
+
+/// First JVMS classfile major version finalizing `PermittedSubclasses` (Java 17, JVMS 4.7.31).
+pub const JAVA_17_MAJOR: u16 = 61;
+
+/// Whether `(major, minor)` is a non-preview standard JVMS classfile at or above `min_major`.
+///
+/// Preview bytecode uses `minor == 65535` (JVMS 4.1) and is rejected here so standard release
+/// proofs never admit unstable preview encodings.
+#[inline]
+pub const fn is_standard_classfile_at_least(major: u16, minor: u16, min_major: u16) -> bool {
+    major >= min_major && minor == 0
+}
+
 /// What a class file says about the method whose body is being presented.
 ///
 /// Identity: the name and descriptor are evidence the presentation quotes, and the parameter
@@ -269,8 +290,8 @@ pub enum ConstantValue {
     /// A `double` constant as its **raw bits** (`dconst_0/1`, or one `CONSTANT_Double` entry
     /// reached by `ldc2_w`), for the same reason [`ConstantValue::Float`] keeps the `u32`.
     Double(u64),
-    /// A `String` constant, as the constant-pool entry spells it; escaping happens in the emitter.
-    String(String),
+    /// A `String` constant with its exact JVM UTF-16 code units; escaping happens in the emitter.
+    String(JvmString),
     /// `aconst_null`.
     Null,
     /// A type stated by one `CONSTANT_Class` entry reached by `ldc` or `ldc_w`, in the Java

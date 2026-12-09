@@ -879,15 +879,17 @@ fn nothing_is_executed_and_a_claim_that_names_an_absent_class_is_only_a_name() {
         SERVICES_CONTENT.len() as u64,
         "the only content this request read is the configuration"
     );
-    // The listing charged one `archive_entries` per central-directory record, and locating the one
-    // entry this request read re-scanned its way to that ordinal: nothing else was opened.
-    let services = entries
-        .entries
-        .iter()
-        .find(|entry| entry.id.raw_name.0 == SERVICES_ENTRY)
-        .expect("the archive holds the configuration");
+    // The listing charged one `archive_entries` per central-directory record, and reading the
+    // matched configuration reuses the already-validated container handle without rescanning.
+    assert!(
+        entries
+            .entries
+            .iter()
+            .any(|entry| entry.id.raw_name.0 == SERVICES_ENTRY),
+        "the archive holds the configuration"
+    );
     assert_eq!(
         usage.counted_usage(CountedBudgetDimension::ArchiveEntries),
-        u64::try_from(entries.entries.len()).expect("four fits u64") + services.id.ordinal + 1
+        u64::try_from(entries.entries.len()).expect("four fits u64")
     );
 }

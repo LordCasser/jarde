@@ -510,23 +510,25 @@ fn public_class_source_honors_pre_cancelled_request() {
     };
     assert!(matches!(execution, ExecutionReport::Cancelled { .. }));
 }
+type TransactionMethodAst = (
+    PhysicalMethodId,
+    jarde_java::report::ClassSourceMethodAst,
+    Option<jarde_java::report::GenericConstructorCandidate>,
+    Option<jarde_java::report::AnonymousAllocationScan>,
+);
+
 fn transaction_sample() -> (
     ClassSourceReport,
     ClassMemberFacts,
-    Vec<(
-        PhysicalMethodId,
-        jarde_java::report::ClassSourceMethodAst,
-        Option<jarde_java::report::GenericConstructorCandidate>,
-        Option<jarde_java::report::AnonymousAllocationScan>,
-    )>,
+    Vec<TransactionMethodAst>,
 ) {
     let mut budget = Budget::new(limits());
     let mut report = source_for("CommonNoClinitArrayInit", NO_CLINIT, &mut budget);
     for field in &mut report.fields {
-        if let Some(text) = &field.declaration {
-            if let Some((declaration, _)) = text.split_once(" = new byte[]") {
-                field.declaration = Some(declaration.to_owned());
-            }
+        if let Some(text) = &field.declaration
+            && let Some((declaration, _)) = text.split_once(" = new byte[]")
+        {
+            field.declaration = Some(declaration.to_owned());
         }
     }
     assert!(report.fields.iter().all(|field| {
@@ -614,15 +616,17 @@ fn late_constructor_conflict_does_not_publish_staged_array_fields_or_members() {
         .index];
     let mut budget = Budget::new(limits());
     let result = project_instance_array_initializer_group(
-        report.declaration.as_ref().unwrap(),
-        &facts.methods,
+        InstanceArrayInitializerInput {
+            declaration: report.declaration.as_ref().unwrap(),
+            headers: &facts.methods,
+            methods: &report.methods,
+            asts: &asts,
+            field_headers: &facts.fields,
+            field_order: None,
+            already_staged_members: &conflict,
+        },
         &mut fields,
-        &report.methods,
-        &asts,
-        &facts.fields,
-        None,
         &mut texts,
-        &conflict,
         &mut budget,
     );
     assert!(matches!(result, Ok(())), "late refusal is not a stop");
@@ -645,15 +649,17 @@ fn late_output_budget_stop_does_not_publish_staged_array_fields_or_members() {
     let mut wide_texts = Vec::new();
     let mut wide = Budget::new(limits());
     let result = project_instance_array_initializer_group(
-        report.declaration.as_ref().unwrap(),
-        &facts.methods,
+        InstanceArrayInitializerInput {
+            declaration: report.declaration.as_ref().unwrap(),
+            headers: &facts.methods,
+            methods: &report.methods,
+            asts: &asts,
+            field_headers: &facts.fields,
+            field_order: None,
+            already_staged_members: &[],
+        },
         &mut wide_fields,
-        &report.methods,
-        &asts,
-        &facts.fields,
-        None,
         &mut wide_texts,
-        &[],
         &mut wide,
     );
     assert!(result.is_ok(), "wide group must qualify");
@@ -669,15 +675,17 @@ fn late_output_budget_stop_does_not_publish_staged_array_fields_or_members() {
     let mut fields = report.fields.clone();
     let mut texts = Vec::new();
     let result = project_instance_array_initializer_group(
-        report.declaration.as_ref().unwrap(),
-        &facts.methods,
+        InstanceArrayInitializerInput {
+            declaration: report.declaration.as_ref().unwrap(),
+            headers: &facts.methods,
+            methods: &report.methods,
+            asts: &asts,
+            field_headers: &facts.fields,
+            field_order: None,
+            already_staged_members: &[],
+        },
         &mut fields,
-        &report.methods,
-        &asts,
-        &facts.fields,
-        None,
         &mut texts,
-        &[],
         &mut stopped,
     );
     assert!(

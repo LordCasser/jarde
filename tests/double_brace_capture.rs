@@ -79,8 +79,10 @@ const CALL_ARG_HELPER: &[u8] = include_bytes!(
 /// The original classes' own output (the patrol's `2/z`).
 const DB_BASELINE: &str = "2/z\n";
 
+type DoubleBraceLeg = (&'static str, &'static [u8], &'static [u8], &'static [u8]);
+
 /// The two compilation legs, as `(label, DB, DB$1, DB$2)`.
-fn legs() -> [(&'static str, &'static [u8], &'static [u8], &'static [u8]); 2] {
+fn legs() -> [DoubleBraceLeg; 2] {
     [
         ("v23", DB_23_ROOT, DB_23_ONE, DB_23_TWO),
         ("v8", DB_8_ROOT, DB_8_ONE, DB_8_TWO),

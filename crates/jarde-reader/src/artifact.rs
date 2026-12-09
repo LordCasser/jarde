@@ -52,7 +52,7 @@ use crate::model::{
     Digest, ExecutionReport, Location, PhysicalClassLocation, PhysicalDefinitionId,
     PhysicalEntryId, Provenance, SnapshotId, TerminationReason,
 };
-use crate::view::{PhysicalScope, PhysicalView};
+use crate::view::{PhysicalScope, PhysicalView, ROOT_CONTAINER};
 use rawzip::{ZipArchive, ZipArchiveEntryWayfinder};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -71,6 +71,17 @@ const READ_CHUNK: usize = 16 * 1024;
 pub enum ArtifactInput {
     Path(PathBuf),
     Bytes(Arc<[u8]>),
+}
+
+/// Controls how a reader or query scan opens and reads entries from a snapshot's root container.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EntryReadMode {
+    /// Always open the root container directly and locate root entries via linear scan.
+    #[default]
+    Direct,
+    /// Reuse retained root container facts from the request's retained store when available,
+    /// falling back to the direct path on a miss or when no retained store is attached.
+    RetainedRoot,
 }
 
 impl ArtifactInput {
@@ -328,11 +339,36 @@ impl ArtifactSnapshot {
         self.enumerate_with_hook(budget, |_| {})
     }
 
+    /// Enumerates the root container's central directory and, when the parse completes, hands back
+    /// an active [`ContainerFactsHandle`] built directly from that already-validated directory.
+    ///
+    /// No second directory parse is performed, nothing is written to `FactsCache` or `held_facts`,
+    /// and a stopped or damaged directory returns `None` beside its partial report.
+    pub fn enumerate_with_handle(
+        &self,
+        budget: &mut Budget,
+    ) -> Result<(EnumerationReport, Option<ContainerFactsHandle>)> {
+        self.enumerate_with_hook_and_handle(budget, |_| {}, true)
+    }
+
     fn enumerate_with_hook<F>(
         &self,
         budget: &mut Budget,
-        mut completed_hook: F,
+        completed_hook: F,
     ) -> Result<EnumerationReport>
+    where
+        F: FnMut(u64),
+    {
+        self.enumerate_with_hook_and_handle(budget, completed_hook, false)
+            .map(|(report, _)| report)
+    }
+
+    fn enumerate_with_hook_and_handle<F>(
+        &self,
+        budget: &mut Budget,
+        mut completed_hook: F,
+        build_handle: bool,
+    ) -> Result<(EnumerationReport, Option<ContainerFactsHandle>)>
     where
         F: FnMut(u64),
     {
@@ -343,31 +379,77 @@ impl ArtifactSnapshot {
             ));
         }
         let origin = root_origin(&self.id);
-        let parsed = parse_container_directory(
+        let ParsedDirectory {
+            entries,
+            wayfinders,
+            names,
+            diagnostics,
+            coverage,
+            execution,
+        } = parse_container_directory(
             &self.bytes,
             &origin,
             DirectoryIntent::Publish,
             budget,
             &mut completed_hook,
         )?;
-        Ok(EnumerationReport {
-            snapshot: self.id.clone(),
-            entries: parsed.entries,
-            coverage: parsed.coverage,
-            execution: parsed.execution,
-            diagnostics: parsed.diagnostics,
-        })
+        let handle = if build_handle && matches!(execution, ExecutionReport::Complete { .. }) {
+            let facts = Arc::new(ContainerFacts::from_parts(
+                origin,
+                self.bytes.clone(),
+                Digest(self.id.0.clone()),
+                entries.clone(),
+                wayfinders,
+                names,
+            ));
+            Some(ContainerFactsHandle::new(facts))
+        } else {
+            None
+        };
+        Ok((
+            EnumerationReport {
+                snapshot: self.id.clone(),
+                entries,
+                coverage,
+                execution,
+                diagnostics,
+            },
+            handle,
+        ))
     }
 
     pub fn enumerate_artifact_tree(&self, budget: &mut Budget) -> Result<ArtifactTreeReport> {
         self.enumerate_artifact_tree_with_hook(budget, |_| {})
     }
 
+    /// Enumerates the artifact tree while reusing each container's already-validated directory to
+    /// materialize nested archive candidates in O(1), and returns the root container's active
+    /// [`ContainerFactsHandle`] when the root directory parsed completely.
+    pub fn enumerate_artifact_tree_with_root_handle(
+        &self,
+        budget: &mut Budget,
+    ) -> Result<(ArtifactTreeReport, Option<ContainerFactsHandle>)> {
+        self.enumerate_artifact_tree_inner(budget, true, |_| {})
+    }
+
     fn enumerate_artifact_tree_with_hook<F>(
         &self,
         budget: &mut Budget,
-        mut candidate_hook: F,
+        candidate_hook: F,
     ) -> Result<ArtifactTreeReport>
+    where
+        F: FnMut(u64),
+    {
+        self.enumerate_artifact_tree_inner(budget, false, candidate_hook)
+            .map(|(report, _)| report)
+    }
+
+    fn enumerate_artifact_tree_inner<F>(
+        &self,
+        budget: &mut Budget,
+        reuse_container_handle: bool,
+        mut candidate_hook: F,
+    ) -> Result<(ArtifactTreeReport, Option<ContainerFactsHandle>)>
     where
         F: FnMut(u64),
     {
@@ -400,6 +482,7 @@ impl ArtifactSnapshot {
         let mut first_issue: Option<ExecutionReport> = None;
         let mut scanned_candidates = Vec::new();
         let mut skipped_candidates = Vec::new();
+        let mut root_handle: Option<ContainerFactsHandle> = None;
 
         while let Some(current) = stack.pop() {
             if let Err(error) = budget.charge(CountedBudgetDimension::ResultItems, 1) {
@@ -421,7 +504,11 @@ impl ArtifactSnapshot {
                 bytes,
                 held_facts: Arc::new(Mutex::new(HeldContainerFacts::default())),
             };
-            let mut report = temporary.enumerate(budget)?;
+            let (mut report, current_handle) = if reuse_container_handle {
+                temporary.enumerate_with_handle(budget)?
+            } else {
+                (temporary.enumerate(budget)?, None)
+            };
             for entry in &mut report.entries {
                 entry.id.origin = origin.clone();
             }
@@ -531,13 +618,17 @@ impl ArtifactSnapshot {
                     Ok(()) => {
                         let mut local_entry = entry.clone();
                         local_entry.id.origin = root_origin(&self.id);
-                        match temporary.read_entry_with_hooks(
-                            &local_entry,
-                            budget,
-                            MaterializationAccounting::Intermediate,
-                            |_| {},
-                            |_| {},
-                        ) {
+                        let materialized = match current_handle.as_ref() {
+                            Some(handle) => handle.read_entry_for_analysis(&local_entry, budget),
+                            None => temporary.read_entry_with_hooks(
+                                &local_entry,
+                                budget,
+                                MaterializationAccounting::Intermediate,
+                                |_| {},
+                                |_| {},
+                            ),
+                        };
+                        match materialized {
                             Ok(materialized) => {
                                 let bytes: Arc<[u8]> = Arc::from(materialized.bytes);
                                 if let Some(cache) = budget.facts_cache() {
@@ -610,6 +701,9 @@ impl ArtifactSnapshot {
                     break;
                 }
             }
+            if reuse_container_handle && depth == 0 {
+                root_handle = current_handle;
+            }
             containers.push(ContainerReport {
                 origin,
                 depth,
@@ -645,14 +739,17 @@ impl ArtifactSnapshot {
             skipped_candidates,
             matches!(execution, ExecutionReport::Complete { .. }),
         );
-        Ok(ArtifactTreeReport {
-            view,
-            containers,
-            layout_nodes,
-            coverage,
-            execution,
-            diagnostics,
-        })
+        Ok((
+            ArtifactTreeReport {
+                view,
+                containers,
+                layout_nodes,
+                coverage,
+                execution,
+                diagnostics,
+            },
+            root_handle,
+        ))
     }
 
     /// Materializes one entry for analysis, keeping the contract of [`Self::read_entry`].
@@ -692,12 +789,45 @@ impl ArtifactSnapshot {
         }
     }
 
+    /// Materializes one entry for analysis, consulting the request's retained [`ContainerFacts`]
+    /// for root-container entries when available so repeated header/candidate reads avoid
+    /// re-scanning the central directory.
+    ///
+    /// Snapshot identity, ZIP kind, and root-container origin are validated **before** consulting
+    /// any shared [`FactsCache`], so a foreign or forged entry can never read another snapshot's
+    /// retained container facts. On a retained hit for a root entry (`steps.is_empty()`), the
+    /// entry's record, local header, CRC, uncompressed size, and `Intermediate` budget accounting
+    /// are verified in O(1) via [`ContainerFacts::read_caller_entry`] without scanning central
+    /// directory records. On a cache miss or for nested entries, this delegates to
+    /// [`Self::read_entry_for_analysis`].
+    pub fn read_retained_entry_for_analysis(
+        &self,
+        entry: &PhysicalEntry,
+        budget: &mut Budget,
+    ) -> Result<MaterializedEntry> {
+        self.verify_entry_snapshot_and_root_origin(entry)?;
+        if entry.id.origin.steps.is_empty()
+            && let Some(facts) = self.retained_container_facts(&entry.id.origin, budget)?
+        {
+            return facts.read_caller_entry(entry, budget, MaterializationAccounting::Intermediate);
+        }
+        self.read_entry_for_analysis(entry, budget)
+    }
+
     pub fn read_entry(
         &self,
         entry: &PhysicalEntry,
         budget: &mut Budget,
     ) -> Result<MaterializedEntry> {
         if entry.id.origin.steps.is_empty() {
+            self.verify_entry_snapshot_and_root_origin(entry)?;
+            if let Some(facts) = self.retained_container_facts(&entry.id.origin, budget)? {
+                return facts.read_caller_entry(
+                    entry,
+                    budget,
+                    MaterializationAccounting::CallerOutput,
+                );
+            }
             self.read_entry_with_hooks(
                 entry,
                 budget,
@@ -708,6 +838,26 @@ impl ArtifactSnapshot {
         } else {
             self.read_nested_entry(entry, budget)
         }
+    }
+
+    /// Validates that `entry` addresses a ZIP entry of this snapshot rooted at its root container.
+    ///
+    /// This check must run before consulting any shared [`FactsCache`] so cross-snapshot cache
+    /// sharing can never serve another snapshot's retained container facts.
+    fn verify_entry_snapshot_and_root_origin(&self, entry: &PhysicalEntry) -> Result<()> {
+        if self.kind != ArtifactKind::Zip || entry.id.snapshot() != &self.id {
+            return Err(Error::invalid_input(
+                "entry_snapshot_mismatch",
+                "entry does not belong to this ZIP snapshot",
+            ));
+        }
+        if entry.id.origin.root_container != root_origin(&self.id).root_container {
+            return Err(Error::invalid_input(
+                "entry_origin_mismatch",
+                "entry root container does not match this snapshot",
+            ));
+        }
+        Ok(())
     }
 
     // -------------------------------------------------------------------------------------------
@@ -869,7 +1019,7 @@ impl ArtifactSnapshot {
             id: PhysicalEntryId {
                 origin: ContainerOrigin {
                     snapshot: self.id.clone(),
-                    root_container: ContainerId("root".into()),
+                    root_container: ContainerId(ROOT_CONTAINER.to_owned()),
                     steps: Vec::new(),
                 },
                 ordinal: current,
@@ -1084,7 +1234,17 @@ impl ArtifactSnapshot {
     /// [`crate::scope_cursor::ScopeCursor::next_class`], which is where the charging, the stop
     /// semantics and the cancellation checks live.
     pub fn scope_cursor(&self, scope: &PhysicalScope) -> Result<crate::scope_cursor::ScopeCursor> {
-        crate::scope_cursor::ScopeCursor::new(self.clone(), scope)
+        crate::scope_cursor::ScopeCursor::new(self.clone(), scope, false)
+    }
+
+    /// Opens one physical scope for incremental class-candidate traversal, allowing root and
+    /// nested container opens to reuse already-retained container facts from the request's
+    /// retained store without consulting live held handles.
+    pub fn scope_cursor_retained_root(
+        &self,
+        scope: &PhysicalScope,
+    ) -> Result<crate::scope_cursor::ScopeCursor> {
+        crate::scope_cursor::ScopeCursor::new(self.clone(), scope, true)
     }
 
     // -------------------------------------------------------------------------------------------
@@ -1517,7 +1677,7 @@ impl ArtifactSnapshot {
     ///
     /// This is the *retention* half only: it never builds anything, so a caller that must not pay
     /// for a directory parse (the selected-entry read on a warm path) can ask without risking one.
-    fn retained_container_facts(
+    pub(crate) fn retained_container_facts(
         &self,
         origin: &ContainerOrigin,
         budget: &mut Budget,
@@ -1662,19 +1822,8 @@ impl ArtifactSnapshot {
         budget: &mut Budget,
         final_accounting: MaterializationAccounting,
     ) -> Result<MaterializedEntry> {
-        if self.kind != ArtifactKind::Zip || entry.id.snapshot() != &self.id {
-            return Err(Error::invalid_input(
-                "entry_snapshot_mismatch",
-                "entry does not belong to this ZIP snapshot",
-            ));
-        }
+        self.verify_entry_snapshot_and_root_origin(entry)?;
         let root = root_origin(&self.id);
-        if entry.id.origin.root_container != root.root_container {
-            return Err(Error::invalid_input(
-                "entry_origin_mismatch",
-                "nested entry root container does not match this snapshot",
-            ));
-        }
         // A retained container answers the read without a second directory pass and without
         // re-materializing the parents it already holds. The record it serves is checked against
         // the caller's metadata and the selected entry's own bytes are still verified in full, so
@@ -2146,6 +2295,74 @@ impl ContainerFactsHandle {
     pub fn origin(&self) -> &ContainerOrigin {
         self.facts.origin()
     }
+
+    /// Materializes one entry of this already-verified container for analysis in O(1) without
+    /// rescanning the central directory.
+    ///
+    /// Snapshot identity, container origin, and cancellation are validated in order before
+    /// delegating to [`ContainerFacts::read_caller_entry`] under `Intermediate` accounting.
+    pub fn read_entry_for_analysis(
+        &self,
+        entry: &PhysicalEntry,
+        budget: &mut Budget,
+    ) -> Result<MaterializedEntry> {
+        self.facts.read_entry_for_analysis(entry, budget)
+    }
+
+    /// Opens one direct child container from this already-verified parent container handle.
+    ///
+    /// Cancellation, child-container derivation, nested depth, parent-entry presence, raw-name
+    /// agreement, and archive-candidate status are all validated in strict order **before**
+    /// consulting `budget.facts_cache()`. On a cache miss, the child container is materialized
+    /// directly from this parent handle without re-scanning the root or ancestor directories, and
+    /// is never registered in `held_facts`.
+    pub fn open_child_container_facts(
+        &self,
+        step: &ContainerOriginStep,
+        budget: &mut Budget,
+    ) -> Result<ContainerFactsHandle> {
+        budget.poll()?;
+        let parent_origin = self.facts.origin();
+        if step.child_container
+            != derive_child_container(parent_origin, step.via_ordinal, &step.via_raw_name)
+        {
+            return Err(Error::invalid_input(
+                "child_container_mismatch",
+                "nested origin child container is not derived from its verified parent entry",
+            ));
+        }
+        let depth = u64::try_from(parent_origin.steps.len())
+            .ok()
+            .and_then(|len| len.checked_add(1))
+            .ok_or_else(|| {
+                Error::invalid_input("nested_depth_overflow", "nested origin is too deep")
+            })?;
+        budget.check_nested_depth(depth)?;
+        let position = usize::try_from(step.via_ordinal).map_err(|_| {
+            Error::invalid_input("entry_count_overflow", "entry ordinal does not fit usize")
+        })?;
+        let parent_entry = self.facts.record(position)?;
+        if parent_entry.id.raw_name.0 != step.via_raw_name.0 {
+            return Err(Error::invalid_input(
+                "entry_locator_mismatch",
+                "entry ordinal does not match the requested raw name",
+            ));
+        }
+        if parent_entry.nested_archive != NestedArchiveState::CandidateNotScanned {
+            return Err(Error::invalid_input(
+                "nested_parent_not_candidate",
+                "nested origin parent entry is not an archive candidate",
+            ));
+        }
+        let child_origin = derive_child_origin(parent_origin, &parent_entry.id);
+        if let Some(cache) = budget.facts_cache().cloned()
+            && let Some(facts) = cache.container(&child_origin, budget)?
+        {
+            return Ok(ContainerFactsHandle::new(facts));
+        }
+        let facts = child_container_facts(&self.facts, position, budget)?;
+        Ok(ContainerFactsHandle::new(facts))
+    }
 }
 
 /// How many entries the held-facts index keeps before it sweeps the dead ones out of itself.
@@ -2218,16 +2435,34 @@ impl ContainerFacts {
         backing_digest: Digest,
         parsed: ParsedDirectory,
     ) -> Self {
-        let weight = container_weight(backing.len() as u64, &parsed.entries, &parsed.names);
+        Self::from_parts(
+            origin,
+            backing,
+            backing_digest,
+            parsed.entries,
+            parsed.wayfinders,
+            parsed.names,
+        )
+    }
+
+    fn from_parts(
+        origin: ContainerOrigin,
+        backing: Arc<[u8]>,
+        backing_digest: Digest,
+        entries: Vec<PhysicalEntry>,
+        wayfinders: Vec<ZipArchiveEntryWayfinder>,
+        names: BTreeMap<Vec<u8>, Vec<u64>>,
+    ) -> Self {
+        let weight = container_weight(backing.len() as u64, &entries, &names);
         Self {
             #[cfg(any(test, feature = "test-support"))]
             _observation: crate::observation::PayloadToken::container_facts(),
             origin,
             backing,
             backing_digest,
-            entries: parsed.entries,
-            wayfinders: parsed.wayfinders,
-            names: parsed.names,
+            entries,
+            wayfinders,
+            names,
             weight,
         }
     }
@@ -2305,6 +2540,29 @@ impl ContainerFacts {
         })
     }
 
+    /// Materializes one entry of this verified container for analysis after enforcing snapshot,
+    /// origin, and cancellation checks in strict order.
+    pub(crate) fn read_entry_for_analysis(
+        &self,
+        entry: &PhysicalEntry,
+        budget: &mut Budget,
+    ) -> Result<MaterializedEntry> {
+        if entry.id.snapshot() != &self.origin.snapshot {
+            return Err(Error::invalid_input(
+                "entry_snapshot_mismatch",
+                "entry does not belong to this container's snapshot",
+            ));
+        }
+        if entry.id.origin != self.origin {
+            return Err(Error::invalid_input(
+                "entry_origin_mismatch",
+                "entry origin does not match this container handle",
+            ));
+        }
+        budget.poll()?;
+        self.read_caller_entry(entry, budget, MaterializationAccounting::Intermediate)
+    }
+
     /// Reads the caller's entry out of this retained directory and its backing.
     ///
     /// The rules of a nested read are unchanged; only the way to the record is. The record at the
@@ -2328,10 +2586,15 @@ impl ContainerFacts {
             Error::invalid_input("entry_count_overflow", "entry ordinal does not fit usize")
         })?;
         let authoritative = self.record(position)?;
-        if authoritative.id.raw_name != entry.id.raw_name {
+        if authoritative.id.raw_name != entry.id.raw_name
+            || (self.origin.steps.is_empty()
+                && (authoritative.layout.local_header_offset != entry.layout.local_header_offset
+                    || authoritative.layout.central_header_offset
+                        != entry.layout.central_header_offset))
+        {
             return Err(Error::invalid_input(
                 "entry_locator_mismatch",
-                "entry ordinal does not match the requested raw name",
+                "entry identity no longer matches the fixed central-directory locator",
             ));
         }
         if authoritative != entry {
@@ -2918,7 +3181,7 @@ pub(crate) fn derive_child_origin(
 pub(crate) fn root_origin(snapshot: &SnapshotId) -> ContainerOrigin {
     ContainerOrigin {
         snapshot: snapshot.clone(),
-        root_container: ContainerId("root".into()),
+        root_container: ContainerId(ROOT_CONTAINER.to_owned()),
         steps: Vec::new(),
     }
 }
@@ -4318,10 +4581,17 @@ mod tests {
         let report = snapshot.enumerate(&mut setup_budget).unwrap();
         let original = &report.entries[0];
 
-        let mut variants = Vec::new();
         let mut origin = original.clone();
         origin.id.origin.root_container = ContainerId("forged-root".into());
-        variants.push(origin);
+        let mut origin_budget = budget();
+        assert!(
+            matches!(snapshot.read_entry(&origin, &mut origin_budget), Err(Error::InvalidInput { ref code, .. }) if code == "entry_origin_mismatch")
+        );
+        assert_eq!(origin_budget.usage().archive_entries, 0);
+        assert_eq!(origin_budget.usage().read_bytes, 0);
+        assert_eq!(origin_budget.usage().entry_bytes, 0);
+
+        let mut variants = Vec::new();
         let mut flags = original.clone();
         flags.flags.encrypted = true;
         variants.push(flags);

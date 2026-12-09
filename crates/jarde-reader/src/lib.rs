@@ -23,6 +23,7 @@ pub mod accounting;
 pub mod artifact;
 pub mod budget;
 pub mod classfile;
+pub mod cp_bloom;
 pub mod error;
 // The incremental entry cursor is the traversal base with the class-only filter removed: it walks
 // the containers a scope holds one entry at a time and hands over every entry with the container's
@@ -73,3 +74,4 @@ pub mod scope_cursor;
 #[cfg(any(test, feature = "test-support"))]
 mod test_fixtures;
 pub mod view;
+pub use view::ROOT_CONTAINER;

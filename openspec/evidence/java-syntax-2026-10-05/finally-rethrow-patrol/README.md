@@ -10,7 +10,7 @@
 
 ## 发现：finally 复制中的异常 slot 跨区（local-scope 域，锚家族四形）
 
-`rethrow`（try 抛出 + catch 打印 + finally 打印 + 尾 return）拒——"local 1 crosses a quoted fallback region"（finally 三出口复制中异常 slot 跨引注区）——与 NA-b（平铺 t/c/f）、EX.nestedFin（嵌 finally）**同因同族**，[preserve-local-scope](../../../changes/preserve-local-scope-across-exception-regions/) 锚家族第四形。
+`rethrow`（try 抛出 + catch 打印 + finally 打印 + 尾 return）拒——"local 1 crosses a quoted fallback region"（finally 三出口复制中异常 slot 跨引注区）——与 NA-b（平铺 t/c/f）、EX.nestedFin（嵌 finally）**同因同族**，[preserve-local-scope](../../../changes/archive/2026-12-06-preserve-local-scope-across-exception-regions/) 锚家族第四形。
 
 ## 处置
 

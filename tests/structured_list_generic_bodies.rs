@@ -2558,7 +2558,7 @@ fn nested_foreach_late_cancel_budget_and_deadline_keep_raw_source_atomically() {
         &cancelled.execution,
         ExecutionReport::Cancelled { .. }
     ));
-    assert_nested_loops_no_partial_fold(&cancelled, &complete_raw);
+    assert_nested_loops_no_partial_fold(&cancelled, complete_raw);
 
     // Find the corresponding first successful AnalysisSteps boundary, then stop one step before it.
     let mut budget_lower = 0;
@@ -2604,7 +2604,7 @@ fn nested_foreach_late_cancel_budget_and_deadline_keep_raw_source_atomically() {
             ..
         }
     ));
-    assert_nested_loops_no_partial_fold(&budget_stopped, &complete_raw);
+    assert_nested_loops_no_partial_fold(&budget_stopped, complete_raw);
 
     // Delay at the immediately preceding ledger boundary so the deadline expires before commit.
     assert!(
@@ -2650,5 +2650,5 @@ fn nested_foreach_late_cancel_budget_and_deadline_keep_raw_source_atomically() {
             ..
         }
     ));
-    assert_nested_loops_no_partial_fold(&deadline_stopped, &complete_raw);
+    assert_nested_loops_no_partial_fold(&deadline_stopped, complete_raw);
 }

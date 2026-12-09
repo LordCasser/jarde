@@ -69,11 +69,13 @@ struct Armed {
     control: InFlightControl,
     method: Option<PhysicalMethodId>,
 }
+type HeaderEvent = (ClassProofStage, PhysicalMethodId, Vec<u8>, bool);
+
 thread_local! {
     static ARMED: RefCell<Option<Armed>> = const { RefCell::new(None) };
     static OBSERVED: RefCell<Option<Arc<Observation>>> = const { RefCell::new(None) };
     static CURRENT_STAGE: RefCell<Option<ClassProofStage>> = const { RefCell::new(None) };
-    static HEADER_EVENTS: RefCell<Option<Vec<(ClassProofStage, PhysicalMethodId, Vec<u8>, bool)>>> = const { RefCell::new(None) };
+    static HEADER_EVENTS: RefCell<Option<Vec<HeaderEvent>>> = const { RefCell::new(None) };
 }
 
 pub(super) struct Guard;

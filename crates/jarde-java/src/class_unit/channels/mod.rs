@@ -3,5 +3,8 @@ pub mod generic_decl;
 pub mod initializers;
 pub mod metadata_unit;
 pub mod nested_family;
+pub mod override_proof;
+pub mod record_unit;
+pub mod sealed_unit;
 pub mod source_proof;
 pub mod synthetic_hide;

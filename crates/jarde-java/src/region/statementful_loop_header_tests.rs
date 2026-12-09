@@ -106,7 +106,7 @@ fn with_method<R>(
         runtime_transformation: RuntimeUncertainty::None,
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {
@@ -147,16 +147,19 @@ fn with_method<R>(
 }
 
 fn make_walker<'a>(
-    canonical: &'a CanonicalCfg,
-    view: &'a NormalFlowView,
-    ssa: &'a SsaTable,
-    code: &'a MethodCodeFacts,
+    ir: RegionIr<'a>,
     pool: &'a [CpEntryFacts],
-    operations: &'a Operations,
     chains: &'a crate::concat::Plan,
     sites: &'a crate::init::Sites,
     budget: &'a mut Budget,
 ) -> Walker<'a> {
+    let RegionIr {
+        canonical,
+        view,
+        ssa,
+        operations,
+        code,
+    } = ir;
     Walker {
         canonical,
         edge_index: CanonicalEdgeIndex::from_canonical(canonical),
@@ -269,12 +272,14 @@ fn original_debug_and_no_debug_keep_gateway_and_latch_sources() {
                 let sites = crate::init::Sites::empty();
                 let mut budget = proof_budget(1 << 20);
                 let mut walker = make_walker(
-                    canonical,
-                    view,
-                    ssa,
-                    code,
+                    RegionIr {
+                        canonical,
+                        view,
+                        ssa,
+                        operations,
+                        code,
+                    },
                     pool,
-                    operations,
                     &chains,
                     &sites,
                     &mut budget,
@@ -380,12 +385,14 @@ fn supplemental_profiles_keep_a_direct_exit_without_a_gateway() {
                     let sites = crate::init::Sites::empty();
                     let mut budget = proof_budget(1 << 20);
                     let mut walker = make_walker(
-                        canonical,
-                        view,
-                        ssa,
-                        code,
+                        RegionIr {
+                            canonical,
+                            view,
+                            ssa,
+                            operations,
+                            code,
+                        },
                         pool,
-                        operations,
                         &chains,
                         &sites,
                         &mut budget,
@@ -394,10 +401,9 @@ fn supplemental_profiles_keep_a_direct_exit_without_a_gateway() {
                     if let Some((regions, Some(exit))) = walker
                         .statementful_loop_header(header, node, blocks, &Frame::default())
                         .expect("a refusal is local; Stop remains an error")
+                        && exit == *outside_id
                     {
-                        if exit == *outside_id {
-                            accepted.push((header.bci(), regions));
-                        }
+                        accepted.push((header.bci(), regions));
                     }
                 }
                 assert_eq!(
@@ -466,18 +472,15 @@ fn unsupported_contexts_missing_facts_and_visited_gateway_refuse_without_claims(
             let chains =
                 crate::concat::plan(ssa, operations, &crate::build::FieldCopies::default());
             let sites = crate::init::Sites::empty();
-            let mut budget = proof_budget(1 << 20);
-            let mut wrong_frame = make_walker(
+            let ir = RegionIr {
                 canonical,
                 view,
                 ssa,
-                code,
-                pool,
                 operations,
-                &chains,
-                &sites,
-                &mut budget,
-            );
+                code,
+            };
+            let mut budget = proof_budget(1 << 20);
+            let mut wrong_frame = make_walker(ir, pool, &chains, &sites, &mut budget);
             wrong_frame.visited.insert(entry);
             assert!(
                 wrong_frame
@@ -495,17 +498,7 @@ fn unsupported_contexts_missing_facts_and_visited_gateway_refuse_without_claims(
             );
             assert_eq!(wrong_frame.visited, BTreeSet::from([entry]));
 
-            let mut visited_gateway = make_walker(
-                canonical,
-                view,
-                ssa,
-                code,
-                pool,
-                operations,
-                &chains,
-                &sites,
-                &mut budget,
-            );
+            let mut visited_gateway = make_walker(ir, pool, &chains, &sites, &mut budget);
             visited_gateway.visited.insert(entry);
             visited_gateway.visited.insert(gateway);
             assert!(
@@ -533,12 +526,11 @@ fn unsupported_contexts_missing_facts_and_visited_gateway_refuse_without_claims(
             assert_ne!(physical_branch.opcode, 0x00);
             physical_branch.opcode = 0x00; // nop, while the same operand offset remains present.
             let mut mismatched_physical = make_walker(
-                canonical,
-                view,
-                ssa,
-                &mismatched_code,
+                RegionIr {
+                    code: &mismatched_code,
+                    ..ir
+                },
                 pool,
-                operations,
                 &chains,
                 &sites,
                 &mut budget,
@@ -568,12 +560,11 @@ fn unsupported_contexts_missing_facts_and_visited_gateway_refuse_without_claims(
             assert_ne!(physical_gateway.opcode, 0x00);
             physical_gateway.opcode = 0x00;
             let mut mismatched_gateway = make_walker(
-                canonical,
-                view,
-                ssa,
-                &mismatched_gateway_code,
+                RegionIr {
+                    code: &mismatched_gateway_code,
+                    ..ir
+                },
                 pool,
-                operations,
                 &chains,
                 &sites,
                 &mut budget,
@@ -609,12 +600,11 @@ fn unsupported_contexts_missing_facts_and_visited_gateway_refuse_without_claims(
                     let foreign_sites = crate::init::Sites::empty();
                     let mut foreign_budget = proof_budget(1 << 20);
                     let mut missing_physical = make_walker(
-                        canonical,
-                        view,
-                        ssa,
-                        foreign_code,
+                        RegionIr {
+                            code: foreign_code,
+                            ..ir
+                        },
                         pool,
-                        operations,
                         &chains,
                         &sites,
                         &mut foreign_budget,
@@ -634,12 +624,11 @@ fn unsupported_contexts_missing_facts_and_visited_gateway_refuse_without_claims(
                     assert_eq!(missing_physical.visited, BTreeSet::from([entry]));
 
                     let mut missing_ssa = make_walker(
-                        canonical,
-                        view,
-                        foreign_ssa,
-                        code,
+                        RegionIr {
+                            ssa: foreign_ssa,
+                            ..ir
+                        },
                         pool,
-                        operations,
                         &foreign_chains,
                         &foreign_sites,
                         &mut foreign_budget,
@@ -660,12 +649,11 @@ fn unsupported_contexts_missing_facts_and_visited_gateway_refuse_without_claims(
 
                     // A different same-class NormalFlowView is an explicit foreign proof context.
                     let mut foreign_view_walker = make_walker(
-                        canonical,
-                        foreign_view,
-                        ssa,
-                        code,
+                        RegionIr {
+                            view: foreign_view,
+                            ..ir
+                        },
                         pool,
-                        operations,
                         &chains,
                         &sites,
                         &mut foreign_budget,
@@ -685,12 +673,11 @@ fn unsupported_contexts_missing_facts_and_visited_gateway_refuse_without_claims(
                     assert_eq!(foreign_view_walker.visited, BTreeSet::from([entry]));
 
                     let mut foreign_canonical_walker = make_walker(
-                        foreign_canonical,
-                        view,
-                        ssa,
-                        code,
+                        RegionIr {
+                            canonical: foreign_canonical,
+                            ..ir
+                        },
                         pool,
-                        operations,
                         &chains,
                         &sites,
                         &mut foreign_budget,
@@ -726,18 +713,15 @@ fn canonical_edge_budget_cancel_and_deadline_stops_leave_owners_unclaimed() {
             let chains =
                 crate::concat::plan(ssa, operations, &crate::build::FieldCopies::default());
             let sites = crate::init::Sites::empty();
-            let mut full_budget = proof_budget(u64::MAX);
-            let mut full = make_walker(
+            let ir = RegionIr {
                 canonical,
                 view,
                 ssa,
-                code,
-                pool,
                 operations,
-                &chains,
-                &sites,
-                &mut full_budget,
-            );
+                code,
+            };
+            let mut full_budget = proof_budget(u64::MAX);
+            let mut full = make_walker(ir, pool, &chains, &sites, &mut full_budget);
             full.visited.insert(entry);
             let proof = full
                 .statementful_loop_header(header, header_node, blocks, &Frame::default())
@@ -756,17 +740,7 @@ fn canonical_edge_budget_cancel_and_deadline_stops_leave_owners_unclaimed() {
                 .bci();
 
             let mut budget = proof_budget(full_cost - 1);
-            let mut stopped = make_walker(
-                canonical,
-                view,
-                ssa,
-                code,
-                pool,
-                operations,
-                &chains,
-                &sites,
-                &mut budget,
-            );
+            let mut stopped = make_walker(ir, pool, &chains, &sites, &mut budget);
             stopped.visited.insert(entry);
             let result =
                 stopped.statementful_loop_header(header, header_node, blocks, &Frame::default());
@@ -797,17 +771,7 @@ fn canonical_edge_budget_cancel_and_deadline_stops_leave_owners_unclaimed() {
                 token.clone(),
             );
             token.cancel();
-            let mut cancelled = make_walker(
-                canonical,
-                view,
-                ssa,
-                code,
-                pool,
-                operations,
-                &chains,
-                &sites,
-                &mut budget,
-            );
+            let mut cancelled = make_walker(ir, pool, &chains, &sites, &mut budget);
             cancelled.visited.insert(entry);
             assert!(matches!(
                 cancelled.statementful_loop_header(header, header_node, blocks, &Frame::default()),
@@ -821,17 +785,7 @@ fn canonical_edge_budget_cancel_and_deadline_stops_leave_owners_unclaimed() {
                 ..Limits::default()
             });
             std::thread::sleep(std::time::Duration::from_millis(2));
-            let mut expired = make_walker(
-                canonical,
-                view,
-                ssa,
-                code,
-                pool,
-                operations,
-                &chains,
-                &sites,
-                &mut budget,
-            );
+            let mut expired = make_walker(ir, pool, &chains, &sites, &mut budget);
             expired.visited.insert(entry);
             assert!(matches!(
                 expired.statementful_loop_header(header, header_node, blocks, &Frame::default()),
@@ -891,12 +845,14 @@ fn assert_natural_boundary(class: &[u8], method: &[u8], owners: &[u32], latches:
             let sites = crate::init::Sites::empty();
             let mut budget = proof_budget(1 << 20);
             let mut walker = make_walker(
-                canonical,
-                view,
-                ssa,
-                code,
+                RegionIr {
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                },
                 pool,
-                operations,
                 &chains,
                 &sites,
                 &mut budget,
@@ -987,12 +943,14 @@ fn actual_jsr_clone_bci23_can_be_used_only_as_a_cross_context_negative() {
                 assert_ne!(header.path(), cloned.path());
                 let mut budget = proof_budget(1 << 20);
                 let mut walker = make_walker(
-                    canonical,
-                    view,
-                    ssa,
-                    code,
+                    RegionIr {
+                        canonical,
+                        view,
+                        ssa,
+                        operations,
+                        code,
+                    },
                     pool,
-                    operations,
                     &chains,
                     &sites,
                     &mut budget,
@@ -1148,12 +1106,14 @@ fn assert_copy_header_refuses_without_claim(
                 let entry = entry_node(view, node, blocks);
                 let mut budget = proof_budget(1 << 20);
                 let mut walker = make_walker(
-                    canonical,
-                    view,
-                    ssa,
-                    code,
+                    RegionIr {
+                        canonical,
+                        view,
+                        ssa,
+                        operations,
+                        code,
+                    },
                     pool,
-                    operations,
                     &chains,
                     &sites,
                     &mut budget,
@@ -1251,18 +1211,15 @@ fn real_sequential_loop_copy_candidate_accepts_and_stops_atomically() {
 
             // This deliberately exercises the private consumer directly. Ordinary pure-condition
             // recovery does not need to call this helper; it remains on the existing path.
-            let mut full_budget = proof_budget(u64::MAX);
-            let mut full = make_walker(
+            let ir = RegionIr {
                 canonical,
                 view,
                 ssa,
-                code,
-                pool,
                 operations,
-                &chains,
-                &sites,
-                &mut full_budget,
-            );
+                code,
+            };
+            let mut full_budget = proof_budget(u64::MAX);
+            let mut full = make_walker(ir, pool, &chains, &sites, &mut full_budget);
             full.visited.insert(entry);
             let full_result = full
                 .statementful_loop_header(header, node, blocks, &Frame::default())
@@ -1288,17 +1245,7 @@ fn real_sequential_loop_copy_candidate_accepts_and_stops_atomically() {
             let mut copy_stop = None;
             for limit in 0..cost {
                 let mut budget = proof_budget(limit);
-                let mut stopped = make_walker(
-                    canonical,
-                    view,
-                    ssa,
-                    code,
-                    pool,
-                    operations,
-                    &chains,
-                    &sites,
-                    &mut budget,
-                );
+                let mut stopped = make_walker(ir, pool, &chains, &sites, &mut budget);
                 stopped.visited.insert(entry);
                 let result =
                     stopped.statementful_loop_header(header, node, blocks, &Frame::default());
@@ -1324,17 +1271,7 @@ fn real_sequential_loop_copy_candidate_accepts_and_stops_atomically() {
             );
 
             let mut limited_budget = proof_budget(cost - 1);
-            let mut limited = make_walker(
-                canonical,
-                view,
-                ssa,
-                code,
-                pool,
-                operations,
-                &chains,
-                &sites,
-                &mut limited_budget,
-            );
+            let mut limited = make_walker(ir, pool, &chains, &sites, &mut limited_budget);
             limited.visited.insert(entry);
             let before = (
                 limited.visited.clone(),

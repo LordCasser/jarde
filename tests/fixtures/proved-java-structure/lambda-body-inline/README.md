@@ -21,4 +21,4 @@ CI 守卫见 [`tests/fixture_behavior_guards.rs`](../../../fixture_behavior_guar
 渲染文本当前**不可编译**（`main` 未恢复，留 `jarde_refused_body();`；箭头转发到改名 helper
 `lambda$build$0$jarde`），行为腿钉的是"javac 非 0 + 记录诊断"这一事实，不当作行为已验证；5.2 落地把
 多语句体放进箭头时，须在同一次提交更新该锚。取证与分类见
-[`openspec/changes/recover-fixture-behavior-guard-coverage/results/`](../../../../openspec/changes/recover-fixture-behavior-guard-coverage/results/README.md)。
+[行为守卫归档](../../../../openspec/changes/archive/2026-12-05-recover-fixture-behavior-guard-coverage/results/README.md)。

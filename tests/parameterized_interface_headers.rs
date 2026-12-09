@@ -515,9 +515,8 @@ fn a_type_use_annotated_implements_clause_keeps_the_raw_header_and_visible_bridg
 
 #[test]
 fn the_parent_cells_whose_criteria_are_unmet_keep_their_refusals() {
-    // `NestedExtends extends NB$Box<String>`: the `$` name alone is no longer a refusal, but
-    // `NB$Box` has a non-`Object` superclass, so the one proved single-parameter parent
-    // definition does not hold.
+    // `NestedExtends extends NB$Box<String>`: `NB$Box<T> extends NB$Root` has a proved matching
+    // single type parameter (non-Object superclass is now admitted once arity and erasure prove).
     let jar = open(zip_of(&[
         (b"NB.class", NB),
         (b"NB$Root.class", NB_ROOT),
@@ -525,20 +524,10 @@ fn the_parent_cells_whose_criteria_are_unmet_keep_their_refusals() {
         (b"NestedExtends.class", NESTED_EXTENDS),
     ]));
     let report = class_source_of(&jar, "NestedExtends");
-    assert_eq!(
-        report
-            .declaration
-            .as_ref()
-            .unwrap()
-            .generic_refusal
-            .as_deref(),
-        Some(
-            "unsupported (class_generic_source_unproved): direct superclass does not resolve to one proved single-parameter parent definition"
-        )
-    );
+    assert_eq!(report.declaration.as_ref().unwrap().generic_refusal, None);
     assert_eq!(
         declaration_of(&report),
-        "public class NestedExtends extends NB$Box"
+        "public class NestedExtends extends NB$Box<java.lang.String>"
     );
 
     // `ArityExtends extends NB$Twin<String>`: the shipped definition declares two type

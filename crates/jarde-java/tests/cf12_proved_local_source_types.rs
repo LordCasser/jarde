@@ -152,7 +152,7 @@ fn recover_class_method_with_budget(
         runtime_transformation: RuntimeUncertainty::None,
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {
@@ -808,12 +808,13 @@ fn typed_boundary_proof_budget_stops_before_publication_at_observed_sites() {
     // stops at at=0, 349 at at=1). These are the suite's observed boundary limits, not product
     // pins: the assertion — the proof stops before publication, with no text and no artifact — is
     // unchanged.
+    // Re-pinned 2026-12-08 (H3 re-baseline): 628 → 623 (char write@29) and 349 → 346 (null proof@1).
     assert_typed_boundary_budget_stop(
         CHAR_CLASS,
         "jadx/tests/integration/switches/TestSwitch$TestCls",
         "test",
         "(Ljava/lang/String;)Ljava/lang/String;",
-        628,
+        623,
         29,
     );
     assert_typed_boundary_budget_stop(
@@ -821,7 +822,7 @@ fn typed_boundary_proof_budget_stops_before_publication_at_observed_sites() {
         "jadx/tests/integration/switches/TestSwitchNoDefault$TestCls",
         "test",
         "(I)V",
-        349,
+        346,
         1,
     );
 }

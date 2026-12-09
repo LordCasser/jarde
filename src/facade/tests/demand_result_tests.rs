@@ -592,15 +592,16 @@ fn demand(
     resolve_dependency_proof_from(
         slice::from_ref(snapshot),
         &request.environment,
-        &request.environment.runtime.load_domain.loader,
-        Some(&request.method),
-        owner,
+        jarde_java::class_unit::driver::DependencyBindingQuery {
+            loader: &request.environment.runtime.load_domain.loader,
+            enclosing: Some(&request.method),
+            owner,
+        },
         &mut ExecutionReport::Complete {
             usage: budget.usage(),
         },
+        None,
         budget,
-        None,
-        None,
     )
 }
 
@@ -1303,11 +1304,13 @@ fn s1_header_cache_separates_loaders_even_for_one_physical_definition_and_ir_own
         let mut app_budget = budget();
         let from_app = bridge_admission_reference_header(
             slice::from_ref(&snapshot),
-            &request.environment,
-            &own_read.facts,
-            &binding.definition,
-            &app.loader,
-            owner,
+            jarde_java::class_unit::channels::synthetic_hide::BridgeHeaderLookup {
+                environment: &request.environment,
+                facts: &own_read.facts,
+                definition: &binding.definition,
+                loader: &app.loader,
+                owner,
+            },
             &mut bridge_cache,
             &mut execution,
             &mut app_budget,
@@ -1317,11 +1320,13 @@ fn s1_header_cache_separates_loaders_even_for_one_physical_definition_and_ir_own
         let mut parent_budget = budget();
         let from_parent = bridge_admission_reference_header(
             slice::from_ref(&snapshot),
-            &request.environment,
-            &own_read.facts,
-            &binding.definition,
-            &parent.loader,
-            owner,
+            jarde_java::class_unit::channels::synthetic_hide::BridgeHeaderLookup {
+                environment: &request.environment,
+                facts: &own_read.facts,
+                definition: &binding.definition,
+                loader: &parent.loader,
+                owner,
+            },
             &mut bridge_cache,
             &mut execution,
             &mut parent_budget,
@@ -1344,11 +1349,13 @@ fn s1_header_cache_separates_loaders_even_for_one_physical_definition_and_ir_own
         for loader in [&parent.loader, &app.loader] {
             let hit = bridge_admission_reference_header(
                 slice::from_ref(&snapshot),
-                &request.environment,
-                &own_read.facts,
-                &binding.definition,
-                loader,
-                owner,
+                jarde_java::class_unit::channels::synthetic_hide::BridgeHeaderLookup {
+                    environment: &request.environment,
+                    facts: &own_read.facts,
+                    definition: &binding.definition,
+                    loader,
+                    owner,
+                },
                 &mut bridge_cache,
                 &mut execution,
                 &mut cached_budget,
@@ -1367,11 +1374,13 @@ fn s1_header_cache_separates_loaders_even_for_one_physical_definition_and_ir_own
     assert!(matches!(
         bridge_admission_reference_header(
             slice::from_ref(&snapshot),
-            &request.environment,
-            &own_read.facts,
-            &binding.definition,
-            &parent.loader,
-            b"Holder",
+            jarde_java::class_unit::channels::synthetic_hide::BridgeHeaderLookup {
+                environment: &request.environment,
+                facts: &own_read.facts,
+                definition: &binding.definition,
+                loader: &parent.loader,
+                owner: b"Holder",
+            },
             &mut bridge_cache,
             &mut execution,
             &mut cancelled,

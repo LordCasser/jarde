@@ -65,7 +65,7 @@
 //! ```
 //!
 //! The goldens and the per-fixture SHA-256s are recorded in
-//! `openspec/changes/recover-fixture-behavior-guard-coverage/results/README.md`, measured by
+//! `openspec/changes/archive/2026-12-05-recover-fixture-behavior-guard-coverage/results/README.md`, measured by
 //! running the frozen classes (JDK 23.0.1, `java -Xverify:all`) rather than transcribed.
 
 use jarde::*;
@@ -263,7 +263,7 @@ fn anonymous_member_base_presents_the_member_base_constructor_order() {
 /// classification records, asserted rather than assumed.
 #[test]
 #[ignore = "needs a JDK on PATH: it runs the frozen classes and asks `javac` whether the recovered \
-            text compiles (see openspec/changes/recover-fixture-behavior-guard-coverage/results/)"]
+            text compiles (see openspec/changes/archive/2026-12-05-recover-fixture-behavior-guard-coverage/results/)"]
 fn anonymous_member_base_runs_and_its_text_stays_uncompilable() {
     let entries: [(&str, &[u8]); 5] = [
         ("AnonymousMemberBase.class", MEMBER_BASE_ROOT),
@@ -357,7 +357,7 @@ fn anonymous_top_level_pins_the_childs_capture_write_before_the_super_call() {
 /// The frozen classes run, and the recovered text compiles and runs as the original ran.
 #[test]
 #[ignore = "needs a JDK on PATH: it runs the frozen classes and recompiles the recovered text \
-            under `javac --release 8` (see openspec/changes/recover-fixture-behavior-guard-coverage/results/)"]
+            under `javac --release 8` (see openspec/changes/archive/2026-12-05-recover-fixture-behavior-guard-coverage/results/)"]
 fn anonymous_top_level_runs_and_recompiles_to_the_recorded_output() {
     let entries: [(&str, &[u8]); 4] = [
         ("AnonymousTopLevel.class", TOP_LEVEL_ROOT),
@@ -391,13 +391,11 @@ fn anonymous_top_level_runs_and_recompiles_to_the_recorded_output() {
 // `lambda-body-inline` — 5.2's multi-statement lambda body anchor.
 // ---------------------------------------------------------------------------------------------
 
-/// The arrow forwards to the renamed helper, the helper carries the three statements in order,
-/// and `main` is refused with its own diagnosis.
-///
-/// **Current presentation**: 5.2 of `present-proved-java-structure` is where the body moves into
-/// the arrow; the slice that does it must rewrite this anchor in the same commit.
+/// 5.2 of `present-proved-java-structure`: the proved multi-statement body moves into the arrow
+/// as a block, in order; the helper's declaration stays beside it under the `$jarde` alias with
+/// the same statements, nothing forwards to it, and `main` is refused with its own diagnosis.
 #[test]
-fn lambda_body_inline_pins_the_forwarding_arrow_and_the_refused_main() {
+fn lambda_body_inline_pins_the_block_arrow_and_the_refused_main() {
     let snapshot = open(&[
         (b"LambdaBodyInline.class", LAMBDA_ROOT),
         (b"IntAction.class", LAMBDA_SAM),
@@ -405,25 +403,44 @@ fn lambda_body_inline_pins_the_forwarding_arrow_and_the_refused_main() {
     let root = class_source_of(&snapshot, "LambdaBodyInline");
     assert!(
         root.text
-            .contains("return (int p0) -> LambdaBodyInline.lambda$build$0$jarde(captured, p0);")
-            && root
-                .text
-                .contains("// jarde: lambda companion call renamed at invokedynamic@1"),
-        "the creation site keeps the forwarding arrow:\n{}",
+            .contains("// jarde: lambda companion body inlined at invokedynamic@1")
+            && root.text.contains("return (int value) -> {")
+            && !root.text.contains("LambdaBodyInline.lambda$build$0$jarde("),
+        "the creation site carries the body as a block arrow and forwards nowhere:\n{}",
         root.text
     );
+    // The retained helper's own marker states: body also presented at the lambda use site.
+    assert!(
+        root.text.contains(&format!(
+            "// jarde: renamed physical lambda helper \"{}\" to its non-conflicting source name (javac re-synthesizes the physical one beside the lambda expression) (body also presented at the lambda use site invokedynamic@1)",
+            "lambda$build$0"
+        )),
+        "the retained helper's marker must state the body presentation:\n{}",
+        root.text
+    );
+    let statements = [
+        "LambdaBodyInline.events.add((java.lang.Object) (\"start:\" + captured + \":\" + value));",
+        "LambdaBodyInline.bodyCalls = LambdaBodyInline.bodyCalls + 1;",
+        "LambdaBodyInline.events.add((java.lang.Object) (\"end:\" + captured + \":\" + value));",
+        "return captured + value;",
+    ];
+    let mut arrow = vec!["return (int value) -> {".to_owned()];
+    arrow.extend(statements.iter().map(|statement| statement.to_string()));
+    arrow.push("};".to_owned());
+    assert_eq!(
+        body_statements(&root, "static IntAction build(int captured)"),
+        arrow,
+        "the arrow carries the body's statements in order:\n{}",
+        root.text
+    );
+    // The retained helper is declared under the alias and keeps the same body.
     assert_eq!(
         body_statements(
             &root,
             "private static int lambda$build$0$jarde(int captured, int value)"
         ),
-        vec![
-            "LambdaBodyInline.events.add((java.lang.Object) (\"start:\" + captured + \":\" + value));",
-            "LambdaBodyInline.bodyCalls = LambdaBodyInline.bodyCalls + 1;",
-            "LambdaBodyInline.events.add((java.lang.Object) (\"end:\" + captured + \":\" + value));",
-            "return captured + value;",
-        ],
-        "the helper keeps the body's statement order:\n{}",
+        statements,
+        "the retained helper keeps the body's statement order:\n{}",
         root.text
     );
     // `main` is not recovered: its refusal and the reason the run recorded both stay in the text.
@@ -441,7 +458,7 @@ fn lambda_body_inline_pins_the_forwarding_arrow_and_the_refused_main() {
 /// classification records, asserted rather than assumed.
 #[test]
 #[ignore = "needs a JDK on PATH: it runs the frozen classes and asks `javac` whether the recovered \
-            text compiles (see openspec/changes/recover-fixture-behavior-guard-coverage/results/)"]
+            text compiles (see openspec/changes/archive/2026-12-05-recover-fixture-behavior-guard-coverage/results/)"]
 fn lambda_body_inline_runs_and_its_text_stays_uncompilable() {
     let entries: [(&str, &[u8]); 2] = [
         ("LambdaBodyInline.class", LAMBDA_ROOT),
@@ -517,7 +534,7 @@ fn enum_arity_pins_the_zero_one_and_four_constant_headers() {
 /// The frozen classes run, and the recovered texts compile and run as the originals ran.
 #[test]
 #[ignore = "needs a JDK on PATH: it runs the frozen classes and recompiles the recovered text \
-            under `javac --release 8` (see openspec/changes/recover-fixture-behavior-guard-coverage/results/)"]
+            under `javac --release 8` (see openspec/changes/archive/2026-12-05-recover-fixture-behavior-guard-coverage/results/)"]
 fn enum_arity_runs_and_recompiles_to_the_recorded_output() {
     let entries: [(&str, &[u8]); 4] = [
         ("probe/Empty.class", ARITY_EMPTY),
@@ -583,7 +600,7 @@ fn package_info_basic_pins_the_package_annotation_before_the_package_line() {
 /// texts compile and print the same `true`.
 #[test]
 #[ignore = "needs a JDK on PATH: it runs the frozen classes and recompiles the recovered text \
-            under `javac --release 8` (see openspec/changes/recover-fixture-behavior-guard-coverage/results/)"]
+            under `javac --release 8` (see openspec/changes/archive/2026-12-05-recover-fixture-behavior-guard-coverage/results/)"]
 fn package_info_basic_runs_and_recompiles_to_the_recorded_output() {
     let entries: [(&str, &[u8]); 2] = [
         ("p/package-info.class", PACKAGE_INFO),
@@ -642,7 +659,7 @@ fn short_circuit_left_false_pins_the_single_short_circuit_write() {
 /// short-circuit produced.
 #[test]
 #[ignore = "needs a JDK on PATH: it runs the frozen classes and recompiles the recovered text \
-            under `javac --release 8` (see openspec/changes/recover-fixture-behavior-guard-coverage/results/)"]
+            under `javac --release 8` (see openspec/changes/archive/2026-12-05-recover-fixture-behavior-guard-coverage/results/)"]
 fn short_circuit_left_false_runs_and_recompiles_to_the_recorded_output() {
     let entries: [(&str, &[u8]); 1] = [("ShortCircuitFalse.class", SHORT_CIRCUIT)];
     assert_eq!(

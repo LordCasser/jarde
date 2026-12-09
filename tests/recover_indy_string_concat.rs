@@ -94,13 +94,29 @@ fn recover_class_with_release(
     java_release: u16,
     evidence: RecoveryEvidenceRequest,
 ) -> ClassSourceReport {
+    recover_at_target(
+        bytes,
+        internal_name,
+        java_release,
+        SourceTarget::JAVA_8,
+        evidence,
+    )
+}
+
+fn recover_at_target(
+    bytes: &[u8],
+    internal_name: &str,
+    java_release: u16,
+    source_target: SourceTarget,
+    evidence: RecoveryEvidenceRequest,
+) -> ClassSourceReport {
     let mut budget = task_budget(&[]).expect("task budget");
     let engine = Engine::new();
     let snapshot = engine
         .open(ArtifactInput::bytes(bytes.to_vec()), &mut budget)
         .expect("open class bytes");
     let request = ClassSourceRequest {
-        source_target: SourceTarget::JAVA_8,
+        source_target,
         class: ClassRef::Name {
             class: ClassNameQuery::internal(internal_name),
         },
@@ -150,7 +166,11 @@ fn recovered_body(member: &ClassSourceMethod) -> &RecoveryReport {
     }
 }
 
-fn method_physical_bcis(bytes: &[u8], name: &str, descriptor: &str) -> BTreeSet<u32> {
+fn method_instructions(
+    bytes: &[u8],
+    name: &str,
+    descriptor: &str,
+) -> Vec<jarde_reader::classfile::InstructionFact> {
     let mut budget = task_budget(&[]).expect("budget");
     let facts = class_facts(bytes, &mut budget).expect("class_facts");
     assert!(
@@ -167,14 +187,41 @@ fn method_physical_bcis(bytes: &[u8], name: &str, descriptor: &str) -> BTreeSet<
         .unwrap_or_else(|| panic!("missing method header {name}{descriptor}"));
     let code = method_code_facts(bytes, member, &mut budget).expect("method_code_facts");
     assert!(code.stopped_at.is_none());
-    code.instructions.into_iter().map(|i| i.bci).collect()
+    code.instructions
+}
+
+fn assert_cached_unary_refusal(bytes: &[u8], member: &ClassSourceMethod) {
+    let body = recovered_body(member);
+    assert_ne!(body.quality, Quality::Structured, "{}", body.text);
+    assert!(body.text.contains("cached unary"), "{}", body.text);
+    let name = std::str::from_utf8(&member.item.name.raw().0).unwrap();
+    let desc = std::str::from_utf8(&member.item.descriptor.raw().0).unwrap();
+    let site = method_instructions(bytes, name, desc)
+        .into_iter()
+        .find(|i| i.opcode == 0xba)
+        .unwrap();
+    assert!(
+        body.text.lines().any(
+            |line| line
+                .trim()
+                .strip_prefix("// @bytecode ")
+                .is_some_and(|bcis| bcis
+                    .split_whitespace()
+                    .any(|bci| bci.parse::<u32>() == Ok(site.bci)))
+        ),
+        "{}",
+        body.text
+    );
 }
 
 fn assert_full_source_map_coverage(bytes: &[u8], member: &ClassSourceMethod) {
     let name = std::str::from_utf8(&member.item.name.raw().0).expect("utf8");
     let desc = std::str::from_utf8(&member.item.descriptor.raw().0).expect("utf8");
     let body = recovered_body(member);
-    let physical = method_physical_bcis(bytes, name, desc);
+    let physical: BTreeSet<_> = method_instructions(bytes, name, desc)
+        .into_iter()
+        .map(|i| i.bci)
+        .collect();
     let mut mapped = BTreeSet::new();
     for seg in body.source_map.segments() {
         assert!(seg.start() <= seg.end());
@@ -245,6 +292,10 @@ public class ModernConcat {
         return a + "/" + tick(x) + ":" + tick(x + 1);
     }
 
+    public static String preconverted(Object value) {
+        return "" + value + tick(7);
+    }
+
     public static String mixed(
         byte b,
         short s,
@@ -285,6 +336,10 @@ public class Runner {
         System.out.println("local=" + ModernConcat.storeLocal("x", "y"));
         ModernConcat.counter = 0;
         System.out.println("fx=" + ModernConcat.withSideEffects("p", 10) + "#" + ModernConcat.counter);
+        Object witness = new Object() {
+            public String toString() { return "before=" + ModernConcat.counter; }
+        };
+        System.out.println(ModernConcat.preconverted(witness));
         char[] chars = new char[] { 'x', 'y' };
         String mixedOut = ModernConcat.mixed(
             (byte) 5,
@@ -460,6 +515,16 @@ public class Runner {
         fx_body.text
     );
     assert_full_source_map_coverage(&original_bytes, fx);
+
+    let preconverted = find_method(
+        &report,
+        "preconverted",
+        "(Ljava/lang/Object;)Ljava/lang/String;",
+    );
+    let body = recovered_body(preconverted);
+    assert_eq!(body.quality, Quality::Structured, "{}", body.text);
+    assert!(body.text.contains("String.valueOf(arg0)"), "{}", body.text);
+    assert_full_source_map_coverage(&original_bytes, preconverted);
 
     // Lambda site in the same class stays a lambda (or method reference), NOT `+`.
     let lambda_method = find_method(
@@ -927,6 +992,365 @@ fn make_concat_without_bootstrap_args_recovers_recompiles_and_matches_jvm_execut
     let _r2 = compile_java(re_dir.path(), "MakeConcatRunner.java", runner_src, None);
     let actual = run_java(re_dir.path(), "MakeConcatRunner");
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn object_conversion_preserves_dynamic_operand_evaluation_order() {
+    let side = r#"class Side {
+        static String events = "";
+        static Object hit() { events += "side;"; return "S"; }
+        static Object witness(String text) { return new Object() {
+            public String toString() { events += text + ";"; return text; }
+        }; }
+    }"#;
+    for with_recipe in [false, true] {
+        let mut pool = PoolBuilder::new();
+        let name = pool.utf8(b"Order");
+        let class = pool.class(name);
+        let name = pool.utf8(b"java/lang/Object");
+        let object = pool.class(name);
+        let code = pool.utf8(b"Code");
+        let bootstrap = pool.utf8(b"BootstrapMethods");
+        let name = pool.utf8(b"Side");
+        let side_class = pool.class(name);
+        let hit = pool.utf8(b"hit");
+        let descriptor = pool.utf8(b"()Ljava/lang/Object;");
+        let nat = pool.name_and_type(hit, descriptor);
+        let hit = pool.method_ref(side_class, nat).to_be_bytes();
+        let name = pool.utf8(b"java/lang/invoke/StringConcatFactory");
+        let factory = pool.class(name);
+        let (method, descriptor, args) = if with_recipe {
+            let recipe = pool.utf8(b"\x01\x01");
+            (pool.utf8(b"makeConcatWithConstants"), pool.utf8(b"(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"), vec![pool.string(recipe)])
+        } else {
+            (pool.utf8(b"makeConcat"), pool.utf8(b"(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;"), vec![])
+        };
+        let nat = pool.name_and_type(method, descriptor);
+        let factory_method = pool.method_ref(factory, nat);
+        let handle = pool.method_handle(6, factory_method);
+        let pair = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/String;";
+        let pair_descriptor = pool.utf8(pair.as_bytes());
+        let nat = pool.name_and_type(method, pair_descriptor);
+        let site = pool.invoke_dynamic(0, nat).to_be_bytes();
+        let join = pool.utf8(b"join");
+        for (descriptor, mut prefix, invocation, expected, recoverable) in [
+            (
+                "(Ljava/lang/Object;)Ljava/lang/String;",
+                vec![0x2a, 0xb8, hit[0], hit[1]],
+                "Order.join(Side.witness(\"W\"))",
+                "WS/side;W;",
+                false,
+            ),
+            (
+                "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/String;",
+                vec![0x2a, 0x2b, 0x03, 0x32],
+                "Order.join(Side.witness(\"W\"), new Object[]{\"S\"})",
+                "WS/W;",
+                false,
+            ),
+            (
+                "([Ljava/lang/Object;)Ljava/lang/String;",
+                vec![0x2a, 0x03, 0x32, 0xb8, hit[0], hit[1]],
+                "Order.join(new Object[]{Side.witness(\"W\")})",
+                "WS/side;W;",
+                false,
+            ),
+            (
+                pair,
+                vec![0x2a, 0x2b],
+                "Order.join(Side.witness(\"W\"), Side.witness(\"S\"))",
+                "WS/W;S;",
+                true,
+            ),
+            (
+                "([I)Ljava/lang/String;",
+                vec![0x2a, 0xb8, hit[0], hit[1]],
+                "Order.join(new int[0]).replaceFirst(\"^\\\\[I@[0-9a-f]+\", \"array\")",
+                "arrayS/side;",
+                true,
+            ),
+        ] {
+            prefix.extend([0xba, site[0], site[1], 0, 0, 0xb0]);
+            let method_descriptor = pool.utf8(descriptor.as_bytes());
+            let bytes = build_classfile(
+                &pool,
+                class,
+                object,
+                code,
+                bootstrap,
+                &[MethodDef {
+                    name: join,
+                    descriptor: method_descriptor,
+                    max_stack: 3,
+                    max_locals: 2,
+                    code: prefix,
+                }],
+                &[(handle, args.clone())],
+            );
+            let dir = TempDir::new("order");
+            fs::write(dir.path().join("Order.class"), &bytes).unwrap();
+            compile_java(dir.path(), "Side.java", side, None);
+            let runner = format!(
+                "class Runner {{ public static void main(String[] args) {{ System.out.println({invocation} + \"/\" + Side.events); }} }}"
+            );
+            compile_java(dir.path(), "Runner.java", &runner, None);
+            assert_eq!(run_java(dir.path(), "Runner").trim(), expected);
+            let report =
+                recover_class_with_release(&bytes, "Order", 11, RecoveryEvidenceRequest::all());
+            let member = find_method(&report, "join", descriptor);
+            let body = recovered_body(member);
+            if recoverable {
+                assert_eq!(body.quality, Quality::Structured, "{}", body.text);
+                compile_java(dir.path(), "Order.java", &report.text, None);
+                assert_eq!(run_java(dir.path(), "Runner").trim(), expected);
+            } else {
+                assert_ne!(body.quality, Quality::Structured, "{}", body.text);
+                assert!(body.text.contains("string conversion"), "{}", body.text);
+            }
+            assert_full_source_map_coverage(&bytes, member);
+        }
+    }
+}
+
+#[test]
+fn cached_unary_primitive_identity_depends_on_the_source_target() {
+    let dir = TempDir::new("unary-primitives");
+    let class = compile_java(
+        dir.path(),
+        "Unary.java",
+        r#"public class Unary {
+        static String z(boolean v) { return "" + v; }
+        static String f(float v) { return "" + v; }
+        static String d(double v) { return "" + v; }
+        static String i(int v) { return "" + v; }
+        static String c(char v) { return "" + v; }
+        static String j(long v) { return "" + v; }
+        static String suffix(boolean v) { return v + "!"; }
+        static String pair(boolean v, String s) { return v + s; }
+    }"#,
+        Some("17"),
+    );
+    compile_java(
+        dir.path(),
+        "Runner.java",
+        r#"class Runner {
+        static void check(String a, String b, String literal) {
+            System.out.println(a + "/" + (a == b) + "/" + (a == literal));
+        }
+        public static void main(String[] args) {
+            for (boolean v : new boolean[]{true, false}) check(Unary.z(v), Unary.z(v), v ? "true" : "false");
+            for (float v : new float[]{Float.NaN, Float.POSITIVE_INFINITY, 0.5f}) check(Unary.f(v), Unary.f(v), "NaN");
+            for (double v : new double[]{Double.NaN, Double.NEGATIVE_INFINITY, 0.25}) check(Unary.d(v), Unary.d(v), "NaN");
+            check(Unary.i(1), Unary.i(1), "1");
+            check(Unary.c('Q'), Unary.c('Q'), "Q");
+            check(Unary.j(9L), Unary.j(9L), "9");
+            check(Unary.suffix(true), Unary.suffix(true), "true!");
+            check(Unary.pair(true, ""), Unary.pair(true, ""), "true");
+        }
+    }"#,
+        Some("17"),
+    );
+    let expected = run_java(dir.path(), "Runner");
+    assert!(expected.contains("true/true/true\nfalse/true/true\n"));
+    assert_eq!(expected.matches("NaN/true/true\n").count(), 2);
+    let bytes = fs::read(class).unwrap();
+    for target in [SourceTarget::JAVA_8, SourceTarget::JAVA_17] {
+        let report = recover_at_target(&bytes, "Unary", 17, target, RecoveryEvidenceRequest::all());
+        for (name, parameters) in [
+            ("z", "Z"),
+            ("f", "F"),
+            ("d", "D"),
+            ("i", "I"),
+            ("c", "C"),
+            ("j", "J"),
+            ("suffix", "Z"),
+            ("pair", "ZLjava/lang/String;"),
+        ] {
+            let member = find_method(&report, name, &format!("({parameters})Ljava/lang/String;"));
+            let body = recovered_body(member);
+            if target == SourceTarget::JAVA_8 && matches!(name, "z" | "f" | "d") {
+                assert_cached_unary_refusal(&bytes, member);
+            } else {
+                assert_eq!(body.quality, Quality::Structured, "{}", body.text);
+            }
+            assert_full_source_map_coverage(&bytes, member);
+        }
+        if target == SourceTarget::JAVA_17 {
+            compile_java(dir.path(), "Unary.java", &report.text, Some("17"));
+            assert_eq!(run_java(dir.path(), "Runner"), expected);
+        }
+    }
+}
+
+#[test]
+fn eliminated_empty_operand_could_introduce_cached_unary_identity() {
+    let mut pool = PoolBuilder::new();
+    let name = pool.utf8(b"WithEmpty");
+    let class = pool.class(name);
+    let name = pool.utf8(b"java/lang/Object");
+    let object = pool.class(name);
+    let code = pool.utf8(b"Code");
+    let bootstrap = pool.utf8(b"BootstrapMethods");
+    let name = pool.utf8(b"java/lang/invoke/StringConcatFactory");
+    let factory = pool.class(name);
+    let concat = pool.utf8(b"makeConcatWithConstants");
+    let descriptor = pool.utf8(b"(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;");
+    let nat = pool.name_and_type(concat, descriptor);
+    let method = pool.method_ref(factory, nat);
+    let handle = pool.method_handle(6, method);
+    let descriptor = pool.utf8(b"(ZLjava/lang/String;)Ljava/lang/String;");
+    let nat = pool.name_and_type(concat, descriptor);
+    let site = pool.invoke_dynamic(0, nat).to_be_bytes();
+    let recipe = pool.utf8(b"\x01\x01");
+    let recipe = pool.string(recipe);
+    let empty = pool.utf8(b"");
+    let empty = u8::try_from(pool.string(empty)).unwrap();
+    let name = pool.utf8(b"join");
+    let unary = "(Z)Ljava/lang/String;";
+    let descriptor = pool.utf8(unary.as_bytes());
+    let bytes = build_classfile(
+        &pool,
+        class,
+        object,
+        code,
+        bootstrap,
+        &[MethodDef {
+            name,
+            descriptor,
+            max_stack: 2,
+            max_locals: 1,
+            code: vec![0x1a, 0x12, empty, 0xba, site[0], site[1], 0, 0, 0xb0],
+        }],
+        &[(handle, vec![recipe])],
+    );
+    let dir = TempDir::new("eliminated-empty");
+    fs::write(dir.path().join("WithEmpty.class"), &bytes).unwrap();
+    compile_java(
+        dir.path(),
+        "Runner.java",
+        r#"class Runner {
+        public static void main(String[] args) {
+            String s = WithEmpty.join(true);
+            System.out.println(s + "/" + (s == WithEmpty.join(true)) + "/" + (s == "true"));
+        }
+    }"#,
+        Some("8"),
+    );
+    let expected = run_java(dir.path(), "Runner");
+    assert_eq!(expected.trim(), "true/false/false");
+    for target in [SourceTarget::JAVA_8, SourceTarget::JAVA_17] {
+        let report = recover_at_target(
+            &bytes,
+            "WithEmpty",
+            17,
+            target,
+            RecoveryEvidenceRequest::all(),
+        );
+        let member = find_method(&report, "join", unary);
+        let body = recovered_body(member);
+        if target == SourceTarget::JAVA_8 {
+            assert_eq!(body.quality, Quality::Structured, "{}", body.text);
+            compile_java(dir.path(), "WithEmpty.java", &report.text, Some("8"));
+            assert_eq!(run_java(dir.path(), "Runner"), expected);
+        } else {
+            assert_cached_unary_refusal(&bytes, member);
+        }
+        assert_full_source_map_coverage(&bytes, member);
+    }
+}
+
+#[test]
+fn literal_only_indy_results_keep_their_physical_sites_instead_of_interning() {
+    let mut pool = PoolBuilder::new();
+    let name = pool.utf8(b"FreshText");
+    let class = pool.class(name);
+    let object_name = pool.utf8(b"java/lang/Object");
+    let object = pool.class(object_name);
+    let code = pool.utf8(b"Code");
+    let bootstrap = pool.utf8(b"BootstrapMethods");
+    let factory_name = pool.utf8(b"java/lang/invoke/StringConcatFactory");
+    let factory = pool.class(factory_name);
+    let concat = pool.utf8(b"makeConcatWithConstants");
+    let descriptor = pool.utf8(b"(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;");
+    let nat = pool.name_and_type(concat, descriptor);
+    let method = pool.method_ref(factory, nat);
+    let handle = pool.method_handle(6, method);
+    let text = pool.utf8(b"left");
+    let left = pool.string(text);
+    let placeholder = pool.utf8(b"\x01");
+    let dynamic = pool.string(placeholder);
+    let unary = pool.utf8(b"(Ljava/lang/String;)Ljava/lang/String;");
+    let nullary = pool.utf8(b"()Ljava/lang/String;");
+    let only_nat = pool.name_and_type(concat, unary);
+    let zero_nat = pool.name_and_type(concat, nullary);
+    let only_site = pool.invoke_dynamic(0, only_nat).to_be_bytes();
+    let zero_site = pool.invoke_dynamic(1, zero_nat).to_be_bytes();
+    let only = pool.utf8(b"only");
+    let zero = pool.utf8(b"zero");
+    let bytes = build_classfile(
+        &pool,
+        class,
+        object,
+        code,
+        bootstrap,
+        &[
+            MethodDef {
+                name: only,
+                descriptor: nullary,
+                max_stack: 1,
+                max_locals: 0,
+                code: vec![
+                    0x12,
+                    u8::try_from(left).unwrap(),
+                    0xba,
+                    only_site[0],
+                    only_site[1],
+                    0,
+                    0,
+                    0xb0,
+                ],
+            },
+            MethodDef {
+                name: zero,
+                descriptor: nullary,
+                max_stack: 1,
+                max_locals: 0,
+                code: vec![0xba, zero_site[0], zero_site[1], 0, 0, 0xb0],
+            },
+        ],
+        &[(handle, vec![dynamic]), (handle, vec![left])],
+    );
+    let dir = TempDir::new("identity");
+    fs::write(dir.path().join("FreshText.class"), &bytes).unwrap();
+    compile_java(
+        dir.path(),
+        "Runner.java",
+        r#"public class Runner {
+        public static void main(String[] args) {
+            String only = FreshText.only(), zero = FreshText.zero();
+            System.out.println(only + "/" + zero);
+            if (Runtime.version().feature() == 23 && (only == "left" || only == FreshText.only()
+                    || zero == "left" || zero == FreshText.zero())) throw new AssertionError();
+        }
+    }"#,
+        None,
+    );
+    assert_eq!(run_java(dir.path(), "Runner").trim(), "left/left");
+    let report =
+        recover_class_with_release(&bytes, "FreshText", 11, RecoveryEvidenceRequest::all());
+    for name in ["only", "zero"] {
+        let member = find_method(&report, name, "()Ljava/lang/String;");
+        let body = recovered_body(member);
+        assert_ne!(body.quality, Quality::Structured, "{}", body.text);
+        assert!(body.text.contains("constant expression"), "{}", body.text);
+        assert!(body.lambdas.is_empty());
+        assert!(body.proof_obligations.iter().any(|proof| {
+            proof
+                .reason
+                .contains("StringConcatFactory bootstrap shape and stack arity")
+        }));
+        assert_full_source_map_coverage(&bytes, member);
+    }
 }
 
 #[test]

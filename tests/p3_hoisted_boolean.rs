@@ -583,24 +583,11 @@ fn the_type_decision_is_billed_and_a_stopped_run_commits_nothing() {
     // is charged to the same `IrItems` dimension the statements are (`crates/jarde-java/src/build.rs`,
     // `decide_types`) and polled through the same `stop.rs` entry, and no new dimension is added.
     //
-    // `relayed`'s chain has three entries: `x` (its first write stores the `Z` parameter's load,
-    // which seeds the queue), then `y` (its write stores a read of `x`) and then `z`. The full-run
-    // count and cutoff below are pinned for this request. At the cutoff the run stops on `x`'s write
-    // at BCI 1, keeping a concrete source anchor on the budget boundary so the plan's charge cannot
-    // be removed without changing the result. The 2026-10-01 concatenation-consumed short-circuit
-    // change seeds one-test conditional stores too, but its proof attempt is pre-filtered to joins
-    // that hold a live stack Phi, and `relayed`'s join merges locals only: it bills nothing here.
-    // Both counts carry the field-copy proof's own scan of the body
-    // (`recover-chained-field-assignment`), which runs before the plan and charges the same
-    // `IrItems` dimension: it adds 15 items to each, so the cutoff still lands on BCI 1.
-    // 2026-11-07: 479 → 497, this run's own measured charge after this day's accepted mechanism
-    // rounds (+18; the type-decision and local-planner scans bill more on this shape). The
-    // cutoff below is measured the same way; only counts move here: the cutoff budget moves
-    // 389 → 401, the measured pre-plan consumption, at which the cutoff stop again anchors on
-    // the plan's first entry (BCI 1) — probed across the window, 400 anchors one node earlier
-    // (BCI 0) and 407 lands inside the pre-plan sequence (BCI 9).
-    const RELAYED_IR_ITEMS: u64 = 497;
-    const IR_ITEMS_BEFORE_THE_PLAN: u64 = 401;
+    // `relayed` has three propagation writes at BCIs 1, 7 and 14. The debugger measured
+    // `IrItems` immediately before those charges as 421, 422 and 423, respectively; a budget of
+    // 421 therefore stops on the first write at BCI 1. The ample-run total is pinned separately.
+    const RELAYED_IR_ITEMS: u64 = 504;
+    const IR_ITEMS_BEFORE_THE_PLAN: u64 = 421;
     let engine = Engine::new();
     let fixture = fixture(&engine, SAMPLE);
     let ample = recover(&engine, &fixture, b"relayed", b"(Z)Z");

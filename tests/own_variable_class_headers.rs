@@ -329,19 +329,20 @@ fn a_jdk_predicate_own_variable_class_projects_its_implements_arguments() {
     assert!(declaration.generic_signature.is_some());
     assert!(matches!(report.execution, ExecutionReport::Complete { .. }));
 
-    // The erased contract's bridge stays spelled in this cell: its forward target `test(T)`
-    // records its own `Signature` attribute, and the elision proof refuses a target whose
-    // metadata is not provably regenerable — the recorded member-level boundary of the
-    // admission, not a header refusal. The projected header therefore stands beside a spelled
-    // erased-form bridge here, and the covariant cell below carries the runtime comparison.
+    // The bridge metadata verifier now admits a target carrying `Signature` when the remaining
+    // bridge metadata is provably regenerable, so `test(Object)` -> `test(CharSequence)` is
+    // admitted and projected beside the projected `Predicate<T>` header.
     assert_eq!(report.bridge_proofs.len(), 1);
     let proof = &report.bridge_proofs[0];
-    assert!(!proof.admitted, "{:?}", proof.refusal);
-    assert!(!proof.projected);
-    assert!(proof.refusal.is_some(), "{:?}", proof.refusal);
+    assert!(proof.admitted, "{:?}", proof.refusal);
+    assert!(proof.projected, "{:?}", proof.refusal);
+    assert_eq!(proof.refusal, None);
     assert!(
-        report.text.contains("public boolean test(java.lang.Object"),
-        "the un-admitted bridge stays spelled: {}",
+        report
+            .text
+            .contains("// jarde: projected bridge `test(Ljava/lang/Object;)Z`")
+            && !report.text.contains("public boolean test(java.lang.Object"),
+        "the admitted bridge is projected rather than spelled raw: {}",
         report.text
     );
 }

@@ -20,4 +20,4 @@ four=[NORTH, SOUTH, EAST, WEST]
 CI 守卫见 [`tests/fixture_behavior_guards.rs`](../../../fixture_behavior_guards.rs)：呈现腿在默认套件
 （三个常量头 + runner 的常量读取），行为腿标 `#[ignore]`（`cargo test --test fixture_behavior_guards --locked -- --ignored`）
 并重编四份渲染文本后对照运行输出。取证与分类见
-[`openspec/changes/recover-fixture-behavior-guard-coverage/results/`](../../../../openspec/changes/recover-fixture-behavior-guard-coverage/results/README.md)。
+[行为守卫归档](../../../../openspec/changes/archive/2026-12-05-recover-fixture-behavior-guard-coverage/results/README.md)。

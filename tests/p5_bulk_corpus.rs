@@ -675,6 +675,10 @@ impl Billing {
 //   direct arm's amounts, which is this file's retention claim holding. The arms' work deltas
 //   (+6913 IrItems, +104047 AnalysisSteps) sit within +2/−181 of the six rows' sums (they were
 //   exact sums in earlier rounds; the per-request delivery granularity now differs slightly).
+// 2026-12-05 fixed-shape calibration: the P5 measurements at HEAD 087b2c63 have drifted on
+// `ir_items` and `analysis_steps`. The current method-recovery path charges proof and name-allocation
+// work in those dimensions. The recorder re-measured the rows and arms; this note does not attribute
+// the full change to any one author or candidate. All other printed dimensions remain unchanged.
 // 2026-11-12 snapshot-proof reconciliation, on unchanged corpus bytes and both fixed seeds.
 // Historical pins at 52c6bc31 match the pre-admission 98bf8474 engine exactly. Admission 11826868
 // adds AnalysisSteps +34/+181/+10/+322/+10/+106 in flat/nested/two-origins/many/damaged/deep.
@@ -718,8 +722,8 @@ impl Billing {
         class_bytes: 1813,
         class_headers: 0,
         method_bodies: 17,
-        ir_items: 3016,
-        analysis_steps: 10757,
+        ir_items: 3074,
+        analysis_steps: 10928,
         result_items: 37,
         output_bytes: 3653,
     };
@@ -749,8 +753,8 @@ impl Billing {
         class_bytes: 2381,
         class_headers: 0,
         method_bodies: 26,
-        ir_items: 5057,
-        analysis_steps: 16689,
+        ir_items: 5147,
+        analysis_steps: 16783,
         result_items: 70,
         output_bytes: 5624,
     };
@@ -778,8 +782,8 @@ impl Billing {
         class_bytes: 2686,
         class_headers: 4,
         method_bodies: 12,
-        ir_items: 2431,
-        analysis_steps: 7913,
+        ir_items: 2476,
+        analysis_steps: 8053,
         result_items: 47,
         output_bytes: 2634,
     };
@@ -868,15 +872,18 @@ impl Billing {
         // dimension moved — this test's own text comparison is unchanged.
         // 2026-11-30 S5 (`6.1`–`6.9`): +4378 IrItems and +18742 AnalysisSteps from unified
         // `FactPortImpl` / S5 recovery proofs; all read, decode, delivery, and `output_bytes` stand.
-        ir_items: 30914,
+        ir_items: 31265,
         // +44 with `recover-loop-body-try-catch`, the same three candidate proofs
         // [`Billing::MANY_METHOD_CLASS`] records; retention still changes only reads.
         // 2026-11-08 task 5.2: +568, this run's own measured charge after the `RegionSummary`
         // derived view landed in production (the reason [`Billing::FLAT_MIXED`] records, over
         // this case's 181 bodies); `ir_items` stands and no text or outcome moved.
-        analysis_steps: 103180,
+        // 2026-12-08 H3 calibration: `Guarded.catchFinally` and `Guarded.branching` now recover as
+        // `Produced` (`explanation_only` 4 -> 2, `output_bytes` -408), regenerated via
+        // `record_the_billing_table`.
+        analysis_steps: 104159,
         result_items: 122,
-        output_bytes: 23333,
+        output_bytes: 22925,
     };
     /// `damaged-tail`: the readable classes only; the damaged entries cost their own attempts.
     ///
@@ -892,8 +899,8 @@ impl Billing {
         class_headers: 0,
         method_bodies: 12,
         // 2026-11-30 S5 (`6.1`–`6.9`): +66 IrItems and +1392 AnalysisSteps; all read/decode/output stand.
-        ir_items: 2423,
-        analysis_steps: 7768,
+        ir_items: 2468,
+        analysis_steps: 7908,
         result_items: 35,
         output_bytes: 2634,
     };
@@ -912,8 +919,8 @@ impl Billing {
         class_bytes: 753,
         class_headers: 0,
         method_bodies: 7,
-        ir_items: 3411,
-        analysis_steps: 7841,
+        ir_items: 3452,
+        analysis_steps: 7923,
         result_items: 18,
         output_bytes: 1590,
     };
@@ -949,10 +956,10 @@ impl Billing {
         class_bytes: 327895,
         class_headers: 191,
         method_bodies: 181,
-        ir_items: 47760,
-        analysis_steps: 154676,
+        ir_items: 48390,
+        analysis_steps: 156282,
         result_items: 2313,
-        output_bytes: 39468,
+        output_bytes: 39060,
     };
 
     /// Arm B — the same requests, each carrying the one store that started empty. Pinned for the same
@@ -990,10 +997,10 @@ impl Billing {
         // +3 with `recover-io-resource-finally`, the same work the direct arm records.
         // 2026-11-30 S5 (`6.1`–`6.9`): +5148 IrItems and +27377 AnalysisSteps (matching
         // `DIRECT_ARM`); every read, decode, delivery, and `output_bytes` dimension stands.
-        ir_items: 47760,
-        analysis_steps: 154676,
+        ir_items: 48390,
+        analysis_steps: 156282,
         result_items: 26,
-        output_bytes: 39468,
+        output_bytes: 39060,
     };
 }
 // ---------------------------------------------------------------------------------------------
@@ -1282,13 +1289,9 @@ fn every_case_holds_the_shape_it_is_named_for() {
     assert_eq!(run.report.summary.methods_declared, 107);
     assert_eq!(run.report.summary.status(), "complete");
     assert_eq!(
-        run.report.summary.outcomes.explanation_only, 4,
-        "the committed `Guarded` sample is where the case's explanation-shaped members are — its \
-         `fin`/`catchFinally` copies, its branching guarded body (`branching`) and the irreducible \
-         `suppressedCatching` — and the generated members are all produced. `withCatch` is the \
-         member the previous ledger counted here beside them: the whole-construct catch presents it \
-         as the statement's own clause, so it is `Produced` now, exactly like `boom`'s `throw new` \
-         before it: {:?}",
+        run.report.summary.outcomes.explanation_only, 2,
+        "the committed `Guarded` sample keeps `fin` and the irreducible `suppressedCatching` as \
+         explanation-only while `catchFinally` and `branching` now recover as `Produced`: {:?}",
         run.report.summary.outcomes
     );
 

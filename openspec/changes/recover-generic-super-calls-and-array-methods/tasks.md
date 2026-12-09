@@ -1,0 +1,14 @@
+## 1. 外部 `invokestatic` 安全隔离与 `throws TypeVariable` 支持（Tasks T1–T2）
+
+- [x] 1.1 在 `crates/jarde-java/src/generic_source_proof.rs:7083`（`prove_declared_generic_components`）隔离不可能解析回本类的外部 `invokestatic`（`opcode == 0xb8 && owner != class_internal` 且本类为 `ACC_FINAL | ACC_INTERFACE` 或 `owner.starts_with(b"java/") && !class_internal.starts_with(b"java/")`，保留既有已解析绑定排除，绝不排除 `javax/*`/`jdk/*` 或非 `final` 私有构造类）。验证：`final` 与非 `final` 类调用 `java.util.Arrays.fill` 的 `<T> T[] fill(T[], T)` + 原生 `fill` 重载经公开 `Engine` 恢复后，独立调用方 `String[] s = Fill.fill(new String[2], "a")` 重编执行一致；非 `final` 类未解析 `Sub.fill` 与 `java/*` 类调用反例保持拒绝。
+- [x] 1.2 在 `crates/jarde-java/src/generic_types.rs:1321-1341`（`declared_method_declaration`，不改 `declaration.rs`）支持 `signature.throws.is_empty()` 保留 `physical_throws`，以及经词法作用域（静态方法排除类参数）、`admissible_tree`、擦除对齐与 `java/lang/Throwable` 子类型证明的 `SignatureType::TypeVariable`。验证：覆盖 `<T, E extends Throwable> T run(...) throws E`、`<E extends IOException> void f() throws E`、`<T> T f(T) throws IOException` 正例，以及伪造 `<T extends Object> void f() throws T` 与静态方法误引用类级 `<E>` 拒绝反例。
+
+## 2. 参数化 `super(...)` / `this(...)` 绑定、降低与一致性回滚（Tasks T3–T5）
+
+- [x] 2.1 在 `crates/jarde-java/src/generic_types.rs` 中仅对 `Value::UninitializedThis` 接收者绑定 `invokespecial <init>`（绝不放行 `Value::Uninitialized { bci }`），在 `overload_inventory` 对 `<init>` 仅检查 `lookup_application`（不走 `walk_hierarchy`）并按 JLS §6.6 校验构造器可见性（含 `protected` 与同包级 `Range.<init>`），在 `plan_declared_call_binding` 允许已筛可访问构造器参与适配并保留原始父类擦除/变参/通配符/`<U>` 拒绝。验证：`DoubleRange -> NumberRange<Double> -> Range<Double>`、`protected`/包级 `super`、重载 `null` 消歧、原始父类与 `new Foo(...)` 排除单测通过。
+- [x] 2.2 在 `crates/jarde-java/src/ast.rs` 为 `Stmt` 增加 `declared_call: bool`，在 `crates/jarde-java/src/method_build/lower.rs:19384-19422` 实现 `declared_constructor_call`（严格校验 `original_reference_type` 保留物理 `checkcast` 与必要 `null` 消歧强转），并在 `crates/jarde-java/src/report.rs:4324, 4618` 接入 `StmtKind::ConstructorCall` 消费证明。验证：覆盖 `super(number1, number2, null)`、`super(x, (Comparator<Double>) null)`、`this(x)`、物理 `checkcast` 保留与原始父类单测。
+- [x] 2.3 在 `crates/jarde-java/src/generic_source_proof.rs:6939` 将非平凡 `super(...)` 纳入头体一致性回滚（未证时触发 `erase_published_parents_on_header_refusal`），并在 `src/facade.rs:17273` 允许 `header_candidate.is_some() || raw_parent_fallback.is_some()` 重放 `<init>` 声明体。验证：公开 `Engine` 端到端测试（`ExplicitDomains` 挂载 boot JDK 下完整恢复 `DoubleRange` 与 `ArrayFill`；`--policy plain-jar` 下 `DoubleRange` 安全回滚为可编译原始父类）+ 变形与反例重编译执行一致。
+
+## 3. 里程碑全门禁与真实 JAR 验收
+
+- [x] 3.1 运行 `cargo fmt --all -- --check`、CI `clippy -D warnings`、`s2a_reference_constraints`、`s2b_engine_declared_methods`、`p1_class_generics_and_enums`、`openspec validate --all --strict --no-interactive`，并在 `commons-lang3-3.14.0.jar` 的 `DoubleRange`/`IntegerRange`/`LongRange`/`ArrayFill`（双模式 + 外部 `UseFill.java` 调用方）完成 `javac --release 8` 与 `java -Xverify:all` 验收。

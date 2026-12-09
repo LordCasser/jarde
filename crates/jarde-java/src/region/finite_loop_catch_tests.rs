@@ -39,16 +39,17 @@ fn with_frozen_method(
         &Operations,
         &MethodCodeFacts,
         &Recovered,
+        &[CpEntryFacts],
     ),
 ) {
-    with_frozen_method_ir(
+    with_frozen_method_pool(
         class_bytes,
         method_name,
         descriptor,
-        |canonical, view, ssa, operations, code, recovered| {
+        |canonical, view, ssa, operations, code, recovered, pool| {
             assert!(recovered.fallbacks().is_empty(), "{:#?}", recovered.regions);
             assert_eq!(recovered.claimed.len(), canonical.blocks().len());
-            check(canonical, view, ssa, operations, code, recovered);
+            check(canonical, view, ssa, operations, code, recovered, pool);
         },
     );
 }
@@ -95,7 +96,42 @@ pub(super) fn try_with_frozen_method_ir(
         &Recovered,
     ) -> Result<(), String>,
 ) -> Result<(), String> {
-    try_with_frozen_method_ir_debug(class_bytes, method_name, descriptor, Some(false), check)
+    try_with_frozen_method_ir_debug(
+        class_bytes,
+        method_name,
+        descriptor,
+        Some(false),
+        |canonical, view, ssa, operations, code, recovered, _| {
+            check(canonical, view, ssa, operations, code, recovered)
+        },
+    )
+}
+
+fn with_frozen_method_pool(
+    class_bytes: &[u8],
+    method_name: &[u8],
+    descriptor: &[u8],
+    check: impl FnOnce(
+        &CanonicalCfg,
+        &NormalFlowView,
+        &SsaTable,
+        &Operations,
+        &MethodCodeFacts,
+        &Recovered,
+        &[CpEntryFacts],
+    ),
+) {
+    try_with_frozen_method_ir_debug(
+        class_bytes,
+        method_name,
+        descriptor,
+        Some(false),
+        |canonical, view, ssa, operations, code, recovered, pool| {
+            check(canonical, view, ssa, operations, code, recovered, pool);
+            Ok(())
+        },
+    )
+    .expect("frozen method drive completes");
 }
 
 /// The same drive with the recovery's own debug flag exposed: the engine passes the class's own
@@ -112,6 +148,7 @@ pub(super) fn try_with_frozen_method_ir_debug(
         &Operations,
         &MethodCodeFacts,
         &Recovered,
+        &[CpEntryFacts],
     ) -> Result<(), String>,
 ) -> Result<(), String> {
     use jarde_jvm::engine::analyze_method_ir;
@@ -156,7 +193,7 @@ pub(super) fn try_with_frozen_method_ir_debug(
         runtime_transformation: RuntimeUncertainty::None,
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {
@@ -207,36 +244,57 @@ pub(super) fn try_with_frozen_method_ir_debug(
         .map_err(|error| format!("the normal-flow projection does not exist: {error:?}"))?;
     let mut recovery_budget = ample_budget();
     let recovered = recover(
+        RegionRecoveryInput {
+            canonical,
+            view: &view,
+            ssa,
+            operations: &operations,
+            pool: ir.constant_pool(),
+            chains: &chains,
+            sites: &crate::init::Sites::empty(),
+            code,
+            method_synchronized: debug,
+            return_is_boolean: false,
+            profile: &crate::pass::JAVA_8,
+            guarded_type_switch: None,
+        },
+        &mut recovery_budget,
+    )
+    .map_err(|error| format!("the frozen method recovery stops: {error:?}"))?;
+    check(
         canonical,
         &view,
         ssa,
         &operations,
-        ir.constant_pool(),
-        &chains,
-        &crate::init::Sites::empty(),
         code,
-        debug,
-        false,
-        &crate::pass::JAVA_8,
-        &mut recovery_budget,
+        &recovered,
+        ir.constant_pool(),
     )
-    .map_err(|error| format!("the frozen method recovery stops: {error:?}"))?;
-    check(canonical, &view, ssa, &operations, code, &recovered)
 }
 
-fn assert_finite_owner(
-    canonical: &CanonicalCfg,
-    view: &NormalFlowView,
-    ssa: &SsaTable,
-    operations: &Operations,
-    code: &MethodCodeFacts,
+struct FiniteOwnerBcis {
     header_bci: u32,
     handler_bci: u32,
     join_bci: u32,
     throw_bci: u32,
     update_bci: u32,
-    recovered: &Recovered,
-) {
+}
+
+fn assert_finite_owner(ir: RegionIr<'_>, expected: FiniteOwnerBcis, recovered: &Recovered) {
+    let RegionIr {
+        canonical,
+        view,
+        ssa,
+        operations,
+        code,
+    } = ir;
+    let FiniteOwnerBcis {
+        header_bci,
+        handler_bci,
+        join_bci,
+        throw_bci,
+        update_bci,
+    } = expected;
     assert!(recovered.fallbacks().is_empty());
     assert_eq!(recovered.claimed.len(), canonical.blocks().len());
     let mut budget = ample_budget();
@@ -309,9 +367,23 @@ fn frozen_dv_finite_terminal_owners_match_both_loop_spellings() {
         DV,
         b"plainFor",
         b"([I)I",
-        |canonical, view, ssa, operations, code, recovered| {
+        |canonical, view, ssa, operations, code, recovered, _pool| {
             assert_finite_owner(
-                canonical, view, ssa, operations, code, 4, 35, 39, 25, 39, recovered,
+                RegionIr {
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                },
+                FiniteOwnerBcis {
+                    header_bci: 4,
+                    handler_bci: 35,
+                    join_bci: 39,
+                    throw_bci: 25,
+                    update_bci: 39,
+                },
+                recovered,
             );
         },
     );
@@ -319,9 +391,23 @@ fn frozen_dv_finite_terminal_owners_match_both_loop_spellings() {
         DV,
         b"whileLoop",
         b"([I)I",
-        |canonical, view, ssa, operations, code, recovered| {
+        |canonical, view, ssa, operations, code, recovered, _pool| {
             assert_finite_owner(
-                canonical, view, ssa, operations, code, 4, 35, 39, 25, 39, recovered,
+                RegionIr {
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                },
+                FiniteOwnerBcis {
+                    header_bci: 4,
+                    handler_bci: 35,
+                    join_bci: 39,
+                    throw_bci: 25,
+                    update_bci: 39,
+                },
+                recovered,
             );
         },
     );
@@ -333,9 +419,23 @@ fn frozen_df_loop_catch_terminal_owner_is_inside_its_row() {
         DF,
         b"loopCatch",
         b"([I)I",
-        |canonical, view, ssa, operations, code, recovered| {
+        |canonical, view, ssa, operations, code, recovered, _pool| {
             assert_finite_owner(
-                canonical, view, ssa, operations, code, 10, 45, 50, 36, 50, recovered,
+                RegionIr {
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                },
+                FiniteOwnerBcis {
+                    header_bci: 10,
+                    handler_bci: 45,
+                    join_bci: 50,
+                    throw_bci: 36,
+                    update_bci: 50,
+                },
+                recovered,
             );
             let row = code
                 .exception_handlers
@@ -355,7 +455,7 @@ fn finite_owner_proof_stops_atomically_at_budget_and_cancellation() {
         DV,
         b"plainFor",
         b"([I)I",
-        |canonical, view, ssa, operations, code, _| {
+        |canonical, view, ssa, operations, code, _, _pool| {
             let mut complete = ample_budget();
             proved_loop_catch_joins(canonical, view, ssa, operations, code, &mut complete)
                 .expect("ample budget completes");
@@ -397,7 +497,7 @@ fn finite_terminal_license_rejects_mutated_physical_rows() {
         DV,
         b"plainFor",
         b"([I)I",
-        |canonical, view, ssa, operations, code, _| {
+        |canonical, view, ssa, operations, code, _, _pool| {
             let owner_count = |changed: MethodCodeFacts| {
                 let mut budget = ample_budget();
                 proved_loop_catch_joins(canonical, view, ssa, operations, &changed, &mut budget)
@@ -601,7 +701,7 @@ fn assert_retry_fixture(
         class,
         b"test",
         b"()I",
-        |canonical, view, ssa, operations, code, recovered| {
+        |canonical, view, ssa, operations, code, recovered, pool| {
             assert!(recovered.fallbacks().is_empty());
             assert_eq!(canonical.blocks().len(), 5);
             assert_eq!(recovered.claimed.len(), 5);
@@ -643,6 +743,7 @@ fn assert_retry_fixture(
                 view,
                 ssa,
                 operations,
+                pool,
                 &code.exception_handlers,
                 None,
                 None,
@@ -776,6 +877,7 @@ fn retry_shape_for_test(
     ssa: &SsaTable,
     operations: &Operations,
     code: &MethodCodeFacts,
+    pool: &[CpEntryFacts],
 ) -> (CanonicalBlockId, crate::guard::Catches) {
     let header = canonical
         .blocks()
@@ -790,6 +892,7 @@ fn retry_shape_for_test(
         view,
         ssa,
         operations,
+        pool,
         &code.exception_handlers,
         None,
         None,
@@ -803,16 +906,19 @@ fn retry_shape_for_test(
 }
 
 fn retry_proof_for_test(
-    canonical: &CanonicalCfg,
-    view: &NormalFlowView,
-    ssa: &SsaTable,
-    operations: &Operations,
-    code: &MethodCodeFacts,
+    ir: RegionIr<'_>,
     handlers: &[jarde_reader::classfile::ExceptionHandlerFact],
     header: &CanonicalBlockId,
     shape: &crate::guard::Catches,
     budget: &mut Budget,
 ) -> Result<Option<RetryLoopFacts>, StopReason> {
+    let RegionIr {
+        canonical,
+        view,
+        ssa,
+        operations,
+        code,
+    } = ir;
     let chains = crate::concat::Plan::empty();
     let sites = crate::init::Sites::empty();
     let mut walker = Walker {
@@ -844,11 +950,7 @@ fn retry_proof_for_test(
 }
 
 fn assert_retry_facts_refuse(
-    canonical: &CanonicalCfg,
-    view: &NormalFlowView,
-    ssa: &SsaTable,
-    operations: &Operations,
-    code: &MethodCodeFacts,
+    ir: RegionIr<'_>,
     handlers: &[jarde_reader::classfile::ExceptionHandlerFact],
     header: &CanonicalBlockId,
     shape: &crate::guard::Catches,
@@ -856,19 +958,9 @@ fn assert_retry_facts_refuse(
 ) {
     let mut budget = ample_budget();
     assert!(
-        retry_proof_for_test(
-            canonical,
-            view,
-            ssa,
-            operations,
-            code,
-            handlers,
-            header,
-            shape,
-            &mut budget,
-        )
-        .expect("proof-level mutation is a bounded refusal")
-        .is_none(),
+        retry_proof_for_test(ir, handlers, header, shape, &mut budget)
+            .expect("proof-level mutation is a bounded refusal")
+            .is_none(),
         "retry proof admitted mutated evidence: {label}"
     );
 }
@@ -888,17 +980,20 @@ fn assert_retry_refusal_preserves_completed_owners(
     let sites = crate::init::Sites::empty();
     let mut budget = ample_budget();
     let recovered = recover(
-        canonical,
-        view,
-        ssa,
-        operations,
-        &[],
-        &chains,
-        &sites,
-        &changed_code,
-        Some(false),
-        false,
-        &crate::pass::JAVA_8,
+        RegionRecoveryInput {
+            canonical,
+            view,
+            ssa,
+            operations,
+            pool: &[],
+            chains: &chains,
+            sites: &sites,
+            code: &changed_code,
+            method_synchronized: Some(false),
+            return_is_boolean: false,
+            profile: &crate::pass::JAVA_8,
+            guarded_type_switch: None,
+        },
         &mut budget,
     )
     .expect("inconsistent physical facts produce a bounded recovery result");
@@ -945,16 +1040,20 @@ fn retry_proof_budget_used_minus_one_and_precancel_stop_inside_the_proof() {
             class,
             b"test",
             b"()I",
-            |canonical, view, ssa, operations, code, _| {
-                let (header, shape) = retry_shape_for_test(canonical, view, ssa, operations, code);
+            |canonical, view, ssa, operations, code, _, pool| {
+                let ir = RegionIr {
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                };
+                let (header, shape) =
+                    retry_shape_for_test(canonical, view, ssa, operations, code, pool);
                 let mut complete = ample_budget();
                 assert!(
                     retry_proof_for_test(
-                        canonical,
-                        view,
-                        ssa,
-                        operations,
-                        code,
+                        ir,
                         &code.exception_handlers,
                         &header,
                         &shape,
@@ -973,11 +1072,7 @@ fn retry_proof_budget_used_minus_one_and_precancel_stop_inside_the_proof() {
                 });
                 assert!(matches!(
                     retry_proof_for_test(
-                        canonical,
-                        view,
-                        ssa,
-                        operations,
-                        code,
+                        ir,
                         &code.exception_handlers,
                         &header,
                         &shape,
@@ -1001,11 +1096,7 @@ fn retry_proof_budget_used_minus_one_and_precancel_stop_inside_the_proof() {
                 );
                 assert!(matches!(
                     retry_proof_for_test(
-                        canonical,
-                        view,
-                        ssa,
-                        operations,
-                        code,
+                        ir,
                         &code.exception_handlers,
                         &header,
                         &shape,
@@ -1027,8 +1118,9 @@ fn retry_proof_rejects_mutated_physical_and_transfer_evidence() {
             class,
             b"test",
             b"()I",
-            |canonical, view, ssa, operations, code, _| {
-                let (header, shape) = retry_shape_for_test(canonical, view, ssa, operations, code);
+            |canonical, view, ssa, operations, code, _, pool| {
+                let (header, shape) =
+                    retry_shape_for_test(canonical, view, ssa, operations, code, pool);
                 let base_rows = code.exception_handlers.clone();
                 let row = base_rows.first().expect("one physical named row").clone();
                 let handler_bci = shape.sites[0].handler.bci();
@@ -1044,14 +1136,17 @@ fn retry_proof_rejects_mutated_physical_and_transfer_evidence() {
                     .expect("a real non-header, non-handler block exists")
                     .clone();
 
-                let mut wrong_start_rows = base_rows.clone();
-                wrong_start_rows[0].start_bci = row.start_bci.saturating_add(1);
-                assert_retry_facts_refuse(
+                let ir = RegionIr {
                     canonical,
                     view,
                     ssa,
                     operations,
                     code,
+                };
+                let mut wrong_start_rows = base_rows.clone();
+                wrong_start_rows[0].start_bci = row.start_bci.saturating_add(1);
+                assert_retry_facts_refuse(
+                    ir,
                     &wrong_start_rows,
                     &header,
                     &shape,
@@ -1065,11 +1160,7 @@ fn retry_proof_rejects_mutated_physical_and_transfer_evidence() {
                         .wrapping_add(1),
                 );
                 assert_retry_facts_refuse(
-                    canonical,
-                    view,
-                    ssa,
-                    operations,
-                    code,
+                    ir,
                     &wrong_type_rows,
                     &header,
                     &shape,
@@ -1079,11 +1170,7 @@ fn retry_proof_rejects_mutated_physical_and_transfer_evidence() {
                 let mut wrong_handler_rows = base_rows.clone();
                 wrong_handler_rows[0].handler_bci = alternate_block.bci();
                 assert_retry_facts_refuse(
-                    canonical,
-                    view,
-                    ssa,
-                    operations,
-                    code,
+                    ir,
                     &wrong_handler_rows,
                     &header,
                     &shape,
@@ -1102,11 +1189,7 @@ fn retry_proof_rejects_mutated_physical_and_transfer_evidence() {
                 shared.end_bci = row.end_bci.saturating_add(1);
                 shared_handler_rows.push(shared);
                 assert_retry_facts_refuse(
-                    canonical,
-                    view,
-                    ssa,
-                    operations,
-                    code,
+                    ir,
                     &shared_handler_rows,
                     &header,
                     &shape,
@@ -1121,11 +1204,7 @@ fn retry_proof_rejects_mutated_physical_and_transfer_evidence() {
                 competing.handler_bci = alternate_block.bci();
                 overlapping_rows.push(competing);
                 assert_retry_facts_refuse(
-                    canonical,
-                    view,
-                    ssa,
-                    operations,
-                    code,
+                    ir,
                     &overlapping_rows,
                     &header,
                     &shape,
@@ -1135,11 +1214,7 @@ fn retry_proof_rejects_mutated_physical_and_transfer_evidence() {
                 let mut missing_exit = shape.clone();
                 missing_exit.join = None;
                 assert_retry_facts_refuse(
-                    canonical,
-                    view,
-                    ssa,
-                    operations,
-                    code,
+                    ir,
                     &base_rows,
                     &header,
                     &missing_exit,
@@ -1149,11 +1224,7 @@ fn retry_proof_rejects_mutated_physical_and_transfer_evidence() {
                 let mut wrong_exit = shape.clone();
                 wrong_exit.join = Some(alternate_block.clone());
                 assert_retry_facts_refuse(
-                    canonical,
-                    view,
-                    ssa,
-                    operations,
-                    code,
+                    ir,
                     &base_rows,
                     &header,
                     &wrong_exit,
@@ -1186,11 +1257,11 @@ fn retry_proof_rejects_mutated_physical_and_transfer_evidence() {
                 );
                 let changed_transfer_operations = Operations::of(&changed_transfer_code, &[]);
                 assert_retry_facts_refuse(
-                    canonical,
-                    view,
-                    ssa,
-                    &changed_transfer_operations,
-                    &changed_transfer_code,
+                    RegionIr {
+                        operations: &changed_transfer_operations,
+                        code: &changed_transfer_code,
+                        ..ir
+                    },
                     &base_rows,
                     &header,
                     &shape,
@@ -1213,11 +1284,7 @@ fn retry_proof_rejects_mutated_physical_and_transfer_evidence() {
                 let mut short_shape = shape.clone();
                 short_shape.protected_end = short_rows[0].end_bci;
                 assert_retry_facts_refuse(
-                    canonical,
-                    view,
-                    ssa,
-                    operations,
-                    code,
+                    ir,
                     &short_rows,
                     &header,
                     &short_shape,
@@ -1270,7 +1337,7 @@ fn assert_loop2_branching_retry_fixture(class: &[u8]) {
         class,
         b"test",
         b"(Ljava/util/List;)V",
-        |canonical, view, ssa, operations, code, recovered| {
+        |canonical, view, ssa, operations, code, recovered, pool| {
             assert!(
                 recovered.fallbacks().is_empty(),
                 "complete original has no fallback: {:#?}",
@@ -1464,14 +1531,17 @@ fn assert_loop2_branching_retry_fixture(class: &[u8]) {
                 )]
             );
 
-            let (header, shape) = retry_shape_for_test(canonical, view, ssa, operations, code);
+            let (header, shape) =
+                retry_shape_for_test(canonical, view, ssa, operations, code, pool);
             let mut budget = ample_budget();
             let proof = retry_proof_for_test(
-                canonical,
-                view,
-                ssa,
-                operations,
-                code,
+                RegionIr {
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                },
                 &code.exception_handlers,
                 &header,
                 &shape,
@@ -1538,20 +1608,24 @@ fn loop2_retry_proof_used_minus_one_and_precancel_are_atomic() {
             class,
             b"test",
             b"(Ljava/util/List;)V",
-            |canonical, view, ssa, operations, code, _| {
-                let (header, shape) = retry_shape_for_test(canonical, view, ssa, operations, code);
+            |canonical, view, ssa, operations, code, _, pool| {
+                let ir = RegionIr {
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                };
+                let (header, shape) =
+                    retry_shape_for_test(canonical, view, ssa, operations, code, pool);
                 let mut complete = ample_budget();
                 assert!(
                     retry_proof_for_test(
-                        canonical,
-                        view,
-                        ssa,
-                        operations,
-                        code,
+                        ir,
                         &code.exception_handlers,
                         &header,
                         &shape,
-                        &mut complete
+                        &mut complete,
                     )
                     .expect("unbounded proof completes")
                     .is_some()
@@ -1564,17 +1638,7 @@ fn loop2_retry_proof_used_minus_one_and_precancel_are_atomic() {
                     ..Limits::default()
                 });
                 assert!(matches!(
-                    retry_proof_for_test(
-                        canonical,
-                        view,
-                        ssa,
-                        operations,
-                        code,
-                        &code.exception_handlers,
-                        &header,
-                        &shape,
-                        &mut short
-                    ),
+                    retry_proof_for_test(ir, &code.exception_handlers, &header, &shape, &mut short,),
                     Err(StopReason::Budget {
                         dimension: jarde_reader::budget::BudgetDimension::AnalysisSteps,
                         ..
@@ -1592,15 +1656,11 @@ fn loop2_retry_proof_used_minus_one_and_precancel_are_atomic() {
                 );
                 assert!(matches!(
                     retry_proof_for_test(
-                        canonical,
-                        view,
-                        ssa,
-                        operations,
-                        code,
+                        ir,
                         &code.exception_handlers,
                         &header,
                         &shape,
-                        &mut cancelled
+                        &mut cancelled,
                     ),
                     Err(StopReason::Cancelled { .. })
                 ));
@@ -1616,17 +1676,21 @@ fn loop2_retry_proof_refuses_mutated_range_shared_rows_wrong_transfer_and_nonthr
             class,
             b"test",
             b"(Ljava/util/List;)V",
-            |canonical, view, ssa, operations, code, _| {
-                let (header, shape) = retry_shape_for_test(canonical, view, ssa, operations, code);
-                let row = code.exception_handlers[0].clone();
-                let mut wrong_range = code.exception_handlers.clone();
-                wrong_range[0].end_bci = row.end_bci + 1;
-                assert_retry_facts_refuse(
+            |canonical, view, ssa, operations, code, _, pool| {
+                let ir = RegionIr {
                     canonical,
                     view,
                     ssa,
                     operations,
                     code,
+                };
+                let (header, shape) =
+                    retry_shape_for_test(canonical, view, ssa, operations, code, pool);
+                let row = code.exception_handlers[0].clone();
+                let mut wrong_range = code.exception_handlers.clone();
+                wrong_range[0].end_bci = row.end_bci + 1;
+                assert_retry_facts_refuse(
+                    ir,
                     &wrong_range,
                     &header,
                     &shape,
@@ -1635,11 +1699,7 @@ fn loop2_retry_proof_refuses_mutated_range_shared_rows_wrong_transfer_and_nonthr
                 let mut wrong_shape = shape.clone();
                 wrong_shape.join = None;
                 assert_retry_facts_refuse(
-                    canonical,
-                    view,
-                    ssa,
-                    operations,
-                    code,
+                    ir,
                     &code.exception_handlers,
                     &header,
                     &wrong_shape,
@@ -1652,11 +1712,7 @@ fn loop2_retry_proof_refuses_mutated_range_shared_rows_wrong_transfer_and_nonthr
                 second.end_bci = row.end_bci + 1;
                 shared.push(second);
                 assert_retry_facts_refuse(
-                    canonical,
-                    view,
-                    ssa,
-                    operations,
-                    code,
+                    ir,
                     &shared,
                     &header,
                     &shape,
@@ -1692,11 +1748,11 @@ fn loop2_retry_proof_refuses_mutated_range_shared_rows_wrong_transfer_and_nonthr
                     );
                     let changed_operations = Operations::of(&changed, &[]);
                     assert_retry_facts_refuse(
-                        canonical,
-                        view,
-                        ssa,
-                        &changed_operations,
-                        &changed,
+                        RegionIr {
+                            operations: &changed_operations,
+                            code: &changed,
+                            ..ir
+                        },
                         &changed.exception_handlers,
                         &header,
                         &shape,
@@ -1743,11 +1799,11 @@ fn loop2_real_reader_graphs_reject_external_entries_wrong_targets_return_leaf_an
         ),
     ];
     for (label, class) in neighbors {
-        with_frozen_method_ir(
+        with_frozen_method_pool(
             class,
             b"test",
             b"(Ljava/util/List;)V",
-            |canonical, view, ssa, operations, code, recovered| {
+            |canonical, view, ssa, operations, code, recovered, pool| {
                 let header = canonical
                     .blocks()
                     .iter()
@@ -1791,6 +1847,7 @@ fn loop2_real_reader_graphs_reject_external_entries_wrong_targets_return_leaf_an
                     view,
                     ssa,
                     operations,
+                    pool,
                     &code.exception_handlers,
                     None,
                     None,
@@ -1802,15 +1859,17 @@ fn loop2_real_reader_graphs_reject_external_entries_wrong_targets_return_leaf_an
                 if let Some(shape) = shape {
                     assert!(
                         retry_proof_for_test(
-                            canonical,
-                            view,
-                            ssa,
-                            operations,
-                            code,
+                            RegionIr {
+                                canonical,
+                                view,
+                                ssa,
+                                operations,
+                                code,
+                            },
                             &code.exception_handlers,
                             &header,
                             &shape,
-                            &mut budget
+                            &mut budget,
                         )
                         .expect("bounded refusal")
                         .is_none(),
@@ -1851,22 +1910,25 @@ fn loop2_late_region_budget_stop_does_not_publish_a_partial_retry_loop() {
             class,
             b"test",
             b"(Ljava/util/List;)V",
-            |canonical, view, ssa, operations, code, _| {
+            |canonical, view, ssa, operations, code, _, _pool| {
                 let chains = crate::concat::Plan::empty();
                 let sites = crate::init::Sites::empty();
                 let mut complete = ample_budget();
                 let result = recover(
-                    canonical,
-                    view,
-                    ssa,
-                    operations,
-                    &[],
-                    &chains,
-                    &sites,
-                    code,
-                    Some(false),
-                    false,
-                    &crate::pass::JAVA_8,
+                    RegionRecoveryInput {
+                        canonical,
+                        view,
+                        ssa,
+                        operations,
+                        pool: &[],
+                        chains: &chains,
+                        sites: &sites,
+                        code,
+                        method_synchronized: Some(false),
+                        return_is_boolean: false,
+                        profile: &crate::pass::JAVA_8,
+                        guarded_type_switch: None,
+                    },
                     &mut complete,
                 )
                 .expect("complete bounded Region recovery");
@@ -1881,18 +1943,21 @@ fn loop2_late_region_budget_stop_does_not_publish_a_partial_retry_loop() {
                 assert!(
                     matches!(
                         recover(
-                            canonical,
-                            view,
-                            ssa,
-                            operations,
-                            &[],
-                            &chains,
-                            &sites,
-                            code,
-                            Some(false),
-                            false,
-                            &crate::pass::JAVA_8,
-                            &mut short
+                            RegionRecoveryInput {
+                                canonical,
+                                view,
+                                ssa,
+                                operations,
+                                pool: &[],
+                                chains: &chains,
+                                sites: &sites,
+                                code,
+                                method_synchronized: Some(false),
+                                return_is_boolean: false,
+                                profile: &crate::pass::JAVA_8,
+                                guarded_type_switch: None,
+                            },
+                            &mut short,
                         ),
                         Err(StopReason::Budget {
                             dimension: jarde_reader::budget::BudgetDimension::AnalysisSteps,

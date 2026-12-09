@@ -29,39 +29,27 @@ const VOID_LOOP_TEST2: &[u8] = include_bytes!(
 const VOID_LOOP_TEST2_NEIGHBORS: [(&str, &[u8]); 6] = [
     (
         "different-receiver",
-        include_bytes!(
-            "../../../openspec/changes/recover-void-loop-finally/verification/neighbors/different-receiver.class"
-        ),
+        include_bytes!("fixtures/void-loop-finally/different-receiver.class"),
     ),
     (
         "different-target",
-        include_bytes!(
-            "../../../openspec/changes/recover-void-loop-finally/verification/neighbors/different-target.class"
-        ),
+        include_bytes!("fixtures/void-loop-finally/different-target.class"),
     ),
     (
         "resource-definition-rewritten",
-        include_bytes!(
-            "../../../openspec/changes/recover-void-loop-finally/verification/neighbors/resource-definition-rewritten.class"
-        ),
+        include_bytes!("fixtures/void-loop-finally/resource-definition-rewritten.class"),
     ),
     (
         "self-row-expanded",
-        include_bytes!(
-            "../../../openspec/changes/recover-void-loop-finally/verification/neighbors/self-row-expanded.class"
-        ),
+        include_bytes!("fixtures/void-loop-finally/self-row-expanded.class"),
     ),
     (
         "throwable-rewritten",
-        include_bytes!(
-            "../../../openspec/changes/recover-void-loop-finally/verification/neighbors/throwable-rewritten.class"
-        ),
+        include_bytes!("fixtures/void-loop-finally/throwable-rewritten.class"),
     ),
     (
         "loop-extra-exit",
-        include_bytes!(
-            "../../../openspec/changes/recover-void-loop-finally/verification/neighbors/loop-extra-exit.class"
-        ),
+        include_bytes!("fixtures/void-loop-finally/loop-extra-exit.class"),
     ),
 ];
 
@@ -126,7 +114,7 @@ fn recover_method(
         runtime_transformation: RuntimeUncertainty::None,
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &jarde_jvm::ir::MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {

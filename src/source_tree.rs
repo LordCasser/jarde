@@ -19,15 +19,16 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use jarde_jvm::ir::Quality;
-use jarde_reader::artifact::{ArtifactKind, ArtifactSnapshot, PhysicalEntry};
+use jarde_reader::artifact::{ArtifactKind, ArtifactSnapshot};
 use jarde_reader::budget::{Budget, CountedBudgetDimension, Limits, UsageSnapshot};
 use jarde_reader::error::{Error, Result};
+use jarde_reader::ledger::{BulkStopKind, OperationLedger, UsageOwner};
 use jarde_reader::model::{
     ByteSpan, Diagnostic, DiagnosticSeverity, Digest, ExecutionReport, JvmString, Location,
     PhysicalClassLocation, PhysicalDefinitionId, PhysicalEntryId, PhysicalVariant, Provenance,
     TerminationReason,
 };
-use jarde_reader::view::PhysicalView;
+use jarde_reader::view::{PhysicalScope, PhysicalView};
 use serde::{Deserialize, Serialize};
 
 use crate::class_source::{
@@ -37,7 +38,8 @@ use crate::class_source::{
     ClassSourceReport, ClassSourceRequest, MemberFamilyPhysicalAnchor,
 };
 use crate::facade::{
-    ClassDeclarationItem, ClassNameBinding, ClassRef, Engine, EnvironmentRequest, OperationOutcome,
+    ClassDeclarationItem, ClassNameBinding, ClassRef, Engine, EnvironmentPolicy,
+    EnvironmentRequest, OperationOutcome,
 };
 
 /// Schema version of [`SourceTreeManifest`].
@@ -68,6 +70,10 @@ pub enum SourceTreePathPolicy {
     RefuseCollision,
 }
 
+fn default_source_tree_workers() -> usize {
+    1
+}
+
 /// One source-tree delivery request.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -85,6 +91,21 @@ pub struct SourceTreeRequest {
     /// Policy for colliding output paths across duplicate entries.
     #[serde(default)]
     pub path_policy: SourceTreePathPolicy,
+    /// Bounded worker concurrency for recovering independent classes within each nesting wave.
+    /// `1` runs sequentially without spawning worker threads; values `> 1` share one
+    /// [`OperationLedger`] and optional [`jarde_reader::FactsCache`] so the operation budget is
+    /// never multiplied by worker count. `0` is an input error.
+    #[serde(default = "default_source_tree_workers")]
+    pub workers: usize,
+    /// Optional per-class local limits enforced alongside the operation's total `budget`.
+    /// When `Some`, a single pathological class exhausting its local limits stops locally without
+    /// halting the rest of the artifact, while any global budget exhaustion still halts the run.
+    #[serde(default)]
+    pub class_limits: Option<Limits>,
+    /// Presentation style for emitted `.java` files (`ergonomic` by default, or `canonical` for
+    /// exact proof-anchored fully qualified output with hex floats and provenance banners).
+    #[serde(default)]
+    pub style: crate::EmissionStyle,
 }
 
 /// Method-level recovery breakdown for one delivered source unit.
@@ -216,6 +237,12 @@ impl Engine {
         output_dir: &Path,
         budget: &mut Budget,
     ) -> Result<SourceTreeManifest> {
+        if request.workers == 0 {
+            return Err(Error::invalid_input(
+                "source_tree_invalid_workers",
+                "source-tree workers must be at least 1",
+            ));
+        }
         let limits = budget.limits().clone();
         let snapshot = content
             .iter()
@@ -292,48 +319,51 @@ impl Engine {
             });
         }
 
-        // 1. Enumerate physical class declarations and non-class resources in the requested scope.
-        let declarations =
-            self.list_class_declarations(snapshot, &request.environment.scope, budget)?;
-        merge_execution(&mut execution, &declarations.execution);
-        diagnostics.extend(declarations.diagnostics.iter().cloned());
-        let unconfirmed_classes = declarations.unconfirmed;
-
-        let candidate_listing =
-            self.list_class_candidates(snapshot, &request.environment.scope, budget)?;
-        merge_execution(&mut execution, &candidate_listing.execution);
-        diagnostics.extend(candidate_listing.diagnostics.iter().cloned());
-        let resource_ids: Vec<PhysicalEntryId> = candidate_listing.resources().cloned().collect();
-
-        // When resource copying is requested for an archive snapshot, collect exact `PhysicalEntry`
-        // records via `enumerate_artifact_tree` so `snapshot.read_entry` can verify and read them.
-        let mut resource_entries: HashMap<PhysicalEntryId, PhysicalEntry> = HashMap::new();
-        if request.copy_resources
-            && !resource_ids.is_empty()
-            && snapshot.kind() != ArtifactKind::StandaloneClass
-            && !execution_stopped(&execution)
-        {
-            match self.enumerate_artifact_tree(snapshot, budget) {
-                Ok(tree) => {
-                    merge_execution(&mut execution, &tree.execution);
-                    diagnostics.extend(tree.diagnostics.iter().cloned());
-                    for container in tree.containers {
-                        for entry in container.entries {
-                            resource_entries.insert(entry.id.clone(), entry);
-                        }
-                    }
-                }
-                Err(error) => {
-                    merge_execution(&mut execution, &execution_for_error(&error, budget));
-                    diagnostics.push(error_diagnostic(&error, None));
-                }
-            }
-        }
+        // 1. Single-pass scope inventory: enumerate once, partition all class candidates and
+        //    non-class resources before reading `.class` headers, confirm declarations, and build
+        //    the read-only `ExactCensusIndex` for Stage-2 folding censuses.
+        let inventory =
+            self.collect_source_tree_inventory(snapshot, &request.environment.scope, budget)?;
+        merge_execution(&mut execution, &inventory.execution);
+        diagnostics.extend(inventory.diagnostics);
+        let unconfirmed_classes = inventory.unconfirmed_classes;
+        let resource_ids = inventory.resource_ids;
+        let resource_entries = inventory.resource_entries;
+        let census_index = inventory.census_index;
 
         // Order class declarations deterministically so outer classes precede `$` nested classes
         // within the same container and physical variant.
-        let mut ordered_classes = declarations.items;
+        let mut ordered_classes = inventory.declarations;
         ordered_classes.sort_by_key(class_delivery_order_key);
+
+        // Pre-index top-level simple class names per package only when the snapshot forms a closed
+        // single-ZIP `PlainJar` `SnapshotAll` scope with a complete class inventory; otherwise pass
+        // `None` so ergonomic formatting conservatively skips external import shortening.
+        let closed_same_pkg_scope = request.style == crate::EmissionStyle::Ergonomic
+            && content.len() == 1
+            && snapshot.kind() == ArtifactKind::Zip
+            && request.environment.scope == PhysicalScope::SnapshotAll
+            && matches!(request.environment.policy, EnvironmentPolicy::PlainJar)
+            && matches!(inventory.execution, ExecutionReport::Complete { .. })
+            && unconfirmed_classes.is_empty();
+        let mut package_simple_names: HashMap<String, BTreeSet<String>> = HashMap::new();
+        if closed_same_pkg_scope {
+            for item in &ordered_classes {
+                if let Ok(internal) = std::str::from_utf8(&item.declaration.this_class.raw().0) {
+                    let (pkg, simple) = match internal.rsplit_once('/') {
+                        Some((p, s)) => (p.replace('/', "."), s),
+                        None => (String::new(), internal),
+                    };
+                    if !simple.contains('$') {
+                        package_simple_names
+                            .entry(pkg)
+                            .or_default()
+                            .insert(simple.to_owned());
+                    }
+                }
+            }
+        }
+        let empty_package_types = BTreeSet::new();
 
         let mut claimed_paths: BTreeSet<String> = BTreeSet::new();
         let mut folded_into: HashMap<PhysicalDefinitionId, (PhysicalDefinitionId, String)> =
@@ -342,258 +372,343 @@ impl Engine {
         let mut halted = execution_stopped(&execution);
         let mut saw_non_complete_unit = !unconfirmed_classes.is_empty();
 
-        // 2. Recover and deliver each physical class unit.
-        for item in ordered_classes {
-            let class_prov = class_provenance(&item.definition);
-            if halted {
-                saw_non_complete_unit = true;
-                units.push(unprocessed_unit(&item, SourceUnitOutcome::Unprocessed));
-                continue;
-            }
-            if let Err(error) = budget.poll() {
-                halted = true;
-                saw_non_complete_unit = true;
-                merge_execution(&mut execution, &execution_for_error(&error, budget));
-                diagnostics.push(error_diagnostic(&error, Some(class_prov)));
-                units.push(unprocessed_unit(&item, SourceUnitOutcome::Stopped));
-                continue;
+        // 2. Recover and deliver each physical class unit in deterministic nesting-depth waves.
+        //
+        // Within a single `(container, variant, dollar_depth)` wave, no class can fold a sibling
+        // at the same depth (folding strictly targets deeper `$` children). Recovering each wave
+        // in bounded chunks of `request.workers` threads while committing outputs sequentially in
+        // `ordered_classes` order preserves identical fold suppression, path collision resolution,
+        // manifest ordering, and shared `OperationLedger` budget accounting.
+        //
+        // When we construct an internal ledger for parallel waves, we run the wave loop against a
+        // local coordinator budget attached to that ledger and reconcile the ledger's cumulative
+        // usage back onto `budget` afterwards so no latched internal ledger leaks onto the caller's
+        // subsequent charges (e.g. CLI document funding).
+        let needs_ledger = request.workers > 1 || request.class_limits.is_some();
+        let owns_ledger = needs_ledger && budget.ledger().is_none();
+        let mut shared_ledger = if needs_ledger {
+            Some(match budget.ledger() {
+                Some(existing) => existing.clone(),
+                None => OperationLedger::new_isolated(budget),
+            })
+        } else {
+            None
+        };
+        let per_class_limits = request
+            .class_limits
+            .clone()
+            .unwrap_or_else(|| limits.clone());
+        let store = crate::OperationStore::of(budget);
+        let mut owned_coord_budget = if owns_ledger {
+            let ledger = shared_ledger.as_ref().expect("owns_ledger implies Some");
+            let mut coord = store.attached_to(Budget::with_cancellation_token(
+                limits.clone(),
+                budget.cancellation_token(),
+            ));
+            coord.with_ledger(ledger.clone(), UsageOwner::Discovery);
+            Some(coord)
+        } else {
+            None
+        };
+        let active_budget: &mut Budget = owned_coord_budget.as_mut().unwrap_or(budget);
+
+        let chunk_size = if request.workers <= 1 {
+            1
+        } else {
+            request.workers.saturating_mul(8).min(256)
+        };
+
+        let mut wave_start = 0usize;
+        while wave_start < ordered_classes.len() {
+            let wave_key = class_wave_key(&ordered_classes[wave_start]);
+            let mut wave_end = wave_start + 1;
+            while wave_end < ordered_classes.len()
+                && class_wave_key(&ordered_classes[wave_end]) == wave_key
+            {
+                wave_end += 1;
             }
 
-            if let Some((owner, owner_path)) = folded_into.get(&item.definition).cloned() {
-                units.push(SourceTreeUnit {
-                    definition: item.definition,
-                    declared_class: item.declaration.this_class,
-                    name_binding: item.binding,
-                    relative_path: Some(owner_path.clone()),
-                    bytes_written: 0,
-                    text_digest: None,
-                    collision_disambiguated: false,
-                    folded_definitions: Vec::new(),
-                    omitted_or_hidden_members: 0,
-                    method_summary: SourceUnitMethodSummary::default(),
-                    class_execution: None,
-                    outcome: SourceUnitOutcome::FoldedIntoOwner { owner, owner_path },
-                });
-                continue;
-            }
+            let mut cursor = wave_start;
+            while cursor < wave_end {
+                let chunk_end = (cursor + chunk_size).min(wave_end);
+                let mut ready: Vec<PreparedClassDelivery> = Vec::with_capacity(chunk_end - cursor);
+                let mut pre_units: Vec<Option<SourceTreeUnit>> =
+                    (cursor..chunk_end).map(|_| None).collect();
 
-            // Validate and derive target relative path before doing recovery work so unsafe paths
-            // fail fast without touching disk.
-            let canonical_rel =
-                match derive_class_relative_path(&item.definition, &item.declaration.this_class) {
-                    Ok(path) => path,
-                    Err(reason) => {
-                        saw_non_complete_unit = true;
-                        diagnostics.push(diagnostic(
-                            "source_tree_unsafe_path",
-                            DiagnosticSeverity::Error,
-                            reason.clone(),
-                            Some(class_prov),
-                        ));
-                        units.push(unprocessed_unit(
-                            &item,
-                            SourceUnitOutcome::RefusedPath { reason },
-                        ));
+                for (offset, item) in ordered_classes[cursor..chunk_end].iter().enumerate() {
+                    // A successful owner write already delivered this child, even if later work halted.
+                    if let Some((owner, owner_path)) = folded_into.remove(&item.definition) {
+                        pre_units[offset] = Some(SourceTreeUnit {
+                            definition: item.definition.clone(),
+                            declared_class: item.declaration.this_class.clone(),
+                            name_binding: item.binding.clone(),
+                            relative_path: Some(owner_path.clone()),
+                            bytes_written: 0,
+                            text_digest: None,
+                            collision_disambiguated: false,
+                            folded_definitions: Vec::new(),
+                            omitted_or_hidden_members: 0,
+                            method_summary: SourceUnitMethodSummary::default(),
+                            class_execution: None,
+                            outcome: SourceUnitOutcome::FoldedIntoOwner { owner, owner_path },
+                        });
                         continue;
                     }
+
+                    if halted {
+                        saw_non_complete_unit = true;
+                        pre_units[offset] =
+                            Some(unprocessed_unit(item, SourceUnitOutcome::Unprocessed));
+                        continue;
+                    }
+
+                    let class_prov = class_provenance(&item.definition);
+                    if let Err(error) = active_budget.poll() {
+                        halted = true;
+                        saw_non_complete_unit = true;
+                        let reconciled = reconcile_stop_execution(
+                            execution_for_error(&error, active_budget),
+                            active_budget,
+                            shared_ledger.as_ref(),
+                        );
+                        merge_execution(&mut execution, &reconciled);
+                        diagnostics.push(reconciled_stop_diagnostic(
+                            &reconciled,
+                            &error,
+                            Some(class_prov),
+                        ));
+                        pre_units[offset] =
+                            Some(unprocessed_unit(item, SourceUnitOutcome::Stopped));
+                        continue;
+                    }
+
+                    let class_req = ClassSourceRequest {
+                        source_target: request.source_target,
+                        class: ClassRef::Definition {
+                            definition: item.definition.clone(),
+                        },
+                        environment: request.environment.clone(),
+                    };
+                    ready.push(PreparedClassDelivery {
+                        offset,
+                        item: item.clone(),
+                        class_prov,
+                        class_req,
+                    });
+                }
+
+                // Execute ready tasks (sequential fast path when 1 task or 1 worker; bounded
+                // work-stealing scoped threads via the single bulk scheduler sharing one
+                // `OperationLedger` and caller-attached `OperationStore` otherwise).
+                let outcomes: Vec<std::result::Result<WaveTaskOutcome, ()>> = if ready.len() <= 1
+                    || request.workers <= 1
+                {
+                    let mut seq = Vec::with_capacity(ready.len());
+                    for task in &ready {
+                        let res = if let Some(ledger) = shared_ledger.as_ref() {
+                            if active_budget.cancellation_token().is_cancelled()
+                                || ledger.is_stopped()
+                            {
+                                WaveTaskOutcome::SkippedAfterGlobalStop
+                            } else {
+                                let mut class_budget =
+                                    store.attached_to(Budget::with_cancellation_token(
+                                        per_class_limits.clone(),
+                                        active_budget.cancellation_token(),
+                                    ));
+                                class_budget.with_ledger(ledger.clone(), UsageOwner::Methods);
+                                WaveTaskOutcome::Completed(Box::new(self.class_source_for_tree(
+                                    content,
+                                    &task.class_req,
+                                    Some(&census_index),
+                                    &mut class_budget,
+                                )))
+                            }
+                        } else {
+                            WaveTaskOutcome::Completed(Box::new(self.class_source_for_tree(
+                                content,
+                                &task.class_req,
+                                Some(&census_index),
+                                active_budget,
+                            )))
+                        };
+                        seq.push(Ok(res));
+                    }
+                    seq
+                } else {
+                    let ledger = shared_ledger.as_ref().expect("checked above");
+                    let cancel = active_budget.cancellation_token();
+                    crate::bulk::run_scoped_wave_bounded(&ready, request.workers, |task| {
+                        if cancel.is_cancelled() || ledger.is_stopped() {
+                            return WaveTaskOutcome::SkippedAfterGlobalStop;
+                        }
+                        let mut worker_budget = store.attached_to(Budget::with_cancellation_token(
+                            per_class_limits.clone(),
+                            cancel.clone(),
+                        ));
+                        worker_budget.with_ledger(ledger.clone(), UsageOwner::Methods);
+                        WaveTaskOutcome::Completed(Box::new(self.class_source_for_tree(
+                            content,
+                            &task.class_req,
+                            Some(&census_index),
+                            &mut worker_budget,
+                        )))
+                    })
                 };
 
-            let (resolved_rel, disambiguated) = match claim_output_path(
-                &canonical_rel,
-                &item.definition,
-                request.path_policy,
-                &mut claimed_paths,
-            ) {
-                Ok(claimed) => claimed,
-                Err(colliding_path) => {
-                    saw_non_complete_unit = true;
-                    diagnostics.push(diagnostic(
-                        "source_tree_path_collision",
-                        DiagnosticSeverity::Error,
-                        format!("refused colliding source path `{colliding_path}`"),
-                        Some(class_prov),
-                    ));
-                    units.push(unprocessed_unit(
-                        &item,
-                        SourceUnitOutcome::SkippedCollision { colliding_path },
-                    ));
-                    continue;
-                }
-            };
-            if disambiguated {
-                diagnostics.push(diagnostic(
-                    "source_tree_duplicate_path",
-                    DiagnosticSeverity::Warning,
-                    format!(
-                        "disambiguated colliding source path `{canonical_rel}` to `{resolved_rel}`"
-                    ),
-                    Some(class_prov.clone()),
-                ));
-            }
+                // Commit ready task results in strict deterministic chunk order:
+                // 1. If already halted, emit `Unprocessed` with zero path/collision diagnostics.
+                // 2. Otherwise evaluate path safety and collision claiming BEFORE matching
+                //    `WaveTaskOutcome`, preserving exact `RefusedPath`/`SkippedCollision`
+                //    precedence even if speculative recovery stopped locally.
+                // 3. Otherwise commit the `WaveTaskOutcome`, reconciling global ledger stop
+                //    reasons so `BudgetExceeded` is never masked as `Cancelled`.
+                for (task, outcome) in ready.into_iter().zip(outcomes) {
+                    let offset = task.offset;
+                    if halted {
+                        saw_non_complete_unit = true;
+                        pre_units[offset] =
+                            Some(unprocessed_unit(&task.item, SourceUnitOutcome::Unprocessed));
+                        continue;
+                    }
 
-            let class_req = ClassSourceRequest {
-                source_target: request.source_target,
-                class: ClassRef::Definition {
-                    definition: item.definition.clone(),
-                },
-                environment: request.environment.clone(),
-            };
-            let report = match self.class_source(content, &class_req, budget) {
-                Ok(OperationOutcome::Performed(report)) => report,
-                Ok(OperationOutcome::Incomplete(selection)) => {
-                    halted = true;
-                    saw_non_complete_unit = true;
-                    merge_execution(&mut execution, &selection.execution);
-                    diagnostics.extend(selection.diagnostics);
-                    units.push(unprocessed_unit(&item, SourceUnitOutcome::Stopped));
-                    continue;
-                }
-                Ok(OperationOutcome::Ambiguous(_)) => {
-                    saw_non_complete_unit = true;
-                    let reason = "definition-addressed class_source returned unexpected ambiguity"
-                        .to_owned();
-                    diagnostics.push(diagnostic(
-                        "source_tree_ambiguous_definition",
-                        DiagnosticSeverity::Error,
-                        reason.clone(),
-                        Some(class_prov),
-                    ));
-                    units.push(unprocessed_unit(
-                        &item,
-                        SourceUnitOutcome::FailedClassSource { reason },
-                    ));
-                    continue;
-                }
-                Err(error) => {
-                    saw_non_complete_unit = true;
-                    if is_stop_error(&error) {
-                        halted = true;
-                        merge_execution(&mut execution, &execution_for_error(&error, budget));
-                        diagnostics.push(error_diagnostic(&error, Some(class_prov)));
-                        units.push(unprocessed_unit(&item, SourceUnitOutcome::Stopped));
-                    } else {
-                        let reason = error.to_string();
-                        diagnostics.push(error_diagnostic(&error, Some(class_prov)));
-                        units.push(unprocessed_unit(
-                            &item,
-                            SourceUnitOutcome::FailedClassSource { reason },
+                    let canonical_rel = match derive_class_relative_path(
+                        &task.item.definition,
+                        &task.item.declaration.this_class,
+                    ) {
+                        Ok(path) => path,
+                        Err(reason) => {
+                            saw_non_complete_unit = true;
+                            diagnostics.push(diagnostic(
+                                "source_tree_unsafe_path",
+                                DiagnosticSeverity::Error,
+                                reason.clone(),
+                                Some(task.class_prov),
+                            ));
+                            pre_units[offset] = Some(unprocessed_unit(
+                                &task.item,
+                                SourceUnitOutcome::RefusedPath { reason },
+                            ));
+                            continue;
+                        }
+                    };
+
+                    let (resolved_rel, disambiguated) = match claim_output_path(
+                        &canonical_rel,
+                        &task.item.definition,
+                        request.path_policy,
+                        &mut claimed_paths,
+                    ) {
+                        Ok(claimed) => claimed,
+                        Err(colliding_path) => {
+                            saw_non_complete_unit = true;
+                            diagnostics.push(diagnostic(
+                                "source_tree_path_collision",
+                                DiagnosticSeverity::Error,
+                                format!("refused colliding source path `{colliding_path}`"),
+                                Some(task.class_prov),
+                            ));
+                            pre_units[offset] = Some(unprocessed_unit(
+                                &task.item,
+                                SourceUnitOutcome::SkippedCollision { colliding_path },
+                            ));
+                            continue;
+                        }
+                    };
+                    if disambiguated {
+                        diagnostics.push(diagnostic(
+                            "source_tree_duplicate_path",
+                            DiagnosticSeverity::Warning,
+                            format!(
+                                "disambiguated colliding source path `{canonical_rel}` to `{resolved_rel}`"
+                            ),
+                            Some(task.class_prov.clone()),
                         ));
                     }
-                    continue;
+
+                    let unit = match outcome {
+                        Err(()) => {
+                            halted = true;
+                            saw_non_complete_unit = true;
+                            let reason =
+                                "source-tree worker panicked during class recovery".to_owned();
+                            diagnostics.push(diagnostic(
+                                "source_tree_worker_panic",
+                                DiagnosticSeverity::Error,
+                                reason.clone(),
+                                Some(task.class_prov),
+                            ));
+                            merge_execution(
+                                &mut execution,
+                                &ExecutionReport::Failed {
+                                    usage: current_usage(active_budget, shared_ledger.as_ref()),
+                                    reason: TerminationReason::Error {
+                                        code: "source_tree_worker_panic".to_owned(),
+                                    },
+                                },
+                            );
+                            unprocessed_unit(
+                                &task.item,
+                                SourceUnitOutcome::FailedClassSource { reason },
+                            )
+                        }
+                        Ok(WaveTaskOutcome::SkippedAfterGlobalStop) => {
+                            halted = true;
+                            saw_non_complete_unit = true;
+                            let stop_exec =
+                                execution_for_ledger_stop(active_budget, shared_ledger.as_ref());
+                            merge_execution(&mut execution, &stop_exec);
+                            diagnostics
+                                .push(ledger_stop_diagnostic(&stop_exec, Some(task.class_prov)));
+                            unprocessed_unit(&task.item, SourceUnitOutcome::Stopped)
+                        }
+                        Ok(WaveTaskOutcome::Completed(class_result)) => {
+                            let same_pkg = if closed_same_pkg_scope {
+                                let pkg_key =
+                                    std::str::from_utf8(&task.item.declaration.this_class.raw().0)
+                                        .ok()
+                                        .and_then(|internal| internal.rsplit_once('/'))
+                                        .map(|(p, _)| p.replace('/', "."))
+                                        .unwrap_or_default();
+                                Some(
+                                    package_simple_names
+                                        .get(&pkg_key)
+                                        .unwrap_or(&empty_package_types),
+                                )
+                            } else {
+                                None
+                            };
+                            commit_class_source_result(
+                                task,
+                                resolved_rel,
+                                disambiguated,
+                                *class_result,
+                                request.style,
+                                same_pkg,
+                                output_dir,
+                                active_budget,
+                                shared_ledger.as_ref(),
+                                &mut halted,
+                                &mut saw_non_complete_unit,
+                                &mut execution,
+                                &mut diagnostics,
+                                &mut folded_into,
+                            )
+                        }
+                    };
+                    pre_units[offset] = Some(unit);
                 }
-            };
 
-            let class_complete = matches!(report.execution, ExecutionReport::Complete { .. });
-            if !class_complete {
-                saw_non_complete_unit = true;
-                merge_execution(&mut execution, &report.execution);
-                if execution_halts_run(&report.execution) {
-                    halted = true;
+                for unit in pre_units {
+                    units.push(unit.expect("every slot in chunk populated"));
                 }
+                cursor = chunk_end;
             }
-            diagnostics.extend(report.diagnostics.iter().cloned());
-
-            let method_summary = summarize_methods(&report);
-            let omitted_or_hidden_members = count_omitted_or_hidden_members(&report);
-            let folded_definitions = collect_folded_definitions(&report);
-
-            if report.text.is_empty() && !class_complete {
-                units.push(SourceTreeUnit {
-                    definition: item.definition,
-                    declared_class: item.declaration.this_class,
-                    name_binding: item.binding,
-                    relative_path: None,
-                    bytes_written: 0,
-                    text_digest: None,
-                    collision_disambiguated: disambiguated,
-                    folded_definitions,
-                    omitted_or_hidden_members,
-                    method_summary,
-                    class_execution: Some(report.execution),
-                    outcome: SourceUnitOutcome::Stopped,
-                });
-                continue;
-            }
-
-            let bytes = report.text.as_bytes();
-            if let Err(error) = charge_output_bytes(budget, bytes.len()) {
-                halted = true;
-                saw_non_complete_unit = true;
-                merge_execution(&mut execution, &execution_for_error(&error, budget));
-                diagnostics.push(error_diagnostic(&error, Some(class_prov)));
-                units.push(SourceTreeUnit {
-                    definition: item.definition,
-                    declared_class: item.declaration.this_class,
-                    name_binding: item.binding,
-                    relative_path: Some(resolved_rel),
-                    bytes_written: 0,
-                    text_digest: None,
-                    collision_disambiguated: disambiguated,
-                    folded_definitions,
-                    omitted_or_hidden_members,
-                    method_summary,
-                    class_execution: Some(report.execution),
-                    outcome: SourceUnitOutcome::Stopped,
-                });
-                continue;
-            }
-
-            match write_new_file(output_dir, &resolved_rel, bytes) {
-                Ok(digest) => {
-                    for folded in &folded_definitions {
-                        folded_into
-                            .entry(folded.clone())
-                            .or_insert_with(|| (item.definition.clone(), resolved_rel.clone()));
-                    }
-                    units.push(SourceTreeUnit {
-                        definition: item.definition,
-                        declared_class: item.declaration.this_class,
-                        name_binding: item.binding,
-                        relative_path: Some(resolved_rel),
-                        bytes_written: bytes.len() as u64,
-                        text_digest: Some(digest),
-                        collision_disambiguated: disambiguated,
-                        folded_definitions,
-                        omitted_or_hidden_members,
-                        method_summary,
-                        class_execution: Some(report.execution),
-                        outcome: SourceUnitOutcome::Written,
-                    });
-                }
-                Err(reason) => {
-                    halted = true;
-                    saw_non_complete_unit = true;
-                    diagnostics.push(diagnostic(
-                        "source_tree_io_error",
-                        DiagnosticSeverity::Error,
-                        reason.clone(),
-                        Some(class_prov),
-                    ));
-                    merge_execution(
-                        &mut execution,
-                        &ExecutionReport::Failed {
-                            usage: budget.usage(),
-                            reason: TerminationReason::Error {
-                                code: "source_tree_io_error".to_owned(),
-                            },
-                        },
-                    );
-                    units.push(SourceTreeUnit {
-                        definition: item.definition,
-                        declared_class: item.declaration.this_class,
-                        name_binding: item.binding,
-                        relative_path: Some(resolved_rel),
-                        bytes_written: 0,
-                        text_digest: None,
-                        collision_disambiguated: disambiguated,
-                        folded_definitions,
-                        omitted_or_hidden_members,
-                        method_summary,
-                        class_execution: Some(report.execution),
-                        outcome: SourceUnitOutcome::FailedIo { reason },
-                    });
-                }
-            }
+            wave_start = wave_end;
+        }
+        drop(owned_coord_budget);
+        if owns_ledger && let Some(ledger) = shared_ledger.take() {
+            budget.sync_from_ledger(&ledger);
         }
 
         // 3. Account for every non-class resource entry in scope.
@@ -798,16 +913,16 @@ impl Engine {
         }
 
         // Never publish `Complete` if any unit/resource was refused, unconfirmed, or failed.
+        let final_usage = current_usage(budget, shared_ledger.as_ref());
         if saw_non_complete_unit && matches!(execution, ExecutionReport::Complete { .. }) {
             execution = ExecutionReport::Partial {
-                usage: budget.usage(),
+                usage: final_usage.clone(),
                 reason: TerminationReason::Unsupported {
                     code: "source_tree_incomplete_delivery".to_owned(),
                 },
             };
         }
 
-        let final_usage = budget.usage();
         let execution = with_usage(execution, final_usage.clone());
         Ok(SourceTreeManifest {
             schema: SOURCE_TREE_MANIFEST_SCHEMA,
@@ -828,7 +943,316 @@ impl Engine {
     }
 }
 
-fn class_delivery_order_key(item: &ClassDeclarationItem) -> (Vec<u64>, u8, u16, bool, u64) {
+enum WaveTaskOutcome {
+    Completed(Box<Result<OperationOutcome<ClassSourceReport>>>),
+    SkippedAfterGlobalStop,
+}
+
+struct PreparedClassDelivery {
+    offset: usize,
+    item: ClassDeclarationItem,
+    class_prov: Provenance,
+    class_req: ClassSourceRequest,
+}
+
+fn current_usage(budget: &Budget, ledger: Option<&OperationLedger>) -> UsageSnapshot {
+    ledger.map_or_else(|| budget.usage(), OperationLedger::usage)
+}
+
+fn execution_for_ledger_stop(
+    budget: &Budget,
+    shared_ledger: Option<&OperationLedger>,
+) -> ExecutionReport {
+    let usage = current_usage(budget, shared_ledger);
+    match shared_ledger.and_then(OperationLedger::stop_reason) {
+        Some(stop) => match stop.kind {
+            BulkStopKind::Budget => match stop.dimension {
+                Some(dimension) => ExecutionReport::Partial {
+                    usage,
+                    reason: TerminationReason::BudgetExceeded { dimension },
+                },
+                None => ExecutionReport::Cancelled { usage },
+            },
+            BulkStopKind::Cancelled | BulkStopKind::Sink => ExecutionReport::Cancelled { usage },
+            BulkStopKind::Infrastructure => ExecutionReport::Failed {
+                usage,
+                reason: TerminationReason::Error {
+                    code: "source_tree_worker_stopped".to_owned(),
+                },
+            },
+        },
+        None => ExecutionReport::Cancelled { usage },
+    }
+}
+
+fn reconcile_stop_execution(
+    raw: ExecutionReport,
+    budget: &Budget,
+    shared_ledger: Option<&OperationLedger>,
+) -> ExecutionReport {
+    if matches!(raw, ExecutionReport::Cancelled { .. })
+        && let Some(stop) = shared_ledger.and_then(OperationLedger::stop_reason)
+        && stop.kind == BulkStopKind::Budget
+        && let Some(dimension) = stop.dimension
+    {
+        return ExecutionReport::Partial {
+            usage: current_usage(budget, shared_ledger),
+            reason: TerminationReason::BudgetExceeded { dimension },
+        };
+    }
+    raw
+}
+
+fn ledger_stop_diagnostic(
+    execution: &ExecutionReport,
+    provenance: Option<Provenance>,
+) -> Diagnostic {
+    match execution {
+        ExecutionReport::Partial {
+            reason: TerminationReason::BudgetExceeded { dimension },
+            ..
+        } => diagnostic(
+            "budget_exceeded",
+            DiagnosticSeverity::Error,
+            format!("operation stopped after global budget exhaustion ({dimension:?})"),
+            provenance,
+        ),
+        ExecutionReport::Cancelled { .. } => diagnostic(
+            "cancelled",
+            DiagnosticSeverity::Error,
+            "operation cancelled".to_owned(),
+            provenance,
+        ),
+        _ => diagnostic(
+            "source_tree_worker_stopped",
+            DiagnosticSeverity::Error,
+            "operation stopped after global termination".to_owned(),
+            provenance,
+        ),
+    }
+}
+
+fn reconciled_stop_diagnostic(
+    reconciled: &ExecutionReport,
+    error: &Error,
+    provenance: Option<Provenance>,
+) -> Diagnostic {
+    if matches!(error, Error::Cancelled { .. })
+        && matches!(
+            reconciled,
+            ExecutionReport::Partial {
+                reason: TerminationReason::BudgetExceeded { .. },
+                ..
+            }
+        )
+    {
+        return ledger_stop_diagnostic(reconciled, provenance);
+    }
+    error_diagnostic(error, provenance)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_class_source_result(
+    task: PreparedClassDelivery,
+    resolved_rel: String,
+    disambiguated: bool,
+    class_result: Result<OperationOutcome<ClassSourceReport>>,
+    style: crate::EmissionStyle,
+    same_package_types: Option<&BTreeSet<String>>,
+    output_dir: &Path,
+    budget: &mut Budget,
+    shared_ledger: Option<&OperationLedger>,
+    halted: &mut bool,
+    saw_non_complete_unit: &mut bool,
+    execution: &mut ExecutionReport,
+    diagnostics: &mut Vec<Diagnostic>,
+    folded_into: &mut HashMap<PhysicalDefinitionId, (PhysicalDefinitionId, String)>,
+) -> SourceTreeUnit {
+    let PreparedClassDelivery {
+        item, class_prov, ..
+    } = task;
+    let global_stopped = |ledger: Option<&OperationLedger>| -> bool {
+        ledger.is_none_or(|l| l.stop_reason().is_some())
+    };
+    let report = match class_result {
+        Ok(OperationOutcome::Performed(report)) => report,
+        Ok(OperationOutcome::Incomplete(selection)) => {
+            if global_stopped(shared_ledger) {
+                *halted = true;
+            }
+            *saw_non_complete_unit = true;
+            let reconciled = reconcile_stop_execution(selection.execution, budget, shared_ledger);
+            merge_execution(execution, &reconciled);
+            diagnostics.extend(selection.diagnostics);
+            return unprocessed_unit(&item, SourceUnitOutcome::Stopped);
+        }
+        Ok(OperationOutcome::Ambiguous(_)) => {
+            *saw_non_complete_unit = true;
+            let reason =
+                "definition-addressed class_source returned unexpected ambiguity".to_owned();
+            diagnostics.push(diagnostic(
+                "source_tree_ambiguous_definition",
+                DiagnosticSeverity::Error,
+                reason.clone(),
+                Some(class_prov),
+            ));
+            return unprocessed_unit(&item, SourceUnitOutcome::FailedClassSource { reason });
+        }
+        Err(error) => {
+            *saw_non_complete_unit = true;
+            if is_stop_error(&error) {
+                if global_stopped(shared_ledger) {
+                    *halted = true;
+                }
+                let reconciled = reconcile_stop_execution(
+                    execution_for_error(&error, budget),
+                    budget,
+                    shared_ledger,
+                );
+                merge_execution(execution, &reconciled);
+                diagnostics.push(reconciled_stop_diagnostic(
+                    &reconciled,
+                    &error,
+                    Some(class_prov),
+                ));
+                return unprocessed_unit(&item, SourceUnitOutcome::Stopped);
+            }
+            let reason = error.to_string();
+            diagnostics.push(error_diagnostic(&error, Some(class_prov)));
+            return unprocessed_unit(&item, SourceUnitOutcome::FailedClassSource { reason });
+        }
+    };
+
+    let class_complete = matches!(report.execution, ExecutionReport::Complete { .. });
+    if !class_complete {
+        *saw_non_complete_unit = true;
+        let reconciled = reconcile_stop_execution(report.execution.clone(), budget, shared_ledger);
+        merge_execution(execution, &reconciled);
+        if execution_halts_run(&reconciled) && global_stopped(shared_ledger) {
+            *halted = true;
+        }
+    }
+    diagnostics.extend(report.diagnostics.iter().cloned());
+
+    let method_summary = summarize_methods(&report);
+    let omitted_or_hidden_members = count_omitted_or_hidden_members(&report);
+    let folded_definitions = collect_folded_definitions(&report);
+
+    if report.text.is_empty() && !class_complete {
+        return SourceTreeUnit {
+            definition: item.definition,
+            declared_class: item.declaration.this_class,
+            name_binding: item.binding,
+            relative_path: None,
+            bytes_written: 0,
+            text_digest: None,
+            collision_disambiguated: disambiguated,
+            folded_definitions,
+            omitted_or_hidden_members,
+            method_summary,
+            class_execution: Some(report.execution),
+            outcome: SourceUnitOutcome::Stopped,
+        };
+    }
+
+    let rendered = match style {
+        crate::EmissionStyle::Canonical => report.text,
+        crate::EmissionStyle::Ergonomic => {
+            crate::format_ergonomic_source_with_import_scope(&report.text, same_package_types)
+        }
+    };
+    let bytes = rendered.as_bytes();
+    if let Err(error) = charge_output_bytes(budget, bytes.len()) {
+        *halted = true;
+        *saw_non_complete_unit = true;
+        let reconciled =
+            reconcile_stop_execution(execution_for_error(&error, budget), budget, shared_ledger);
+        merge_execution(execution, &reconciled);
+        diagnostics.push(reconciled_stop_diagnostic(
+            &reconciled,
+            &error,
+            Some(class_prov),
+        ));
+        return SourceTreeUnit {
+            definition: item.definition,
+            declared_class: item.declaration.this_class,
+            name_binding: item.binding,
+            relative_path: Some(resolved_rel),
+            bytes_written: 0,
+            text_digest: None,
+            collision_disambiguated: disambiguated,
+            folded_definitions,
+            omitted_or_hidden_members,
+            method_summary,
+            class_execution: Some(report.execution),
+            outcome: SourceUnitOutcome::Stopped,
+        };
+    }
+
+    match write_new_file(output_dir, &resolved_rel, bytes) {
+        Ok(digest) => {
+            for folded in &folded_definitions {
+                folded_into
+                    .entry(folded.clone())
+                    .or_insert_with(|| (item.definition.clone(), resolved_rel.clone()));
+            }
+            SourceTreeUnit {
+                definition: item.definition,
+                declared_class: item.declaration.this_class,
+                name_binding: item.binding,
+                relative_path: Some(resolved_rel),
+                bytes_written: bytes.len() as u64,
+                text_digest: Some(digest),
+                collision_disambiguated: disambiguated,
+                folded_definitions,
+                omitted_or_hidden_members,
+                method_summary,
+                class_execution: Some(report.execution),
+                outcome: SourceUnitOutcome::Written,
+            }
+        }
+        Err(reason) => {
+            *halted = true;
+            *saw_non_complete_unit = true;
+            diagnostics.push(diagnostic(
+                "source_tree_io_error",
+                DiagnosticSeverity::Error,
+                reason.clone(),
+                Some(class_prov),
+            ));
+            merge_execution(
+                execution,
+                &ExecutionReport::Failed {
+                    usage: current_usage(budget, shared_ledger),
+                    reason: TerminationReason::Error {
+                        code: "source_tree_io_error".to_owned(),
+                    },
+                },
+            );
+            SourceTreeUnit {
+                definition: item.definition,
+                declared_class: item.declaration.this_class,
+                name_binding: item.binding,
+                relative_path: Some(resolved_rel),
+                bytes_written: 0,
+                text_digest: None,
+                collision_disambiguated: disambiguated,
+                folded_definitions,
+                omitted_or_hidden_members,
+                method_summary,
+                class_execution: Some(report.execution),
+                outcome: SourceUnitOutcome::FailedIo { reason },
+            }
+        }
+    }
+}
+
+fn class_wave_key(item: &ClassDeclarationItem) -> (Vec<u64>, u8, u16, usize) {
+    let (steps, variant_rank, variant_ver, dollar_depth, _) = class_delivery_order_key(item);
+    (steps, variant_rank, variant_ver, dollar_depth)
+}
+
+fn class_delivery_order_key(item: &ClassDeclarationItem) -> (Vec<u64>, u8, u16, usize, u64) {
     let (steps, ordinal) = match &item.definition.location {
         PhysicalClassLocation::StandaloneRoot { .. } => (Vec::new(), 0),
         PhysicalClassLocation::ArchiveEntry { entry } => (
@@ -854,8 +1278,8 @@ fn class_delivery_order_key(item: &ClassDeclarationItem) -> (Vec<u64>, u8, u16, 
         .rsplit(|b| *b == b'/')
         .next()
         .unwrap_or(&[]);
-    let is_nested_dollar = simple.contains(&b'$');
-    (steps, variant_rank, variant_ver, is_nested_dollar, ordinal)
+    let dollar_depth = simple.iter().filter(|&&b| b == b'$').count();
+    (steps, variant_rank, variant_ver, dollar_depth, ordinal)
 }
 
 fn unprocessed_unit(item: &ClassDeclarationItem, outcome: SourceUnitOutcome) -> SourceTreeUnit {
@@ -919,20 +1343,59 @@ fn count_omitted_or_hidden_members(report: &ClassSourceReport) -> u64 {
     hidden
 }
 
-fn collect_folded_definitions(report: &ClassSourceReport) -> Vec<PhysicalDefinitionId> {
-    let mut folded = Vec::new();
+fn push_folded_enum_subclasses(
+    folded: &mut Vec<PhysicalDefinitionId>,
+    root_class: &PhysicalDefinitionId,
+    report: &ClassSourceReport,
+) {
+    if let Some(enum_projection) = &report.projection_inputs.enum_projection {
+        for subclass in &enum_projection.folded_subclasses {
+            if subclass != root_class && !folded.contains(subclass) {
+                folded.push(subclass.clone());
+            }
+        }
+    }
+}
+
+fn push_folded_enum_switch_helpers(
+    folded: &mut Vec<PhysicalDefinitionId>,
+    root_class: &PhysicalDefinitionId,
+    report: &ClassSourceReport,
+) {
+    for helper in &report.projection_inputs.folded_enum_switch_helpers {
+        if helper != root_class && !folded.contains(helper) {
+            folded.push(helper.clone());
+        }
+    }
+}
+
+fn push_folded_report_definitions(
+    folded: &mut Vec<PhysicalDefinitionId>,
+    root_class: &PhysicalDefinitionId,
+    report: &ClassSourceReport,
+) {
+    push_folded_enum_subclasses(folded, root_class, report);
+    push_folded_enum_switch_helpers(folded, root_class, report);
     match &report.member_family {
         ClassSourceMemberFamily::Prepared {
             child,
             projection: ClassSourceMemberProjection::Projected { .. },
             ..
-        } => folded.push(child.class.clone()),
+        } => {
+            if child.class != *root_class && !folded.contains(&child.class) {
+                folded.push(child.class.clone());
+            }
+            push_folded_report_definitions(folded, root_class, child);
+        }
         ClassSourceMemberFamily::PreparedPair {
             members,
             projection: ClassSourceMemberProjection::Projected { .. },
         } => {
             for member in members {
-                folded.push(member.child.class.clone());
+                if member.child.class != *root_class && !folded.contains(&member.child.class) {
+                    folded.push(member.child.class.clone());
+                }
+                push_folded_report_definitions(folded, root_class, &member.child);
             }
         }
         ClassSourceMemberFamily::PreparedStatic {
@@ -944,34 +1407,28 @@ fn collect_folded_definitions(report: &ClassSourceReport) -> Vec<PhysicalDefinit
             projection: ClassSourceMemberProjection::Projected { .. },
         } => {
             for member in members {
-                folded.push(member.child.class.clone());
+                if member.child.class != *root_class && !folded.contains(&member.child.class) {
+                    folded.push(member.child.class.clone());
+                }
+                push_folded_report_definitions(folded, root_class, &member.child);
             }
         }
         _ => {}
     }
     if let ClassSourceNestedEnumFamily::Prepared {
         child,
-        projection: ClassSourceNestedEnumProjection::Projected { .. },
+        projection: ClassSourceNestedEnumProjection::Projected { derived, .. },
         ..
     } = &report.nested_enum_family
     {
-        folded.push(child.class.clone());
-    }
-    if let ClassSourceNestedAnnotationFamily::Prepared {
-        child,
-        projection: ClassSourceNestedAnnotationProjection::Projected { .. },
-        ..
-    } = &report.nested_annotation_family
-    {
-        folded.push(child.class.clone());
-    }
-    if let ClassSourceAnonymousInterfaceProjection::Projected { derived } =
-        &report.anonymous_interface_projection
-    {
+        if child.class != *root_class && !folded.contains(&child.class) {
+            folded.push(child.class.clone());
+        }
+        push_folded_report_definitions(folded, root_class, child);
         for projection in derived {
             for anchor in &projection.anchors {
                 if let MemberFamilyPhysicalAnchor::ClassDefinition { definition } = anchor
-                    && definition != &report.class
+                    && definition != root_class
                     && !folded.contains(definition)
                 {
                     folded.push(definition.clone());
@@ -979,6 +1436,36 @@ fn collect_folded_definitions(report: &ClassSourceReport) -> Vec<PhysicalDefinit
             }
         }
     }
+    if let ClassSourceNestedAnnotationFamily::Prepared {
+        child,
+        projection: ClassSourceNestedAnnotationProjection::Projected { .. },
+        ..
+    } = &report.nested_annotation_family
+    {
+        if child.class != *root_class && !folded.contains(&child.class) {
+            folded.push(child.class.clone());
+        }
+        push_folded_report_definitions(folded, root_class, child);
+    }
+    if let ClassSourceAnonymousInterfaceProjection::Projected { derived } =
+        &report.anonymous_interface_projection
+    {
+        for projection in derived {
+            for anchor in &projection.anchors {
+                if let MemberFamilyPhysicalAnchor::ClassDefinition { definition } = anchor
+                    && definition != root_class
+                    && !folded.contains(definition)
+                {
+                    folded.push(definition.clone());
+                }
+            }
+        }
+    }
+}
+
+fn collect_folded_definitions(report: &ClassSourceReport) -> Vec<PhysicalDefinitionId> {
+    let mut folded = Vec::new();
+    push_folded_report_definitions(&mut folded, &report.class, report);
     folded
 }
 

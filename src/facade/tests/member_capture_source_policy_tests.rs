@@ -113,6 +113,7 @@ fn run(
         &environment,
         None,
         &JvmBytes::from_unicode(child_name).0,
+        ClassSourceContext::DIRECT,
         &mut execution,
         &mut budget,
     )
@@ -144,10 +145,13 @@ fn run(
     let result = prove_anonymous_capture(
         slice::from_ref(&snapshot),
         &environment,
-        &definition,
-        &JvmBytes::from_unicode(outer).0,
-        &facts,
-        jarde_java::class_unit::channels::nested_family::CaptureReadReceiver::EntryThis,
+        AnonymousCaptureTarget {
+            child_definition: &definition,
+            outer_name: &JvmBytes::from_unicode(outer).0,
+            child: &facts,
+            receiver:
+                jarde_java::class_unit::channels::nested_family::CaptureReadReceiver::EntryThis,
+        },
         &mut execution,
         &mut budget,
     );

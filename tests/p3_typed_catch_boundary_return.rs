@@ -240,22 +240,31 @@ fn only_one_value_return_after_the_named_range_is_admitted() {
 }
 
 #[test]
-fn finally_copy_with_catch_all_is_not_admitted_by_the_return_rule() {
+fn finally_copy_with_catch_all_is_owned_by_shared_finally_not_boundary_return() {
     let report = class_source(&open(COMBINED), "MultiCatchProbe");
     let finally = method(&report, "chooseFinally");
     let body = run(&report, "chooseFinally");
-    assert!(finally.text.contains("@bytecode"), "{}", finally.text);
-    assert!(!finally.text.contains("finally {"), "{}", finally.text);
+    assert_eq!(body.quality, Quality::Structured, "{}", finally.text);
     assert!(
-        body.fallbacks.contains(&"jre_guard_finally_copy"),
-        "the existing finally proof remains the reason to refuse: {:?}\n{}",
+        body.fallbacks.is_empty(),
+        "generalized SharedFinally now recovers multi-catch + finally cleanly: {:?}\n{}",
         body.fallbacks,
+        finally.text
+    );
+    assert!(
+        finally.text.contains(
+            "catch (java.lang.IllegalArgumentException | java.lang.IllegalStateException"
+        ) && finally.text.contains("finally {")
+            && finally
+                .text
+                .contains("MultiCatchProbe.finallyCalls = MultiCatchProbe.finallyCalls + 1;"),
+        "{}",
         finally.text
     );
     for bci in [0, 30, 43, 87] {
         assert!(
             !body.source_map.of_bci(bci).is_empty(),
-            "finally-copy refusal must keep region source BCI {bci}: {:?}",
+            "recovered shared finally must keep region source BCI {bci}: {:?}",
             body.source_map.segments()
         );
     }

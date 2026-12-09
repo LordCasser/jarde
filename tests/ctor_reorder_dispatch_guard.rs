@@ -134,7 +134,8 @@ fn user_class_super_fixtures_return_to_the_compiler_s_byte_order() {
     // The two other frozen non-Object-super fixtures: the certified group is present and the
     // super target is a user class, so the guard keeps the verbatim order — the registered state
     // these fixtures' own acceptance evidence records (uncompilable, faithful, loud).
-    let cases: [(&str, &[(&[u8], &[u8])], &str); 2] = [
+    type UserSuperCase<'a> = (&'a str, &'a [(&'a [u8], &'a [u8])], &'a str);
+    let cases: [UserSuperCase<'_>; 2] = [
         (
             "anonymous-super-args",
             &[

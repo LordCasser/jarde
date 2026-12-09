@@ -89,6 +89,20 @@ use crate::field;
 use crate::init;
 use crate::stop::{self, StopReason};
 
+/// Borrowed method and class facts for certifying prologue-first constructor statement ordering.
+#[derive(Clone, Copy)]
+pub(crate) struct PrologueOrderContext<'a> {
+    pub(crate) ssa: &'a SsaTable,
+    pub(crate) operations: &'a Operations,
+    pub(crate) fields: &'a field::Plan,
+    pub(crate) class_fields: Option<&'a [MemberHeader]>,
+    pub(crate) class_methods: Option<&'a [MemberHeader]>,
+    pub(crate) declaring: Option<&'a str>,
+    pub(crate) prologues: &'a init::Prologues,
+    pub(crate) parameters: u16,
+    pub(crate) has_receiver: bool,
+}
+
 /// Presents a constructor body with the prologue first when its pre-super statement prefix is the
 /// compiler's certified synthetic-store group, and leaves it byte-verbatim when it is not.
 ///
@@ -100,17 +114,18 @@ use crate::stop::{self, StopReason};
 /// byte-verbatim.
 pub(crate) fn present_prologue_first(
     stmts: &mut [Stmt],
-    ssa: &SsaTable,
-    operations: &Operations,
-    fields: &field::Plan,
-    class_fields: Option<&[MemberHeader]>,
-    class_methods: Option<&[MemberHeader]>,
-    declaring: Option<&str>,
-    prologues: &init::Prologues,
-    parameters: u16,
-    has_receiver: bool,
+    ctx: PrologueOrderContext<'_>,
     budget: &mut Budget,
 ) -> Result<(), StopReason> {
+    let PrologueOrderContext {
+        ssa,
+        operations,
+        fields,
+        class_methods,
+        declaring,
+        prologues,
+        ..
+    } = ctx;
     let Some(prologue) = prologues.prologue() else {
         return Ok(());
     };
@@ -161,16 +176,7 @@ pub(crate) fn present_prologue_first(
             1,
             Some(stmt.origin.primary().bci()),
         )?;
-        if !is_synthetic_parameter_store(
-            stmt,
-            ssa,
-            operations,
-            fields,
-            class_fields,
-            declaring,
-            parameters,
-            has_receiver,
-        ) {
+        if !is_synthetic_parameter_store(stmt, &ctx) {
             return Ok(());
         }
         if let Some((evidence, _)) = fields.claim(stmt.origin.primary().bci()) {
@@ -230,16 +236,17 @@ pub(crate) fn present_prologue_first(
 /// Whether one statement is a certified synthetic capture store: one `field@1` write on the
 /// uninitialized `this` whose field is the class's own synthetic member and whose value is one
 /// parameter's direct load.
-fn is_synthetic_parameter_store(
-    stmt: &Stmt,
-    ssa: &SsaTable,
-    operations: &Operations,
-    fields: &field::Plan,
-    class_fields: Option<&[MemberHeader]>,
-    declaring: Option<&str>,
-    parameters: u16,
-    has_receiver: bool,
-) -> bool {
+fn is_synthetic_parameter_store(stmt: &Stmt, ctx: &PrologueOrderContext<'_>) -> bool {
+    let PrologueOrderContext {
+        ssa,
+        operations,
+        fields,
+        class_fields,
+        declaring,
+        parameters,
+        has_receiver,
+        ..
+    } = *ctx;
     // The assignment one putfield writes; a compound update or an accessor's write is not this
     // shape, and neither is a field access the run did not present at this statement's anchor.
     let StmtKind::FieldAssign {

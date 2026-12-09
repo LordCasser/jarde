@@ -15,10 +15,10 @@
 //!   variant the sister implementer table already answers, `same(Integer.valueOf(9))` is the
 //!   same-name control that introduces no cast, and `withParam` presents a boxed **parameter**
 //!   (not a literal) at the same slot;
-//! * `BNX` — the remaining negative: `java.math.BigDecimal` now has the separately pinned direct
-//!   `Number` row, while `java.util.concurrent.atomic.AtomicInteger` remains outside the closed
-//!   rows and keeps its reference-conversion refusal. The whole `main` still falls back atomically
-//!   when that latter call is refused.
+//! * `BNX` — `java.math.BigDecimal` and `java.util.concurrent.atomic.AtomicInteger` are now both
+//!   proved from the verified core JDK direct-parent table, so `BNX.main` recovers as `Structured`;
+//!   a genuinely out-of-table `Number` subclass (`java.util.concurrent.atomic.DoubleAdder`) stays
+//!   refused with `relation: Some(Missing)`.
 //!
 //! A `Boolean -> Number` argument position is not a source a javac accepts (a `Boolean` is not
 //! convertible to `Number`), so that negative is pinned where it can be stated: the unit test
@@ -28,6 +28,8 @@
 //! (comment lines dropped), compiles each anchor with the installed `javac --release 8` and, when
 //! a real javac 8 is present, with that one too, runs both under `-Xverify:all` and compares every
 //! answer with the fixture's own class files.
+
+mod common;
 
 use jarde::*;
 use rawzip::{CompressionMethod, ZipArchiveWriter, path::EntryPath};
@@ -279,16 +281,10 @@ const BN_PICKSEQ: &str = "    // jarde: generic Signature projection refused for
 /// `BN.larger`: the generic method's erased presentation, the same fold marker `C8.larger` carries.
 const BN_LARGER: &str = "    // jarde: generic Signature projection refused for `larger(Ljava/lang/Number;Ljava/lang/Number;)Ljava/lang/Number;`: unsupported (generic_source_shape_unproved): the recovered AST/SSA body is not a direct parameter return\n    static java.lang.Number larger(java.lang.Number arg0, java.lang.Number arg1) {\n        // @method larger(Ljava/lang/Number;Ljava/lang/Number;)Ljava/lang/Number;\n        // @declaration a static method of `BN`, member flags 0x0008\n        // jarde: declared types Missing\n        // recovered from bytecode; presentation is not claimed to compile\n        return arg0.doubleValue() >= arg1.doubleValue() ? arg0 : arg1;\n    }\n";
 
-/// `BNX.main`: BigDecimal no longer refuses at BCI 21; AtomicInteger at BCI 46 still refuses.
-/// The whole body falls back because the refused AtomicInteger call blocks partial publication.
-/// Re-recorded 2025: the refusal sentence now carries its relation-evidence suffix
-/// ` (relation: Some(Missing))` (deliberate mechanism change, accepted on the mainline; the green
-/// `p3_platform_collection_widening` pin states the same suffix verbatim). Field-by-field diff
-/// against the previous constant: the suffix is the only difference — the
-/// `@bytecode 49 27 46 0 3 … 43 52` list, member flags, the refusal sentence itself and the
-/// `jarde_refused_body()` fallback are byte-identical. `BN_MAIN` needed no re-recording: it
-/// contains no refusal sentence and its assertions pass verbatim.
-const BNX_MAIN: &str = "    public static void main(java.lang.String[] arg0) {\n        // jarde: not recovered: the recovery run for `main([Ljava/lang/String;)V` produced no statement (explanation only); the artifact's own comment lines are below\n        // @method main([Ljava/lang/String;)V\n        // @declaration a static method of `BNX`, member flags 0x0009\n        // recovered from bytecode; presentation is not claimed to compile\n        // @bytecode 49 27 46 0 3 6 7 9 12 15 16 18 21 24 30 33 34 35 38 41 42 43 52\n        // the parameter 0 of the invocation at BCI 46 is declared `java.lang.Number` presents `java.util.concurrent.atomic.AtomicInteger` but the invocation requires `java.lang.Number` and this layer has no safe reference conversion evidence (relation: Some(Missing))\n        jarde_refused_body();\n    }\n";
+/// `BNX.main`: both `BigDecimal` and `AtomicInteger` are now proved from the verified core JDK
+/// direct-parent table (`java/math/BigDecimal` and `java/util/concurrent/atomic/AtomicInteger`),
+/// so the whole method recovers as `Structured` Java source.
+const BNX_MAIN_RECOVERED: &str = "    public static void main(java.lang.String[] arg0) {\n        // @method main([Ljava/lang/String;)V\n        // @declaration a static method of `BNX`, member flags 0x0009\n        // recovered from bytecode; presentation is not claimed to compile\n        java.lang.System.out.println((java.lang.Object) viaDecimal((java.lang.Number) new java.math.BigDecimal(\"1\"), (java.lang.Number) new java.math.BigDecimal(\"2\")));\n        java.lang.System.out.println((java.lang.Object) viaAtomic((java.lang.Number) new java.util.concurrent.atomic.AtomicInteger(1), (java.lang.Number) new java.util.concurrent.atomic.AtomicInteger(2)));\n        return;\n    }\n";
 
 /// The refusal text every negative below states: the one reference-conversion sentence this layer
 /// writes, unchanged by this change.
@@ -354,32 +350,85 @@ fn the_boxed_number_positions_are_presented() {
     }
 }
 
-/// BigDecimal no longer refuses at BCI 21; AtomicInteger at BCI 46 still refuses. The complete
-/// `main` remains a fallback because one unproved call prevents publishing a partial body.
+/// Both `BigDecimal` and `AtomicInteger` now recover from the verified core JDK direct-parent
+/// table; a genuinely out-of-table `Number` subclass (`java.util.concurrent.atomic.DoubleAdder`)
+/// stays refused with `relation: Some(Missing)`.
 #[test]
-fn atomic_number_subclass_outside_the_closed_rows_still_refuses() {
+fn atomic_integer_recovers_while_out_of_table_number_subclass_still_refuses() {
     for leg in LEGS {
         let snapshot = open(&leg.fixture("BNX", &[]));
         let report = class_source_of(&snapshot, "BNX");
-        assert_eq!(text_of(&report, "main"), BNX_MAIN, "{}", leg.label);
+        assert_eq!(
+            text_of(&report, "main"),
+            BNX_MAIN_RECOVERED,
+            "{}",
+            leg.label
+        );
+        let main = method_of(&report, "main");
+        assert!(main.markers.is_empty(), "{}", leg.label);
+        let ClassSourceOutcome::Recovered { report: body, .. } = &main.outcome else {
+            panic!("BNX.main is a recovered method on {}", leg.label);
+        };
+        assert_eq!(
+            body.quality,
+            jarde_jvm::ir::Quality::Structured,
+            "{}",
+            leg.label
+        );
+        assert!(
+            !body.text.contains("@bytecode"),
+            "{}: {}",
+            leg.label,
+            body.text
+        );
         assert_eq!(
             report.text.matches(REFUSAL).count(),
-            1,
-            "only the AtomicInteger pair stays refused on `{}`:\n{}",
+            0,
+            "BNX keeps no reference-conversion refusal on `{}`:\n{}",
             leg.label,
             report.text
         );
-        assert!(
-            text_of(&report, "main").contains("at BCI 46 is declared `java.lang.Number` presents `java.util.concurrent.atomic.AtomicInteger`"),
-            "the AtomicInteger refusal remains anchored: {}",
-            text_of(&report, "main")
-        );
-        assert!(
-            !text_of(&report, "main").contains("at BCI 21"),
-            "BigDecimal at BCI 21 no longer carries a refusal: {}",
-            text_of(&report, "main")
-        );
     }
+
+    // Out-of-table negative control: `java.util.concurrent.atomic.DoubleAdder` extends `Number`
+    // (via `Striped64`), but is deliberately outside the verified platform direct-parent table
+    // and must stay refused as `Missing`.
+    const DOUBLE_ADDER_NEGATIVE_SOURCE: &str = r#"
+public class BnxDoubleAdderNegative {
+    static <T extends Number> T viaAdder(T a, T b) {
+        return a.doubleValue() >= b.doubleValue() ? a : b;
+    }
+
+    static java.lang.Number pickAdder(
+        java.util.concurrent.atomic.DoubleAdder a,
+        java.util.concurrent.atomic.DoubleAdder b
+    ) {
+        return viaAdder(a, b);
+    }
+}
+"#;
+    let class_bytes = common::compile_single_class(
+        "bnx-double-adder-negative",
+        "BnxDoubleAdderNegative.java",
+        DOUBLE_ADDER_NEGATIVE_SOURCE,
+        "BnxDoubleAdderNegative.class",
+    );
+    let snapshot = open(&zip_of(&[(b"BnxDoubleAdderNegative.class", &class_bytes)]));
+    let report = class_source_of(&snapshot, "BnxDoubleAdderNegative");
+    let pick_adder = text_of(&report, "pickAdder");
+    assert!(
+        pick_adder.contains("@bytecode")
+            && pick_adder.contains(
+                "presents `java.util.concurrent.atomic.DoubleAdder` but the invocation requires `java.lang.Number` and this layer has no safe reference conversion evidence (relation: Some(Missing))"
+            ),
+        "out-of-table DoubleAdder -> Number must stay refused with Missing:\n{pick_adder}"
+    );
+    assert_eq!(
+        report.text.matches(REFUSAL).count(),
+        1,
+        "only the out-of-table DoubleAdder pair stays refused:\n{}",
+        report.text
+    );
 }
 
 // -------------------------------------------------------------------------------------------

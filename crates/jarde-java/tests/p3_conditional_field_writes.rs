@@ -79,7 +79,7 @@ fn recover_store(class: &[u8], name: &str, descriptor: &str) -> jarde_java::Reco
         runtime_transformation: RuntimeUncertainty::None,
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {

@@ -47,8 +47,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::class_source::{ClassSourceReport, ClassSourceRequest};
 use crate::facade::{
-    ClassRef, Engine, EnvironmentRequest, MethodOperation, OperationOutcome, RecoveredMethod,
-    merge_execution, recovery_presented, stop_execution,
+    ClassRef, Engine, EnvironmentRequest, MethodOperation, MethodRecoveryInput, OperationOutcome,
+    RecoveredMethod, merge_execution, recovery_presented, stop_execution,
 };
 use crate::fact_port::FactPortImpl;
 
@@ -1039,12 +1039,14 @@ pub fn execute_composite_query(
                         continue;
                     }
                     match recovery_presented(
-                        content,
-                        stage3_cfg.source_target,
-                        &method_req,
+                        MethodRecoveryInput {
+                            content,
+                            source_target: stage3_cfg.source_target,
+                            request: &method_req,
+                            evidence: &stage3_cfg.evidence,
+                        },
                         analyzed,
                         Some(&prepared),
-                        &stage3_cfg.evidence,
                         &mut stage3_budget,
                         fact_port.as_mut(),
                     ) {

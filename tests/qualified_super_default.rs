@@ -175,7 +175,9 @@ fn packaged_nested_qualifier_is_spelled_with_the_package_dot() {
 /// One walk of a class file's constant pool: the (tag, payload) of each entry plus its byte range,
 /// enough for the two index patches below. Every unknown tag is a hard error, so a fixture change
 /// that invalidates a patch fails here instead of silently patching the wrong slot.
-fn constant_pool(bytes: &[u8]) -> (Vec<(u8, Vec<u8>)>, Vec<(usize, usize)>) {
+type ConstantPoolLayout = (Vec<(u8, Vec<u8>)>, Vec<(usize, usize)>);
+
+fn constant_pool(bytes: &[u8]) -> ConstantPoolLayout {
     fn u16_at(bytes: &[u8], at: usize) -> usize {
         u16::from_be_bytes([bytes[at], bytes[at + 1]]) as usize
     }

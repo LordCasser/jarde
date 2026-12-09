@@ -333,6 +333,13 @@ pub enum Shape {
         /// enters it, ending the method. The statement renders them after itself; `None` is
         /// every shape whose continuation begins a block of its own.
         trail: Option<(u32, u32)>,
+        /// Whether the guarded body contains internal control flow that the region walker recovers
+        /// into [`Region::Guard`]'s `body` tree instead of emitting straight from `plan.body()`.
+        structured_body: bool,
+        /// The proved exception-table row ordinals whose ranges may cover instructions in the
+        /// guarded body (and its entry block), authorizing those exception edges during structured
+        /// body recovery.
+        body_rows: Vec<u32>,
     },
     /// `synchronized (lock) { body }`, with the BCI of the `monitorenter` the header reads its lock
     /// from.
@@ -415,14 +422,19 @@ pub enum Shape {
         handler_cleanup: (u32, u32),
         saved_return: (u32, u32),
     },
-    /// One named catch and two normal completions sharing a proved catch-all cleanup handler.
+    /// One named catch (single or multi-catch) and two normal completions sharing a proved
+    /// catch-all cleanup handler.
     SharedFinally {
-        rows: [u32; 3],
-        /// A fourth row may protect only the catch-all handler's binding store.
+        /// Exception-table ordinals of the `k >= 1` consecutive named catch rows in table order.
+        named_rows: Vec<u32>,
+        /// Exception-table ordinals of `[try_any, catch_any]`.
+        any_rows: [u32; 2],
+        /// A final row may protect only the catch-all handler's binding store.
         binding_row: Option<u32>,
         catch_body: (u32, u32),
         catch_handler: CanonicalBlockId,
-        catch_type: u16,
+        /// Constant-pool class indexes of the `k >= 1` named catch rows in exception-table order.
+        catch_types: Vec<u16>,
         catch_parameter: u16,
         normal_cleanup: (u32, u32),
         catch_cleanup: (u32, u32),
@@ -664,6 +676,12 @@ pub enum FinallyCompletion {
     Throws {
         throw_bci: u32,
     },
+    /// Every path through `finally` terminates abruptly (`return` or `throw`); no normal-completion
+    /// tail exists and `plan.join` is always `None`.
+    AbruptTerminal {
+        dead_save: Option<u32>,
+        drops_caught_with_pop: bool,
+    },
 }
 
 /// The second normal cleanup of a conditional saved-return finally. Its body boundary is the
@@ -682,12 +700,12 @@ pub(crate) struct FinallyFallthrough {
 /// The parent plan owns every physical block. These half-open BCI ranges only tell the writer
 /// where to split that fused block into the inner try body and its normal finally clause.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct NestedFinallyCleanup {
-    inner_body: (u32, u32),
-    normal_cleanup: (u32, u32),
+pub(crate) struct NestedInnerFinally {
+    pub(crate) inner_body: (u32, u32),
+    pub(crate) normal_cleanup: (u32, u32),
 }
 
-impl NestedFinallyCleanup {
+impl NestedInnerFinally {
     pub(crate) fn inner_body(&self) -> (u32, u32) {
         self.inner_body
     }
@@ -695,6 +713,83 @@ impl NestedFinallyCleanup {
     pub(crate) fn normal_cleanup(&self) -> (u32, u32) {
         self.normal_cleanup
     }
+}
+
+/// Bounded CFG metadata for a `Shape::Finally` whose `finally` clause is walked as a structured
+/// `Region` (for conditional or unconditional abrupt `finally` blocks).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StructuredFinally {
+    /// Entry block of the canonical `finally` copy to walk with `Walker`.
+    pub(crate) entry: CanonicalBlockId,
+    /// Exact canonical blocks belonging to the canonical `finally` copy (excluding any
+    /// separate pure normal-completion leaf block such as `iload saved; ireturn` or
+    /// `aload primary; athrow`).
+    pub(crate) blocks: Vec<CanonicalBlockId>,
+    /// Normal-completion leaf block(s) where the canonical `finally` copy exits normally.
+    /// Empty for [`FinallyCompletion::AbruptTerminal`].
+    pub(crate) normal_exit_boundaries: Vec<CanonicalBlockId>,
+    /// Physical BCIs elided by folding this `finally` (the unrendered exceptional copy BCIs for
+    /// dual-copy `finally`, primary binding/load/athrow BCIs for exception-only `finally`,
+    /// elided `SavedReturn` save/load BCIs, or an elided `dead_save` store).
+    pub(crate) elided_bcis: Vec<u32>,
+    /// Physical BCIs inside `blocks` that belong to a normal-completion tail (e.g. trailing
+    /// `iload saved; ireturn`, `aload primary; athrow`, or `goto join`) and must be skipped when
+    /// lowering `finally_body`.
+    pub(crate) skipped_finally_bcis: Vec<u32>,
+    /// Optional self-covering catch-all binding row ordinal owned by this `finally`.
+    pub(crate) binding_row: Option<u32>,
+}
+
+/// One verified unprotected exit stub leaving `try` or `catch` through an isomorphic `finally`
+/// cleanup copy before jumping to an enclosing loop target or the construct's normal join (or
+/// executing a proved return).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SharedFinallyExitStub {
+    /// Canonical block holding this exit copy and its terminal transfer/return.
+    pub(crate) block: CanonicalBlockId,
+    /// Half-open BCI span `[cleanup_start, cleanup_end)` of this unprotected cleanup copy.
+    pub(crate) cleanup_span: (u32, u32),
+    /// Terminal `goto`/`goto_w` (or `return`) instruction BCI of this exit stub.
+    pub(crate) transfer_bci: u32,
+    /// Ultimate normal target block for an unconditional `goto`, or `None` for a proved return.
+    pub(crate) target: Option<CanonicalBlockId>,
+    /// True when the entire canonical block is this unprotected exit stub (`block.bci() == cleanup_span.0`).
+    pub(crate) standalone: bool,
+    /// Optional `(save_store_bci, return_bci)` pair for a proved saved-value return stub.
+    pub(crate) saved_return: Option<(u32, u32)>,
+}
+
+/// Crate-internal certificate for a fragmented `Shape::SharedFinally` with `m >= 1` disjoint
+/// protected `try` segments and `p >= 1` disjoint protected `catch` segments, where every normal
+/// exit leaving `try` or `catch` executes a proved isomorphic copy of the `finally` cleanup.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FragmentedSharedFinally {
+    /// Every `(handler_ordinal, (start_bci, end_bci))` row protecting the `try` body.
+    pub(crate) try_rows: Vec<(u32, (u32, u32))>,
+    /// Every `(handler_ordinal, (start_bci, end_bci))` row protecting the `catch` body.
+    pub(crate) catch_rows: Vec<(u32, (u32, u32))>,
+    /// Disjoint sorted protected `try` segments `(start_bci, end_bci)`.
+    pub(crate) try_segments: Vec<(u32, u32)>,
+    /// Disjoint sorted protected `catch` segments `(start_bci, end_bci)`.
+    pub(crate) catch_segments: Vec<(u32, u32)>,
+    /// Verified exit stubs leaving `try`.
+    pub(crate) try_stubs: Vec<SharedFinallyExitStub>,
+    /// Verified exit stubs leaving `catch`.
+    pub(crate) catch_stubs: Vec<SharedFinallyExitStub>,
+    /// Physical BCIs elided by folding this fragmented `finally` (unrendered exit cleanup copies,
+    /// saved-return temp loads/stores, and the exceptional `finally` handler).
+    pub(crate) elided_bcis: Vec<u32>,
+    /// Physical BCIs of exit-stub cleanup/transfer instructions that must be skipped when lowering
+    /// the `try` and `catch` bodies (cleared before lowering the single rendered `finally` body).
+    pub(crate) skipped_body_bcis: Vec<u32>,
+}
+
+/// Optional nested or structured `finally` metadata carried by [`Plan`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum NestedFinallyCleanup {
+    InnerTry(NestedInnerFinally),
+    Structured(StructuredFinally),
+    FragmentedShared(FragmentedSharedFinally),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -760,22 +855,29 @@ pub struct Plan {
 
 /// The named `catch` one row winds around a whole lowering: `try (…) { … } catch (E e) { … }` as
 /// javac lowers it, one row whose range covers the claim from its first instruction to the end of
-/// the cleanup ([`enclosing_clauses`]). The clause's handler is the statement's own to present: a
-/// single straight block whose entry store binds the clause's parameter and whose only normal
-/// continuation is the statement's continuation, so the builder writes the body between the
-/// clause's braces and the ledger records the block beside the statement.
+/// the cleanup ([`enclosing_clauses`]). The clause's handler is either one straight block (written
+/// directly from `body`) or a bounded single-entry handler region recovered into
+/// [`Region::Guard`]'s `enclosing_catch` clause.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnclosingCatch {
-    /// The exception-table row the clause is read from.
+    /// The first exception-table row the clause is read from. A clause javac splits across
+    /// several rows records only that first row: the others are the clause's own pieces, taken
+    /// into the shape's rows by the proof and written by nothing else.
     row_ordinal: u32,
     /// The constant-pool index of the one class the clause names.
     catch_type: u16,
     /// The slot the handler's own binding store fills: the clause's parameter.
     parameter: u16,
-    /// The canonical block the row's handler entry is: the clause body's only block.
+    /// The canonical block the row's handler entry is.
     handler: CanonicalBlockId,
-    /// The clause body's instructions, from the binding store to the block's end.
+    /// The clause body's instructions, from the binding store to the entry block's end.
     body: (u32, u32),
+    /// Every canonical block owned by this enclosing catch clause.
+    blocks: Vec<CanonicalBlockId>,
+    /// The post-try continuation block that normal exits of this clause converge to, if any.
+    continuation: Option<CanonicalBlockId>,
+    /// Whether the handler requires structured region recovery into a `CatchClause`.
+    structured: bool,
 }
 
 impl EnclosingCatch {
@@ -802,6 +904,18 @@ impl EnclosingCatch {
     /// The clause body's instructions, from the binding store to the block's end.
     pub fn body(&self) -> (u32, u32) {
         self.body
+    }
+
+    pub(crate) fn blocks(&self) -> &[CanonicalBlockId] {
+        &self.blocks
+    }
+
+    pub(crate) fn continuation(&self) -> Option<&CanonicalBlockId> {
+        self.continuation.as_ref()
+    }
+
+    pub(crate) fn is_structured(&self) -> bool {
+        self.structured
     }
 }
 
@@ -836,12 +950,43 @@ impl Plan {
         self.enclosing.as_deref()
     }
 
+    pub(crate) fn needs_structured_twr_walk(&self) -> bool {
+        matches!(
+            self.shape,
+            Shape::Resources {
+                structured_body: true,
+                ..
+            }
+        ) || (matches!(self.shape, Shape::Resources { .. })
+            && self
+                .enclosing
+                .as_deref()
+                .is_some_and(EnclosingCatch::is_structured))
+    }
+
     pub(crate) fn finally_fallthrough(&self) -> Option<&FinallyFallthrough> {
         self.finally_fallthrough.as_ref()
     }
 
-    pub(crate) fn nested_finally(&self) -> Option<&NestedFinallyCleanup> {
-        self.nested_finally.as_ref()
+    pub(crate) fn nested_finally(&self) -> Option<&NestedInnerFinally> {
+        match self.nested_finally.as_ref() {
+            Some(NestedFinallyCleanup::InnerTry(inner)) => Some(inner),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn structured_finally(&self) -> Option<&StructuredFinally> {
+        match self.nested_finally.as_ref() {
+            Some(NestedFinallyCleanup::Structured(structured)) => Some(structured),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn fragmented_shared_finally(&self) -> Option<&FragmentedSharedFinally> {
+        match self.nested_finally.as_ref() {
+            Some(NestedFinallyCleanup::FragmentedShared(fragmented)) => Some(fragmented),
+            _ => None,
+        }
     }
 
     /// The instructions the proof read, in BCI order.
@@ -891,7 +1036,7 @@ pub(crate) enum Verdict {
         at: u32,
     },
     /// The shape is proved, and this is the region it is.
-    Claimed(Plan),
+    Claimed(Box<Plan>),
 }
 
 impl Verdict {
@@ -1079,6 +1224,7 @@ struct Facts<'a> {
     view: &'a NormalFlowView,
     ssa: &'a SsaTable,
     ops: &'a Operations,
+    pool: &'a [CpEntryFacts],
     handlers: &'a [ExceptionHandlerFact],
     sites: &'a Sites,
     budget: &'a mut Budget,
@@ -1093,11 +1239,13 @@ struct Facts<'a> {
 }
 
 impl<'a> Facts<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         canonical: &'a CanonicalCfg,
         view: &'a NormalFlowView,
         ssa: &'a SsaTable,
         ops: &'a Operations,
+        pool: &'a [CpEntryFacts],
         handlers: &'a [ExceptionHandlerFact],
         sites: &'a Sites,
         budget: &'a mut Budget,
@@ -1130,6 +1278,7 @@ impl<'a> Facts<'a> {
             view,
             ssa,
             ops,
+            pool,
             handlers,
             sites,
             budget,
@@ -1402,6 +1551,7 @@ impl<'a> Facts<'a> {
                 | Some(Operation::CheckCast { .. })
                 | Some(Operation::InvokeDynamic(_))
                 | Some(Operation::ArrayLoad)
+                | Some(Operation::ArrayLength)
         )
     }
 
@@ -1628,6 +1778,7 @@ pub(crate) fn prove_dead_loop_transfer_handler(
         view,
         ssa,
         ops,
+        &[],
         &code.exception_handlers,
         sites,
         budget,
@@ -1648,13 +1799,14 @@ pub(crate) fn examine(
     view: &NormalFlowView,
     ssa: &SsaTable,
     ops: &Operations,
+    pool: &[CpEntryFacts],
     handlers: &[ExceptionHandlerFact],
     sites: &Sites,
     profile: &crate::pass::SourceTarget,
     current: &CanonicalBlockId,
     budget: &mut Budget,
 ) -> Result<Verdict, StopReason> {
-    let mut facts = Facts::new(canonical, view, ssa, ops, handlers, sites, budget);
+    let mut facts = Facts::new(canonical, view, ssa, ops, pool, handlers, sites, budget);
     facts.charge(current.bci())?;
     match guarded(&mut facts, profile, current)? {
         Some(verdict) => Ok(verdict),
@@ -1678,36 +1830,40 @@ fn guarded(
     }
     if FINALLY.admits(profile) {
         if let Some(plan) = prove_local_increment_loop_finally(facts, current)? {
-            return Ok(Some(Verdict::Claimed(plan)));
+            return Ok(Some(Verdict::Claimed(Box::new(plan))));
         }
         if let Some(plan) = prove_nullable_resource_finally(facts, current)? {
-            return Ok(Some(Verdict::Claimed(plan)));
+            return Ok(Some(Verdict::Claimed(Box::new(plan))));
         }
         if let Some(plan) = prove_flag_conditional_finally(facts, current)? {
-            return Ok(Some(Verdict::Claimed(plan)));
+            return Ok(Some(Verdict::Claimed(Box::new(plan))));
         }
         if let Some(plan) = prove_local_null_conditional_finally(facts, current)? {
-            return Ok(Some(Verdict::Claimed(plan)));
+            return Ok(Some(Verdict::Claimed(Box::new(plan))));
         }
         if let Some(plan) = prove_segmented_null_lead_finally(facts, current)? {
-            return Ok(Some(Verdict::Claimed(plan)));
+            return Ok(Some(Verdict::Claimed(Box::new(plan))));
         }
         if let Some(plan) = prove_void_loop_finally(facts, current)? {
-            return Ok(Some(Verdict::Claimed(plan)));
+            return Ok(Some(Verdict::Claimed(Box::new(plan))));
         }
         if let Some(plan) = prove_empty_catch_call_finally(facts, current)? {
-            return Ok(Some(Verdict::Claimed(plan)));
+            return Ok(Some(Verdict::Claimed(Box::new(plan))));
         }
         if let Some(plan) = prove_nested_join_finally(facts, current)? {
-            return Ok(Some(Verdict::Claimed(plan)));
+            return Ok(Some(Verdict::Claimed(Box::new(plan))));
         }
-        if facts.handlers.len() == 3
-            && let Some(plan) = prove_shared_join_finally(facts, current)?
-        {
-            return Ok(Some(Verdict::Claimed(plan)));
+        if let Some(plan) = prove_shared_join_finally(facts, current)? {
+            return Ok(Some(Verdict::Claimed(Box::new(plan))));
         }
         if let Some(plan) = prove_shared_finally(facts, current, None)? {
-            return Ok(Some(Verdict::Claimed(plan)));
+            return Ok(Some(Verdict::Claimed(Box::new(plan))));
+        }
+        if let Some(plan) = prove_fragmented_shared_finally(facts, current)? {
+            return Ok(Some(Verdict::Claimed(Box::new(plan))));
+        }
+        if let Some(plan) = prove_abrupt_finally(facts, current)? {
+            return Ok(Some(Verdict::Claimed(Box::new(plan))));
         }
     }
     match resources(facts, profile, current)? {
@@ -1780,6 +1936,9 @@ pub(crate) struct Catches {
     pub(crate) inner: Option<Box<Catches>>,
     /// A proved, effect-free catch-all rethrow belonging to this ordinary try.
     pub(crate) transparent: Option<TransparentHandler>,
+    /// True when `javac` split this `try/catch` (without `finally`) across multiple disjoint
+    /// segments separated strictly by pure unconditional `goto` gaps leaving the protected body.
+    pub(crate) segmented: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1825,6 +1984,7 @@ pub(crate) fn catches(
     view: &NormalFlowView,
     ssa: &SsaTable,
     ops: &Operations,
+    pool: &[CpEntryFacts],
     handlers: &[ExceptionHandlerFact],
     fragmented: Option<&crate::fragmented_catch::FragmentedCatch>,
     visible_named_row: Option<u32>,
@@ -1841,7 +2001,7 @@ pub(crate) fn catches(
         .map(|instruction| instruction.bci());
     if handlers.len() == 2 && visible_named_row.is_none() {
         let sites = Sites::empty();
-        let mut facts = Facts::new(canonical, view, ssa, ops, handlers, &sites, budget);
+        let mut facts = Facts::new(canonical, view, ssa, ops, pool, handlers, &sites, budget);
         if let Some(shape) = transparent_empty_finally(&mut facts, current)? {
             return Ok(Some(shape));
         }
@@ -1852,7 +2012,7 @@ pub(crate) fn catches(
         && last.is_some_and(|last| handlers[0].start_bci <= last)
     {
         let sites = Sites::empty();
-        let mut facts = Facts::new(canonical, view, ssa, ops, handlers, &sites, budget);
+        let mut facts = Facts::new(canonical, view, ssa, ops, pool, handlers, &sites, budget);
         if let Some(site) = exception_only_catch(&mut facts, &handlers[0])? {
             return Ok(Some(Catches {
                 sites: vec![site],
@@ -1861,6 +2021,7 @@ pub(crate) fn catches(
                 lead: (current.bci(), handlers[0].start_bci),
                 inner: None,
                 transparent: None,
+                segmented: false,
             }));
         }
     }
@@ -1886,7 +2047,7 @@ pub(crate) fn catches(
             return Ok(None);
         }
         let sites = Sites::empty();
-        let facts = Facts::new(canonical, view, ssa, ops, handlers, &sites, budget);
+        let facts = Facts::new(canonical, view, ssa, ops, pool, handlers, &sites, budget);
         let Some(sites) = clause_sites(&facts, &[row]) else {
             return Ok(None);
         };
@@ -1897,6 +2058,7 @@ pub(crate) fn catches(
             lead: (current.bci(), row.start_bci),
             inner: None,
             transparent: None,
+            segmented: false,
         }));
     }
     // How one set of rows reads as **clauses**: every range begins at one instruction, and there are
@@ -1927,7 +2089,7 @@ pub(crate) fn catches(
     // rule can say which of them are its own, and the reading left over is what this statement
     // writes. Both answer `None` for a block the rules own and do not present.
     let sites = crate::init::Sites::empty();
-    let mut facts = Facts::new(canonical, view, ssa, ops, handlers, &sites, budget);
+    let mut facts = Facts::new(canonical, view, ssa, ops, pool, handlers, &sites, budget);
     let (named, (start, ends)): (Vec<&ExceptionHandlerFact>, (u32, Vec<u32>)) =
         match clauses_of(&rows_here) {
             Some(plain) => {
@@ -1943,10 +2105,44 @@ pub(crate) fn catches(
                             return Ok(None);
                         };
                         if reading.1 == plain.1 && clauses.len() == rows_here.len() {
-                            // The rule claimed a block whose rows read as clauses already, without
-                            // taking one of them for itself: no `try (…)` header is part of this
-                            // reading, and the block keeps today's answer.
-                            return Ok(None);
+                            // If `plan` is a strictly contained inner guarded construct (such as
+                            // an inner `try/finally` inside an outer `try/catch` sharing the same
+                            // entry BCI) and every outer named row has a strictly higher ordinal
+                            // than every inner row owned by `plan`, let `catches` claim the outer
+                            // `try/catch` first so `Walker` recovers the inner guard inside the
+                            // outer `try` body.
+                            let outer_start = reading.0;
+                            let outer_innermost_end = reading.1[0];
+                            let owned_strictly_inside = plan.enclosing().is_none()
+                                && !plan.owned().is_empty()
+                                && plan.owned().iter().all(|block| {
+                                    outer_start <= block.bci()
+                                        && facts.end_of(block) <= outer_innermost_end
+                                });
+                            let inner_max_ordinal = facts
+                                .handlers
+                                .iter()
+                                .filter(|row| {
+                                    !clauses.iter().any(|outer| outer.ordinal == row.ordinal)
+                                        && plan
+                                            .owned()
+                                            .iter()
+                                            .any(|block| block.bci() == row.handler_bci)
+                                        && outer_start <= row.start_bci
+                                        && row.end_bci <= outer_innermost_end
+                                })
+                                .map(|row| row.ordinal)
+                                .max();
+                            let outer_dominates_order =
+                                inner_max_ordinal.is_some_and(|inner_max| {
+                                    clauses.iter().all(|outer| outer.ordinal > inner_max)
+                                });
+                            if !(owned_strictly_inside && outer_dominates_order) {
+                                // The rule claimed a block whose rows read as clauses already,
+                                // without taking one of them for itself: no `try (…)` header is
+                                // part of this reading, and the block keeps today's answer.
+                                return Ok(None);
+                            }
                         }
                         (clauses, reading)
                     }
@@ -1979,9 +2175,25 @@ pub(crate) fn catches(
     };
     match ends.as_slice() {
         [end] => {
-            let Some(sites) = clause_sites(&facts, &rows_of(*end)) else {
+            let first_rows = rows_of(*end);
+            let Some(mut sites) = clause_sites(&facts, &first_rows) else {
                 return Ok(None);
             };
+            if fragmented.is_none()
+                && let Some((last_end, segmented_sites)) =
+                    segmented_named_catch(&mut facts, start, *end, &sites)?
+            {
+                return Ok(Some(Catches {
+                    sites: segmented_sites,
+                    join: join_after(&facts, last_end),
+                    protected_end: last_end,
+                    lead,
+                    inner: None,
+                    transparent: None,
+                    segmented: true,
+                }));
+            }
+            sites.shrink_to_fit();
             Ok(Some(Catches {
                 sites,
                 join: join_after(&facts, *end),
@@ -1989,6 +2201,7 @@ pub(crate) fn catches(
                 lead,
                 inner: None,
                 transparent: None,
+                segmented: false,
             }))
         }
         [inner_end, outer_end] => {
@@ -2002,8 +2215,12 @@ pub(crate) fn catches(
             let Some(outer_sites) = clause_sites(&facts, &outer) else {
                 return Ok(None);
             };
-            // The outer statement's body **is** the inner statement, so the code after the outer
-            // `try` is the code after the inner one: both levels state that join.
+            // The outer statement's body is the inner statement **and the code after it, up to the
+            // outer range's end**: the outer join is read off that end's own transfer. When that
+            // end is no transfer, the body has no normal exit of its own — unless the inner join
+            // lies past the outer range, which is `javac`'s glue `goto` for an outer body that *is*
+            // the inner statement (the glue sits after the outer handler): then both levels state
+            // the inner join, and the walk reads through it.
             let inner_join = join_after(&facts, *inner_end);
             let join = fragmented
                 .filter(|proof| {
@@ -2011,7 +2228,13 @@ pub(crate) fn catches(
                         && inner.iter().all(|row| row.ordinal == proof.inner_row)
                 })
                 .map(|proof| proof.outer_join.clone())
-                .or_else(|| inner_join.clone());
+                .or_else(|| join_after(&facts, *outer_end))
+                .or_else(|| {
+                    inner_join
+                        .as_ref()
+                        .filter(|join| join.bci() >= *outer_end)
+                        .cloned()
+                });
             Ok(Some(Catches {
                 sites: outer_sites,
                 join: join.clone(),
@@ -2024,12 +2247,144 @@ pub(crate) fn catches(
                     lead,
                     inner: None,
                     transparent: None,
+                    segmented: false,
                 })),
                 transparent: None,
+                segmented: false,
             }))
         }
         _ => Ok(None),
     }
+}
+
+/// Coalesces a `try/catch` (without `finally`) whose protected range `javac` split into `m >= 2`
+/// disjoint sorted segments separated strictly by pure unprotected `goto`/`goto_w` transfer gaps
+/// (e.g., labeled `break`/`continue` leaving an inner loop inside `try/catch`).
+fn segmented_named_catch(
+    facts: &mut Facts<'_>,
+    start: u32,
+    first_end: u32,
+    base_sites: &[CatchSite],
+) -> Result<Option<(u32, Vec<CatchSite>)>, StopReason> {
+    if base_sites.is_empty() {
+        return Ok(None);
+    }
+    let Some(min_handler_bci) = base_sites.iter().map(|site| site.handler.bci()).min() else {
+        return Ok(None);
+    };
+    if first_end >= min_handler_bci {
+        return Ok(None);
+    }
+    let expected_signature: Vec<(u32, Vec<u16>)> = base_sites
+        .iter()
+        .map(|site| {
+            let CatchTypes::Named(types) = &site.types else {
+                return (u32::MAX, Vec::new());
+            };
+            (site.handler.bci(), types.clone())
+        })
+        .collect();
+    if expected_signature
+        .iter()
+        .any(|(handler, types)| *handler == u32::MAX || types.is_empty())
+    {
+        return Ok(None);
+    }
+    let handler_bcis: BTreeSet<u32> = expected_signature.iter().map(|(h, _)| *h).collect();
+    // Collect all named rows targeting any of our clause handlers inside `[start, min_handler_bci)`.
+    let mut by_segment: BTreeMap<(u32, u32), Vec<&ExceptionHandlerFact>> = BTreeMap::new();
+    for row in facts.handlers {
+        if row.catch_type_index.is_some()
+            && handler_bcis.contains(&row.handler_bci)
+            && row.start_bci >= start
+            && row.end_bci <= min_handler_bci
+        {
+            by_segment
+                .entry((row.start_bci, row.end_bci))
+                .or_default()
+                .push(row);
+        }
+    }
+    if by_segment.len() < 2 {
+        return Ok(None);
+    }
+    let segments: Vec<(u32, u32)> = by_segment.keys().copied().collect();
+    if segments[0] != (start, first_end) {
+        return Ok(None);
+    }
+    if segments.iter().any(|(s, e)| s >= e)
+        || segments.windows(2).any(|pair| pair[0].1 >= pair[1].0)
+    {
+        return Ok(None);
+    }
+    let last_end = segments.last().unwrap().1;
+    // Reject if ANY other row (such as a catch-all `finally` or unrelated catch) overlaps
+    // `[start, last_end)`.
+    let all_segment_ordinals: BTreeSet<u32> = by_segment
+        .values()
+        .flat_map(|rows| rows.iter().map(|row| row.ordinal))
+        .collect();
+    for row in facts.handlers {
+        if !all_segment_ordinals.contains(&row.ordinal)
+            && row.start_bci < last_end
+            && row.end_bci > start
+        {
+            return Ok(None);
+        }
+    }
+    // Every segment must produce the exact same ordered `(handler, catch_types)` clauses.
+    let mut merged = base_sites.to_vec();
+    for (seg_idx, seg) in segments.iter().enumerate() {
+        let rows = &by_segment[seg];
+        let Some(seg_sites) = clause_sites(facts, rows) else {
+            return Ok(None);
+        };
+        if seg_sites.len() != base_sites.len() {
+            return Ok(None);
+        }
+        for (idx, (seg_site, base_site)) in seg_sites.iter().zip(base_sites.iter()).enumerate() {
+            if seg_site.handler != base_site.handler
+                || seg_site.types != base_site.types
+                || seg_site.parameter != base_site.parameter
+            {
+                return Ok(None);
+            }
+            if seg_idx > 0 {
+                merged[idx].rows.extend(seg_site.rows.iter().copied());
+            }
+        }
+    }
+    // Every gap `(S_i.1, S_{i+1}.0)` must consist strictly of pure unprotected `goto`/`goto_w`
+    // instructions targeting outside `[start, last_end)` (zero side effects, zero may-throw).
+    for pair in segments.windows(2) {
+        let gap = (pair[0].1, pair[1].0);
+        let gap_bcis = facts.bcis(gap);
+        if gap_bcis.is_empty() {
+            return Ok(None);
+        }
+        for bci in gap_bcis {
+            facts.charge(bci)?;
+            if !facts.covering(bci).is_empty()
+                || facts.op(bci) != Some(&Operation::Transfer)
+                || !facts
+                    .step(bci)
+                    .is_some_and(|step| matches!(step.instruction.opcode(), 0xa7 | 0xc8))
+            {
+                return Ok(None);
+            }
+            let Some(block) = facts.block_of(bci) else {
+                return Ok(None);
+            };
+            let succs = facts.view.successor_ids(block);
+            let [target] = succs.as_slice() else {
+                return Ok(None);
+            };
+            if start <= target.bci() && target.bci() < last_end {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some((last_end, merged)))
 }
 
 /// Whether two protected ranges that begin at one instruction are one `try`'s nesting.
@@ -2095,13 +2450,14 @@ fn clause_sites(facts: &Facts<'_>, rows: &[&ExceptionHandlerFact]) -> Option<Vec
         // so does a handler that came back after another one — the table's order is the priority the
         // clauses state, and merging across it would hand an exception to the wrong body.
         match sites.last_mut() {
-            Some(site)
-                if site.handler == handler
-                    && matches!(&site.types, CatchTypes::Named(indices) if !indices.contains(&type_index)) =>
-            {
-                if let CatchTypes::Named(indices) = &mut site.types {
-                    indices.push(type_index);
+            Some(site) if site.handler == handler => {
+                let CatchTypes::Named(indices) = &mut site.types else {
+                    return None;
+                };
+                if indices.contains(&type_index) {
+                    return None;
                 }
+                indices.push(type_index);
                 site.rows.push(row.ordinal);
             }
             _ => sites.push(CatchSite {
@@ -2161,23 +2517,31 @@ fn join_after(facts: &Facts<'_>, end_bci: u32) -> Option<CanonicalBlockId> {
 /// classes — and neither is a clause this slice states. A catch-all row is no clause under either
 /// reading: the catch-all a compiler winds around a construct is the `finally` and TWR semantics
 /// another certificate owns, and this rule keeps it unexplained.
+struct ProvedEnclosingClause {
+    parameter: u16,
+    blocks: Vec<CanonicalBlockId>,
+    structured: bool,
+}
+
 struct Enclosure<'a> {
     /// Every row the presentation writes around the statement: the whole-construct clause when one
     /// proves, and otherwise the split clause rows.
     clauses: Vec<&'a ExceptionHandlerFact>,
-    /// The whole-construct clause: its row and the parameter slot the handler's binding store
-    /// fills.
-    enclosing: Option<(&'a ExceptionHandlerFact, u16)>,
+    /// The whole-construct clause: its row and proved handler parameter/blocks.
+    enclosing: Option<(&'a ExceptionHandlerFact, ProvedEnclosingClause)>,
 }
 
 fn enclosing_clauses<'a>(
-    facts: &Facts<'a>,
+    facts: &mut Facts<'a>,
     current: &CanonicalBlockId,
+    // The statement's own first instruction: the first resource's initialisation. The block may
+    // hold statements written before it (the lead), which the clause does not cover — JLS
+    // 14.20.3 puts the initialisation inside the `try`, and nothing before it.
+    shape_start: u32,
     own: &[u32],
     handler_end: u32,
     continuation: Option<&CanonicalBlockId>,
 ) -> Option<Enclosure<'a>> {
-    let shape_start = current.bci();
     let own_handlers: Vec<u32> = facts
         .handlers
         .iter()
@@ -2185,21 +2549,32 @@ fn enclosing_clauses<'a>(
         .map(|row| row.handler_bci)
         .collect();
     // The whole-construct reading first: one row over the entire lowering, named, with a handler
-    // that is none of the shape's own and proves as the clause's one straight body.
+    // that is none of the shape's own and proves as either one straight block or a bounded
+    // single-entry handler region.
     let mut full_span = facts.handlers.iter().filter(|row| {
         row.catch_type_index.is_some()
             && row.start_bci <= shape_start
             && row.end_bci >= handler_end
             && !own_handlers.contains(&row.handler_bci)
     });
-    let enclosing = match (full_span.next(), full_span.next()) {
-        (Some(row), None) => enclosing_clause(facts, row, continuation).map(|clause| (row, clause)),
+    let single_full_row = match (full_span.next(), full_span.next()) {
+        (Some(row), None) => Some(row),
         _ => None,
     };
-    if let Some((row, parameter)) = enclosing {
+    let enclosing = single_full_row.and_then(|row| {
+        enclosing_clause(
+            facts,
+            row,
+            &[row.ordinal],
+            (shape_start, handler_end),
+            continuation,
+        )
+        .map(|clause| (row, clause))
+    });
+    if let Some((row, proved)) = enclosing {
         return Some(Enclosure {
             clauses: vec![row],
-            enclosing: Some((row, parameter)),
+            enclosing: Some((row, proved)),
         });
     }
     let last = facts
@@ -2217,39 +2592,129 @@ fn enclosing_clauses<'a>(
                 && !(row.start_bci <= shape_start && row.end_bci >= handler_end)
         })
         .collect();
-    let start = clauses.first()?.start_bci;
-    if clauses.iter().any(|row| row.start_bci != start) {
-        return None;
-    }
+    let start = clauses.first().map(|row| row.start_bci);
     let mut ends: Vec<u32> = clauses.iter().map(|row| row.end_bci).collect();
     ends.sort_unstable();
     ends.dedup();
-    if ends.len() > 2 {
-        return None;
+    let split = (start.is_some()
+        && clauses.iter().all(|row| Some(row.start_bci) == start)
+        && ends.len() <= 2)
+        .then_some(clauses.clone());
+    // The split reading is complete when no other named row of a foreign handler touches the
+    // lowering: a row it leaves out is the clause's own second piece, read by the split
+    // whole-construct reading below.
+    let complete = split.as_ref().is_some_and(|clauses| {
+        facts.handlers.iter().all(|row| {
+            row.catch_type_index.is_none()
+                || own_handlers.contains(&row.handler_bci)
+                || clauses.iter().any(|clause| clause.ordinal == row.ordinal)
+                || !(row.start_bci < handler_end && row.end_bci > shape_start)
+        })
+    });
+    if !complete
+        && let Some((rows, proved)) =
+            split_whole_construct(facts, shape_start, handler_end, &own_handlers, continuation)
+    {
+        return Some(Enclosure {
+            clauses: rows.clone(),
+            enclosing: Some((rows[0], proved)),
+        });
     }
-    Some(Enclosure {
+    split.map(|clauses| Enclosure {
         clauses,
         enclosing: None,
     })
 }
 
-/// Proves the one row wound around a whole lowering as the clause the statement presents.
-///
-/// The handler is one canonical block, the row's entry instruction is the binding store that names
-/// the clause's parameter, and the rest of the block is the statement whitelist plus the value
-/// `return` and the one discarded call ([`Facts::discarded_call_pop`]) — the statements a clause
-/// body presents as ordinary code, the call whose result the source drops (`log.append("E");`)
-/// among them exactly as the guarded body's own subset carries it, and nothing a branch, a loop or
-/// a second block would need (complex bodies follow [`catches`]' extension path in a later slice).
-/// The block's only normal continuation is the statement's own: a body that ends in a `return` has
-/// none, and one that falls through joins the code after the statement, where both paths converge.
-/// Anything else keeps the whole shape at the unexplained-row refusal the row held before this
-/// reading existed.
-fn enclosing_clause(
-    facts: &Facts<'_>,
-    row: &ExceptionHandlerFact,
+/// The **split whole-construct** reading: one clause whose protection javac wrote as several rows
+/// because the code between them cannot raise — `try (…) { return …; } catch (E e) { … }` protects
+/// the statement's own code up to the normal close as one range and the cleanup as another, the
+/// `iload; ireturn` between them being unprotected. The rows are one clause when they name one
+/// class and reach one handler, none of them is a full span of its own (that is the whole-construct
+/// reading above), the first begins no later than the resources' initialisation (JLS 14.20.3:
+/// the initialisation is inside the `try`), the last ends no earlier than the cleanup's rethrow
+/// and none ends past it, and every instruction between that may throw lies in one of them. The
+/// handler proves via [`enclosing_clause`].
+fn split_whole_construct<'a>(
+    facts: &mut Facts<'a>,
+    shape_start: u32,
+    handler_end: u32,
+    own_handlers: &[u32],
     continuation: Option<&CanonicalBlockId>,
-) -> Option<u16> {
+) -> Option<(Vec<&'a ExceptionHandlerFact>, ProvedEnclosingClause)> {
+    let mut rows: Vec<&ExceptionHandlerFact> = facts
+        .handlers
+        .iter()
+        .filter(|row| {
+            row.catch_type_index.is_some()
+                && row.start_bci < handler_end
+                && row.end_bci > shape_start
+                && !own_handlers.contains(&row.handler_bci)
+        })
+        .collect();
+    let (handler, catch_type) = (rows.first()?.handler_bci, rows.first()?.catch_type_index);
+    if rows
+        .iter()
+        .any(|row| row.handler_bci != handler || row.catch_type_index != catch_type)
+    {
+        return None;
+    }
+    rows.sort_by_key(|row| row.start_bci);
+    if rows[0].start_bci > shape_start
+        || rows.iter().any(|row| row.end_bci > handler_end)
+        || rows.last()?.end_bci < handler_end
+    {
+        return None;
+    }
+    for effect in facts.ssa.effects().instructions() {
+        facts.charge(effect.bci()).ok()?;
+        let bci = effect.bci();
+        if shape_start <= bci
+            && bci < handler_end
+            && effect.may_throw()
+            && !rows
+                .iter()
+                .any(|row| row.start_bci <= bci && bci < row.end_bci)
+        {
+            return None;
+        }
+    }
+    let allowed: Vec<u32> = rows.iter().map(|row| row.ordinal).collect();
+    let proved = enclosing_clause(
+        facts,
+        rows[0],
+        &allowed,
+        (shape_start, handler_end),
+        continuation,
+    )?;
+    Some((rows, proved))
+}
+
+/// Proves the one clause wound around a whole lowering as either a straight single block or a
+/// bounded single-entry handler region.
+///
+/// The fast path admits one canonical block whose entry instruction is a handler binding store,
+/// whose remaining instructions stay in the straight-line statement subset (plus `return` and
+/// [`Facts::discarded_call_pop`]), and whose only normal exit (if any) is `continuation`.
+///
+/// When the handler contains control flow (such as an `if` branch or multiple blocks), the general
+/// path admits a bounded single-entry subgraph rooted at `entry`:
+/// * `entry` starts at `row.handler_bci` with a verified [`handler_binding`] store and has no
+///   normal predecessors;
+/// * no foreign exception-table row targets `entry` or any interior block of the handler;
+/// * every interior block has all normal predecessors strictly inside the handler subgraph;
+/// * every normal edge leaving the handler subgraph lands at `continuation` (when present), and
+///   when `continuation` is `None`, all exits terminate inside the subgraph (`return`/`throw`);
+/// * no exception-table row overlaps any instruction in the handler subgraph, no monitor
+///   instruction or subroutine `Call` edge occurs inside it, and no handler block overlaps the
+///   guarded construct's `[shape_start, handler_end)` span.
+fn enclosing_clause(
+    facts: &mut Facts<'_>,
+    row: &ExceptionHandlerFact,
+    allowed_rows: &[u32],
+    forbidden_span: (u32, u32),
+    continuation: Option<&CanonicalBlockId>,
+) -> Option<ProvedEnclosingClause> {
     let entry = facts.row_handler(row)?;
     let steps = facts.in_block(&entry);
     let first = steps.first()?;
@@ -2259,23 +2724,117 @@ fn enclosing_clause(
     let Some(Operation::Store { slot }) = facts.op(row.handler_bci) else {
         return None;
     };
+    let parameter = *slot;
     if !handler_binding(facts, row.handler_bci) {
         return None;
     }
-    for step in steps.iter().skip(1) {
-        let carried = facts.statement_carried(step.bci())
+    if facts
+        .handlers
+        .iter()
+        .any(|other| other.handler_bci == row.handler_bci && !allowed_rows.contains(&other.ordinal))
+    {
+        return None;
+    }
+    let straight_body = steps.iter().skip(1).all(|step| {
+        facts.statement_carried(step.bci())
             || matches!(facts.op(step.bci()), Some(Operation::Return))
-            || facts.discarded_call_pop(step.bci());
-        if !carried {
+            || facts.discarded_call_pop(step.bci())
+    });
+    let straight_exit = match facts.view.successor_ids(&entry).as_slice() {
+        [] => true,
+        [one] => continuation.is_some_and(|join| one == join),
+        _ => false,
+    };
+    if straight_body && straight_exit {
+        return Some(ProvedEnclosingClause {
+            parameter,
+            blocks: vec![entry],
+            structured: false,
+        });
+    }
+    let entry_node = facts.view.index_of(&entry)?;
+    if !facts.view.predecessors(entry_node).is_empty() {
+        return None;
+    }
+    const MAX_HANDLER_BLOCKS: usize = 64;
+    let mut visited: BTreeSet<CanonicalBlockId> = BTreeSet::from([entry.clone()]);
+    let mut queue: std::collections::VecDeque<CanonicalBlockId> =
+        std::collections::VecDeque::from([entry.clone()]);
+    while let Some(block) = queue.pop_front() {
+        facts.charge(block.bci()).ok()?;
+        let block_end = facts.end_of(&block);
+        if block.bci() < forbidden_span.1 && block_end > forbidden_span.0 {
+            return None;
+        }
+        if block != entry
+            && facts
+                .handlers
+                .iter()
+                .any(|other| other.handler_bci == block.bci())
+        {
+            return None;
+        }
+        let bcis: Vec<u32> = facts
+            .in_block(&block)
+            .iter()
+            .map(|instruction| instruction.bci())
+            .collect();
+        for bci in bcis {
+            facts.charge(bci).ok()?;
+            if !facts.covering(bci).is_empty() {
+                return None;
+            }
+            match facts.op(bci) {
+                Some(Operation::Monitor { .. }) | None => return None,
+                Some(Operation::Other) if !facts.discarded_call_pop(bci) => return None,
+                _ => {}
+            }
+        }
+        for succ in facts.view.successor_ids(&block) {
+            if continuation.is_some_and(|join| succ == *join) {
+                continue;
+            }
+            if visited.insert(succ.clone()) {
+                if visited.len() > MAX_HANDLER_BLOCKS {
+                    return None;
+                }
+                queue.push_back(succ);
+            }
+        }
+    }
+    for edge in facts.canonical.edges() {
+        if visited.contains(edge.from()) {
+            facts.charge(edge.from().bci()).ok()?;
+            if matches!(edge.kind(), CanonicalEdgeKind::Call { .. }) {
+                return None;
+            }
+        }
+    }
+    let mut visited_nodes = BTreeSet::new();
+    for block in &visited {
+        visited_nodes.insert(facts.view.index_of(block)?);
+    }
+    for block in &visited {
+        if block == &entry {
+            continue;
+        }
+        let node = facts.view.index_of(block)?;
+        if facts
+            .view
+            .predecessors(node)
+            .iter()
+            .any(|pred| !visited_nodes.contains(pred))
+        {
             return None;
         }
     }
-    match facts.view.successor_ids(&entry).as_slice() {
-        [] => {}
-        [one] if continuation.is_some_and(|join| one == join) => {}
-        _ => return None,
-    }
-    Some(*slot)
+    let mut blocks: Vec<CanonicalBlockId> = visited.into_iter().collect();
+    blocks.sort_by_key(CanonicalBlockId::bci);
+    Some(ProvedEnclosingClause {
+        parameter,
+        blocks,
+        structured: true,
+    })
 }
 
 /// The block a statement's continuation really is: a join that is one pure `goto` is the compiler's

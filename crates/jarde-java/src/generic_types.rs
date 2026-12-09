@@ -182,16 +182,34 @@ fn bind_type<H: RecoveryHeaders>(
 
 /// Bind an actual class/method's own declared variables before their bounds, which permits
 /// recursive bounds. Method variables shadow class names by environment order, not by erasure.
+pub type DependencyOutcome<T, E> = std::result::Result<DependencyResult<T>, E>;
+pub type BoundTypeVariables = Vec<(Vec<u8>, usize)>;
+pub type DeclaredClassTypes = (DeclaredGenericTypes, usize, Vec<usize>);
+type ErasedMemberTypes = (Vec<usize>, Option<usize>);
+
+/// Borrowed type-parameter scope inputs for [`bind_declared_parameters`].
+#[derive(Clone, Copy)]
+pub struct DeclaredParametersInput<'a> {
+    pub header: &'a ReferenceClassHeader,
+    pub method: Option<(&'a [u8], &'a [u8])>,
+    pub parameters: &'a [TypeParameter],
+    pub erasures: &'a [TypeParameterErasure],
+    pub enclosing: &'a [(Vec<u8>, usize)],
+}
+
 pub fn bind_declared_parameters<H: RecoveryHeaders>(
     types: &mut DeclaredGenericTypes,
-    header: &ReferenceClassHeader,
-    method: Option<(&[u8], &[u8])>,
-    parameters: &[TypeParameter],
-    erasures: &[TypeParameterErasure],
-    enclosing: &[(Vec<u8>, usize)],
+    input: DeclaredParametersInput<'_>,
     headers: &mut H,
     budget: &mut Budget,
-) -> std::result::Result<DependencyResult<Vec<(Vec<u8>, usize)>>, H::Error> {
+) -> DependencyOutcome<BoundTypeVariables, H::Error> {
+    let DeclaredParametersInput {
+        header,
+        method,
+        parameters,
+        erasures,
+        enclosing,
+    } = input;
     if parameters.len() != erasures.len() {
         return Ok(DependencyResult::Unknown);
     }
@@ -264,7 +282,7 @@ pub fn declared_class_types<H: RecoveryHeaders>(
     header: &ReferenceClassHeader,
     headers: &mut H,
     budget: &mut Budget,
-) -> std::result::Result<DependencyResult<(DeclaredGenericTypes, usize, Vec<usize>)>, H::Error> {
+) -> DependencyOutcome<DeclaredClassTypes, H::Error> {
     let SymbolRef::Class { owner } = &actual_class.member else {
         return Ok(DependencyResult::Unknown);
     };
@@ -316,11 +334,13 @@ pub fn declared_class_types<H: RecoveryHeaders>(
     };
     let variables = match bind_declared_parameters(
         &mut types,
-        &selected,
-        None,
-        &signature.type_parameters,
-        erasures,
-        &[],
+        DeclaredParametersInput {
+            header: &selected,
+            method: None,
+            parameters: &signature.type_parameters,
+            erasures,
+            enclosing: &[],
+        },
         headers,
         budget,
     )? {
@@ -1089,6 +1109,7 @@ pub fn declared_method_declaration(
 
     const ACC_STATIC: u16 = 0x0008;
     const ACC_VARARGS: u16 = 0x0080;
+    const CONSTRUCTOR_FLAGS: u16 = 0x0001 | 0x0002 | 0x0004;
     const SUPPORTED_FLAGS: u16 =
         0x0001 | 0x0002 | 0x0004 | ACC_STATIC | 0x0010 | 0x0020 | 0x0100 | 0x0400 | 0x0800;
 
@@ -1120,20 +1141,24 @@ pub fn declared_method_declaration(
     }
 
     budget.poll()?;
-    if access_flags & !SUPPORTED_FLAGS != 0 || access_flags & ACC_VARARGS != 0 {
+    let is_constructor = raw_name == b"<init>";
+    if is_constructor {
+        if access_flags & !CONSTRUCTOR_FLAGS != 0
+            || (access_flags & CONSTRUCTOR_FLAGS).count_ones() > 1
+        {
+            return Ok(None);
+        }
+    } else if access_flags & !SUPPORTED_FLAGS != 0 || access_flags & ACC_VARARGS != 0 {
         return Ok(None);
     }
     let raw_name = JvmBytes(raw_name.to_vec());
-    let Some(source_name) = crate::names::source_method_name(&raw_name) else {
-        return Ok(None);
-    };
     let Some(declaration) = types.declaration.as_ref() else {
         return Ok(None);
     };
     let jarde_reader::model::SymbolRef::Method {
+        owner: declared_owner,
         name: declared_name,
         descriptor,
-        ..
     } = &declaration.member
     else {
         return Ok(None);
@@ -1141,9 +1166,34 @@ pub fn declared_method_declaration(
     if declared_name != &raw_name {
         return Ok(None);
     }
+    let source_name = if is_constructor {
+        if declared_owner.0.contains(&b'$') {
+            return Ok(None);
+        }
+        let simple = declared_owner
+            .0
+            .rsplit(|byte| *byte == b'/')
+            .next()
+            .unwrap_or(&declared_owner.0);
+        let Some(class_name) = crate::names::source_class_name(&JvmBytes(simple.to_vec())) else {
+            return Ok(None);
+        };
+        if !crate::names::is_source_identifier(&class_name) || class_name.contains('$') {
+            return Ok(None);
+        }
+        class_name
+    } else {
+        let Some(method_name) = crate::names::source_method_name(&raw_name) else {
+            return Ok(None);
+        };
+        method_name
+    };
     let Some(signature) = types.method_signature.as_ref() else {
         return Ok(None);
     };
+    if is_constructor && (types.result.is_some() || signature.result.is_some()) {
+        return Ok(None);
+    }
     let descriptor_facts = descriptor_facts(&descriptor.0, DescriptorKind::Method)?;
     let Some(expected_slots) = jarde_jvm::method_ir::parameter_positions(
         &descriptor_facts,
@@ -1318,27 +1368,177 @@ pub fn declared_method_declaration(
         ));
     }
 
-    let throws = if signature.throws.len() != physical_throws.len() {
+    fn is_throwable_node(
+        types: &DeclaredGenericTypes,
+        node: usize,
+        allow_class_vars: bool,
+        seen: &mut Vec<usize>,
+        budget: &mut Budget,
+    ) -> Result<bool> {
+        fn is_throwable_reference(ty: &Ty) -> bool {
+            matches!(
+                ty,
+                Ty::Reference {
+                    declaration: ResolvedMemberRef {
+                        member: SymbolRef::Class { owner },
+                        ..
+                    },
+                    arguments,
+                } if owner.0 == b"java/lang/Throwable" && arguments.is_empty()
+            )
+        }
+
+        budget.poll()?;
+        budget.observe_dependency_depth(seen.len() as u64)?;
+        budget.charge(Cost::AnalysisSteps, 1)?;
+        if seen.contains(&node) {
+            return Ok(false);
+        }
+        budget.charge(Cost::IrItems, 1)?;
+        seen.push(node);
+        let proved = match types.types.get(node) {
+            Some(ty @ Ty::Reference { .. }) => {
+                if is_throwable_reference(ty) {
+                    true
+                } else {
+                    let mut found = false;
+                    for &(from, ancestor) in &types.relations {
+                        budget.charge(Cost::AnalysisSteps, 1)?;
+                        if from == node
+                            && types
+                                .types
+                                .get(ancestor)
+                                .is_some_and(is_throwable_reference)
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                    found
+                }
+            }
+            Some(Ty::Variable { method, .. }) if allow_class_vars || method.is_some() => {
+                // In Java, `java.lang.Throwable` is a class, so no interface bound can
+                // extend it; a type variable is assignable to `Throwable` iff its first
+                // (class or type-variable) bound is proved assignable to `Throwable`.
+                // Static methods cannot reference out-of-scope class type parameters
+                // anywhere along the bound chain (`static <X extends E> void bad() throws X`).
+                let mut first_bound = None;
+                for (variable, bounds) in &types.bounds {
+                    budget.charge(Cost::AnalysisSteps, 1)?;
+                    if *variable == node {
+                        first_bound = bounds.first().copied();
+                        break;
+                    }
+                }
+                match first_bound {
+                    Some(bound) => is_throwable_node(types, bound, allow_class_vars, seen, budget)?,
+                    None => false,
+                }
+            }
+            _ => false,
+        };
+        seen.pop();
+        Ok(proved)
+    }
+
+    let throws = if signature.throws.is_empty() {
+        // JVMS §4.7.9.1 omits `^` throws entries from `Signature` when all declared
+        // exceptions are concrete classes listed in the physical `Exceptions` attribute.
+        physical_throws.to_vec()
+    } else if signature.throws.len() != physical_throws.len() {
         return Ok(None);
     } else {
+        // Lexical scope for throws type variables: method type parameters shadow class type
+        // parameters, and static methods exclude class type parameters.
+        let allow_class_vars = access_flags & ACC_STATIC == 0;
+        let visible_class_parameters = if allow_class_vars {
+            types.class_parameters.as_slice()
+        } else {
+            &[][..]
+        };
         let mut spelled = Vec::with_capacity(signature.throws.len());
         for (ty, physical) in signature.throws.iter().zip(physical_throws) {
-            let SignatureType::Class(class) = ty else {
-                return Ok(None);
-            };
-            if class.segments.len() != 1 || !class.segments[0].arguments.is_empty() {
-                return Ok(None);
+            budget.poll()?;
+            budget.charge(Cost::AnalysisSteps, 1)?;
+            match ty {
+                SignatureType::Class(class) => {
+                    if class.segments.len() != 1 || !class.segments[0].arguments.is_empty() {
+                        return Ok(None);
+                    }
+                    let spelling = crate::generic_source_proof::spell_ordinary_signature_type(
+                        ty, &erasures, budget, 0,
+                    )?;
+                    if &spelling != physical {
+                        return Ok(None);
+                    }
+                    spelled.push(spelling);
+                }
+                SignatureType::TypeVariable(var_name) => {
+                    let mut resolved_node = None;
+                    for &node in visible_class_parameters
+                        .iter()
+                        .chain(&types.method_parameters)
+                        .rev()
+                    {
+                        budget.poll()?;
+                        budget.charge(Cost::AnalysisSteps, 1)?;
+                        if let Some(Ty::Variable { name, .. }) = types.types.get(node)
+                            && name.0 == *var_name
+                        {
+                            resolved_node = Some(node);
+                            break;
+                        }
+                    }
+                    let Some(node) = resolved_node else {
+                        return Ok(None);
+                    };
+                    if !admissible_tree(types, node, budget, 0)? {
+                        return Ok(None);
+                    }
+                    let Some(Ty::Variable { erasure, .. }) = types.types.get(node) else {
+                        return Ok(None);
+                    };
+                    let Some(erased_internal) = erasure
+                        .0
+                        .strip_prefix(b"L")
+                        .and_then(|rest| rest.strip_suffix(b";"))
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(erased_spelling) =
+                        crate::names::source_class_name(&JvmBytes(erased_internal.to_vec()))
+                    else {
+                        return Ok(None);
+                    };
+                    if &erased_spelling != physical {
+                        return Ok(None);
+                    }
+                    if !is_throwable_node(types, node, allow_class_vars, &mut Vec::new(), budget)? {
+                        return Ok(None);
+                    }
+                    let Some(var_spelling) = crate::names::source_type_parameter_name(var_name)
+                    else {
+                        return Ok(None);
+                    };
+                    spelled.push(var_spelling.to_owned());
+                }
+                _ => return Ok(None),
             }
-            let spelling = crate::generic_source_proof::spell_ordinary_signature_type(
-                ty, &erasures, budget, 0,
-            )?;
-            if &spelling != physical {
-                return Ok(None);
-            }
-            spelled.push(spelling);
         }
         spelled
     };
+    if is_constructor {
+        return Ok(Some(
+            crate::generic_source_proof::format_generic_constructor_header(
+                access_flags,
+                &type_parameters,
+                &source_name,
+                &arguments,
+                &throws,
+            ),
+        ));
+    }
     Ok(Some(
         crate::generic_source_proof::format_generic_method_header(
             access_flags,
@@ -1545,6 +1745,54 @@ pub(crate) fn has_source_arguments(
             Some(Ty::Base(_)) | None => return Ok(false),
         }
     }
+}
+
+/// Whether the same declared Method contract has source arguments in any emitted call position.
+/// Every node is examined: each one is polled and charged its own analysis step, so a call whose
+/// application already answers yes still pays for its parameters and result and stays stoppable
+/// there, as the three separate reads the Builder and the report used to make.
+pub(crate) fn method_has_source_arguments(
+    types: &DeclaredGenericTypes,
+    application: usize,
+    parameters: &[usize],
+    result: Option<usize>,
+    budget: &mut Budget,
+) -> Result<bool> {
+    let mut typed = false;
+    for node in std::iter::once(application)
+        .chain(parameters.iter().copied())
+        .chain(result)
+    {
+        typed |= has_source_arguments(types, node, budget)?;
+    }
+    Ok(typed)
+}
+
+/// Whether the Builder writes this bound field through its declaring type application: the
+/// application or the field's own source type carries a type argument, or an instance read's
+/// actual receiver is typed. Every node is examined, so the step charges and cancellation points
+/// stay those of the three separate reads. The report reserves the declaring type's first segment
+/// under the same condition for a static field, where no receiver node exists.
+pub(crate) fn field_has_source_arguments(
+    types: &DeclaredGenericTypes,
+    member: &DeclaredGenericMemberTypes,
+    receiver_declared_type: Option<usize>,
+    budget: &mut Budget,
+) -> Result<bool> {
+    let DeclaredGenericMemberTypes::Field {
+        application, ty, ..
+    } = member
+    else {
+        return Ok(false);
+    };
+    let mut typed = false;
+    for node in [*application, *ty]
+        .into_iter()
+        .chain(receiver_declared_type)
+    {
+        typed |= has_source_arguments(types, node, budget)?;
+    }
+    Ok(typed)
 }
 
 /// Qualifying a member by its declaring type must not invalidate protected/private access.
@@ -2201,7 +2449,7 @@ fn bind_erased_member_types<H: RecoveryHeaders>(
     loader: &LoaderId,
     headers: &mut H,
     budget: &mut Budget,
-) -> std::result::Result<DependencyResult<(Vec<usize>, Option<usize>)>, H::Error> {
+) -> DependencyOutcome<ErasedMemberTypes, H::Error> {
     let wrapped;
     let descriptor = if field {
         budget.charge(Cost::IrItems, descriptor.len() as u64 + 2)?;
@@ -2461,16 +2709,26 @@ enum CallArgument {
 /// emitter checks the rendered expression for the literal. A missing or ambiguous reference
 /// proof returns `None`: the call's declared consumption stays unproved, and no other admission
 /// of the same method changes.
+#[derive(Clone, Copy)]
+struct InvokeTypingContext<'a> {
+    ssa: &'a jarde_jvm::method_ir::SsaTable,
+    operations: &'a crate::decode::Operations,
+    values: &'a BTreeMap<jarde_jvm::method_ir::ValueId, BTreeSet<usize>>,
+}
+
 fn invoke_argument_types(
-    ssa: &jarde_jvm::method_ir::SsaTable,
+    ctx: InvokeTypingContext<'_>,
     instruction: &jarde_jvm::method_ir::SsaInstruction,
     descriptor: &[u8],
     is_static: bool,
-    operations: &crate::decode::Operations,
-    values: &BTreeMap<jarde_jvm::method_ir::ValueId, BTreeSet<usize>>,
     types: &mut DeclaredGenericTypes,
     budget: &mut Budget,
 ) -> Result<Option<Vec<CallArgument>>> {
+    let InvokeTypingContext {
+        ssa,
+        operations,
+        values,
+    } = ctx;
     use jarde_jvm::method_ir::{Definition, Slot, Value};
     let Ok(facts) = jarde_reader::classfile::descriptor_facts(
         descriptor,
@@ -2607,7 +2865,7 @@ struct OverloadCandidate {
     descriptor: JvmBytes,
     formals: Vec<usize>,
     actual: bool,
-    public: bool,
+    cast_adaptable: bool,
 }
 
 /// Collect the substituted overload inventory once before trying any argument vector.
@@ -2619,6 +2877,7 @@ fn overload_inventory<H: RecoveryHeaders>(
     headers: &mut H,
     budget: &mut Budget,
 ) -> std::result::Result<DependencyResult<Option<Vec<OverloadCandidate>>>, H::Error> {
+    const ACC_PROTECTED: u16 = 0x0004;
     const ACC_VARARGS: u16 = 0x0080;
     let DeclaredGenericMemberTypes::Method {
         declaration,
@@ -2635,12 +2894,25 @@ fn overload_inventory<H: RecoveryHeaders>(
     else {
         return Ok(DependencyResult::Unknown);
     };
+    let is_constructor = name.0 == b"<init>";
     budget.charge(Cost::IrItems, descriptor.0.len() as u64)?;
-    let applications = match walk_hierarchy(types, lookup_application, None, headers, budget)? {
-        DependencyResult::Found(applications) => applications,
-        DependencyResult::Missing => return Ok(DependencyResult::Missing),
-        DependencyResult::Ambiguous => return Ok(DependencyResult::Ambiguous),
-        DependencyResult::Unknown => return Ok(DependencyResult::Unknown),
+    let applications = if is_constructor {
+        // JLS §8.8: constructors are not inherited; only constructors declared directly by
+        // the target application participate in overload resolution.
+        if !matches!(
+            types.types.get(lookup_application),
+            Some(Ty::Reference { .. })
+        ) {
+            return Ok(DependencyResult::Unknown);
+        }
+        vec![lookup_application]
+    } else {
+        match walk_hierarchy(types, lookup_application, None, headers, budget)? {
+            DependencyResult::Found(applications) => applications,
+            DependencyResult::Missing => return Ok(DependencyResult::Missing),
+            DependencyResult::Ambiguous => return Ok(DependencyResult::Ambiguous),
+            DependencyResult::Unknown => return Ok(DependencyResult::Unknown),
+        }
     };
     let mut original_found = false;
     let mut inventory = Vec::new();
@@ -2671,25 +2943,67 @@ fn overload_inventory<H: RecoveryHeaders>(
                 && header.definition == declaration.definition
                 && candidate.descriptor.raw() == descriptor;
             let public = candidate.access_flags & crate::facts::ACC_PUBLIC != 0;
-            // A private method declared by the class whose body we are typing is a real
-            // candidate: `invokespecial` of that method is not `super`, and its same-class
-            // siblings stay in the specificity check. A private method of any other class in
-            // the hierarchy is neither inherited nor accessible, so it is skipped instead of
-            // competing. Every other non-public target, and every bridge, still refuses the
-            // binding rather than being dropped as if it were absent.
-            let current_class_private = candidate.access_flags & crate::facts::ACC_PRIVATE != 0
-                && types.declaration.as_ref().is_some_and(|current| {
-                    current.loader == header.loader && current.definition == header.definition
-                });
             if candidate.access_flags & (crate::facts::ACC_BRIDGE | crate::facts::ACC_SYNTHETIC)
                 != 0
-                || (actual && !(public || current_class_private))
             {
                 return Ok(DependencyResult::Found(None));
             }
-            if candidate.access_flags & crate::facts::ACC_PRIVATE != 0 && !current_class_private {
-                continue;
-            }
+            let cast_adaptable = if is_constructor {
+                let protected = candidate.access_flags & ACC_PROTECTED != 0;
+                let private = candidate.access_flags & crate::facts::ACC_PRIVATE != 0;
+                if u8::from(public) + u8::from(protected) + u8::from(private) > 1 {
+                    return Ok(DependencyResult::Found(None));
+                }
+                let caller = types
+                    .declaration
+                    .as_ref()
+                    .and_then(|current| match &current.member {
+                        SymbolRef::Method { owner, .. } | SymbolRef::Class { owner } => {
+                            Some((&current.loader, &current.definition, owner.0.as_slice()))
+                        }
+                        _ => None,
+                    });
+                let same_class = caller.is_some_and(|(caller_loader, caller_def, _)| {
+                    *caller_loader == header.loader && *caller_def == header.definition
+                });
+                let same_package = caller.is_some_and(|(caller_loader, _, caller_owner)| {
+                    *caller_loader == header.loader
+                        && crate::source_proof::internal_package(caller_owner)
+                            == crate::source_proof::internal_package(&owner.0)
+                });
+                // JLS §6.6 constructor accessibility:
+                // - same class (`this(...)`): all non-bridge, non-synthetic constructors;
+                // - direct superclass (`super(...)`): `public`, `protected`, or same-loader
+                //   same-package package-private; `private` and cross-package package-private
+                //   are inaccessible (skip from competitors; refuse if `actual`).
+                let accessible = same_class || public || protected || (!private && same_package);
+                if !accessible {
+                    if actual {
+                        return Ok(DependencyResult::Found(None));
+                    }
+                    continue;
+                }
+                true
+            } else {
+                // A private method declared by the class whose body we are typing is a real
+                // candidate: `invokespecial` of that method is not `super`, and its same-class
+                // siblings stay in the specificity check. A private method of any other class in
+                // the hierarchy is neither inherited nor accessible, so it is skipped instead of
+                // competing. Every other non-public target, and every bridge, still refuses the
+                // binding rather than being dropped as if it were absent.
+                let current_class_private = candidate.access_flags & crate::facts::ACC_PRIVATE != 0
+                    && types.declaration.as_ref().is_some_and(|current| {
+                        current.loader == header.loader && current.definition == header.definition
+                    });
+                if actual && !(public || current_class_private) {
+                    return Ok(DependencyResult::Found(None));
+                }
+                if candidate.access_flags & crate::facts::ACC_PRIVATE != 0 && !current_class_private
+                {
+                    continue;
+                }
+                public
+            };
             // The inventory only models fixed-arity members.
             if candidate.access_flags & ACC_VARARGS != 0 {
                 return Ok(DependencyResult::Found(None));
@@ -2735,7 +3049,7 @@ fn overload_inventory<H: RecoveryHeaders>(
                 descriptor: candidate.descriptor.raw().clone(),
                 formals: candidate_parameters,
                 actual,
-                public,
+                cast_adaptable,
             });
         }
     }
@@ -2912,7 +3226,7 @@ fn plan_declared_call_binding<H: RecoveryHeaders>(
         DependencyResult::Ambiguous => return Ok(DependencyResult::Ambiguous),
         DependencyResult::Unknown => return Ok(DependencyResult::Unknown),
     }
-    if !inventory.iter().all(|candidate| candidate.public) {
+    if !inventory.iter().all(|candidate| candidate.cast_adaptable) {
         return Ok(DependencyResult::Found(None));
     }
     // Applicability already proved that the original arguments widen to these formals.
@@ -3059,11 +3373,13 @@ pub fn declared_method_types<H: RecoveryHeaders>(
     let class_variables = if let Some((signature, proof)) = &signatures.class {
         match bind_declared_parameters(
             &mut types,
-            &header,
-            None,
-            &signature.type_parameters,
-            &proof.type_parameters,
-            &[],
+            DeclaredParametersInput {
+                header: &header,
+                method: None,
+                parameters: &signature.type_parameters,
+                erasures: &proof.type_parameters,
+                enclosing: &[],
+            },
             headers,
             budget,
         )? {
@@ -3105,11 +3421,13 @@ pub fn declared_method_types<H: RecoveryHeaders>(
     let (syntax, variables) = if let Some((signature, proof)) = &signatures.methods[index] {
         let variables = match bind_declared_parameters(
             &mut types,
-            &header,
-            Some((&identity.name.0, &identity.descriptor.0)),
-            &signature.type_parameters,
-            &proof.type_parameters,
-            &class_variables,
+            DeclaredParametersInput {
+                header: &header,
+                method: Some((&identity.name.0, &identity.descriptor.0)),
+                parameters: &signature.type_parameters,
+                erasures: &proof.type_parameters,
+                enclosing: &class_variables,
+            },
             headers,
             budget,
         )? {
@@ -3802,7 +4120,7 @@ pub fn declared_value_types<H: RecoveryHeaders>(
                     }
                     continue;
                 }
-                let (symbol, use_kind, is_static) = match operations.get(bci) {
+                let (symbol, use_kind, is_static, is_this_init) = match operations.get(bci) {
                     Some(Operation::Field {
                         access,
                         is_static,
@@ -3821,6 +4139,7 @@ pub fn declared_value_types<H: RecoveryHeaders>(
                             ReferenceUse::FieldWrite
                         },
                         *is_static,
+                        false,
                     ),
                     Some(Operation::Invoke(target)) if target.raw_name().0 != b"<init>" => (
                         SymbolRef::Method {
@@ -3835,9 +4154,26 @@ pub fn declared_value_types<H: RecoveryHeaders>(
                             InvokeKind::Interface => ReferenceUse::InvokeInterface,
                         },
                         target.kind() == InvokeKind::Static,
+                        false,
                     ),
+                    Some(Operation::Invoke(target))
+                        if target.kind() == InvokeKind::Special
+                            && target.raw_name().0 == b"<init>" =>
+                    {
+                        (
+                            SymbolRef::Method {
+                                owner: target.raw_owner().clone(),
+                                name: target.raw_name().clone(),
+                                descriptor: target.raw_descriptor().clone(),
+                            },
+                            ReferenceUse::InvokeSpecial,
+                            false,
+                            true,
+                        )
+                    }
                     _ => continue,
                 };
+                let this_init_application;
                 let receiver = if is_static {
                     None
                 } else {
@@ -3850,13 +4186,30 @@ pub fn declared_value_types<H: RecoveryHeaders>(
                         })
                         .min_by_key(|(depth, _)| *depth)
                         .map(|(_, value)| value);
-                    let Some(nodes) = value
-                        .and_then(|value| values.get(&value))
-                        .filter(|nodes| !nodes.is_empty())
-                    else {
-                        continue;
-                    };
-                    Some(nodes)
+                    if is_this_init {
+                        // Admit `super(...)`/`this(...)` only on `Value::UninitializedThis` with a
+                        // bound `types.receiver`; `new Foo(...)` carries `Value::Uninitialized { bci }`
+                        // and must stay excluded.
+                        let Some(receiver_value) = value else {
+                            continue;
+                        };
+                        if !matches!(ssa.value(receiver_value).ty(), Value::UninitializedThis) {
+                            continue;
+                        }
+                        let Some(this_node) = types.receiver else {
+                            continue;
+                        };
+                        this_init_application = BTreeSet::from([this_node]);
+                        Some(&this_init_application)
+                    } else {
+                        let Some(nodes) = value
+                            .and_then(|value| values.get(&value))
+                            .filter(|nodes| !nodes.is_empty())
+                        else {
+                            continue;
+                        };
+                        Some(nodes)
+                    }
                 };
                 let declaration = if let Some(declaration) = resolved.get(&key) {
                     declaration.clone()
@@ -3948,12 +4301,14 @@ pub fn declared_value_types<H: RecoveryHeaders>(
                     } = &symbol
                     && physical == invoke_descriptor
                     && let Some(arguments) = invoke_argument_types(
-                        ssa,
+                        InvokeTypingContext {
+                            ssa,
+                            operations: &operations,
+                            values: &values,
+                        },
                         instruction,
                         &invoke_descriptor.0,
                         is_static,
-                        &operations,
-                        &values,
                         &mut types,
                         budget,
                     )?
@@ -4623,7 +4978,7 @@ mod declared_call_binding_private_tests {
         selected.add(b"flow/Arg", arg_header);
         selected.add(
             b"java/lang/Object",
-            header(&loader, object.clone(), None, Vec::new()),
+            header(loader, object.clone(), None, Vec::new()),
         );
         selected.add(
             CALLER,
@@ -4641,7 +4996,7 @@ mod declared_call_binding_private_tests {
             selected.add(
                 b"flow/Bead",
                 header(
-                    &loader,
+                    loader,
                     definition("bead"),
                     Some(b"java/lang/Object"),
                     Vec::new(),
@@ -5828,5 +6183,1490 @@ mod strict_invocation_widening_tests {
             conversion(&mut types, &mut headers, strings, string),
             DependencyResult::Found(false)
         ));
+    }
+}
+
+#[cfg(test)]
+mod method_source_arguments_step_tests {
+    use super::*;
+    use jarde_reader::budget::Limits;
+    use jarde_reader::model::{
+        ClassBytesId, Digest, PhysicalClassLocation, PhysicalDefinitionId, PhysicalVariant,
+        SnapshotId,
+    };
+
+    fn variable(types: &mut DeclaredGenericTypes, ordinal: usize) -> usize {
+        intern(
+            types,
+            Ty::Variable {
+                loader: LoaderId("step-loader".to_owned()),
+                owner: PhysicalDefinitionId {
+                    location: PhysicalClassLocation::StandaloneRoot {
+                        snapshot: SnapshotId("step".to_owned()),
+                    },
+                    class_bytes: ClassBytesId {
+                        digest: Digest("step".to_owned()),
+                        length: 1,
+                    },
+                    variant: PhysicalVariant::Base,
+                },
+                method: None,
+                ordinal,
+                name: JvmBytes(format!("T{ordinal}").into_bytes()),
+                erasure: JvmBytes(b"Ljava/lang/Object;".to_vec()),
+            },
+            &mut steps_budget(u64::MAX),
+        )
+        .expect("a variable node interns")
+    }
+
+    fn base(types: &mut DeclaredGenericTypes, descriptor: u8) -> usize {
+        intern(types, Ty::Base(descriptor), &mut steps_budget(u64::MAX))
+            .expect("a base node interns")
+    }
+
+    /// A budget whose only tight dimension is analysis steps: every node read is one step.
+    fn steps_budget(analysis_steps: u64) -> Budget {
+        Budget::new(Limits {
+            ir_items: 1 << 16,
+            analysis_steps,
+            dependency_depth: 32,
+            elapsed_millis: u64::MAX,
+            ..Limits::default()
+        })
+    }
+
+    /// An application that already answers yes does not end the walk: the next node is still
+    /// polled and charged, and that one step is what a one-step budget refuses and a two-step
+    /// budget admits.
+    #[test]
+    fn a_true_first_node_still_pays_for_the_next_node() {
+        let mut types = DeclaredGenericTypes::default();
+        let application = variable(&mut types, 0);
+        let parameter = base(&mut types, b'I');
+
+        let mut two_steps = steps_budget(2);
+        assert!(
+            method_has_source_arguments(
+                &types,
+                application,
+                std::slice::from_ref(&parameter),
+                None,
+                &mut two_steps
+            )
+            .expect("two nodes fit two analysis steps")
+        );
+        assert_eq!(two_steps.usage().analysis_steps, 2);
+
+        let mut one_step = steps_budget(1);
+        assert!(
+            matches!(
+                method_has_source_arguments(
+                    &types,
+                    application,
+                    std::slice::from_ref(&parameter),
+                    None,
+                    &mut one_step
+                ),
+                Err(jarde_reader::error::Error::BudgetExceeded { .. })
+            ),
+            "the second node's own step must be the one the budget refuses"
+        );
+        assert_eq!(one_step.usage().analysis_steps, 1);
+    }
+}
+
+#[cfg(test)]
+mod declared_throws_type_variable_tests {
+    use super::*;
+    use crate::facts::{ACC_PUBLIC, ACC_STATIC};
+    use jarde_reader::budget::Limits;
+    use jarde_reader::model::{
+        ClassBytesId, Digest, PhysicalClassLocation, PhysicalDefinitionId, PhysicalVariant,
+        SnapshotId,
+    };
+
+    fn limits() -> Limits {
+        Limits {
+            ir_items: 1 << 18,
+            ir_edges: 1 << 18,
+            analysis_steps: 1 << 18,
+            dependency_depth: 32,
+            nested_depth: 32,
+            elapsed_millis: u64::MAX,
+            ..Limits::default()
+        }
+    }
+
+    fn def(tag: &str) -> PhysicalDefinitionId {
+        PhysicalDefinitionId {
+            location: PhysicalClassLocation::StandaloneRoot {
+                snapshot: SnapshotId(tag.to_owned()),
+            },
+            class_bytes: ClassBytesId {
+                digest: Digest(tag.to_owned()),
+                length: 1,
+            },
+            variant: PhysicalVariant::Base,
+        }
+    }
+
+    fn class_ref(loader: &LoaderId, owner: &[u8], tag: &str) -> ResolvedMemberRef {
+        ResolvedMemberRef {
+            loader: loader.clone(),
+            definition: def(tag),
+            member: SymbolRef::Class {
+                owner: JvmBytes(owner.to_vec()),
+            },
+        }
+    }
+
+    fn add_class_node(
+        types: &mut DeclaredGenericTypes,
+        loader: &LoaderId,
+        owner: &[u8],
+        tag: &str,
+        budget: &mut Budget,
+    ) -> usize {
+        let decl = class_ref(loader, owner, tag);
+        types
+            .spellings
+            .push((JvmBytes(owner.to_vec()), decl.clone()));
+        let node = intern(
+            types,
+            Ty::Reference {
+                declaration: decl,
+                arguments: Vec::new(),
+            },
+            budget,
+        )
+        .unwrap();
+        types.admissible.push(node);
+        node
+    }
+
+    #[test]
+    fn declared_method_declaration_supports_throwable_and_subclass_type_variables_and_omitted_caret()
+     {
+        let mut budget = Budget::new(limits());
+        let loader = LoaderId("app".to_owned());
+        let owner_def = def("demo/Runner");
+
+        // 1. `<T, E extends Throwable> T run(T x) throws E`
+        {
+            let mut types = DeclaredGenericTypes::default();
+            let obj = add_class_node(
+                &mut types,
+                &loader,
+                b"java/lang/Object",
+                "Object",
+                &mut budget,
+            );
+            let thr = add_class_node(
+                &mut types,
+                &loader,
+                b"java/lang/Throwable",
+                "Throwable",
+                &mut budget,
+            );
+            let desc = b"(Ljava/lang/Object;)Ljava/lang/Object;";
+            let sig = jarde_reader::signature::parse_method_signature(
+                b"<T:Ljava/lang/Object;E:Ljava/lang/Throwable;>(TT;)TT;^TE;",
+                &mut budget,
+            )
+            .unwrap();
+            types.declaration = Some(ResolvedMemberRef {
+                loader: loader.clone(),
+                definition: owner_def.clone(),
+                member: SymbolRef::Method {
+                    owner: JvmBytes(b"demo/Runner".to_vec()),
+                    name: JvmBytes(b"run".to_vec()),
+                    descriptor: JvmBytes(desc.to_vec()),
+                },
+            });
+            types.method_signature = Some(sig);
+            let t_node = intern(
+                &mut types,
+                Ty::Variable {
+                    loader: loader.clone(),
+                    owner: owner_def.clone(),
+                    method: Some((JvmBytes(b"run".to_vec()), JvmBytes(desc.to_vec()))),
+                    ordinal: 0,
+                    name: JvmBytes(b"T".to_vec()),
+                    erasure: JvmBytes(b"Ljava/lang/Object;".to_vec()),
+                },
+                &mut budget,
+            )
+            .unwrap();
+            let e_node = intern(
+                &mut types,
+                Ty::Variable {
+                    loader: loader.clone(),
+                    owner: owner_def.clone(),
+                    method: Some((JvmBytes(b"run".to_vec()), JvmBytes(desc.to_vec()))),
+                    ordinal: 1,
+                    name: JvmBytes(b"E".to_vec()),
+                    erasure: JvmBytes(b"Ljava/lang/Throwable;".to_vec()),
+                },
+                &mut budget,
+            )
+            .unwrap();
+            types.method_parameters = vec![t_node, e_node];
+            types.bounds.push((t_node, vec![obj]));
+            types.bounds.push((e_node, vec![thr]));
+            types.admissible.extend([t_node, e_node]);
+            types.parameters = vec![(0, t_node)];
+            types.result = Some(t_node);
+
+            let decl = declared_method_declaration(
+                &types,
+                &[(0, "x".to_owned())],
+                b"run",
+                ACC_PUBLIC | ACC_STATIC,
+                &["java.lang.Throwable".to_owned()],
+                &mut budget,
+            )
+            .unwrap();
+            assert_eq!(
+                decl.as_deref(),
+                Some(
+                    "public static <T extends java.lang.Object, E extends java.lang.Throwable> T run(T x) throws E"
+                )
+            );
+
+            // Inadmissible E must refuse.
+            let mut inadmissible = types.clone();
+            inadmissible.admissible.retain(|n| *n != e_node);
+            assert!(
+                declared_method_declaration(
+                    &inadmissible,
+                    &[(0, "x".to_owned())],
+                    b"run",
+                    ACC_PUBLIC | ACC_STATIC,
+                    &["java.lang.Throwable".to_owned()],
+                    &mut budget,
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+
+        // 2. `<E extends IOException> void f() throws E` (Throwable proved via relations)
+        {
+            let mut types = DeclaredGenericTypes::default();
+            let thr = add_class_node(
+                &mut types,
+                &loader,
+                b"java/lang/Throwable",
+                "Throwable",
+                &mut budget,
+            );
+            let ioe = add_class_node(
+                &mut types,
+                &loader,
+                b"java/io/IOException",
+                "IOException",
+                &mut budget,
+            );
+            types.relations.push((ioe, thr));
+            let desc = b"()V";
+            let sig = jarde_reader::signature::parse_method_signature(
+                b"<E:Ljava/io/IOException;>()V^TE;",
+                &mut budget,
+            )
+            .unwrap();
+            types.declaration = Some(ResolvedMemberRef {
+                loader: loader.clone(),
+                definition: owner_def.clone(),
+                member: SymbolRef::Method {
+                    owner: JvmBytes(b"demo/Runner".to_vec()),
+                    name: JvmBytes(b"f".to_vec()),
+                    descriptor: JvmBytes(desc.to_vec()),
+                },
+            });
+            types.method_signature = Some(sig);
+            let e_node = intern(
+                &mut types,
+                Ty::Variable {
+                    loader: loader.clone(),
+                    owner: owner_def.clone(),
+                    method: Some((JvmBytes(b"f".to_vec()), JvmBytes(desc.to_vec()))),
+                    ordinal: 0,
+                    name: JvmBytes(b"E".to_vec()),
+                    erasure: JvmBytes(b"Ljava/io/IOException;".to_vec()),
+                },
+                &mut budget,
+            )
+            .unwrap();
+            types.method_parameters = vec![e_node];
+            types.bounds.push((e_node, vec![ioe]));
+            types.admissible.push(e_node);
+
+            let decl = declared_method_declaration(
+                &types,
+                &[],
+                b"f",
+                ACC_PUBLIC | ACC_STATIC,
+                &["java.io.IOException".to_owned()],
+                &mut budget,
+            )
+            .unwrap();
+            assert_eq!(
+                decl.as_deref(),
+                Some("public static <E extends java.io.IOException> void f() throws E")
+            );
+
+            // Physical throws mismatch must refuse.
+            assert!(
+                declared_method_declaration(
+                    &types,
+                    &[],
+                    b"f",
+                    ACC_PUBLIC | ACC_STATIC,
+                    &["java.lang.Exception".to_owned()],
+                    &mut budget,
+                )
+                .unwrap()
+                .is_none()
+            );
+
+            // Without proved Throwable supertype relation, must refuse!
+            let mut unproved_rel = types.clone();
+            unproved_rel.relations.clear();
+            assert!(
+                declared_method_declaration(
+                    &unproved_rel,
+                    &[],
+                    b"f",
+                    ACC_PUBLIC | ACC_STATIC,
+                    &["java.io.IOException".to_owned()],
+                    &mut budget,
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+
+        // 3. Concrete `<T> T f(T x) throws IOException` with omitted `^` in Signature
+        {
+            let mut types = DeclaredGenericTypes::default();
+            let obj = add_class_node(
+                &mut types,
+                &loader,
+                b"java/lang/Object",
+                "Object",
+                &mut budget,
+            );
+            let desc = b"(Ljava/lang/Object;)Ljava/lang/Object;";
+            let sig = jarde_reader::signature::parse_method_signature(
+                b"<T:Ljava/lang/Object;>(TT;)TT;",
+                &mut budget,
+            )
+            .unwrap();
+            types.declaration = Some(ResolvedMemberRef {
+                loader: loader.clone(),
+                definition: owner_def.clone(),
+                member: SymbolRef::Method {
+                    owner: JvmBytes(b"demo/Runner".to_vec()),
+                    name: JvmBytes(b"f".to_vec()),
+                    descriptor: JvmBytes(desc.to_vec()),
+                },
+            });
+            types.method_signature = Some(sig);
+            let t_node = intern(
+                &mut types,
+                Ty::Variable {
+                    loader: loader.clone(),
+                    owner: owner_def.clone(),
+                    method: Some((JvmBytes(b"f".to_vec()), JvmBytes(desc.to_vec()))),
+                    ordinal: 0,
+                    name: JvmBytes(b"T".to_vec()),
+                    erasure: JvmBytes(b"Ljava/lang/Object;".to_vec()),
+                },
+                &mut budget,
+            )
+            .unwrap();
+            types.method_parameters = vec![t_node];
+            types.bounds.push((t_node, vec![obj]));
+            types.admissible.push(t_node);
+            types.parameters = vec![(0, t_node)];
+            types.result = Some(t_node);
+
+            let decl = declared_method_declaration(
+                &types,
+                &[(0, "x".to_owned())],
+                b"f",
+                ACC_PUBLIC | ACC_STATIC,
+                &["java.io.IOException".to_owned()],
+                &mut budget,
+            )
+            .unwrap();
+            assert_eq!(
+                decl.as_deref(),
+                Some(
+                    "public static <T extends java.lang.Object> T f(T x) throws java.io.IOException"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn declared_method_declaration_refuses_forged_non_throwable_and_static_class_type_variable_throws()
+     {
+        let mut budget = Budget::new(limits());
+        let loader = LoaderId("app".to_owned());
+        let owner_def = def("demo/Forged");
+
+        // Counterexample 1: Forged `<T extends Object> void f() throws T` with `Exceptions: [java/lang/Object]`.
+        {
+            let mut types = DeclaredGenericTypes::default();
+            let obj = add_class_node(
+                &mut types,
+                &loader,
+                b"java/lang/Object",
+                "Object",
+                &mut budget,
+            );
+            let desc = b"()V";
+            let sig = jarde_reader::signature::parse_method_signature(
+                b"<T:Ljava/lang/Object;>()V^TT;",
+                &mut budget,
+            )
+            .unwrap();
+            types.declaration = Some(ResolvedMemberRef {
+                loader: loader.clone(),
+                definition: owner_def.clone(),
+                member: SymbolRef::Method {
+                    owner: JvmBytes(b"demo/Forged".to_vec()),
+                    name: JvmBytes(b"f".to_vec()),
+                    descriptor: JvmBytes(desc.to_vec()),
+                },
+            });
+            types.method_signature = Some(sig);
+            let t_node = intern(
+                &mut types,
+                Ty::Variable {
+                    loader: loader.clone(),
+                    owner: owner_def.clone(),
+                    method: Some((JvmBytes(b"f".to_vec()), JvmBytes(desc.to_vec()))),
+                    ordinal: 0,
+                    name: JvmBytes(b"T".to_vec()),
+                    erasure: JvmBytes(b"Ljava/lang/Object;".to_vec()),
+                },
+                &mut budget,
+            )
+            .unwrap();
+            types.method_parameters = vec![t_node];
+            types.bounds.push((t_node, vec![obj]));
+            types.admissible.push(t_node);
+
+            assert!(
+                declared_method_declaration(
+                    &types,
+                    &[],
+                    b"f",
+                    ACC_PUBLIC | ACC_STATIC,
+                    &["java.lang.Object".to_owned()],
+                    &mut budget,
+                )
+                .unwrap()
+                .is_none(),
+                "forged non-Throwable type variable in throws must be refused"
+            );
+        }
+
+        // Counterexample 2: `static` method referencing class-level `<E extends Throwable>` in throws.
+        {
+            let mut types = DeclaredGenericTypes::default();
+            let thr = add_class_node(
+                &mut types,
+                &loader,
+                b"java/lang/Throwable",
+                "Throwable",
+                &mut budget,
+            );
+            let desc = b"()V";
+            let sig =
+                jarde_reader::signature::parse_method_signature(b"()V^TE;", &mut budget).unwrap();
+            types.declaration = Some(ResolvedMemberRef {
+                loader: loader.clone(),
+                definition: owner_def.clone(),
+                member: SymbolRef::Method {
+                    owner: JvmBytes(b"demo/Forged".to_vec()),
+                    name: JvmBytes(b"g".to_vec()),
+                    descriptor: JvmBytes(desc.to_vec()),
+                },
+            });
+            types.method_signature = Some(sig);
+            let class_e = intern(
+                &mut types,
+                Ty::Variable {
+                    loader: loader.clone(),
+                    owner: owner_def.clone(),
+                    method: None,
+                    ordinal: 0,
+                    name: JvmBytes(b"E".to_vec()),
+                    erasure: JvmBytes(b"Ljava/lang/Throwable;".to_vec()),
+                },
+                &mut budget,
+            )
+            .unwrap();
+            types.class_parameters = vec![class_e];
+            types.bounds.push((class_e, vec![thr]));
+            types.admissible.push(class_e);
+
+            // Static method MUST refuse referencing class-level E!
+            assert!(
+                declared_method_declaration(
+                    &types,
+                    &[],
+                    b"g",
+                    ACC_PUBLIC | ACC_STATIC,
+                    &["java.lang.Throwable".to_owned()],
+                    &mut budget,
+                )
+                .unwrap()
+                .is_none(),
+                "static method referencing class-level <E extends Throwable> must be refused"
+            );
+
+            // Instance method CAN reference class-level E!
+            assert_eq!(
+                declared_method_declaration(
+                    &types,
+                    &[],
+                    b"g",
+                    ACC_PUBLIC,
+                    &["java.lang.Throwable".to_owned()],
+                    &mut budget,
+                )
+                .unwrap()
+                .as_deref(),
+                Some("public void g() throws E")
+            );
+        }
+
+        // 3. Forged static method referencing class-level `<E extends Throwable>` indirectly via
+        //    bound chain: `static <X extends E> void bad() throws X` MUST be refused!
+        {
+            let mut types = DeclaredGenericTypes::default();
+            let recv = add_class_node(&mut types, &loader, b"demo/Runner", "Runner", &mut budget);
+            let thr = add_class_node(
+                &mut types,
+                &loader,
+                b"java/lang/Throwable",
+                "Throwable",
+                &mut budget,
+            );
+            let desc = b"()V";
+            let sig =
+                jarde_reader::signature::parse_method_signature(b"<X:TE;>()V^TX;", &mut budget)
+                    .unwrap();
+            let method_ref = ResolvedMemberRef {
+                loader: loader.clone(),
+                definition: owner_def.clone(),
+                member: SymbolRef::Method {
+                    owner: JvmBytes(b"demo/Runner".to_vec()),
+                    name: JvmBytes(b"bad".to_vec()),
+                    descriptor: JvmBytes(desc.to_vec()),
+                },
+            };
+            types.declaration = Some(method_ref);
+            types.method_signature = Some(sig);
+            let class_e = intern(
+                &mut types,
+                Ty::Variable {
+                    loader: loader.clone(),
+                    owner: owner_def.clone(),
+                    method: None,
+                    ordinal: 0,
+                    name: JvmBytes(b"E".to_vec()),
+                    erasure: JvmBytes(b"Ljava/lang/Throwable;".to_vec()),
+                },
+                &mut budget,
+            )
+            .unwrap();
+            let method_x = intern(
+                &mut types,
+                Ty::Variable {
+                    loader: loader.clone(),
+                    owner: owner_def.clone(),
+                    method: Some((JvmBytes(b"bad".to_vec()), JvmBytes(desc.to_vec()))),
+                    ordinal: 0,
+                    name: JvmBytes(b"X".to_vec()),
+                    erasure: JvmBytes(b"Ljava/lang/Throwable;".to_vec()),
+                },
+                &mut budget,
+            )
+            .unwrap();
+            types.class_parameters = vec![class_e];
+            types.method_parameters = vec![method_x];
+            types.bounds.push((class_e, vec![thr]));
+            types.bounds.push((method_x, vec![class_e]));
+            types.admissible.push(class_e);
+            types.admissible.push(method_x);
+
+            // Normal static method (`receiver = None`) MUST refuse.
+            assert!(
+                declared_method_declaration(
+                    &types,
+                    &[],
+                    b"bad",
+                    ACC_PUBLIC | ACC_STATIC,
+                    &["java.lang.Throwable".to_owned()],
+                    &mut budget,
+                )
+                .unwrap()
+                .is_none(),
+                "static <X extends E> void bad() throws X referencing class E via bound chain must be refused"
+            );
+
+            // Even if `receiver` is populated (bypassing `spell_declared_type`'s receiver gate),
+            // `is_throwable_node` MUST STILL reject class-level `E` on `ACC_STATIC` methods!
+            types.receiver = Some(recv);
+            assert!(
+                declared_method_declaration(
+                    &types,
+                    &[],
+                    b"bad",
+                    ACC_PUBLIC | ACC_STATIC,
+                    &["java.lang.Throwable".to_owned()],
+                    &mut budget,
+                )
+                .unwrap()
+                .is_none(),
+                "static <X extends E> void bad() throws X must be refused by is_throwable_node even with receiver set"
+            );
+
+            // Control: non-static `<X extends E> void bad() throws X` is in scope and valid!
+            assert_eq!(
+                declared_method_declaration(
+                    &types,
+                    &[],
+                    b"bad",
+                    ACC_PUBLIC,
+                    &["java.lang.Throwable".to_owned()],
+                    &mut budget,
+                )
+                .unwrap()
+                .as_deref(),
+                Some("public <X extends E> void bad() throws X")
+            );
+        }
+    }
+
+    #[test]
+    fn declared_method_declaration_spells_constructors_and_refuses_invalid_shapes() {
+        let mut budget = Budget::new(limits());
+        let loader = LoaderId("app".to_owned());
+        let owner_def = def("flow/Anchor");
+
+        let mut types = DeclaredGenericTypes::default();
+        let string = add_class_node(
+            &mut types,
+            &loader,
+            b"java/lang/String",
+            "String",
+            &mut budget,
+        );
+        let list_decl = class_ref(&loader, b"java/util/List", "List");
+        types
+            .spellings
+            .push((JvmBytes(b"java/util/List".to_vec()), list_decl.clone()));
+        let list_of_string = intern(
+            &mut types,
+            Ty::Reference {
+                declaration: list_decl,
+                arguments: vec![string],
+            },
+            &mut budget,
+        )
+        .unwrap();
+        types.admissible.push(list_of_string);
+
+        let desc = b"(Ljava/lang/String;Ljava/util/List;)V";
+        let sig = jarde_reader::signature::parse_method_signature(
+            b"(Ljava/lang/String;Ljava/util/List<Ljava/lang/String;>;)V",
+            &mut budget,
+        )
+        .unwrap();
+        types.declaration = Some(ResolvedMemberRef {
+            loader: loader.clone(),
+            definition: owner_def.clone(),
+            member: SymbolRef::Method {
+                owner: JvmBytes(b"flow/Anchor".to_vec()),
+                name: JvmBytes(b"<init>".to_vec()),
+                descriptor: JvmBytes(desc.to_vec()),
+            },
+        });
+        types.method_signature = Some(sig);
+        types.parameters = vec![(1, string), (2, list_of_string)];
+        let formals = [(1, "arg1".to_owned()), (2, "arg2".to_owned())];
+
+        assert_eq!(
+            declared_method_declaration(&types, &formals, b"<init>", ACC_PUBLIC, &[], &mut budget)
+                .unwrap()
+                .as_deref(),
+            Some("public Anchor(java.lang.String arg1, java.util.List<java.lang.String> arg2)")
+        );
+        assert_eq!(
+            declared_method_declaration(&types, &formals, b"<init>", 0, &[], &mut budget)
+                .unwrap()
+                .as_deref(),
+            Some("Anchor(java.lang.String arg1, java.util.List<java.lang.String> arg2)")
+        );
+        // Rejects non-constructor flags (static, varargs, multi-visibility).
+        for bad_flags in [
+            ACC_PUBLIC | ACC_STATIC,
+            ACC_PUBLIC | 0x0080,
+            0x0001 | 0x0002,
+        ] {
+            assert!(
+                declared_method_declaration(
+                    &types,
+                    &formals,
+                    b"<init>",
+                    bad_flags,
+                    &[],
+                    &mut budget,
+                )
+                .unwrap()
+                .is_none(),
+                "invalid constructor flags {bad_flags:#x} must be refused"
+            );
+        }
+        // Rejects nested class owners carrying `$`.
+        let mut nested = types.clone();
+        nested.declaration = Some(ResolvedMemberRef {
+            loader,
+            definition: owner_def,
+            member: SymbolRef::Method {
+                owner: JvmBytes(b"flow/Outer$Anchor".to_vec()),
+                name: JvmBytes(b"<init>".to_vec()),
+                descriptor: JvmBytes(desc.to_vec()),
+            },
+        });
+        assert!(
+            declared_method_declaration(&nested, &formals, b"<init>", ACC_PUBLIC, &[], &mut budget)
+                .unwrap()
+                .is_none(),
+            "nested constructor owner with `$` must be refused"
+        );
+    }
+}
+
+#[cfg(test)]
+mod declared_constructor_binding_tests {
+    use super::*;
+    use crate::facts::{ACC_PRIVATE, ACC_PUBLIC};
+    use crate::source_proof::GenericHeaderSignatures;
+    use jarde_reader::budget::Limits;
+    use jarde_reader::classfile::{AttributeShell, MemberHeader};
+    use jarde_reader::model::{
+        ClassBytesId, Digest, JvmString, PhysicalClassLocation, PhysicalDefinitionId,
+        PhysicalVariant, SnapshotId,
+    };
+    use std::sync::Arc;
+
+    const ACC_PROTECTED: u16 = 0x0004;
+    const ACC_VARARGS: u16 = 0x0080;
+
+    fn limits() -> Limits {
+        Limits {
+            ir_items: 1 << 18,
+            ir_edges: 1 << 18,
+            analysis_steps: 1 << 18,
+            dependency_depth: 32,
+            nested_depth: 32,
+            elapsed_millis: u64::MAX,
+            ..Limits::default()
+        }
+    }
+
+    fn def(name: &str) -> PhysicalDefinitionId {
+        PhysicalDefinitionId {
+            location: PhysicalClassLocation::StandaloneRoot {
+                snapshot: SnapshotId(name.to_owned()),
+            },
+            class_bytes: ClassBytesId {
+                digest: Digest(name.to_owned()),
+                length: 1,
+            },
+            variant: PhysicalVariant::Base,
+        }
+    }
+
+    fn ctor(descriptor: &str, access_flags: u16) -> MemberHeader {
+        MemberHeader {
+            name: JvmString::from_unicode("<init>"),
+            descriptor: JvmString::from_unicode(descriptor),
+            access_flags,
+            attributes: Vec::<AttributeShell>::new(),
+        }
+    }
+
+    fn make_header(
+        loader: &LoaderId,
+        owner: &str,
+        super_name: Option<&[u8]>,
+        class_sig: Option<&[u8]>,
+        ctors: Vec<(&str, u16, Option<&[u8]>)>,
+        budget: &mut Budget,
+    ) -> ReferenceClassHeader {
+        let class_signature = class_sig.map(|raw| {
+            let parsed = jarde_reader::signature::parse_class_signature(raw, budget).unwrap();
+            let proof = jarde_reader::signature::prove_class_signature_erasure(
+                &parsed,
+                super_name.unwrap_or(b"java/lang/Object"),
+                &[],
+                budget,
+            )
+            .unwrap();
+            (parsed, proof)
+        });
+        let class_erasures: &[TypeParameterErasure] = class_signature
+            .as_ref()
+            .map_or(&[], |(_, proof)| proof.type_parameters.as_slice());
+        let mut methods = Vec::new();
+        let mut method_sigs = Vec::new();
+        for (desc, flags, sig) in ctors {
+            methods.push(ctor(desc, flags));
+            if let Some(raw) = sig {
+                let parsed = jarde_reader::signature::parse_method_signature(raw, budget).unwrap();
+                let proof =
+                    jarde_reader::signature::prove_method_signature_erasure_with_class_scope(
+                        &parsed,
+                        desc.as_bytes(),
+                        &[],
+                        class_erasures,
+                        budget,
+                    )
+                    .unwrap();
+                method_sigs.push(Some((parsed, proof)));
+            } else {
+                method_sigs.push(None);
+            }
+        }
+        ReferenceClassHeader {
+            loader: loader.clone(),
+            definition: def(owner),
+            flags: ACC_PUBLIC,
+            super_name: super_name.map(Vec::from),
+            interfaces: Vec::new(),
+            fields: Vec::new(),
+            generic_signatures: Some(Arc::new(GenericHeaderSignatures {
+                class: class_signature,
+                fields: Vec::new(),
+                methods: method_sigs,
+            })),
+            methods,
+        }
+    }
+
+    struct Env {
+        loader: LoaderId,
+        headers: BTreeMap<(String, Vec<u8>), ReferenceClassHeader>,
+    }
+
+    impl Env {
+        fn new(budget: &mut Budget) -> Self {
+            let loader = LoaderId("app".to_owned());
+            let mut env = Self {
+                loader: loader.clone(),
+                headers: BTreeMap::new(),
+            };
+            env.add(
+                b"java/lang/Object",
+                make_header(
+                    &loader,
+                    "java/lang/Object",
+                    None,
+                    None,
+                    vec![("()V", ACC_PUBLIC, None)],
+                    budget,
+                ),
+            );
+            env.add(
+                b"java/lang/Number",
+                make_header(
+                    &loader,
+                    "java/lang/Number",
+                    Some(b"java/lang/Object"),
+                    None,
+                    vec![("()V", ACC_PUBLIC, None)],
+                    budget,
+                ),
+            );
+            env.add(
+                b"java/lang/Double",
+                make_header(
+                    &loader,
+                    "java/lang/Double",
+                    Some(b"java/lang/Number"),
+                    None,
+                    vec![("(D)V", ACC_PUBLIC, None)],
+                    budget,
+                ),
+            );
+            env.add(
+                b"java/lang/String",
+                make_header(
+                    &loader,
+                    "java/lang/String",
+                    Some(b"java/lang/Object"),
+                    None,
+                    vec![("()V", ACC_PUBLIC, None)],
+                    budget,
+                ),
+            );
+            env.add(
+                b"java/util/Comparator",
+                make_header(
+                    &loader,
+                    "java/util/Comparator",
+                    Some(b"java/lang/Object"),
+                    Some(b"<T:Ljava/lang/Object;>Ljava/lang/Object;"),
+                    vec![],
+                    budget,
+                ),
+            );
+            env
+        }
+
+        fn add(&mut self, owner: &[u8], header: ReferenceClassHeader) {
+            self.headers
+                .insert((header.loader.0.clone(), owner.to_vec()), header);
+        }
+
+        fn class_node(
+            &self,
+            types: &mut DeclaredGenericTypes,
+            owner: &[u8],
+            args: Vec<usize>,
+            budget: &mut Budget,
+        ) -> usize {
+            let header = &self.headers[&(self.loader.0.clone(), owner.to_vec())];
+            intern(
+                types,
+                Ty::Reference {
+                    declaration: ResolvedMemberRef {
+                        loader: header.loader.clone(),
+                        definition: header.definition.clone(),
+                        member: SymbolRef::Class {
+                            owner: JvmBytes(owner.to_vec()),
+                        },
+                    },
+                    arguments: args,
+                },
+                budget,
+            )
+            .unwrap()
+        }
+
+        fn ctor_ref(&self, owner: &[u8], descriptor: &[u8]) -> ResolvedMemberRef {
+            let header = &self.headers[&(self.loader.0.clone(), owner.to_vec())];
+            ResolvedMemberRef {
+                loader: header.loader.clone(),
+                definition: header.definition.clone(),
+                member: SymbolRef::Method {
+                    owner: JvmBytes(owner.to_vec()),
+                    name: JvmBytes(b"<init>".to_vec()),
+                    descriptor: JvmBytes(descriptor.to_vec()),
+                },
+            }
+        }
+    }
+
+    impl RecoveryHeaders for Env {
+        type Error = jarde_reader::error::Error;
+
+        fn caller_loader(&self) -> &LoaderId {
+            &self.loader
+        }
+
+        fn selected_from(
+            &mut self,
+            loader: &LoaderId,
+            owner: &[u8],
+            _budget: &mut Budget,
+        ) -> Result<DependencyResult<ReferenceClassHeader>> {
+            Ok(self
+                .headers
+                .get(&(loader.0.clone(), owner.to_vec()))
+                .cloned()
+                .map_or(DependencyResult::Missing, DependencyResult::Found))
+        }
+
+        fn selected_generic_from(
+            &mut self,
+            loader: &LoaderId,
+            owner: &[u8],
+            budget: &mut Budget,
+        ) -> Result<DependencyResult<ReferenceClassHeader>> {
+            self.selected_from(loader, owner, budget)
+        }
+
+        fn resolve_member(
+            &mut self,
+            symbol: &SymbolRef,
+            _use_kind: jarde_jvm::resolver::ReferenceUse,
+            _budget: &mut Budget,
+        ) -> Result<DependencyResult<ResolvedMemberRef>> {
+            let SymbolRef::Method {
+                owner,
+                name,
+                descriptor,
+            } = symbol
+            else {
+                return Ok(DependencyResult::Missing);
+            };
+            let Some(header) = self.headers.get(&(self.loader.0.clone(), owner.0.clone())) else {
+                return Ok(DependencyResult::Missing);
+            };
+            if header
+                .methods
+                .iter()
+                .any(|m| m.name.raw() == name && m.descriptor.raw() == descriptor)
+            {
+                Ok(DependencyResult::Found(ResolvedMemberRef {
+                    loader: header.loader.clone(),
+                    definition: header.definition.clone(),
+                    member: symbol.clone(),
+                }))
+            } else {
+                Ok(DependencyResult::Missing)
+            }
+        }
+
+        fn platform_unprovided(&mut self, _owner: &[u8], _budget: &mut Budget) -> Result<bool> {
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn constructor_overload_inventory_does_not_inherit_grandparent_and_enforces_jls_6_6_access() {
+        let mut budget = Budget::new(limits());
+        let mut env = Env::new(&mut budget);
+        let loader = env.loader.clone();
+
+        // Range<T> with package-private Range(T, T, Comparator<T>)
+        env.add(
+            b"pkg/Range",
+            make_header(
+                &loader,
+                "pkg/Range",
+                Some(b"java/lang/Object"),
+                Some(b"<T:Ljava/lang/Object;>Ljava/lang/Object;"),
+                vec![(
+                    "(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/Comparator;)V",
+                    0, // package-private
+                    Some(b"(TT;TT;Ljava/util/Comparator<TT;>;)V"),
+                )],
+                &mut budget,
+            ),
+        );
+        // NumberRange<N extends Number> extends Range<N> with public NumberRange(N, N, Comparator<N>)
+        env.add(
+            b"pkg/NumberRange",
+            make_header(
+                &loader,
+                "pkg/NumberRange",
+                Some(b"pkg/Range"),
+                Some(b"<N:Ljava/lang/Number;>Lpkg/Range<TN;>;"),
+                vec![(
+                    "(Ljava/lang/Number;Ljava/lang/Number;Ljava/util/Comparator;)V",
+                    ACC_PUBLIC,
+                    Some(b"(TN;TN;Ljava/util/Comparator<TN;>;)V"),
+                )],
+                &mut budget,
+            ),
+        );
+        // DoubleRange extends NumberRange<Double>
+        env.add(
+            b"pkg/DoubleRange",
+            make_header(
+                &loader,
+                "pkg/DoubleRange",
+                Some(b"pkg/NumberRange"),
+                Some(b"Lpkg/NumberRange<Ljava/lang/Double;>;"),
+                vec![("(Ljava/lang/Double;Ljava/lang/Double;)V", ACC_PRIVATE, None)],
+                &mut budget,
+            ),
+        );
+        // Cross-package subclass of Range<Double> trying to invoke package-private Range.<init>
+        env.add(
+            b"other/ForeignRange",
+            make_header(
+                &loader,
+                "other/ForeignRange",
+                Some(b"pkg/Range"),
+                Some(b"Lpkg/Range<Ljava/lang/Double;>;"),
+                vec![("(Ljava/lang/Double;Ljava/lang/Double;)V", ACC_PUBLIC, None)],
+                &mut budget,
+            ),
+        );
+
+        // 1. DoubleRange -> NumberRange<Double> -> Range<Double>: Range.<init> MUST NOT collide!
+        {
+            let mut types = DeclaredGenericTypes {
+                declaration: Some(env.ctor_ref(
+                    b"pkg/DoubleRange",
+                    b"(Ljava/lang/Double;Ljava/lang/Double;)V",
+                )),
+                ..DeclaredGenericTypes::default()
+            };
+            let this_node = env.class_node(&mut types, b"pkg/DoubleRange", vec![], &mut budget);
+            let dbl = env.class_node(&mut types, b"java/lang/Double", vec![], &mut budget);
+            let target = env.ctor_ref(
+                b"pkg/NumberRange",
+                b"(Ljava/lang/Number;Ljava/lang/Number;Ljava/util/Comparator;)V",
+            );
+            let DependencyResult::Found(member) =
+                declared_member_types(&mut types, this_node, &target, 4, &mut env, &mut budget)
+                    .unwrap()
+            else {
+                panic!("expected NumberRange<Double>.<init> member types");
+            };
+            let DeclaredGenericMemberTypes::Method { application, .. } = member else {
+                unreachable!()
+            };
+            let plan = plan_declared_call_binding(
+                &mut types,
+                &member,
+                application,
+                &[
+                    CallArgument::Type(dbl),
+                    CallArgument::Type(dbl),
+                    CallArgument::Null,
+                ],
+                &mut env,
+                &mut budget,
+            )
+            .unwrap();
+            let DependencyResult::Found(Some(plan)) = plan else {
+                panic!("DoubleRange super(Double, Double, null) must plan without collision");
+            };
+            assert_eq!(plan.len(), 3);
+            assert!(plan.iter().all(|arg| !arg.cast_to_formal));
+            assert_eq!(plan[2].source, DeclaredCallArgumentSource::NullLiteral);
+        }
+
+        // 2. NumberRange -> Range: same-package package-private super(...) MUST succeed!
+        {
+            let mut types = DeclaredGenericTypes {
+                declaration: Some(env.ctor_ref(
+                    b"pkg/NumberRange",
+                    b"(Ljava/lang/Number;Ljava/lang/Number;Ljava/util/Comparator;)V",
+                )),
+                ..DeclaredGenericTypes::default()
+            };
+            let dbl = env.class_node(&mut types, b"java/lang/Double", vec![], &mut budget);
+            let this_node = env.class_node(&mut types, b"pkg/NumberRange", vec![dbl], &mut budget);
+            let comp_dbl =
+                env.class_node(&mut types, b"java/util/Comparator", vec![dbl], &mut budget);
+            let target = env.ctor_ref(
+                b"pkg/Range",
+                b"(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/Comparator;)V",
+            );
+            let DependencyResult::Found(member) =
+                declared_member_types(&mut types, this_node, &target, 4, &mut env, &mut budget)
+                    .unwrap()
+            else {
+                panic!("expected Range<Double>.<init> member types");
+            };
+            let DeclaredGenericMemberTypes::Method { application, .. } = member else {
+                unreachable!()
+            };
+            let plan = plan_declared_call_binding(
+                &mut types,
+                &member,
+                application,
+                &[
+                    CallArgument::Type(dbl),
+                    CallArgument::Type(dbl),
+                    CallArgument::Type(comp_dbl),
+                ],
+                &mut env,
+                &mut budget,
+            )
+            .unwrap();
+            assert!(matches!(plan, DependencyResult::Found(Some(_))));
+        }
+
+        // 3. Cross-package subclass calling package-private Range.<init> MUST refuse Found(None)!
+        {
+            let mut types = DeclaredGenericTypes {
+                declaration: Some(env.ctor_ref(
+                    b"other/ForeignRange",
+                    b"(Ljava/lang/Double;Ljava/lang/Double;)V",
+                )),
+                ..DeclaredGenericTypes::default()
+            };
+            let this_node = env.class_node(&mut types, b"other/ForeignRange", vec![], &mut budget);
+            let dbl = env.class_node(&mut types, b"java/lang/Double", vec![], &mut budget);
+            let target = env.ctor_ref(
+                b"pkg/Range",
+                b"(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/Comparator;)V",
+            );
+            let DependencyResult::Found(member) =
+                declared_member_types(&mut types, this_node, &target, 4, &mut env, &mut budget)
+                    .unwrap()
+            else {
+                panic!("expected member types");
+            };
+            let DeclaredGenericMemberTypes::Method { application, .. } = member else {
+                unreachable!()
+            };
+            let plan = plan_declared_call_binding(
+                &mut types,
+                &member,
+                application,
+                &[
+                    CallArgument::Type(dbl),
+                    CallArgument::Type(dbl),
+                    CallArgument::Null,
+                ],
+                &mut env,
+                &mut budget,
+            )
+            .unwrap();
+            assert!(
+                matches!(plan, DependencyResult::Found(None)),
+                "cross-package package-private super(...) must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn constructor_protected_cross_package_overloaded_null_raw_super_and_varargs_guards() {
+        let mut budget = Budget::new(limits());
+        let mut env = Env::new(&mut budget);
+        let loader = env.loader.clone();
+
+        // Overloaded parent with protected (T, Comparator<T>), protected (T, String),
+        // private (T, Object) (inaccessible competitor!), and package-private (T, Number) (cross-pkg inaccessible!).
+        env.add(
+            b"base/OverParent",
+            make_header(
+                &loader,
+                "base/OverParent",
+                Some(b"java/lang/Object"),
+                Some(b"<T:Ljava/lang/Number;>Ljava/lang/Object;"),
+                vec![
+                    (
+                        "(Ljava/lang/Number;Ljava/util/Comparator;)V",
+                        ACC_PROTECTED,
+                        Some(b"(TT;Ljava/util/Comparator<TT;>;)V"),
+                    ),
+                    (
+                        "(Ljava/lang/Number;Ljava/lang/String;)V",
+                        ACC_PROTECTED,
+                        Some(b"(TT;Ljava/lang/String;)V"),
+                    ),
+                    (
+                        "(Ljava/lang/Number;Ljava/lang/Object;)V",
+                        ACC_PRIVATE,
+                        Some(b"(TT;Ljava/lang/Object;)V"),
+                    ),
+                    (
+                        "(Ljava/lang/Number;Ljava/lang/Number;)V",
+                        0, // package-private, inaccessible from `sub/*`
+                        Some(b"(TT;TT;)V"),
+                    ),
+                ],
+                &mut budget,
+            ),
+        );
+        env.add(
+            b"sub/Child",
+            make_header(
+                &loader,
+                "sub/Child",
+                Some(b"base/OverParent"),
+                Some(b"Lbase/OverParent<Ljava/lang/Double;>;"),
+                vec![("(Ljava/lang/Double;)V", ACC_PUBLIC, None)],
+                &mut budget,
+            ),
+        );
+        // Raw superclass child: `class RawChild extends OverParent` (no class Signature!)
+        env.add(
+            b"sub/RawChild",
+            make_header(
+                &loader,
+                "sub/RawChild",
+                Some(b"base/OverParent"),
+                None,
+                vec![("(Ljava/lang/Double;)V", ACC_PUBLIC, None)],
+                &mut budget,
+            ),
+        );
+        // Varargs parent constructor must refuse
+        env.add(
+            b"base/VarParent",
+            make_header(
+                &loader,
+                "base/VarParent",
+                Some(b"java/lang/Object"),
+                Some(b"<T:Ljava/lang/Number;>Ljava/lang/Object;"),
+                vec![
+                    ("(Ljava/lang/Number;)V", ACC_PUBLIC, Some(b"(TT;)V")),
+                    (
+                        "([Ljava/lang/Number;)V",
+                        ACC_PUBLIC | ACC_VARARGS,
+                        Some(b"([TT;)V"),
+                    ),
+                ],
+                &mut budget,
+            ),
+        );
+        env.add(
+            b"sub/VarChild",
+            make_header(
+                &loader,
+                "sub/VarChild",
+                Some(b"base/VarParent"),
+                Some(b"Lbase/VarParent<Ljava/lang/Double;>;"),
+                vec![("(Ljava/lang/Double;)V", ACC_PUBLIC, None)],
+                &mut budget,
+            ),
+        );
+        // Generic constructor `<U>` must refuse
+        env.add(
+            b"base/GenCtorParent",
+            make_header(
+                &loader,
+                "base/GenCtorParent",
+                Some(b"java/lang/Object"),
+                Some(b"<T:Ljava/lang/Number;>Ljava/lang/Object;"),
+                vec![(
+                    "(Ljava/lang/Number;Ljava/lang/Object;)V",
+                    ACC_PUBLIC,
+                    Some(b"<U:Ljava/lang/Object;>(TT;TU;)V"),
+                )],
+                &mut budget,
+            ),
+        );
+        env.add(
+            b"sub/GenCtorChild",
+            make_header(
+                &loader,
+                "sub/GenCtorChild",
+                Some(b"base/GenCtorParent"),
+                Some(b"Lbase/GenCtorParent<Ljava/lang/Double;>;"),
+                vec![("(Ljava/lang/Double;)V", ACC_PUBLIC, None)],
+                &mut budget,
+            ),
+        );
+
+        // 1. Cross-package protected overloaded super(x, null) -> casts position 1 to Comparator<Double>!
+        {
+            let mut types = DeclaredGenericTypes {
+                declaration: Some(env.ctor_ref(b"sub/Child", b"(Ljava/lang/Double;)V")),
+                ..DeclaredGenericTypes::default()
+            };
+            let this_node = env.class_node(&mut types, b"sub/Child", vec![], &mut budget);
+            let dbl = env.class_node(&mut types, b"java/lang/Double", vec![], &mut budget);
+            let target = env.ctor_ref(
+                b"base/OverParent",
+                b"(Ljava/lang/Number;Ljava/util/Comparator;)V",
+            );
+            let DependencyResult::Found(member) =
+                declared_member_types(&mut types, this_node, &target, 3, &mut env, &mut budget)
+                    .unwrap()
+            else {
+                panic!("expected OverParent<Double>.<init> member types");
+            };
+            let DeclaredGenericMemberTypes::Method { application, .. } = member else {
+                unreachable!()
+            };
+            let DependencyResult::Found(Some(plan)) = plan_declared_call_binding(
+                &mut types,
+                &member,
+                application,
+                &[CallArgument::Type(dbl), CallArgument::Null],
+                &mut env,
+                &mut budget,
+            )
+            .unwrap() else {
+                panic!("protected overloaded super(x, null) must plan cast disambiguation");
+            };
+            assert_eq!(plan.len(), 2);
+            assert!(!plan[0].cast_to_formal);
+            assert_eq!(plan[1].source, DeclaredCallArgumentSource::NullLiteral);
+            assert!(plan[1].cast_to_formal);
+        }
+
+        // 2. Raw superclass preserves JLS §4.8 raw erasure: parameters are [Number, Comparator], not [Double, Comparator<Double>]!
+        {
+            let mut types = DeclaredGenericTypes {
+                declaration: Some(env.ctor_ref(b"sub/RawChild", b"(Ljava/lang/Double;)V")),
+                ..DeclaredGenericTypes::default()
+            };
+            let this_node = env.class_node(&mut types, b"sub/RawChild", vec![], &mut budget);
+            let num = env.class_node(&mut types, b"java/lang/Number", vec![], &mut budget);
+            let raw_comp = env.class_node(&mut types, b"java/util/Comparator", vec![], &mut budget);
+            let target = env.ctor_ref(
+                b"base/OverParent",
+                b"(Ljava/lang/Number;Ljava/util/Comparator;)V",
+            );
+            let DependencyResult::Found(DeclaredGenericMemberTypes::Method {
+                parameters,
+                erased_parameters,
+                ..
+            }) = declared_member_types(&mut types, this_node, &target, 3, &mut env, &mut budget)
+                .unwrap()
+            else {
+                panic!("expected raw OverParent.<init> member types");
+            };
+            assert_eq!(parameters, vec![num, raw_comp]);
+            assert_eq!(parameters, erased_parameters);
+        }
+
+        // 3. ACC_VARARGS parent constructor refuses!
+        {
+            let mut types = DeclaredGenericTypes {
+                declaration: Some(env.ctor_ref(b"sub/VarChild", b"(Ljava/lang/Double;)V")),
+                ..DeclaredGenericTypes::default()
+            };
+            let this_node = env.class_node(&mut types, b"sub/VarChild", vec![], &mut budget);
+            let dbl = env.class_node(&mut types, b"java/lang/Double", vec![], &mut budget);
+            let target = env.ctor_ref(b"base/VarParent", b"(Ljava/lang/Number;)V");
+            let DependencyResult::Found(member) =
+                declared_member_types(&mut types, this_node, &target, 3, &mut env, &mut budget)
+                    .unwrap()
+            else {
+                panic!("expected VarParent.<init> member types");
+            };
+            let DeclaredGenericMemberTypes::Method { application, .. } = member else {
+                unreachable!()
+            };
+            let plan = plan_declared_call_binding(
+                &mut types,
+                &member,
+                application,
+                &[CallArgument::Type(dbl)],
+                &mut env,
+                &mut budget,
+            )
+            .unwrap();
+            assert!(matches!(plan, DependencyResult::Found(None)));
+        }
+
+        // 4. Generic constructor `<U>` refuses!
+        {
+            let mut types = DeclaredGenericTypes {
+                declaration: Some(env.ctor_ref(b"sub/GenCtorChild", b"(Ljava/lang/Double;)V")),
+                ..DeclaredGenericTypes::default()
+            };
+            let this_node = env.class_node(&mut types, b"sub/GenCtorChild", vec![], &mut budget);
+            let target = env.ctor_ref(
+                b"base/GenCtorParent",
+                b"(Ljava/lang/Number;Ljava/lang/Object;)V",
+            );
+            let member =
+                declared_member_types(&mut types, this_node, &target, 3, &mut env, &mut budget)
+                    .unwrap();
+            assert!(matches!(member, DependencyResult::Unknown));
+        }
     }
 }

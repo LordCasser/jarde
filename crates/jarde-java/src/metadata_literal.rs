@@ -7,7 +7,7 @@ use crate::report::{
 };
 use jarde_reader::classfile::{
     Base, ClassMemberFacts, CpEntryFacts, CpEntryKind, DescriptorKind, ElementConstantTag,
-    ElementValueFacts, ElementValuePairFacts, cp_entry, descriptor_facts,
+    ElementValueFacts, ElementValuePairFacts, ModuleFacts, cp_entry, descriptor_facts,
 };
 use jarde_reader::error::{Error, Result};
 use jarde_reader::model::{JvmBytes, JvmString};
@@ -482,16 +482,29 @@ pub enum TypeUseOwner {
     Method,
 }
 
+/// Borrowed member metadata context for spelling type-annotation uses.
+#[derive(Clone, Copy)]
+pub struct TypeAnnotationContext<'a> {
+    pub owner: TypeUseOwner,
+    pub descriptor: &'a [u8],
+    pub declarations: &'a MemberAnnotationUses,
+    pub parameter_declarations: Option<&'a ParameterAnnotationUses>,
+    pub parameter_count: Option<usize>,
+}
+
 pub fn spell_type_annotation_uses(
     mut uses: TypeAnnotationUses,
-    owner: TypeUseOwner,
-    descriptor: &[u8],
+    context: TypeAnnotationContext<'_>,
     pool: &[CpEntryFacts],
-    declarations: &MemberAnnotationUses,
-    parameter_declarations: Option<&ParameterAnnotationUses>,
-    parameter_count: Option<usize>,
     source_names: SourceClassNames<'_>,
 ) -> TypeAnnotationUses {
+    let TypeAnnotationContext {
+        owner,
+        descriptor,
+        declarations,
+        parameter_declarations,
+        parameter_count,
+    } = context;
     uses.parameter_uses = vec![Vec::new(); parameter_count.unwrap_or_default()];
     let declaration_types = declarations
         .attributes
@@ -847,10 +860,13 @@ pub fn proved_package_info_source(
     if !crate::names::legal_package_name(package_bytes) {
         return Err("package path is not a legal non-empty Java package name");
     }
-    if class_version != (52, 0) || facts.access_flags != 0x1600 {
-        return Err(
-            "classfile version or access flags are not the standard Java 8 package-info shape",
-        );
+    if !crate::facts::is_standard_classfile_at_least(
+        class_version.0,
+        class_version.1,
+        crate::facts::JAVA_5_MAJOR,
+    ) || facts.access_flags != 0x1600
+    {
+        return Err("classfile version or access flags are not the standard package-info shape");
     }
     if facts
         .super_class
@@ -901,5 +917,176 @@ pub fn proved_package_info_source(
         text.push('\n');
     }
     text.push_str(&format!("package {package};\n"));
+    Ok(text)
+}
+
+const ACC_MODULE_CLASS: u16 = 0x8000;
+const MODULE_ACC_OPEN: u16 = 0x0020;
+const MODULE_ACC_SYNTHETIC: u16 = 0x1000;
+const MODULE_ACC_MANDATED: u16 = 0x8000;
+const REQUIRES_ACC_TRANSITIVE: u16 = 0x0020;
+const REQUIRES_ACC_STATIC_PHASE: u16 = 0x0040;
+
+/// Class-level annotation uses and refusals checked when formatting `module-info.java`.
+#[derive(Clone, Copy)]
+pub struct ModuleAnnotationFacts<'a> {
+    pub uses: &'a [String],
+    pub refusals: &'a [String],
+}
+
+/// Proves and formats a Java 9+ `module-info.java` compilation unit from the selected classfile's
+/// `Module` attribute (JVMS §4.7.25) and class-level annotations.
+pub fn proved_module_info_source(
+    source_target: crate::SourceTarget,
+    facts: &ClassMemberFacts,
+    class_version: (u16, u16),
+    structure_complete: bool,
+    execution: &jarde_reader::model::ExecutionReport,
+    module: &ModuleFacts,
+    annotations: ModuleAnnotationFacts<'_>,
+) -> std::result::Result<String, &'static str> {
+    let ModuleAnnotationFacts {
+        uses: annotation_uses,
+        refusals: annotation_refusals,
+    } = annotations;
+    if source_target.java_release() < 9 {
+        return Err("module-info requires source_target >= Java 9");
+    }
+    if facts.this_class.raw().0 != b"module-info" {
+        return Err("internal name is not module-info");
+    }
+    if !crate::facts::is_standard_classfile_at_least(
+        class_version.0,
+        class_version.1,
+        crate::facts::JAVA_9_MAJOR,
+    ) || (facts.access_flags & ACC_MODULE_CLASS) == 0
+        || (facts.access_flags & !ACC_MODULE_CLASS) != 0
+    {
+        return Err("classfile version or access flags are not a standard module-info descriptor");
+    }
+    if facts.super_class.is_some()
+        || !facts.interfaces.is_empty()
+        || facts.field_count != 0
+        || facts.method_count != 0
+        || facts.stopped_at.is_some()
+        || !structure_complete
+    {
+        return Err("module-info head or empty member tables are not completely proved");
+    }
+    if !matches!(
+        execution,
+        jarde_reader::model::ExecutionReport::Complete { .. }
+    ) {
+        return Err("class-source execution did not complete");
+    }
+    if !annotation_refusals.is_empty() {
+        return Err("module-info annotations contain unproved entries");
+    }
+    if (module.flags & !(MODULE_ACC_OPEN | MODULE_ACC_SYNTHETIC | MODULE_ACC_MANDATED)) != 0 {
+        return Err("module flags contain unsupported bits");
+    }
+    let module_name = crate::names::legal_module_name(&module.name.0)
+        .ok_or("module name is not a legal Java module identifier")?;
+
+    let mut body_lines: Vec<String> = Vec::new();
+    for req in &module.requires {
+        let allowed = REQUIRES_ACC_TRANSITIVE
+            | REQUIRES_ACC_STATIC_PHASE
+            | MODULE_ACC_SYNTHETIC
+            | MODULE_ACC_MANDATED;
+        if (req.flags & !allowed) != 0 {
+            return Err("requires directive carries unsupported flags");
+        }
+        if (req.flags & MODULE_ACC_SYNTHETIC) != 0 {
+            continue;
+        }
+        let target = crate::names::legal_module_name(&req.module.0)
+            .ok_or("requires target is not a legal Java module identifier")?;
+        // Per JLS §7.7.1 / JVMS §4.7.25, `javac` implicitly synthesizes `ACC_MANDATED` on
+        // `java.base`; omit it so recompiled source stays idiomatic and JLS-valid.
+        if (req.flags & MODULE_ACC_MANDATED) != 0 && target == "java.base" {
+            continue;
+        }
+        let mut line = String::from("    requires ");
+        if (req.flags & REQUIRES_ACC_TRANSITIVE) != 0 {
+            line.push_str("transitive ");
+        }
+        if (req.flags & REQUIRES_ACC_STATIC_PHASE) != 0 {
+            line.push_str("static ");
+        }
+        line.push_str(&target);
+        line.push(';');
+        body_lines.push(line);
+    }
+
+    for (keyword, directives) in [("exports", &module.exports), ("opens", &module.opens)] {
+        for dir in directives {
+            if (dir.flags & !(MODULE_ACC_SYNTHETIC | MODULE_ACC_MANDATED)) != 0 {
+                return Err("exports/opens directive carries unsupported flags");
+            }
+            if (dir.flags & (MODULE_ACC_SYNTHETIC | MODULE_ACC_MANDATED)) != 0 {
+                continue;
+            }
+            if !crate::names::legal_package_name(&dir.package.0) {
+                return Err("exports/opens package is not a legal Java package name");
+            }
+            let package = crate::names::source_class_name(&dir.package)
+                .ok_or("exports/opens package has no faithful Java source spelling")?;
+            let mut line = format!("    {keyword} {package}");
+            if !dir.to.is_empty() {
+                line.push_str(" to ");
+                for (idx, target) in dir.to.iter().enumerate() {
+                    if idx > 0 {
+                        line.push_str(", ");
+                    }
+                    let target_name = crate::names::legal_module_name(&target.0)
+                        .ok_or("qualified exports/opens target is not a legal module name")?;
+                    line.push_str(&target_name);
+                }
+            }
+            line.push(';');
+            body_lines.push(line);
+        }
+    }
+
+    for service in &module.uses {
+        let name = crate::names::source_class_name(service)
+            .ok_or("uses service class has no faithful Java source spelling")?;
+        body_lines.push(format!("    uses {name};"));
+    }
+
+    for provide in &module.provides {
+        if provide.implementations.is_empty() {
+            return Err("provides directive must name at least one implementation");
+        }
+        let service = crate::names::source_class_name(&provide.service)
+            .ok_or("provides service class has no faithful Java source spelling")?;
+        let mut line = format!("    provides {service} with ");
+        for (idx, imp) in provide.implementations.iter().enumerate() {
+            if idx > 0 {
+                line.push_str(", ");
+            }
+            let imp_name = crate::names::source_class_name(imp)
+                .ok_or("provides implementation class has no faithful Java source spelling")?;
+            line.push_str(&imp_name);
+        }
+        line.push(';');
+        body_lines.push(line);
+    }
+
+    let mut text = String::new();
+    for annotation in annotation_uses {
+        text.push_str(annotation);
+        text.push('\n');
+    }
+    if (module.flags & MODULE_ACC_OPEN) != 0 {
+        text.push_str("open ");
+    }
+    text.push_str(&format!("module {module_name} {{\n"));
+    for line in body_lines {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    text.push_str("}\n");
     Ok(text)
 }

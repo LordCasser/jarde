@@ -57,7 +57,7 @@ aggregate source evidence from all affected conditional methods; they are not 20
 opcodes. `original-javap.txt` shows the failing core uses only `iload`, `ifeq`, `invokestatic`,
 `goto`, and `ireturn`; the extended cases add the already modeled `astore`/`iload`, `imul`/`iadd`,
 `aconst_null`, `ldc`, `areturn`, and overload `invokestatic`. The existing design explicitly leaves a post-region `TernaryMod` out of the earlier
-structure change ([`present-proved-java-structure/design.md:48`](/Users/lordcasser/workspace/projects/jarde/openspec/changes/present-proved-java-structure/design.md:48)),
+structure change ([`present-proved-java-structure/design.md:48`](../../../changes/archive/2026-12-06-present-proved-java-structure/design.md)),
 and the deferred-value map requires Entry/Phi to remain a refusal boundary
 ([`implementation-map.md:28`](/Users/lordcasser/workspace/projects/jarde/openspec/changes/preserve-deferred-value-order/implementation-map.md:28)).
 

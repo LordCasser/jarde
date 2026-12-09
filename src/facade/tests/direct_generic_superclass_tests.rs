@@ -177,10 +177,13 @@ fn cancellation_during_parent_proof_does_not_publish_a_generic_header() {
     let pool = class_constant_pool(CHILD, &open_budget).unwrap();
     let error = declaration
         .project_generic_signature(
-            CHILD,
-            &facts.attributes,
-            &pool,
-            &class_source::ClassSourceAssemblyContext::default(),
+            jarde_java::class_unit::source_model::ClassGenericSignatureInput {
+                source_target: crate::SourceTarget::JAVA_8,
+                bytes: CHILD,
+                shells: &facts.attributes,
+                pool: &pool,
+                nesting: &class_source::ClassSourceAssemblyContext::default(),
+            },
             &mut open_budget,
             |_, _, _, _| {
                 Err(Error::Cancelled {

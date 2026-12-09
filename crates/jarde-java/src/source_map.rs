@@ -208,6 +208,11 @@ impl OriginSet {
         &self.primary
     }
 
+    /// The primary instruction's BCI when its provenance is direct.
+    pub(crate) fn direct_bci(&self) -> Option<u32> {
+        (self.primary.provenance == Provenance::Direct).then_some(self.primary.bci)
+    }
+
     /// The anchors the node's text presents without owning, in first-appearance order.
     pub fn derived(&self) -> &[Origin] {
         &self.derived

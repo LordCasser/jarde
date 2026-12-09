@@ -348,6 +348,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) bootstrap: &'a [BootstrapMethodFacts],
     /// The profile this run presents under: the gate the `lambda@1` rule is admitted through.
     pub(crate) profile: SourceTarget,
+    /// A whole-body type-switch certificate from the same method IR as the regions.
+    pub(crate) type_switch: Option<&'a crate::typeswitch::BodyProof>,
     pub(crate) runtime_release: u16,
     /// How many local slots the method's parameters occupy, `this` included when the caller
     /// counted it: the slots below this one are declared by the signature, not by the body.
@@ -397,6 +399,7 @@ pub(crate) struct Inputs<'a> {
     pub(crate) declared_types: Option<&'a crate::report::DeclaredGenericTypes>,
     pub(crate) captured_outer_reads: &'a [crate::report::CapturedOuterReadInput],
     pub(crate) outer_super_calls: &'a [crate::report::OuterSuperCallInput],
+    pub(crate) direct_super_init_calls: &'a [crate::report::DirectSuperInitCallInput],
     /// The member classes the declaring class's own `InnerClasses` attribute states, in the
     /// dotted spelling the presentation compares with (`A12$Nested`, `p.A$B$C`). The fact that
     /// separates a class literal of a really-nested class from one of a top-level `$` name: the

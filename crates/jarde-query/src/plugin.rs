@@ -67,7 +67,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use jarde_reader::artifact::{
-    ArtifactKind, ArtifactSnapshot, EnumerationReport, PhysicalEntry, budget_dimension_code,
+    ArtifactKind, ArtifactSnapshot, ContainerFactsHandle, EnumerationReport, PhysicalEntry,
+    budget_dimension_code,
 };
 use jarde_reader::budget::{Budget, CountedBudgetDimension};
 use jarde_reader::error::{Error, Result};
@@ -544,9 +545,12 @@ pub fn execute(
     // A request this plane is not a subject of at all is decided **before** a single entry is
     // listed, so it performs no read and charges nothing for one.
     let decline = decline_of(snapshot, request);
-    let listed = match decline {
-        Some(_) => None,
-        None => Some(snapshot.enumerate(budget)?),
+    let (listed, root_handle) = match decline {
+        Some(_) => (None, None),
+        None => {
+            let (report, handle) = snapshot.enumerate_with_handle(budget)?;
+            (Some(report), handle)
+        }
     };
     let mut diagnostics = match &listed {
         Some(enumerated) => enumerated.diagnostics.clone(),
@@ -588,7 +592,7 @@ pub fn execute(
             continue;
         }
         let input = match &listed {
-            Some(enumerated) => RuleInput::Entries(enumerated),
+            Some(enumerated) => RuleInput::Entries(enumerated, root_handle.as_ref()),
             // `listed` is `None` exactly when this request has a decline, and the fallback is the
             // conservative statement for an input this plane never listed.
             None => RuleInput::Absent(decline.unwrap_or(Decline::INPUT_ABSENT)),
@@ -685,8 +689,9 @@ fn decline_of(snapshot: &ArtifactSnapshot, request: &PluginRequest) -> Option<De
 
 /// What one request gives one rule to read.
 enum RuleInput<'a> {
-    /// The entries of the snapshot's own root container, listed once for the whole request.
-    Entries(&'a EnumerationReport),
+    /// The entries of the snapshot's own root container, listed once for the whole request,
+    /// together with its verified container handle when the directory parsed completely.
+    Entries(&'a EnumerationReport, Option<&'a ContainerFactsHandle>),
     /// This request is not a subject of the rule, and why: nothing was read, nothing charged, and
     /// no coverage claimed.
     Absent(Decline),
@@ -758,8 +763,8 @@ fn run_rule(
             stop: None,
         });
     }
-    let enumerated = match input {
-        RuleInput::Entries(enumerated) => enumerated,
+    let (enumerated, root_handle) = match input {
+        RuleInput::Entries(enumerated, root_handle) => (enumerated, root_handle),
         RuleInput::Absent(decline) => {
             return Ok(decline_report(selection, rule, diagnostics, decline));
         }
@@ -768,6 +773,7 @@ fn run_rule(
         rule,
         selection,
         enumerated,
+        root_handle,
         request,
         snapshot,
         budget,
@@ -800,10 +806,12 @@ fn decline_report(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan(
     rule: &'static PluginRule,
     selection: &PluginSelection,
     enumerated: &EnumerationReport,
+    root_handle: Option<&ContainerFactsHandle>,
     request: &PluginRequest,
     snapshot: &ArtifactSnapshot,
     budget: &mut Budget,
@@ -828,7 +836,11 @@ fn scan(
         let Some(key) = registration_key(rule, &entry.id.raw_name.0) else {
             continue;
         };
-        let materialized = match snapshot.read_entry_for_analysis(entry, budget) {
+        let read_result = match root_handle {
+            Some(handle) => handle.read_entry_for_analysis(entry, budget),
+            None => snapshot.read_entry_for_analysis(entry, budget),
+        };
+        let materialized = match read_result {
             Ok(materialized) => materialized,
             Err(error) if is_stop(&error) => {
                 diagnostics.push(stop_diagnostic(&error, Some(entry)));

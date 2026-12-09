@@ -1342,7 +1342,8 @@ fn unsupported_int_argument_shapes_refuse_the_whole_constant_group() {
 
 #[test]
 fn unsafe_static_field_owners_and_metadata_refuse_the_whole_group() {
-    let fixtures: [(&str, &[(&str, &str)], &[&str]); 4] = [
+    type UnsafeFieldFixture<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
+    let fixtures: [UnsafeFieldFixture<'_>; 4] = [
         (
             "final-field",
             &[
@@ -5446,7 +5447,7 @@ fn arbitrary_body_shape_preserves_typed_budget_stops_and_local_refusals() {
             CTOR_DESCRIPTOR,
             &parameters,
             shape.constructors.clone(),
-            true,
+            shape.ctor_access.clone(),
             shape.abstract_methods.clone(),
             shape.interface_methods.clone(),
             |_| true,

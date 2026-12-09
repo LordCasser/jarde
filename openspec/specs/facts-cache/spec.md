@@ -7,7 +7,14 @@
 
 ### Requirement: Complete cache identity and invalidation
 
-任何 cache/index entry SHALL 按所在缓存层绑定其实际依赖的语义维度：CP/Header 使用 class 内容摘要、parser/registry 版本和 parse policy；X1 使用 class/resource 摘要与 consumer/scanner schema；resolution 再加入 symbol/source context、view/domain/platform/dependency snapshot；IR/source 按需增加方法内容、analysis/recovery 版本、依赖事实、output level 与命名配置。物理 origin 在返回结果时单独绑定，MUST 不因内容缓存共享而合并；不完整结果不得覆盖完整项。输入或语义依赖改变时 MUST 失效或返回不命中。
+任何缓存或索引条目 SHALL 按所在缓存层（CP/Header、定义读取、X1、resolution、IR/source）完整绑定其实际依赖的内容摘要、物理位置或语义版本；物理 origin SHALL 在返回时单独绑定，输入或语义依赖变化时 MUST 失效。
+
+#### Scenario: 分层缓存键与失效边界完整契约
+
+- **WHEN** 各层物理事实或解析缓存写入、命中与失效校验
+- **THEN** 系统 MUST 满足以下完整契约：
+
+任何 cache/index entry SHALL 按所在缓存层绑定其实际依赖的语义维度：CP/Header 使用 class 内容摘要、parser/registry 版本和 parse policy；**定义读取层**使用不可变 snapshot、完整物理位置（origin chain 与 ordinal）、内容 digest、声明 length、变体（multi-release 选择结果）与读取 schema 版本，并记录当时完成的校验（CRC/size/span）；X1 使用 class/resource 摘要与 consumer/scanner schema；resolution 再加入 symbol/source context、view/domain/platform/dependency snapshot；IR/source 按需增加方法内容、analysis/recovery 版本、依赖事实、output level 与命名配置。物理 origin 在返回结果时单独绑定，MUST 不因内容缓存共享而合并；不完整结果不得覆盖完整项。输入或语义依赖改变时 MUST 失效或返回不命中。
 
 #### Scenario: Dependency becomes available
 
@@ -23,6 +30,11 @@
 
 - **WHEN** 同一 snapshot 的原始 CP/Header/X1 查询与 resolution、IR 或 source 查询分别建立缓存
 - **THEN** 原始层 key 不因无关 RuntimeProfile、output level 或 recovery 变化而失效；resolution/IR/source 层按各自实际依赖加入 RuntimeView、platform、registry、IR 或 recovery 上下文
+
+#### Scenario: A read is reused only under its own identity
+
+- **WHEN** 同一物理位置在不同 snapshot、不同变体选择或不同读取 schema 下被再次请求
+- **THEN** 定义读取层 MUST 不命中，除非上述每一维度都与保留时逐项相同；MUST NOT 只按位置或只按内容摘要作答
 
 ### Requirement: Cache is optional and transparent
 
@@ -113,10 +125,62 @@ cache/index 不得成为正确性前置条件；关闭、损坏或版本不兼�
 
 #### Scenario: Verified backing saves work but does not grant a fresh budget
 
-- **WHEN** 新请求命中已验证的 DEFLATED backing 和目录，随后仍需读取所选 class
-- **THEN** 被复用部分不重复计入 archive_entries/read_bytes/entry_bytes，实际 class 读取按当前剩余额度计费；超过限额立即保持真实停止，不从旧请求借用额度或重新创建 Budget
+- **WHEN** 新请求命中已验证的 DEFLATED backing 和目录，随后仍需取得所选 class
+- **THEN** 仍须在该目录上**定位该 entry 并核对变体与调用方声明的身份**（内容、origin chain、解析/验证版本），该核对不得跳过；读取本身可由该定义的已保留读取作答。被复用部分不重复计入 archive_entries/read_bytes/entry_bytes，实际发生的工作按当前剩余额度计费；超过限额立即保持真实停止，不从旧请求借用额度或重新创建 Budget
 
 #### Scenario: Expired or already terminated warm request
 
 - **WHEN** 缓存可命中，但当前请求 elapsed 已到期，或先前操作已使该请求取消/预算终止
 - **THEN** 命中不能恢复该请求或提交 Complete，报告实际终止原因
+
+### Requirement: A verified definition read is reusable within explicit bounds
+
+系统 SHALL 支持显式启用的**定义读取**复用：一次已经完成的、可信的 class 定义读取，可绑定其定义身份（不可变 snapshot、完整物理位置、digest、length、变体）、读取 schema 版本与当时的验证结果被保留，并在后续足额请求上按同一身份作答。只发布**完整**的读取：部分构造、被取消、被限额终止或校验未完成的读取 MUST NOT 作为可复用事实发布。该层 SHALL 与 container/CP/Header 层**共用**同两个显式上限（entry 数与 retained-byte），满则拒绝、不淘汰，并报告命中、驻留权重与容量拒绝。命中 MUST NOT 计入本次 `archive_entries`/`read_bytes`/`entry_bytes`/`class_bytes`，MUST NOT 重放旧 usage、MUST NOT 重置已耗尽的预算或借用旧请求的额度；关闭、未命中或被拒绝时 SHALL 在**当前剩余预算**内走直读，语义与关闭时相同。
+
+#### Scenario: The second request for the same definition
+
+- **WHEN** 同一 snapshot 上同一定义的第二次足额请求到来，其身份（位置、digest、length、变体、schema）与已保留读取完全一致
+- **THEN** 本次请求不再读取该 entry，`archive_entries`/`read_bytes`/`entry_bytes`/`class_bytes` 不因这次命中共增加；解析、准备与分析工作照常执行，且结果与直读路径的 fingerprint 相同
+
+#### Scenario: A different snapshot with the same coordinates
+
+- **WHEN** 两个 snapshot 的内容 digest 与物理坐标相同但 snapshot 身份不同
+- **THEN** 第二个 snapshot 上的请求 MUST NOT 命中第一个 snapshot 的读取
+
+#### Scenario: A declaration that does not match the read
+
+- **WHEN** 调用方声明的 entry、变体或 digest 与已保留读取的任一身份维度不符
+- **THEN** 不命中，走直读；MUST NOT 以"内容相近"作答
+
+#### Scenario: Capacity refuses before it evicts
+
+- **WHEN** 新读取超过单项可容纳范围或剩余 entry/retained-byte 容量
+- **THEN** 报告容量拒绝并继续以直读完成当前请求；保留量不越限，已有事实不被淘汰
+
+#### Scenario: Hit under an exhausted or cancelled request
+
+- **WHEN** 当前请求已到期、已取消或预算已终止，而读取可命中
+- **THEN** 返回该请求的真实终止原因，不因命中提交产物或恢复已耗尽的预算
+
+### Requirement: Immutable facts can be consumed without per-method reconstruction
+
+同一可信读取的完整结构 SHALL 可由活动消费者共享；仍持有事实时，逐方法消费不得重新解析、重新摘要同一 backing 或完整复制其 CP/成员 payload。cache 保留权与活动请求的持有权 MUST 分开；清空、满容量或禁用跨请求保留不撤销当前操作的有效事实。共享参数和声明性配置 MUST 不成为可变的跨方法状态，返回结果仍绑定各自 origin。
+
+#### Scenario: Cache hit hands facts to several methods
+
+- **WHEN** 同一 class 的完整事实被多个方法消费
+- **THEN** 验证计数中不出现每方法一次完整 payload 复制或同 backing 重哈希，逐方法结果拥有各自的来源和执行记录；清空 store 后活动消费继续有效（B02/B09；A15/A18）
+
+### Requirement: Bulk retention belongs to the operation
+
+显式批量操作 SHALL 拥有有界的事实保留作用域，直到相关消费结束；启用该操作不改变普通 Budget/单请求的默认保留策略。完整容器/backing 的容量限制、完整发布和失效规则继续适用。首版不得引入隐式进程全局 store；超容量时允许在剩余额度内直接执行，并报告重建代价。活动事实、store 保留权重、等待结果和 RSS MUST 独立报告，不能通过释放 store 引用伪造活动内存已经释放。
+
+#### Scenario: One sweep crosses the store capacity
+
+- **WHEN** 导出语料大于保留容量，且各类只处理一次
+- **THEN** 处理完的类事实/IR 可以释放；当前消费不因准入拒绝重读，保留和在途上限不被突破，结果语义不变，后续确需重建的成本如实计费（B09；A15）
+
+#### Scenario: Ordinary requests still have explicit retention
+
+- **WHEN** 另一个调用方使用普通单请求入口且没有提供 store
+- **THEN** 不因批量功能安装隐式共享 cache 或后台任务；批量导出清理后不保留属于它的无主事实（B09；A16/A18）

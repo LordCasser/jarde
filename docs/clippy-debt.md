@@ -100,3 +100,25 @@ Rust/Clippy1.99.1 的完整 workspace/all-targets/all-features 严格检查已�
 ## 2026-11-30 机械项清债（CI 例外表 29 → 6）
 
 第一波清零并从 `.github/workflows/ci.yml` 永久移除 18 项 Clippy 例外（`map_clone`、`unneeded_struct_pattern`、`filter_map_bool_then`、`replace_box`、`map_identity`、`redundant_slicing`、`unnecessary_mut_passed`、`comparison_to_empty`、`redundant_locals`、`unnecessary_to_owned`、`unnecessary_get_then_check`、`if_same_then_else`、`redundant_guards`、`unnecessary_unwrap`、`single_element_loop`、`needless_option_as_deref`、`filter_next`、`op_ref`）；第二波继续清零并永久移除 5 项机械例外（`len_zero`、`manual_range_patterns`、`needless_lifetimes`、`question_mark`、`useless_conversion`）。剩余 6 项高密度/结构性例外（`too_many_arguments`、`cloned_ref_to_slice_refs`、`collapsible_if`、`type_complexity`、`needless_borrow`、`large_enum_variant`）留在 CI 例外表中按所属模块增量收敛。
+
+## 2026-12-09 Track 3A 清债（CI 例外表 6 → 1）
+
+按 `migrate-facade-proofs-and-hygiene-debt` 任务 3.1–3.3（C1–C3）清零并从 `.github/workflows/ci.yml` 永久移除 5 项全局 CI `-A` 豁免，本变更（Change 9）不引入任何新增 `#[allow(clippy::...)]` 或新依赖（仓库基线既有的局部 `#[allow]` 属性保持另案管理，不宣称全仓局部豁免归零）：
+
+- **C1**：清零 124 处 `clippy::cloned_ref_to_slice_refs`（改用 `std::slice::from_ref`）与 79 处 `clippy::needless_borrow`；
+- **C2**：清零 75 处 `clippy::collapsible_if`（保持 Edition 2024 / MSRV Rust 1.88.0 `let`-chains 兼容）；
+- **C3**：清零 18 处 `clippy::large_enum_variant`（初始 17 个枚举加上因收缩 `ClassSourceMemberCapture` 暴露出的 `ClassSourceMemberFamily`，对大变体载荷执行 `Box` 化并保持 `serde` JSON 线协议一致）与 107 处 `clippy::type_complexity`（收敛为具名类型别名与辅助结构）。
+
+CI Clippy 门禁现仅剩 1 项全局 `-A` 例外（`clippy::too_many_arguments`），留待任务 3.4（C4）清零。
+
+## 2026-12-09 Track 3B 清债（CI 例外表 1 → 0，裸 `-D warnings` 生效）
+
+按 `migrate-facade-proofs-and-hygiene-debt` 任务 3.4（C4）从 `.github/workflows/ci.yml` 永久移除最后 1 项全局 CI `-A` 豁免（`clippy::too_many_arguments`），本变更（Change 9）引入 **0 处**新增 `#[allow(clippy::...)]`、**0 项**新依赖（同时清理了 Track 2 迁移阶段临时挂接的全部 26 处 `#[allow(clippy::too_many_arguments)]` 与 `crates/jarde-java/src/init.rs` 中 1 处既有测试辅助局部 `#[allow]`；工作区基线其他文件既有的历史局部 `#[allow]` 另案收敛）：
+
+- 累计重构 **151 个** `>7` 参数函数为内聚上下文结构或所有者方法（覆盖 129 处初始全局告警、1 处 `init.rs` 退休局部豁免，以及移除 26 处 Change-9 临时 `#[allow]` 后暴露的 21 处活跃函数，另删除 5 处已满足 `<=7` 参数的冗余 `#[allow]`）：
+  - **`jarde-jvm`（3 处）**：`providers.rs`（2）、`resolver.rs`（1）；
+  - **根 crate `jarde`（9 处）**：`src/facade.rs`（3 处私有/适配器函数 + 6 处 `#[cfg(test)]` 辅助封装，另删除 1 处冗余 `#[allow]`，未改动任何公开 `jarde::*` / `jarde-cli` API 签名或 JSON 线协议）；
+  - **`jarde-java` 集成测试（1 处）**：`tests/array_invocation_widening.rs`（1）；
+  - **`jarde-java` 库与库内单测（138 处）**：`class_unit/`（55：初始 41 处 + 移除 Change-9 临时 `#[allow]` 后重构的 14 处 `nested_family`/`commit`/`driver`/`projections` 函数，另删除 4 处冗余 `#[allow]`）、核心恢复与发射模块（24，含 `init.rs` 退休的既有局部 `#[allow]` 单测辅助）、`method_build/`（15）、`report.rs`（7）、`region/guard/finally.rs`（1）、`region.rs`（22）、`region/*_tests.rs`（14）。
+
+`.github/workflows/ci.yml` 的 Clippy 步骤现已收敛为无任何全局 `-A` 豁免的裸 `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`（CI 全局例外表 **6 → 0**）。

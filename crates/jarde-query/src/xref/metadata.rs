@@ -83,7 +83,10 @@
 //! that same range, and `evidence.bci` is set only when a type annotation's `target_info`
 //! names exactly one BCI.
 
-use super::{ScanContext, ScanUnit, class_content, to_u64};
+use super::{
+    EntryReadMode, ScanContext, ScanUnit, UnitMaterialization, class_content, retained_class_unit,
+    to_u64,
+};
 use crate::query::{
     ConsumerKind, LiteralValue, QueryRelation, QueryResolution, XrefCertainty, XrefDerivation,
     XrefEvidence, XrefItem, XrefOperation, XrefTarget,
@@ -114,6 +117,7 @@ const ENCLOSING_METHOD_CODE: &str = "query_enclosing_method_malformed";
 pub(super) fn scan(
     ctx: &mut ScanContext<'_>,
     unit: &ScanUnit,
+    unit_cells: &UnitMaterialization,
     out: &mut Vec<XrefItem>,
 ) -> Result<()> {
     // The raw constant-pool probe asks for pool entries, and every fact below is a
@@ -128,18 +132,28 @@ pub(super) fn scan(
     // The shared rule, the read and the damaged-candidate failure are `super`'s: an
     // archive entry is a class only by name, a standalone CLASS root is one by
     // construction, and this stream reads bytes only once it needs them.
-    let Some(content) = class_content(ctx, unit)? else {
-        return Ok(());
+    let owned_content;
+    let (content, facts) = if ctx.entry_read_mode() == EntryReadMode::RetainedRoot {
+        let Some((content, facts)) = retained_class_unit(ctx, unit, unit_cells)? else {
+            return Ok(());
+        };
+        (content, facts)
+    } else {
+        let Some(content) = class_content(ctx, unit)? else {
+            return Ok(());
+        };
+        owned_content = content;
+        let facts = {
+            let budget = ctx.budget();
+            class_facts_shared(&owned_content.bytes, budget)?
+        };
+        (&owned_content, facts)
     };
     let length = to_u64(content.bytes.len())?;
     let definition = unit.definition(ClassBytesId {
         digest: content.digest.clone(),
         length,
     });
-    let facts = {
-        let budget = ctx.budget();
-        class_facts_shared(&content.bytes, budget)?
-    };
     let units = UnitFacts {
         bytes: &content.bytes,
         facts,

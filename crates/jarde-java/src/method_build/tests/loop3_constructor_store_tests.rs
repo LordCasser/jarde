@@ -30,15 +30,17 @@ fn loop3_presented_constructor_store() -> (
             .access_flags(),
     );
     let sites = crate::init::sites(
-        ssa,
-        &operations,
-        &crate::concat::Plan::empty(),
-        &BTreeSet::new(),
-        &crate::field::Plan::empty(),
+        crate::init::SitesContext {
+            ssa,
+            operations: &operations,
+            chains: &crate::concat::Plan::empty(),
+            reserved: &BTreeSet::new(),
+            fields: &crate::field::Plan::empty(),
+            member_targets: &[],
+            method: &facts,
+            code,
+        },
         &ArrayInitializers::default(),
-        &[],
-        &facts,
-        code,
     );
     let (value, block, consumer) = ssa
         .values_with_ids()

@@ -33,6 +33,12 @@ const MANIFEST_PATH: &[u8] = b"META-INF/MANIFEST.MF";
 pub(crate) const SERVICES_PREFIX: &[u8] = b"META-INF/services/";
 const AGENT_ATTRIBUTES: [&[u8]; 3] = [b"Premain-Class", b"Agent-Class", b"Launcher-Agent-Class"];
 
+/// Whether an archive entry path can produce any `ConsumerKind::Resource` fact
+/// (`META-INF/MANIFEST.MF` or a non-directory `META-INF/services/<key>` registration).
+pub(super) fn is_resource_candidate(raw_name: &[u8]) -> bool {
+    ascii_eq(raw_name, MANIFEST_PATH) || service_key(raw_name).is_some()
+}
+
 pub(super) fn scan(
     ctx: &mut ScanContext<'_>,
     unit: &ScanUnit,
@@ -51,13 +57,13 @@ pub(super) fn scan(
         return Ok(());
     };
     let name = entry.id.raw_name.0.as_slice();
+    if !is_resource_candidate(name) {
+        return Ok(());
+    }
     let service = if ascii_eq(name, MANIFEST_PATH) {
         None
     } else {
-        match service_key(name) {
-            Some(key) => Some(key),
-            None => return Ok(()),
-        }
+        service_key(name)
     };
     let content = ctx.read_unit(unit)?;
     match service {

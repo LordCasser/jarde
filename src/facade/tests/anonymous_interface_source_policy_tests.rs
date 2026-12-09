@@ -54,14 +54,22 @@ thread_local! {
     static CONTROL: RefCell<Option<&'static str>> = const { RefCell::new(None) };
     static OBSERVED: RefCell<Option<Observation>> = const { RefCell::new(None) };
 }
+type ObservationStarts = Option<(u64, [u64; 6])>;
+type PreparedMethodAst = (
+    PhysicalMethodId,
+    jarde_java::report::ClassSourceMethodAst,
+    Option<jarde_java::report::GenericConstructorCandidate>,
+    Option<jarde_java::report::AnonymousAllocationScan>,
+);
+
 struct Observation {
     mode: &'static str,
     text: String,
     methods: serde_json::Value,
-    start: Option<(u64, [u64; 6])>,
-    points: Vec<(&'static str, Option<(u64, [u64; 6])>)>,
+    start: ObservationStarts,
+    points: Vec<(&'static str, ObservationStarts)>,
 }
-fn starts() -> Option<(u64, [u64; 6])> {
+fn starts() -> ObservationStarts {
     #[cfg(feature = "test-support")]
     {
         Some((
@@ -139,21 +147,8 @@ pub(super) fn child_nesting(
 }
 pub(super) fn prepared(
     mut child: ClassSourceReport,
-    mut asts: Vec<(
-        PhysicalMethodId,
-        jarde_java::report::ClassSourceMethodAst,
-        Option<jarde_java::report::GenericConstructorCandidate>,
-        Option<jarde_java::report::AnonymousAllocationScan>,
-    )>,
-) -> (
-    ClassSourceReport,
-    Vec<(
-        PhysicalMethodId,
-        jarde_java::report::ClassSourceMethodAst,
-        Option<jarde_java::report::GenericConstructorCandidate>,
-        Option<jarde_java::report::AnonymousAllocationScan>,
-    )>,
-) {
+    mut asts: Vec<PreparedMethodAst>,
+) -> (ClassSourceReport, Vec<PreparedMethodAst>) {
     point("prepared");
     match mode() {
         Some("method-declaration") => {
@@ -307,10 +302,9 @@ fn cc_interface_early_and_late_refusals_never_publish_partial_source() {
         if matches!(
             mode,
             "root-row" | "child-row" | "child-fields" | "contract-method"
-        ) {
-            if let Some((body, ir)) = delta(o.start, starts()) {
-                assert_eq!((body, ir), (0, [0; 6]), "{mode}");
-            }
+        ) && let Some((body, ir)) = delta(o.start, starts())
+        {
+            assert_eq!((body, ir), (0, [0; 6]), "{mode}");
         }
         record(&report, &o);
     }

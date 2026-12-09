@@ -62,29 +62,7 @@ pub(crate) struct Plan {
     refusals: Vec<(u32, Refusal)>,
 }
 
-/// The same-run facts a class-source adapter may use to seek proof of enum labels.
-///
-/// This is deliberately a candidate, not a mapping: the table's definition and `<clinit>` belong
-/// to another class and are not established by `enumswitch@1`. The selector identity is an opaque
-/// SSA value from this exact method run; it lets the class-source projection join the resolved
-/// `ordinal()` receiver without reparsing emitted text.
-#[doc(hidden)]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClassSourceEnumSwitchCandidate {
-    pub member: Option<jarde_reader::model::PhysicalMethodId>,
-    pub table: TableRead,
-    pub index: IndexCall,
-    pub read_bci: u32,
-    pub switch_bci: u32,
-    pub selector_value: ValueId,
-    pub selector_receiver: ValueId,
-    /// The receiver's exact verifier reference type, when the frames name one.
-    pub selector_receiver_type: Option<Vec<u8>>,
-    pub keys: Vec<i64>,
-    pub(crate) projection: Option<std::sync::Arc<EnumSwitchProjectionSource>>,
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) observation: crate::observation::Token,
-}
+pub(crate) use crate::class_unit::sidecars::ClassSourceEnumSwitchCandidate;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct EnumSwitchProjectionSource {
@@ -95,6 +73,7 @@ pub(crate) struct EnumSwitchProjectionSource {
     /// the envelope's declared-types comment line from the same value the commit wrote.
     pub(crate) declared_types_cause: Option<crate::report::DeclaredTypesCause>,
     pub(crate) member: Option<jarde_reader::model::PhysicalMethodId>,
+    pub(crate) projection_needles: Vec<String>,
 }
 
 /// One enum constant to integer relationship proven from a helper's actual `<clinit>` code.
@@ -128,8 +107,37 @@ pub(crate) struct EnumSwitchMapRequest {
     pub(crate) switch_keys: Vec<i64>,
 }
 
+/// How `E.<clinit>()` publishes the `$VALUES` array.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum EnumValuesPublication {
+    /// JDK 15+: `<clinit>` calls a private static synthetic `$values()` factory.
+    Factory(JvmBytes),
+    /// Native JDK 8: `<clinit>` allocates and populates `$VALUES` inline before `putstatic`.
+    Inline,
+}
+
+/// Complete structural summary of `E.<clinit>()` after verifying every constant initialization and
+/// `$VALUES` publication.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct EnumClinitPlan {
+    pub(crate) values_publication: EnumValuesPublication,
+    /// Distinct `(target_class, constructor_descriptor)` pairs invoked by constant initializations.
+    pub(crate) invoked_constructors: Vec<(JvmBytes, JvmBytes)>,
+}
+
+/// One verified step along an enum constructor chain forwarding `(this, name, ordinal)` untouched.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum EnumConstructorStep {
+    /// Terminal call `java/lang/Enum.<init>(Ljava/lang/String;I)V` from `E.<init>`.
+    SuperEnum,
+    /// Delegation `E.<init>(Ljava/lang/String;I...)V` from either `E.<init>` or a direct subclass
+    /// `T_k.<init>`.
+    DelegatesToEnum(JvmBytes),
+}
+
 /// The array factory named by the actual final call in the enum initializer. The caller resolves
 /// this symbolic reference against the selected physical enum definition before reading its body.
+#[cfg(test)]
 pub(crate) fn enum_values_factory_name(
     initializer: &jarde_jvm::method_ir::MethodIr,
     enum_owner: &JvmBytes,
@@ -192,148 +200,191 @@ pub(crate) fn enum_values_factory_name(
     Ok(Ok(call.raw_name().clone()))
 }
 
-/// Proves that every declared enum constant is backed by a distinct object with a distinct
-/// ordinal, and that the enum constructor forwards its name and ordinal to `java/lang/Enum`.
-///
-/// This is intentionally a small javac-shaped proof. It is not enough for a class to carry
-/// `ACC_ENUM` or for its fields to be named constants: a legal class file can alias those fields
-/// or rewrite constructor ordinals. Unknown shapes are refused so a source `case C` cannot silently
-/// change the integer dispatch selected by a synthetic table.
-pub(crate) fn prove_enum_constant_ordinals(
-    initializer: &jarde_jvm::method_ir::MethodIr,
-    constructor: &jarde_jvm::method_ir::MethodIr,
-    values_bodies: (
-        &jarde_jvm::method_ir::MethodIr,
-        &jarde_jvm::method_ir::MethodIr,
-    ),
+/// Verifies `iconst_N; anewarray E; [dup; iconst_k; getstatic E.C_k; aastore]*` starting at
+/// `start_idx` in `code`/`ops`, checking the exact length, raw CP `anewarray` component `E`, and
+/// exact `0..N` ordinal-to-constant placement.
+fn verify_values_array_population(
+    code: &jarde_reader::classfile::MethodCodeFacts,
+    constant_pool: &[jarde_reader::classfile::CpEntryFacts],
+    ops: &[Operation],
+    start_idx: usize,
     enum_owner: &JvmBytes,
     enum_constants: &[Vec<u8>],
-    values_field: &JvmBytes,
+) -> bool {
+    use crate::facts::ConstantValue;
+
+    let population_len = enum_constants.len().saturating_mul(4).saturating_add(2);
+    let Some(slice) = ops.get(start_idx..start_idx.saturating_add(population_len)) else {
+        return false;
+    };
+    let anewarray_idx = start_idx + 1;
+    let component = code
+        .instructions
+        .get(anewarray_idx)
+        .and_then(|instruction| {
+            if instruction.opcode != 0xbd {
+                return None;
+            }
+            let index = code
+                .operands()
+                .get(anewarray_idx)
+                .and_then(|operand| operand.constant_pool_index)
+                .or(instruction.constant_pool_index)?;
+            match &jarde_reader::classfile::cp_entry(constant_pool, index)
+                .ok()?
+                .kind
+            {
+                jarde_reader::classfile::CpEntryKind::Class { name, .. } => Some(name),
+                _ => None,
+            }
+        });
+    if !matches!(
+        slice.first(),
+        Some(Operation::Push(ConstantValue::Int(length)))
+            if *length == i64::try_from(enum_constants.len()).unwrap_or(i64::MAX)
+    ) || !matches!(
+        slice.get(1),
+        Some(Operation::NewArray {
+            element: crate::ast::Type::Reference(_),
+            dimensions: 1,
+            total_dimensions: 1,
+        })
+    ) || component != Some(enum_owner)
+    {
+        return false;
+    }
+    let descriptor = JvmBytes(enum_descriptor(enum_owner));
+    for (index, constant) in enum_constants.iter().enumerate() {
+        let start = 2 + index * 4;
+        if !matches!(
+            &slice[start..start + 4],
+            [
+                Operation::Duplicate,
+                Operation::Push(ConstantValue::Int(ordinal)),
+                Operation::Field {
+                    access: FieldAccess::Read,
+                    is_static: true,
+                    owner,
+                    name,
+                    descriptor: field_descriptor,
+                },
+                Operation::ArrayStore { element: None },
+            ] if *ordinal == i64::try_from(index).unwrap_or(i64::MAX)
+                && owner == enum_owner
+                && name.0.as_slice() == constant
+                && field_descriptor == &descriptor
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolved_ssa_value(ssa: &SsaTable, mut value: ValueId) -> ValueId {
+    for _ in 0..64 {
+        match ssa.value(value).replaced_by() {
+            Some(next) => value = next,
+            None => break,
+        }
+    }
+    value
+}
+
+fn enum_straight_line_operations(
+    ir: &jarde_jvm::method_ir::MethodIr,
+    label: &str,
     budget: &mut jarde_reader::budget::Budget,
-) -> Result<Result<(), String>, crate::stop::StopReason> {
-    use crate::facts::{ConstantValue, FieldAccess};
+) -> Result<Result<Vec<Operation>, String>, crate::stop::StopReason> {
     use jarde_reader::budget::CountedBudgetDimension;
 
-    let (values_factory, values_method) = values_bodies;
-    let Some(factory_declaration) = values_factory.declaration() else {
-        return Ok(Err(
-            "the enum values-array factory has no physical declaration".to_owned(),
-        ));
+    let Some(code) = ir.code() else {
+        return Ok(Err(format!("the enum {label} has no complete Code facts")));
     };
-    let Some(values_declaration) = values_method.declaration() else {
-        return Ok(Err(
-            "the enum public values() has no physical declaration".to_owned()
-        ));
-    };
-    let expected_values_descriptor =
-        JvmBytes([b"()[L".as_slice(), enum_owner.0.as_slice(), b";"].concat());
-    if factory_declaration.class_name().0 != enum_owner.0.as_slice()
-        || factory_declaration.descriptor().0 != expected_values_descriptor.0.as_slice()
-        || values_declaration.class_name().0 != enum_owner.0.as_slice()
-        || values_declaration.name().0 != b"values"
-        || values_declaration.descriptor().0 != expected_values_descriptor.0.as_slice()
-    {
-        return Ok(Err(
-            "the enum values-array bodies have mismatched physical declarations".to_owned(),
-        ));
-    }
-
-    let shape = |reason: &str| Ok(Err(reason.to_owned()));
-    let Some(code) = initializer.code() else {
-        return shape("the enum <clinit> has no complete Code facts");
+    let Some(cfg) = ir.canonical() else {
+        return Ok(Err(format!("the enum {label} has no canonical CFG")));
     };
     if code.stopped_at.is_some()
         || code.instructions.is_empty()
         || !code.exception_handlers.is_empty()
-    {
-        return shape("the enum <clinit> is incomplete or has exception handlers");
-    }
-    let Some(cfg) = initializer.canonical() else {
-        return shape("the enum <clinit> has no canonical CFG");
-    };
-    if !cfg.completeness().is_complete()
+        || !cfg.completeness().is_complete()
         || !cfg.unreachable().is_empty()
         || cfg.blocks().len() != 1
         || cfg.blocks().iter().any(|block| block.id().is_clone())
+        || ir.ssa().is_none()
     {
-        return shape("the enum <clinit> is not one complete straight-line control-flow path");
+        return Ok(Err(format!(
+            "the enum {label} is not one complete straight-line body"
+        )));
     }
-    let Some(ssa) = initializer.ssa() else {
-        return shape("the enum <clinit> has no SSA table");
-    };
-    let _ = ssa;
     crate::stop::charge(
         budget,
         CountedBudgetDimension::IrItems,
         u64::try_from(code.instructions.len()).unwrap_or(u64::MAX),
         None,
     )?;
-    let operations = Operations::of(code, initializer.constant_pool());
+    let ops = Operations::of(code, ir.constant_pool());
+    let mut actual = Vec::with_capacity(code.instructions.len());
     for instruction in &code.instructions {
         crate::stop::poll(budget, Some(instruction.bci))?;
-        if operations.get(instruction.bci).is_none() {
-            return shape("the enum <clinit> contains an undecoded instruction");
-        }
+        let Some(op) = ops.get(instruction.bci) else {
+            return Ok(Err(format!(
+                "the enum {label} has an undecoded instruction"
+            )));
+        };
+        actual.push(op.clone());
     }
+    Ok(Ok(actual))
+}
 
-    let descriptor = JvmBytes([b"L".as_slice(), enum_owner.0.as_slice(), b";"].concat());
+/// Proves that `E.<clinit>()` assigns each enum constant `C_k` once to a distinct fresh allocation
+/// `new T_k; dup; ldc "<C_k>"; iconst_k; ...args...; invokespecial T_k.<init>(String,I,...)V; putstatic E.C_k`
+/// and ends with either a JDK 15+ `$values()` factory call or a native JDK 8 inline `$VALUES`
+/// array construction + `putstatic E.$VALUES; return`.
+pub(crate) fn extract_enum_clinit_plan(
+    initializer: &jarde_jvm::method_ir::MethodIr,
+    enum_owner: &JvmBytes,
+    enum_constants: &[Vec<u8>],
+    values_field: &JvmBytes,
+    budget: &mut jarde_reader::budget::Budget,
+) -> Result<Result<EnumClinitPlan, String>, crate::stop::StopReason> {
+    use crate::facts::ConstantValue;
+
+    let shape = |reason: &str| Ok(Err(reason.to_owned()));
+    if enum_constants.is_empty()
+        || enum_constants.iter().collect::<BTreeSet<_>>().len() != enum_constants.len()
+    {
+        return shape("the enum has no unique constant list for <clinit> proof");
+    }
+    let actual = match enum_straight_line_operations(initializer, "<clinit>", budget)? {
+        Ok(ops) => ops,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let code = initializer.code().expect("checked in straight-line helper");
+    let ssa = initializer.ssa().expect("checked in straight-line helper");
+    let Some(ssa_block) = ssa.blocks().first() else {
+        return shape("the enum <clinit> has no SSA block");
+    };
+    let ssa_insts = ssa_block.instructions();
+    if ssa_insts.len() != code.instructions.len()
+        || ssa_insts
+            .iter()
+            .zip(&code.instructions)
+            .any(|(ssa_inst, fact)| ssa_inst.bci() != fact.bci)
+    {
+        return shape("the enum <clinit> SSA block does not match its instruction sequence");
+    }
+    let ops_by_bci = Operations::of(code, initializer.constant_pool());
+
+    let descriptor = JvmBytes(enum_descriptor(enum_owner));
     let array_descriptor = JvmBytes([b"[L".as_slice(), enum_owner.0.as_slice(), b";"].concat());
-    let actual: Vec<_> = code
-        .instructions
-        .iter()
-        .filter_map(|instruction| operations.get(instruction.bci))
-        .collect();
-    let expected_len = enum_constants.len().saturating_mul(6).saturating_add(3);
-    if actual.len() != expected_len {
-        return shape(
-            "the enum <clinit> contains instructions outside the complete constant and values-array whitelist",
-        );
-    }
-    let mut ordinals = BTreeSet::new();
-    for (index, constant) in enum_constants.iter().enumerate() {
-        let Some(name) = JvmBytes(constant.clone()).to_unicode() else {
-            return shape("an enum constant field name has no Unicode constructor name");
-        };
-        let start = index * 6;
-        let [
-            Operation::Allocate { ty },
-            Operation::Duplicate,
-            Operation::Push(ConstantValue::String(constructor_name)),
-            Operation::Push(ConstantValue::Int(ordinal)),
-            Operation::Invoke(call),
-            Operation::Field {
-                access: FieldAccess::Write,
-                is_static: true,
-                owner,
-                name: field_name,
-                descriptor: field_descriptor,
-            },
-        ] = &actual[start..start + 6]
-        else {
-            return shape(
-                "an enum constant is not initialized by its exact independent six-instruction javac sequence",
-            );
-        };
-        if ty != enum_owner
-            || constructor_name != &name
-            || call.kind() != crate::facts::InvokeKind::Special
-            || call.raw_owner() != enum_owner
-            || call.raw_name().0 != b"<init>"
-            || call.raw_descriptor().0 != b"(Ljava/lang/String;I)V"
-            || owner != enum_owner
-            || field_name.0.as_slice() != constant
-            || field_descriptor != &descriptor
-            || *ordinal != i64::try_from(index).unwrap_or(i64::MAX)
-            || !ordinals.insert(*ordinal)
-        {
-            return shape(
-                "an enum constant lacks a distinct object, matching name, unique runtime ordinal, constructor forward, or same-field assignment",
-            );
-        }
-    }
-    if !matches!(
-        &actual[enum_constants.len() * 6..],
-        [
+    let expected_values_descriptor =
+        JvmBytes([b"()[L".as_slice(), enum_owner.0.as_slice(), b";"].concat());
+
+    // Identify either the JDK 15+ `$values()` factory tail or the native JDK 8 inline `$VALUES`
+    // array publication tail.
+    let inline_tail_len = enum_constants.len().saturating_mul(4).saturating_add(4);
+    let (tail_start, values_publication) = if actual.len() >= 3
+        && let [
             Operation::Invoke(call),
             Operation::Field {
                 access: FieldAccess::Write,
@@ -343,201 +394,623 @@ pub(crate) fn prove_enum_constant_ordinals(
                 descriptor: field_descriptor,
             },
             Operation::Return,
-        ] if call.kind() == crate::facts::InvokeKind::Static
-            && call.raw_owner() == enum_owner
-            && call.raw_descriptor() == &expected_values_descriptor
-            && call.raw_name() == factory_declaration.name()
-            && owner == enum_owner
-            && name == values_field
-            && field_descriptor == &array_descriptor
-    ) {
+        ] = &actual[actual.len() - 3..]
+        && call.kind() == InvokeKind::Static
+        && call.raw_owner() == enum_owner
+        && call.raw_descriptor() == &expected_values_descriptor
+        && !call.is_interface_reference()
+        && owner == enum_owner
+        && name == values_field
+        && field_descriptor == &array_descriptor
+    {
+        (
+            actual.len() - 3,
+            EnumValuesPublication::Factory(call.raw_name().clone()),
+        )
+    } else if actual.len() >= inline_tail_len
+        && matches!(
+            &actual[actual.len() - 2..],
+            [
+                Operation::Field {
+                    access: FieldAccess::Write,
+                    is_static: true,
+                    owner,
+                    name,
+                    descriptor: field_descriptor,
+                },
+                Operation::Return,
+            ] if owner == enum_owner
+                && name == values_field
+                && field_descriptor == &array_descriptor
+        )
+        && verify_values_array_population(
+            code,
+            initializer.constant_pool(),
+            &actual,
+            actual.len() - inline_tail_len,
+            enum_owner,
+            enum_constants,
+        )
+    {
+        (
+            actual.len() - inline_tail_len,
+            EnumValuesPublication::Inline,
+        )
+    } else {
         return shape(
-            "the enum <clinit> does not end with one canonical values-array publication and return",
+            "the enum <clinit> does not end with a canonical factory or inline values-array publication and return",
+        );
+    };
+
+    // Every instruction before `tail_start` must be part of the `N` constant initializations,
+    // with zero reads/writes of `$VALUES` and no `putstatic` outside the `N` constant assignments.
+    let mut putstatic_indices = Vec::with_capacity(enum_constants.len());
+    for (idx, op) in actual[..tail_start].iter().enumerate() {
+        crate::stop::poll(budget, Some(code.instructions[idx].bci))?;
+        if let Operation::Field {
+            access,
+            is_static: true,
+            owner,
+            name,
+            descriptor: field_descriptor,
+        } = op
+        {
+            if owner == enum_owner && name == values_field {
+                return shape(
+                    "the enum <clinit> accesses $VALUES outside its canonical publication tail",
+                );
+            }
+            if *access == FieldAccess::Write {
+                if owner != enum_owner || field_descriptor != &descriptor {
+                    return shape(
+                        "the enum <clinit> writes a static field outside the declared enum constants",
+                    );
+                }
+                putstatic_indices.push((idx, name.0.as_slice()));
+            }
+        }
+    }
+    if putstatic_indices.len() != enum_constants.len()
+        || putstatic_indices
+            .last()
+            .is_none_or(|(last_idx, _)| *last_idx + 1 != tail_start)
+    {
+        return shape(
+            "the enum <clinit> does not assign each declared enum constant exactly once before publishing $VALUES",
         );
     }
 
-    let Some(ctor_code) = constructor.code() else {
+    let mut ordinals = BTreeSet::new();
+    let mut invoked_set: BTreeSet<(Vec<u8>, Vec<u8>)> = BTreeSet::new();
+    let mut slice_start = 0usize;
+    for (index, (constant, &(put_idx, put_name))) in
+        enum_constants.iter().zip(&putstatic_indices).enumerate()
+    {
+        if put_name != constant.as_slice() {
+            return shape(
+                "the enum <clinit> constant assignments do not match the declared enum constants in order",
+            );
+        }
+        let Some(name_unicode) = JvmBytes(constant.clone()).to_unicode() else {
+            return shape("an enum constant field name has no Unicode constructor name");
+        };
+        let expected_name = jarde_reader::model::JvmString::from_unicode(&name_unicode);
+        let expected_ordinal = i64::try_from(index).unwrap_or(i64::MAX);
+
+        if put_idx < slice_start + 5 {
+            return shape(
+                "the enum <clinit> constant is not initialized by a fresh allocation and constructor call",
+            );
+        }
+        let Operation::Allocate { ty: target_class } = &actual[slice_start] else {
+            return shape(
+                "the enum <clinit> constant initialization does not start with a fresh allocation",
+            );
+        };
+        let alloc_bci = code.instructions[slice_start].bci;
+        let dup_idx = slice_start + 1;
+        let dup_inst = &ssa_insts[dup_idx];
+        let dup_bci = dup_inst.bci();
+        if actual[dup_idx] != Operation::Duplicate || dup_inst.opcode() != 0x59 {
+            return shape(
+                "the enum <clinit> constant allocation is not immediately followed by `dup`",
+            );
+        }
+        let dup_operands = stack_operands(dup_inst);
+        if dup_operands.len() != 1
+            || !matches!(
+                ssa.value(resolved_ssa_value(ssa, dup_operands[0].1)).def(),
+                Definition::Instruction { bci, .. } if *bci == alloc_bci
+            )
+        {
+            return shape(
+                "the enum <clinit> constant `dup` does not duplicate its fresh allocation",
+            );
+        }
+
+        let call_idx = put_idx - 1;
+        let Operation::Invoke(call) = &actual[call_idx] else {
+            return shape(
+                "the enum <clinit> constant `putstatic` is not immediately preceded by its constructor call",
+            );
+        };
+        if call.kind() != InvokeKind::Special
+            || call.is_interface_reference()
+            || call.raw_owner() != target_class
+            || call.raw_name().0 != b"<init>"
+            || !call.raw_descriptor().0.starts_with(b"(Ljava/lang/String;I")
+            || !call.raw_descriptor().0.ends_with(b")V")
+        {
+            return shape(
+                "the enum <clinit> constant constructor call does not invoke `<init>(Ljava/lang/String;I...)V` on the allocated class",
+            );
+        }
+
+        let call_inst = &ssa_insts[call_idx];
+        let call_bci = call_inst.bci();
+        let call_operands = stack_operands(call_inst);
+        if call_operands.len() < 3 {
+            return shape(
+                "the enum <clinit> constant constructor call lacks receiver, name, and ordinal operands",
+            );
+        }
+        let receiver_def = ssa.value(resolved_ssa_value(ssa, call_operands[0].1)).def();
+        if !matches!(
+            receiver_def,
+            Definition::Instruction { bci, .. } if *bci == dup_bci || *bci == alloc_bci
+        ) {
+            return shape(
+                "the enum <clinit> constant constructor receiver does not come from its fresh allocation",
+            );
+        }
+        let name_def = ssa.value(resolved_ssa_value(ssa, call_operands[1].1)).def();
+        let Definition::Instruction { bci: name_bci, .. } = name_def else {
+            return shape(
+                "the enum <clinit> constant constructor name argument is not a string literal",
+            );
+        };
+        if *name_bci <= dup_bci
+            || *name_bci >= call_bci
+            || !matches!(
+                ops_by_bci.get(*name_bci),
+                Some(Operation::Push(ConstantValue::String(constructor_name)))
+                    if constructor_name == &expected_name
+            )
+        {
+            return shape(
+                "the enum <clinit> constant constructor name does not match its constant field",
+            );
+        }
+        let ord_def = ssa.value(resolved_ssa_value(ssa, call_operands[2].1)).def();
+        let Definition::Instruction { bci: ord_bci, .. } = ord_def else {
+            return shape(
+                "the enum <clinit> constant constructor ordinal argument is not an int literal",
+            );
+        };
+        if *ord_bci <= dup_bci
+            || *ord_bci >= call_bci
+            || !matches!(
+                ops_by_bci.get(*ord_bci),
+                Some(Operation::Push(ConstantValue::Int(ordinal)))
+                    if *ordinal == expected_ordinal
+            )
+            || !ordinals.insert(expected_ordinal)
+        {
+            return shape(
+                "the enum <clinit> constant lacks a unique sequential runtime ordinal passed directly to its constructor",
+            );
+        }
+
+        let put_inst = &ssa_insts[put_idx];
+        let put_operands = stack_operands(put_inst);
+        if put_operands.len() != 1
+            || !matches!(
+                ssa.value(resolved_ssa_value(ssa, put_operands[0].1)).def(),
+                Definition::Instruction { bci, .. }
+                    if *bci == dup_bci || *bci == alloc_bci || *bci == call_bci
+            )
+        {
+            return shape(
+                "the enum <clinit> constant `putstatic` does not store the freshly constructed instance",
+            );
+        }
+
+        invoked_set.insert((target_class.0.clone(), call.raw_descriptor().0.clone()));
+        slice_start = put_idx + 1;
+    }
+
+    Ok(Ok(EnumClinitPlan {
+        values_publication,
+        invoked_constructors: invoked_set
+            .into_iter()
+            .map(|(owner, desc)| (JvmBytes(owner), JvmBytes(desc)))
+            .collect(),
+    }))
+}
+
+/// Proves that one constructor (`E.<init>` or direct subclass `T_k.<init>`) unconditionally
+/// forwards its entry slots `(0, 1, 2)` untouched to `java/lang/Enum.<init>(String,I)V` (only for
+/// `E`) or delegates untouched to `E.<init>(String,I,...)V`, without accessing `$VALUES` or writing
+/// any enum constant field.
+pub(crate) fn prove_enum_constructor_step(
+    constructor: &jarde_jvm::method_ir::MethodIr,
+    ctor_owner: &JvmBytes,
+    enum_owner: &JvmBytes,
+    enum_constants: &[Vec<u8>],
+    values_field: &JvmBytes,
+    budget: &mut jarde_reader::budget::Budget,
+) -> Result<Result<EnumConstructorStep, String>, crate::stop::StopReason> {
+    use jarde_reader::budget::CountedBudgetDimension;
+
+    let shape = |reason: &str| Ok(Err(reason.to_owned()));
+    let Some(code) = constructor.code() else {
         return shape("the enum constructor has no complete Code facts");
     };
-    if ctor_code.stopped_at.is_some()
-        || !ctor_code.exception_handlers.is_empty()
-        || ctor_code.instructions.len() != 5
-    {
-        return shape(
-            "the enum constructor is not the exact five-instruction ordinal-preserving form",
-        );
+    if code.stopped_at.is_some() || code.instructions.is_empty() {
+        return shape("the enum constructor has incomplete Code facts");
     }
-    let Some(ctor_cfg) = constructor.canonical() else {
+    let Some(cfg) = constructor.canonical() else {
         return shape("the enum constructor has no canonical CFG");
     };
-    if !ctor_cfg.completeness().is_complete()
-        || !ctor_cfg.unreachable().is_empty()
-        || ctor_cfg.blocks().len() != 1
-    {
-        return shape("the enum constructor is not a complete straight-line body");
+    if !cfg.completeness().is_complete() || cfg.blocks().is_empty() {
+        return shape("the enum constructor CFG is incomplete");
     }
+    let entry_block_id = cfg.blocks()[0].id();
+    if entry_block_id.bci() != 0 || entry_block_id.is_clone() {
+        return shape("the enum constructor does not begin at a canonical entry block");
+    }
+    let Some(ssa) = constructor.ssa() else {
+        return shape("the enum constructor has no SSA table");
+    };
+    let Some(entry_ssa) = ssa.block(entry_block_id) else {
+        return shape("the enum constructor entry block is absent from SSA");
+    };
     crate::stop::charge(
         budget,
         CountedBudgetDimension::IrItems,
-        u64::try_from(ctor_code.instructions.len()).unwrap_or(u64::MAX),
+        u64::try_from(code.instructions.len()).unwrap_or(u64::MAX),
         None,
     )?;
-    let ctor_ops = Operations::of(ctor_code, constructor.constant_pool());
-    let actual: Vec<_> = ctor_code
-        .instructions
-        .iter()
-        .map(|instruction| {
-            crate::stop::poll(budget, Some(instruction.bci))?;
-            Ok(ctor_ops.get(instruction.bci).cloned())
-        })
-        .collect::<Result<_, crate::stop::StopReason>>()?;
-    if !matches!(
-        actual.as_slice(),
-        [
-            Some(Operation::Load { slot: 0 }),
-            Some(Operation::Load { slot: 1 }),
-            Some(Operation::Load { slot: 2 }),
-            Some(Operation::Invoke(call)),
-            Some(Operation::Return),
-        ] if call.kind() == crate::facts::InvokeKind::Special
-            && call.raw_owner().0 == b"java/lang/Enum"
-            && call.raw_name().0 == b"<init>"
-            && call.raw_descriptor().0 == b"(Ljava/lang/String;I)V"
-    ) {
-        return shape(
-            "the enum constructor does not forward its exact name and ordinal to java/lang/Enum",
-        );
-    }
-
-    let checked_operations =
-        |ir: &jarde_jvm::method_ir::MethodIr,
-         label: &str,
-         budget: &mut jarde_reader::budget::Budget|
-         -> Result<Result<Vec<Operation>, String>, crate::stop::StopReason> {
-            let Some(code) = ir.code() else {
-                return Ok(Err(format!("the enum {label} has no complete Code facts")));
-            };
-            let Some(cfg) = ir.canonical() else {
-                return Ok(Err(format!("the enum {label} has no canonical CFG")));
-            };
-            if code.stopped_at.is_some()
-                || code.instructions.is_empty()
-                || !code.exception_handlers.is_empty()
-                || !cfg.completeness().is_complete()
-                || !cfg.unreachable().is_empty()
-                || cfg.blocks().len() != 1
-                || cfg.blocks().iter().any(|block| block.id().is_clone())
-                || ir.ssa().is_none()
-            {
-                return Ok(Err(format!(
-                    "the enum {label} is not one complete straight-line body"
-                )));
-            }
-            crate::stop::charge(
-                budget,
-                CountedBudgetDimension::IrItems,
-                u64::try_from(code.instructions.len()).unwrap_or(u64::MAX),
-                None,
-            )?;
-            let ops = Operations::of(code, ir.constant_pool());
-            let mut actual = Vec::with_capacity(code.instructions.len());
-            for instruction in &code.instructions {
-                crate::stop::poll(budget, Some(instruction.bci))?;
-                let Some(op) = ops.get(instruction.bci) else {
-                    return Ok(Err(format!(
-                        "the enum {label} has an undecoded instruction"
-                    )));
-                };
-                actual.push(op.clone());
-            }
-            Ok(Ok(actual))
+    let ops = Operations::of(code, constructor.constant_pool());
+    let enum_desc = enum_descriptor(enum_owner);
+    let mut target_init_calls = Vec::new();
+    for instruction in &code.instructions {
+        crate::stop::poll(budget, Some(instruction.bci))?;
+        let Some(op) = ops.get(instruction.bci) else {
+            return shape("the enum constructor contains an undecoded instruction");
         };
-    let factory_ops = match checked_operations(values_factory, "values-array factory", budget)? {
-        Ok(ops) => ops,
-        Err(reason) => return Ok(Err(reason)),
+        match op {
+            Operation::Field {
+                access,
+                is_static: true,
+                owner,
+                name,
+                descriptor,
+            } => {
+                if owner == enum_owner && name == values_field {
+                    return shape("the enum constructor accesses $VALUES");
+                }
+                if *access == FieldAccess::Write
+                    && owner == enum_owner
+                    && descriptor.0 == enum_desc
+                    && enum_constants
+                        .iter()
+                        .any(|constant| constant.as_slice() == name.0.as_slice())
+                {
+                    return shape("the enum constructor mutates an enum constant field");
+                }
+            }
+            Operation::Invoke(call)
+                if call.kind() == InvokeKind::Special
+                    && call.raw_name().0 == b"<init>"
+                    && (call.raw_owner().0 == b"java/lang/Enum"
+                        || call.raw_owner() == enum_owner) =>
+            {
+                target_init_calls.push((instruction.bci, call));
+            }
+            _ => {}
+        }
+    }
+    let [(call_bci, call)] = target_init_calls.as_slice() else {
+        return shape(
+            "the enum constructor does not contain exactly one super/this enum constructor invocation",
+        );
     };
-    // The presentation element is not a physical key. Check the same-run anewarray CP class.
-    let factory_component = values_factory.code().and_then(|code| {
-        let instruction = code.instructions.get(1)?;
-        if instruction.opcode != 0xbd {
-            return None;
-        }
-        let index = code
-            .operands()
-            .get(1)
-            .and_then(|operand| operand.constant_pool_index)
-            .or(instruction.constant_pool_index)?;
-        match &jarde_reader::classfile::cp_entry(values_factory.constant_pool(), index)
-            .ok()?
-            .kind
-        {
-            jarde_reader::classfile::CpEntryKind::Class { name, .. } => Some(name),
-            _ => None,
-        }
-    });
-    if factory_ops.len() != enum_constants.len().saturating_mul(4).saturating_add(3)
-        || !matches!(factory_ops.first(), Some(Operation::Push(ConstantValue::Int(length)))
-            if *length == i64::try_from(enum_constants.len()).unwrap_or(i64::MAX))
-        || !matches!(
-            factory_ops.get(1),
-            Some(Operation::NewArray {
-                element: crate::ast::Type::Reference(_),
-                dimensions: 1,
-                total_dimensions: 1,
-            })
-        )
-        || factory_component != Some(enum_owner)
-        || !matches!(factory_ops.last(), Some(Operation::Return))
+    let call_bci = *call_bci;
+    if code
+        .exception_handlers
+        .iter()
+        .any(|handler| handler.start_bci <= call_bci)
     {
         return shape(
-            "the enum values-array factory does not allocate and return one exact-length enum array",
+            "the enum constructor protects its super/this constructor call with an exception handler",
         );
     }
-    for (index, constant) in enum_constants.iter().enumerate() {
-        let start = 2 + index * 4;
-        if !matches!(&factory_ops[start..start + 4], [
-            Operation::Duplicate,
-            Operation::Push(ConstantValue::Int(ordinal)),
-            Operation::Field {
-                access: FieldAccess::Read, is_static: true, owner, name,
-                descriptor: field_descriptor,
-            },
-            Operation::ArrayStore { element: None },
-        ] if *ordinal == i64::try_from(index).unwrap_or(i64::MAX)
-            && owner == enum_owner
-            && name.0.as_slice() == constant
-            && field_descriptor == &descriptor)
+    let Some(call_ssa_inst) = entry_ssa
+        .instructions()
+        .iter()
+        .find(|inst| inst.bci() == call_bci)
+    else {
+        return shape(
+            "the enum constructor does not execute its super/this call unconditionally in its entry block",
+        );
+    };
+    let entry_slot = |slot: u16| {
+        entry_ssa
+            .entry()
+            .iter()
+            .find_map(|(s, v)| (*s == jarde_jvm::method_ir::Slot::Local(slot)).then_some(*v))
+    };
+    let (Some(entry_0), Some(entry_1), Some(entry_2)) =
+        (entry_slot(0), entry_slot(1), entry_slot(2))
+    else {
+        return shape("the enum constructor entry block lacks slots (0, 1, 2)");
+    };
+    let call_operands = stack_operands(call_ssa_inst);
+    if call_operands.len() < 3 {
+        return shape("the enum constructor delegation passes fewer than 3 arguments");
+    }
+    let is_untouched_entry_load =
+        |operand: ValueId, expected_slot: u16, expected_entry: ValueId| {
+            let resolved = resolved_ssa_value(ssa, operand);
+            let Definition::Instruction { block, bci } = ssa.value(resolved).def() else {
+                return false;
+            };
+            if block != entry_block_id {
+                return false;
+            }
+            if !matches!(ops.get(*bci), Some(Operation::Load { slot }) if *slot == expected_slot) {
+                return false;
+            }
+            entry_ssa
+                .instructions()
+                .iter()
+                .find(|inst| inst.bci() == *bci)
+                .and_then(|inst| {
+                    inst.reads().iter().find_map(|(s, v)| {
+                        (*s == jarde_jvm::method_ir::Slot::Local(expected_slot)).then_some(*v)
+                    })
+                })
+                .is_some_and(|read_val| resolved_ssa_value(ssa, read_val) == expected_entry)
+        };
+    if !is_untouched_entry_load(call_operands[0].1, 0, entry_0)
+        || !is_untouched_entry_load(call_operands[1].1, 1, entry_1)
+        || !is_untouched_entry_load(call_operands[2].1, 2, entry_2)
+    {
+        return shape(
+            "the enum constructor does not forward entry slots (0, 1, 2) untouched to its super/this constructor",
+        );
+    }
+    if call.is_interface_reference() {
+        return shape("the enum constructor delegation uses an interface method reference");
+    }
+    if ctor_owner == enum_owner && call.raw_owner().0 == b"java/lang/Enum" {
+        if call.raw_descriptor().0 != b"(Ljava/lang/String;I)V" || call_operands.len() != 3 {
+            return shape(
+                "the enum constructor does not forward its exact name and ordinal to java/lang/Enum",
+            );
+        }
+        return Ok(Ok(EnumConstructorStep::SuperEnum));
+    }
+    if call.raw_owner() == enum_owner
+        && call.raw_descriptor().0.starts_with(b"(Ljava/lang/String;I")
+        && call.raw_descriptor().0.ends_with(b")V")
+    {
+        return Ok(Ok(EnumConstructorStep::DelegatesToEnum(
+            call.raw_descriptor().clone(),
+        )));
+    }
+    shape("the enum constructor does not delegate to its declaring enum or java/lang/Enum")
+}
+
+/// Proves the `$values()` factory (when `Some`, JDK 15+) and public `values()` clone method on `E`.
+pub(crate) fn prove_enum_values_bodies(
+    values_factory: Option<&jarde_jvm::method_ir::MethodIr>,
+    values_method: &jarde_jvm::method_ir::MethodIr,
+    enum_owner: &JvmBytes,
+    enum_constants: &[Vec<u8>],
+    values_field: &JvmBytes,
+    budget: &mut jarde_reader::budget::Budget,
+) -> Result<Result<(), String>, crate::stop::StopReason> {
+    let shape = |reason: &str| Ok(Err(reason.to_owned()));
+    let Some(values_declaration) = values_method.declaration() else {
+        return shape("the enum public values() has no physical declaration");
+    };
+    let expected_values_descriptor =
+        JvmBytes([b"()[L".as_slice(), enum_owner.0.as_slice(), b";"].concat());
+    let array_descriptor = JvmBytes([b"[L".as_slice(), enum_owner.0.as_slice(), b";"].concat());
+    if values_declaration.class_name().0 != enum_owner.0.as_slice()
+        || values_declaration.name().0 != b"values"
+        || values_declaration.descriptor().0 != expected_values_descriptor.0.as_slice()
+    {
+        return shape("the enum values-array bodies have mismatched physical declarations");
+    }
+
+    if let Some(factory) = values_factory {
+        let Some(factory_declaration) = factory.declaration() else {
+            return shape("the enum values-array factory has no physical declaration");
+        };
+        if factory_declaration.class_name().0 != enum_owner.0.as_slice()
+            || factory_declaration.descriptor().0 != expected_values_descriptor.0.as_slice()
+        {
+            return shape("the enum values-array bodies have mismatched physical declarations");
+        }
+        let factory_ops =
+            match enum_straight_line_operations(factory, "values-array factory", budget)? {
+                Ok(ops) => ops,
+                Err(reason) => return Ok(Err(reason)),
+            };
+        let factory_code = factory.code().expect("checked in straight-line helper");
+        if factory_ops.len() != enum_constants.len().saturating_mul(4).saturating_add(3)
+            || !verify_values_array_population(
+                factory_code,
+                factory.constant_pool(),
+                &factory_ops,
+                0,
+                enum_owner,
+                enum_constants,
+            )
+            || !matches!(factory_ops.last(), Some(Operation::Return))
         {
             return shape(
-                "the enum values-array factory does not store each matching constant at its ordinal",
+                "the enum values-array factory does not allocate and return one exact-length enum array",
             );
         }
     }
-    let values_ops = match checked_operations(values_method, "public values()", budget)? {
+
+    let values_ops = match enum_straight_line_operations(values_method, "public values()", budget)?
+    {
         Ok(ops) => ops,
         Err(reason) => return Ok(Err(reason)),
     };
-    if !matches!(values_ops.as_slice(), [
-        Operation::Field {
-            access: FieldAccess::Read, is_static: true, owner, name,
-            descriptor: field_descriptor,
-        },
-        Operation::Invoke(call),
-        Operation::CheckCast { ty },
-        Operation::Return,
-    ] if owner == enum_owner
-        && name == values_field
-        && field_descriptor == &array_descriptor
-        && call.kind() == InvokeKind::Virtual
-        && call.raw_owner() == &array_descriptor
-        && call.raw_name().0 == b"clone"
-        && call.raw_descriptor().0 == b"()Ljava/lang/Object;"
-        && !call.is_interface_reference()
-        && ty == &array_descriptor)
-    {
+    if !matches!(
+        values_ops.as_slice(),
+        [
+            Operation::Field {
+                access: FieldAccess::Read,
+                is_static: true,
+                owner,
+                name,
+                descriptor: field_descriptor,
+            },
+            Operation::Invoke(call),
+            Operation::CheckCast { ty },
+            Operation::Return,
+        ] if owner == enum_owner
+            && name == values_field
+            && field_descriptor == &array_descriptor
+            && call.kind() == InvokeKind::Virtual
+            && call.raw_owner() == &array_descriptor
+            && call.raw_name().0 == b"clone"
+            && call.raw_descriptor().0 == b"()Ljava/lang/Object;"
+            && !call.is_interface_reference()
+            && ty == &array_descriptor
+    ) {
         return shape(
             "the enum public values() does not only clone and return the published array",
         );
+    }
+    Ok(Ok(()))
+}
+
+/// Proves that every declared enum constant is backed by a distinct object with a distinct
+/// ordinal, and that the enum constructor chain forwards its name and ordinal to `java/lang/Enum`.
+#[cfg(test)]
+pub(crate) fn prove_enum_constant_ordinals(
+    initializer: &jarde_jvm::method_ir::MethodIr,
+    constructors: &[(&JvmBytes, &jarde_jvm::method_ir::MethodIr)],
+    values_bodies: (
+        Option<&jarde_jvm::method_ir::MethodIr>,
+        &jarde_jvm::method_ir::MethodIr,
+    ),
+    enum_owner: &JvmBytes,
+    enum_constants: &[Vec<u8>],
+    values_field: &JvmBytes,
+    budget: &mut jarde_reader::budget::Budget,
+) -> Result<Result<(), String>, crate::stop::StopReason> {
+    let plan = match extract_enum_clinit_plan(
+        initializer,
+        enum_owner,
+        enum_constants,
+        values_field,
+        budget,
+    )? {
+        Ok(plan) => plan,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let (values_factory, values_method) = values_bodies;
+    match (&plan.values_publication, values_factory) {
+        (EnumValuesPublication::Factory(expected_name), Some(factory)) => {
+            let Some(decl) = factory.declaration() else {
+                return Ok(Err(
+                    "the enum values-array factory has no physical declaration".to_owned(),
+                ));
+            };
+            if decl.name() != expected_name {
+                return Ok(Err(
+                    "the enum values-array factory name does not match <clinit>".to_owned(),
+                ));
+            }
+        }
+        (EnumValuesPublication::Factory(_), None) => {
+            return Ok(Err(
+                "the enum <clinit> calls a values-array factory but none was supplied".to_owned(),
+            ));
+        }
+        (EnumValuesPublication::Inline, Some(_)) => {
+            return Ok(Err(
+                "the enum <clinit> publishes $VALUES inline without a values-array factory"
+                    .to_owned(),
+            ));
+        }
+        (EnumValuesPublication::Inline, None) => {}
+    }
+    if let Err(reason) = prove_enum_values_bodies(
+        values_factory,
+        values_method,
+        enum_owner,
+        enum_constants,
+        values_field,
+        budget,
+    )? {
+        return Ok(Err(reason));
+    }
+
+    let mut ctor_map: BTreeMap<(Vec<u8>, Vec<u8>), &jarde_jvm::method_ir::MethodIr> =
+        BTreeMap::new();
+    for &(owner, ctor_ir) in constructors {
+        let Some(decl) = ctor_ir.declaration() else {
+            return Ok(Err(
+                "an enum constructor has no physical declaration".to_owned()
+            ));
+        };
+        if decl.class_name() != owner || decl.name().0 != b"<init>" {
+            return Ok(Err(
+                "an enum constructor has a mismatched physical declaration".to_owned(),
+            ));
+        }
+        ctor_map.insert((owner.0.clone(), decl.descriptor().0.clone()), ctor_ir);
+    }
+    let mut proved: BTreeSet<(Vec<u8>, Vec<u8>)> = BTreeSet::new();
+    for (start_owner, start_desc) in &plan.invoked_constructors {
+        let mut chain_seen: BTreeSet<(Vec<u8>, Vec<u8>)> = BTreeSet::new();
+        let mut cur_owner = start_owner.clone();
+        let mut cur_desc = start_desc.clone();
+        loop {
+            let key = (cur_owner.0.clone(), cur_desc.0.clone());
+            if proved.contains(&key) {
+                proved.extend(chain_seen);
+                break;
+            }
+            if !chain_seen.insert(key.clone()) || chain_seen.len() > 16 {
+                return Ok(Err(
+                    "enum constructor delegation chain is cyclic or exceeds depth bound".to_owned(),
+                ));
+            }
+            let Some(&ctor_ir) = ctor_map.get(&key) else {
+                return Ok(Err(
+                    "the enum constructor invoked by <clinit> was not provided".to_owned(),
+                ));
+            };
+            match prove_enum_constructor_step(
+                ctor_ir,
+                &cur_owner,
+                enum_owner,
+                enum_constants,
+                values_field,
+                budget,
+            )? {
+                Ok(EnumConstructorStep::SuperEnum) => {
+                    proved.extend(chain_seen);
+                    break;
+                }
+                Ok(EnumConstructorStep::DelegatesToEnum(next_desc)) => {
+                    cur_owner = enum_owner.clone();
+                    cur_desc = next_desc;
+                }
+                Err(reason) => return Ok(Err(reason)),
+            }
+        }
     }
     Ok(Ok(()))
 }

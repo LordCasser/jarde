@@ -370,11 +370,11 @@ fn table_out_presentations_keep_the_refusal_and_the_original_runtime() {
     assert_eq!(
         text.matches("no safe reference conversion evidence")
             .count(),
-        5,
-        "the five calls without selected or registered hierarchy evidence stay refused:\n{text}"
+        4,
+        "the four calls without selected or registered hierarchy evidence stay refused:\n{text}"
     );
 
-    // N1: the user exception classes are real Throwables but no java.lang rows.
+    // N1: the user exception classes are real Throwables but no registered platform rows.
     let user_wrap = &member(&report, "userWrap").text;
     assert!(
         user_wrap.contains(
@@ -388,12 +388,11 @@ fn table_out_presentations_keep_the_refusal_and_the_original_runtime() {
             .contains("presents `C2WN$MyError` but the invocation requires `java.lang.Throwable`"),
         "{user_forward}"
     );
-    // N2: java.io.IOException stays outside the java.lang closed set in this slice.
+    // N2: java.io.IOException is now in the closed JDK platform hierarchy table and narrows
+    // cleanly to `java.lang.Throwable`.
     let io_wrap = &member(&report, "ioWrap").text;
     assert!(
-        io_wrap.contains(
-            "presents `java.io.IOException` but the invocation requires `java.lang.Throwable`"
-        ),
+        io_wrap.contains("(java.lang.Throwable) local1") && !io_wrap.contains("@bytecode"),
         "{io_wrap}"
     );
     // N5: the one-argument constructor's slot 0 refuses the user type just the same.

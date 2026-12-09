@@ -49,16 +49,19 @@ fn limits() -> Limits {
 }
 
 fn test_walker<'a>(
-    canonical: &'a CanonicalCfg,
-    view: &'a NormalFlowView,
-    ssa: &'a SsaTable,
-    operations: &'a Operations,
+    ir: RegionIr<'a>,
     pool: &'a [CpEntryFacts],
-    code: &'a MethodCodeFacts,
     chains: &'a crate::concat::Plan,
     sites: &'a crate::init::Sites,
     budget: &'a mut Budget,
 ) -> Walker<'a> {
+    let RegionIr {
+        canonical,
+        view,
+        ssa,
+        operations,
+        code,
+    } = ir;
     let excluded_edge_nodes = canonical
         .edges()
         .iter()
@@ -174,7 +177,7 @@ fn analyzed_method(
         runtime_transformation: RuntimeUncertainty::None,
     };
     analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {
@@ -226,6 +229,7 @@ fn candidate_named_row_scope_is_bound_to_the_current_real_sites_and_range() {
         &view,
         ssa,
         &operations,
+        ir.constant_pool(),
         &code.exception_handlers,
         None,
         None,
@@ -352,6 +356,7 @@ fn candidate_row_binding_stops_without_publishing_a_partial_scope() {
         &view,
         ssa,
         &operations,
+        ir.constant_pool(),
         &code.exception_handlers,
         None,
         None,
@@ -416,6 +421,7 @@ fn late_prefix_loop_child_stop_restores_all_walker_state() {
         &view,
         ssa,
         &operations,
+        ir.constant_pool(),
         &code.exception_handlers,
         None,
         None,
@@ -435,14 +441,17 @@ fn late_prefix_loop_child_stop_restores_all_walker_state() {
     // At the maximum outer depth, the prefix completes, but the loop's body descent hits the
     // recursion guard after the loop header has been walked. The speculative checkpoint must
     // restore that already-mutated child state.
+    let region_ir = RegionIr {
+        canonical,
+        view: &view,
+        ssa,
+        operations: &operations,
+        code,
+    };
     let mut prefix_budget = Budget::new(limits());
     let mut prefix_walker = test_walker(
-        canonical,
-        &view,
-        ssa,
-        &operations,
+        region_ir,
         ir.constant_pool(),
-        code,
         &chains,
         &sites,
         &mut prefix_budget,
@@ -458,12 +467,8 @@ fn late_prefix_loop_child_stop_restores_all_walker_state() {
 
     let mut child_budget = Budget::new(limits());
     let mut child_walker = test_walker(
-        canonical,
-        &view,
-        ssa,
-        &operations,
+        region_ir,
         ir.constant_pool(),
-        code,
         &chains,
         &sites,
         &mut child_budget,
@@ -503,17 +508,20 @@ fn handled_keeps_its_prefix_loop_catch_bridge_and_join_owned_once() {
     let code = ir.code().expect("handled has decoded code");
     let mut recovery_budget = Budget::new(limits());
     let recovered = crate::region::recover(
-        canonical,
-        &view,
-        ir.ssa().expect("same-run SSA"),
-        &Operations::of(code, ir.constant_pool()),
-        ir.constant_pool(),
-        &crate::concat::Plan::empty(),
-        &crate::init::Sites::empty(),
-        code,
-        Some(false),
-        false,
-        &crate::pass::JAVA_8,
+        RegionRecoveryInput {
+            canonical,
+            view: &view,
+            ssa: ir.ssa().expect("same-run SSA"),
+            operations: &Operations::of(code, ir.constant_pool()),
+            pool: ir.constant_pool(),
+            chains: &crate::concat::Plan::empty(),
+            sites: &crate::init::Sites::empty(),
+            code,
+            method_synchronized: Some(false),
+            return_is_boolean: false,
+            profile: &crate::pass::JAVA_8,
+            guarded_type_switch: None,
+        },
         &mut recovery_budget,
     )
     .expect("the bounded recovery completes");
@@ -641,6 +649,7 @@ fn handled_keeps_its_prefix_loop_catch_bridge_and_join_owned_once() {
         &view,
         ir.ssa().expect("same-run SSA"),
         &operations,
+        ir.constant_pool(),
         &code.exception_handlers,
         None,
         None,
@@ -674,14 +683,17 @@ fn handled_keeps_its_prefix_loop_catch_bridge_and_join_owned_once() {
     let candidate_blocks = body.blocks().into_iter().cloned().collect::<Vec<_>>();
     let chains = crate::concat::Plan::empty();
     let sites = crate::init::Sites::empty();
+    let region_ir = RegionIr {
+        canonical,
+        view: &view,
+        ssa: ir.ssa().expect("same-run SSA"),
+        operations: &operations,
+        code,
+    };
     let mut scope_budget = Budget::new(limits());
     let mut scope_walker = test_walker(
-        canonical,
-        &view,
-        ir.ssa().expect("same-run SSA"),
-        &operations,
+        region_ir,
         ir.constant_pool(),
-        code,
         &chains,
         &sites,
         &mut scope_budget,
@@ -739,12 +751,8 @@ fn handled_keeps_its_prefix_loop_catch_bridge_and_join_owned_once() {
     competing_frame.named_catch_rows = Some(std::sync::Arc::new(BTreeSet::from([1_u32])));
     let mut competing_scope_budget = Budget::new(limits());
     let mut competing_scope_walker = test_walker(
-        canonical,
-        &view,
-        ir.ssa().expect("same-run SSA"),
-        &operations,
+        region_ir,
         ir.constant_pool(),
-        code,
         &chains,
         &sites,
         &mut competing_scope_budget,
@@ -769,12 +777,8 @@ fn handled_keeps_its_prefix_loop_catch_bridge_and_join_owned_once() {
     );
     let mut bridge_budget = Budget::new(limits());
     let mut bridge_walker = test_walker(
-        canonical,
-        &view,
-        ir.ssa().expect("same-run SSA"),
-        &operations,
+        region_ir,
         ir.constant_pool(),
-        code,
         &chains,
         &sites,
         &mut bridge_budget,
@@ -793,12 +797,8 @@ fn handled_keeps_its_prefix_loop_catch_bridge_and_join_owned_once() {
     competing_rows.push(competing);
     let mut competing_budget = Budget::new(limits());
     let mut competing_walker = test_walker(
-        canonical,
-        &view,
-        ir.ssa().expect("same-run SSA"),
-        &operations,
+        region_ir,
         ir.constant_pool(),
-        code,
         &chains,
         &sites,
         &mut competing_budget,
@@ -821,17 +821,20 @@ fn real_resource_guard_region_is_rejected_by_candidate_collector() {
         .expect("resource method projects to normal flow");
     let mut recovery_budget = Budget::new(limits());
     let recovered = crate::region::recover(
-        canonical,
-        &view,
-        ir.ssa().expect("same-run SSA"),
-        &Operations::of(code, ir.constant_pool()),
-        ir.constant_pool(),
-        &crate::concat::Plan::empty(),
-        &crate::init::Sites::empty(),
-        code,
-        Some(false),
-        false,
-        &crate::pass::JAVA_8,
+        RegionRecoveryInput {
+            canonical,
+            view: &view,
+            ssa: ir.ssa().expect("same-run SSA"),
+            operations: &Operations::of(code, ir.constant_pool()),
+            pool: ir.constant_pool(),
+            chains: &crate::concat::Plan::empty(),
+            sites: &crate::init::Sites::empty(),
+            code,
+            method_synchronized: Some(false),
+            return_is_boolean: false,
+            profile: &crate::pass::JAVA_8,
+            guarded_type_switch: None,
+        },
         &mut recovery_budget,
     )
     .expect("the existing resource guard recognition fixture recovers");
@@ -871,6 +874,7 @@ fn effect_suffix_inside_try_refuses_prefix_loop_and_restores_full_state() {
         &view,
         ssa,
         &operations,
+        ir.constant_pool(),
         &code.exception_handlers,
         None,
         None,
@@ -904,14 +908,17 @@ fn effect_suffix_inside_try_refuses_prefix_loop_and_restores_full_state() {
 
     // Verify every material precondition before treating the final refusal as evidence about
     // the candidate branch. This diagnostic walk is separate from the actual try_level call.
+    let region_ir = RegionIr {
+        canonical,
+        view: &view,
+        ssa,
+        operations: &operations,
+        code,
+    };
     let mut probe_budget = Budget::new(limits());
     let mut probe = test_walker(
-        canonical,
-        &view,
-        ssa,
-        &operations,
+        region_ir,
         ir.constant_pool(),
-        code,
         &chains,
         &sites,
         &mut probe_budget,
@@ -1000,12 +1007,8 @@ fn effect_suffix_inside_try_refuses_prefix_loop_and_restores_full_state() {
     // the catch walk. Candidate-only visited nodes and structural bookkeeping must not survive.
     let mut expected_budget = Budget::new(limits());
     let mut expected = test_walker(
-        canonical,
-        &view,
-        ssa,
-        &operations,
+        region_ir,
         ir.constant_pool(),
-        code,
         &chains,
         &sites,
         &mut expected_budget,
@@ -1030,12 +1033,8 @@ fn effect_suffix_inside_try_refuses_prefix_loop_and_restores_full_state() {
 
     let mut actual_budget = Budget::new(limits());
     let mut actual = test_walker(
-        canonical,
-        &view,
-        ssa,
-        &operations,
+        region_ir,
         ir.constant_pool(),
-        code,
         &chains,
         &sites,
         &mut actual_budget,
@@ -1150,12 +1149,14 @@ fn with_nested_retry_walker<T>(
         .expect("outer header has its natural loop")
         .clone();
     let mut walker = test_walker(
-        canonical,
-        &view,
-        ssa,
-        &operations,
+        RegionIr {
+            canonical,
+            view: &view,
+            ssa,
+            operations: &operations,
+            code,
+        },
         ir.constant_pool(),
-        code,
         &chains,
         &sites,
         budget,
@@ -1256,12 +1257,14 @@ fn assert_retry_facts_refused(class: &[u8], outer_header_bci: u32) {
         .clone();
     let mut budget = Budget::new(limits());
     let mut walker = test_walker(
-        canonical,
-        &view,
-        ssa,
-        &operations,
+        RegionIr {
+            canonical,
+            view: &view,
+            ssa,
+            operations: &operations,
+            code,
+        },
         ir.constant_pool(),
-        code,
         &chains,
         &sites,
         &mut budget,
@@ -1333,17 +1336,20 @@ public class CatchProtectedMulti {
     let mut flow_budget = Budget::new(limits());
     let view = NormalFlowView::build(canonical, &mut flow_budget).unwrap();
     let recovered = recover(
-        canonical,
-        &view,
-        ssa,
-        &operations,
-        ir.constant_pool(),
-        &crate::concat::Plan::empty(),
-        &crate::init::Sites::empty(),
-        code,
-        Some(false),
-        false,
-        &crate::pass::JAVA_8,
+        RegionRecoveryInput {
+            canonical,
+            view: &view,
+            ssa,
+            operations: &operations,
+            pool: ir.constant_pool(),
+            chains: &crate::concat::Plan::empty(),
+            sites: &crate::init::Sites::empty(),
+            code,
+            method_synchronized: Some(false),
+            return_is_boolean: false,
+            profile: &crate::pass::JAVA_8,
+            guarded_type_switch: None,
+        },
         &mut Budget::new(limits()),
     )
     .unwrap();
@@ -1444,6 +1450,7 @@ public class CatchProtectedMulti {
         &view,
         ssa,
         &operations,
+        ir.constant_pool(),
         &code.exception_handlers,
         None,
         None,
@@ -1460,12 +1467,14 @@ public class CatchProtectedMulti {
     let sites = crate::init::Sites::empty();
     let mut budget = Budget::new(limits());
     let mut walker = test_walker(
-        canonical,
-        &view,
-        ssa,
-        &operations,
+        RegionIr {
+            canonical,
+            view: &view,
+            ssa,
+            operations: &operations,
+            code: &foreign,
+        },
         ir.constant_pool(),
-        &foreign,
         &chains,
         &sites,
         &mut budget,
@@ -1492,12 +1501,14 @@ public class CatchProtectedMulti {
         u32::try_from(overlapping.exception_handlers.len()).unwrap();
     let mut budget = Budget::new(limits());
     let mut walker = test_walker(
-        canonical,
-        &view,
-        ssa,
-        &operations,
+        RegionIr {
+            canonical,
+            view: &view,
+            ssa,
+            operations: &operations,
+            code: &overlapping,
+        },
         ir.constant_pool(),
-        &overlapping,
         &chains,
         &sites,
         &mut budget,
@@ -1629,12 +1640,14 @@ fn retry_facts_attempt(
         .expect("outer header has its natural loop")
         .clone();
     let mut walker = test_walker(
-        canonical,
-        &view,
-        ssa,
-        &operations,
+        RegionIr {
+            canonical,
+            view: &view,
+            ssa,
+            operations: &operations,
+            code,
+        },
         ir.constant_pool(),
-        code,
         &chains,
         &sites,
         budget,
@@ -1976,17 +1989,20 @@ public class ZeroPrefixProtectedLoop {
     let view = NormalFlowView::build(canonical, &mut Budget::new(limits())).unwrap();
     let mut recovery_budget = Budget::new(limits());
     let recovered = recover(
-        canonical,
-        &view,
-        ssa,
-        &operations,
-        ir.constant_pool(),
-        &crate::concat::Plan::empty(),
-        &crate::init::Sites::empty(),
-        code,
-        Some(false),
-        false,
-        &crate::pass::JAVA_8,
+        RegionRecoveryInput {
+            canonical,
+            view: &view,
+            ssa,
+            operations: &operations,
+            pool: ir.constant_pool(),
+            chains: &crate::concat::Plan::empty(),
+            sites: &crate::init::Sites::empty(),
+            code,
+            method_synchronized: Some(false),
+            return_is_boolean: false,
+            profile: &crate::pass::JAVA_8,
+            guarded_type_switch: None,
+        },
         &mut recovery_budget,
     )
     .unwrap();
@@ -2030,6 +2046,7 @@ public class ZeroPrefixProtectedLoop {
         &view,
         ssa,
         &operations,
+        ir.constant_pool(),
         &code.exception_handlers,
         None,
         None,
@@ -2068,12 +2085,14 @@ public class ZeroPrefixProtectedLoop {
     // physical range-end `goto` is admitted as the statement's exit bridge.
     let mut bridge_budget = Budget::new(limits());
     let mut bridge_walker = test_walker(
-        canonical,
-        &view,
-        ssa,
-        &operations,
+        RegionIr {
+            canonical,
+            view: &view,
+            ssa,
+            operations: &operations,
+            code,
+        },
         ir.constant_pool(),
-        code,
         &chains,
         &sites,
         &mut bridge_budget,

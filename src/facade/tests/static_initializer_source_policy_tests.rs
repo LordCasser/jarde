@@ -86,17 +86,19 @@ fn prove(
     candidates: &jarde_java::report::ClassInitializerCandidates,
 ) -> ClassSourceInitializerProof {
     prove_static_initializer_group(
-        report.declaration.as_ref().unwrap(),
-        &facts.fields,
-        facts.field_count,
-        true,
-        &report.fields,
-        &vec![true; facts.fields.len()],
-        &facts.methods,
-        facts.method_count,
-        true,
-        &report.methods,
-        slice::from_ref(candidates),
+        StaticInitializerGroupInput {
+            declaration: report.declaration.as_ref().unwrap(),
+            field_headers: &facts.fields,
+            field_count: facts.field_count,
+            fields_complete: true,
+            source_fields: &report.fields,
+            constant_value_spellable: &vec![true; facts.fields.len()],
+            method_headers: &facts.methods,
+            method_count: facts.method_count,
+            methods_complete: true,
+            source_methods: &report.methods,
+            initializer_candidates: slice::from_ref(candidates),
+        },
         &mut crate::task_budget(&[]).unwrap(),
     )
     .unwrap()

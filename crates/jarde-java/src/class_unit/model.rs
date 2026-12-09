@@ -34,6 +34,12 @@ pub struct ClassSourceAssemblyContext {
     pub major_version: Option<u16>,
     pub inner_classes: Vec<InnerClassFacts>,
     pub enclosing_method: Option<EnclosingMethodFacts>,
+    /// `NestHost` internal class name, when the `NestHost` attribute is present (JVMS §4.7.28).
+    pub nest_host: Option<JvmBytes>,
+    /// `NestMembers` internal class names, when the `NestMembers` attribute is present (JVMS
+    /// §4.7.29). `Some(vec![])` distinguishes an explicit empty `NestMembers` attribute from an
+    /// absent one (`None`), preserving JVMS §4.7.28/29 mutual-exclusion checks.
+    pub nest_members: Option<Vec<JvmBytes>>,
     pub resolved_inner_classes: Vec<ResolvedInnerClass>,
     pub resolved_enclosing_method: Option<ResolvedEnclosingMethod>,
 }
@@ -46,12 +52,17 @@ pub fn read_class_source_assembly_context(
     pool: &[CpEntryFacts],
     budget: &mut Budget,
 ) -> Result<ClassSourceAssemblyContext> {
+    let has_nest_members = shells
+        .iter()
+        .any(|shell| shell.name.raw().0 == b"NestMembers");
     let facts = attribute_facts(bytes, shells, pool, budget)?;
     budget.charge(
         CountedBudgetDimension::AnalysisSteps,
         u64::try_from(facts.inner_classes.len())
             .unwrap_or(u64::MAX)
-            .saturating_add(u64::from(facts.enclosing_method.is_some())),
+            .saturating_add(u64::from(facts.enclosing_method.is_some()))
+            .saturating_add(u64::from(facts.nest_host.is_some()))
+            .saturating_add(u64::try_from(facts.nest_members.len()).unwrap_or(u64::MAX)),
     )?;
     let resolved_inner_classes = resolve_inner_classes(pool, &facts.inner_classes, budget)?;
     let resolved_enclosing_method = facts
@@ -86,6 +97,8 @@ pub fn read_class_source_assembly_context(
             .map(|version| u16::from_be_bytes([version[0], version[1]])),
         inner_classes: facts.inner_classes,
         enclosing_method: facts.enclosing_method,
+        nest_host: facts.nest_host,
+        nest_members: has_nest_members.then_some(facts.nest_members),
         resolved_inner_classes,
         resolved_enclosing_method,
     })
@@ -227,6 +240,9 @@ pub struct ClassSourceEnumProjectionTexts {
     pub constructor_texts: Vec<ClassSourceEnumConstructorText>,
     /// The proved static initializer suffix, when one was staged.
     pub initializer_text: Option<String>,
+    /// Anonymous constant-body subclass definitions folded inline into this enum's source.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub folded_subclasses: Vec<PhysicalDefinitionId>,
 }
 
 /// One nested class's already-prepared source text, with the child-local byte ranges its
@@ -345,6 +361,28 @@ pub struct NestedEnumUnit<'a> {
     pub anchors: &'a [MemberFamilyPhysicalAnchor],
 }
 
+/// Projected custom or compact canonical constructor of a folded nested record, carrying the
+/// byte range of the emitted statement body and its `SourceMap` anchor segments so `MemberFold`
+/// can prove and rewrite sibling type references inside the constructor body.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FoldedRecordCustomConstructor {
+    pub index: u64,
+    pub text: String,
+    pub body_start: usize,
+    pub body_end: usize,
+    pub body_segments: Vec<(u64, u64, Vec<u32>)>,
+}
+
+/// One proved static nested Java 17+ `record` carried through `ClassRecoveryWorkspace` and
+/// [`FoldedMemberUnit`] for inline emission inside its enclosing `class` or `interface`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FoldedRecordUnit {
+    pub proved: crate::class_unit::channels::record_unit::ProvedRecord,
+    /// Projected custom or compact canonical constructor emitted without the leading `super();`,
+    /// when `proved.canonical_constructor` is `Custom`.
+    pub custom_constructor: Option<FoldedRecordCustomConstructor>,
+}
+
 /// One folded nested member, still the rows [`crate::emit::writer::write_root_class`] spells.
 ///
 /// The root writer spells every sibling in one traversal, before it records a root range, and then
@@ -353,6 +391,7 @@ pub struct NestedEnumUnit<'a> {
 pub struct FoldedMemberUnit<'a> {
     pub simple_name: &'a str,
     pub access_flags: u16,
+    pub non_sealed: bool,
     pub header_facts: NarrowMemberHeaderFacts<'a>,
     pub generic_type_parameters: Option<&'a str>,
     pub old_name: &'a str,
@@ -370,6 +409,7 @@ pub struct FoldedMemberUnit<'a> {
     pub retained_markers: &'a [String],
     pub retained_member_texts: &'a [ClassSourceProjectedMemberText],
     pub hidden_fields: &'a [u64],
+    pub folded_record: Option<&'a FoldedRecordUnit>,
 }
 
 /// One nested annotation, the facts [`crate::emit::writer::write_nested_annotation`] spells.

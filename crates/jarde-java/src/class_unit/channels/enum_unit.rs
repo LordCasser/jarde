@@ -3,13 +3,42 @@
 use std::sync::Arc;
 
 use jarde_reader::budget::{Budget, CountedBudgetDimension};
-use jarde_reader::classfile::MemberHeader;
+use jarde_reader::classfile::{
+    AttributeShell, ClassMemberFacts, CpEntryFacts, MemberHeader, attribute_facts,
+    class_constant_pool,
+};
 use jarde_reader::error::Result;
-use jarde_reader::model::{ExecutionReport, JvmString, PhysicalDefinitionId, PhysicalMethodId};
+use jarde_reader::model::{
+    Diagnostic, ExecutionReport, JvmString, PhysicalDefinitionId, PhysicalMethodId, Provenance,
+};
 
 use crate::RecoveryReport;
-use crate::class_unit::{EnumConstructorSignature, EnumConstructorSignatures};
+use crate::class_unit::channels::initializers::initializer_projection_stop;
+use crate::class_unit::model::ClassSourceEnumProjectionTexts;
+use crate::class_unit::source_model::{
+    ClassSourceDeclaration, ClassSourceField, ClassSourceMethod, ClassSourceOutcome,
+    EnumProjectionRecords, prepare_enum_constant_source_projection,
+};
+use crate::class_unit::{EnumConstructorSignature, EnumConstructorSignatures, merge_execution};
+use crate::names::SourceClassNames;
 use crate::report::{ClassEnumConstructorCandidates, ClassInitializerCandidates};
+
+pub mod body;
+pub mod switch;
+
+pub use body::{
+    EnumConstantBodyGroupInput, EnumConstantBodyRelationInput, EnumConstructorTarget,
+    PendingEnumConstantBodyRelation, PendingEnumConstantBodyUseCensus,
+    PendingEnumConstantBodyUseScan, VerifiedEnumNestHost, census_enum_constant_body_uses,
+    complete_enum_child_override, prove_class_source_enum_constant_body_group,
+    prove_enum_physical_constructor, resolve_enum_constant_body_relations,
+    validate_enum_constant_child_report,
+};
+pub use switch::{
+    EnumSwitchEnvironment, EnumSwitchStagingInput, FoldedEnumSwitchHelpersInput,
+    collect_projected_folded_children, prove_folded_enum_switch_helpers,
+    stage_enum_switch_method_groups,
+};
 
 pub use crate::source_proof::{
     CTOR_DESCRIPTOR, DELEGATING_CTOR_DESCRIPTOR, EnumCodeInstruction, EnumCodeReference,
@@ -19,7 +48,7 @@ pub use crate::source_proof::{
     capture_method_code, may_capture_group_code,
 };
 
-use crate::source_proof::unique_method;
+use crate::source_proof::{enum_projection_stop_error, unique_method};
 
 /// Read-only view of one published class-source field record consumed by the enum channel.
 #[derive(Clone, Copy)]
@@ -581,10 +610,347 @@ fn enum_constructor_signature_matches(
     )
 }
 
+/// Build read-only enum channel field views from published class-source fields.
+pub fn enum_field_views(fields: &[ClassSourceField]) -> Vec<EnumFieldView<'_>> {
+    fields
+        .iter()
+        .map(|field| EnumFieldView {
+            index: field.item.index,
+            owner: &field.item.identity.owner,
+            name: &field.item.name,
+            descriptor: &field.item.descriptor,
+            access_flags: field.item.access_flags,
+            declaration: field.declaration.as_deref(),
+            markers: field.markers.as_slice(),
+            annotations_clean: field.annotations.refusals.is_empty(),
+            type_annotations_clean: field.type_annotations.refusals.is_empty(),
+        })
+        .collect()
+}
+
+/// Build read-only enum channel method views from published class-source methods.
+pub fn enum_method_views(methods: &[ClassSourceMethod]) -> Vec<EnumMethodView<'_>> {
+    methods
+        .iter()
+        .map(|method| EnumMethodView {
+            index: method.item.index,
+            identity: &method.item.identity,
+            name: &method.item.name,
+            descriptor: &method.item.descriptor,
+            access_flags: method.item.access_flags,
+            has_declaration: method.declaration.is_some(),
+            marker_count: method.markers.len(),
+            recovered: match &method.outcome {
+                ClassSourceOutcome::Recovered { report, analysis } => {
+                    Some((report.as_ref(), &analysis.execution))
+                }
+                _ => None,
+            },
+        })
+        .collect()
+}
+
+/// Supply the existing selected-read and attribute facts to Java's complete enum-field policy.
+pub fn certify_enum_int_static_fields<FResolve>(
+    enum_owner: &[u8],
+    enum_bytes: &[u8],
+    enum_attributes: &[AttributeShell],
+    enum_pool: &[CpEntryFacts],
+    constants: &[ProvedEnumConstant],
+    mut resolve_dependency: FResolve,
+    budget: &mut Budget,
+) -> Result<Option<String>>
+where
+    FResolve: FnMut(&[u8], &mut Budget) -> Result<Option<(Vec<u8>, ClassMemberFacts)>>,
+{
+    crate::source_proof::certify_enum_int_static_fields(
+        enum_owner,
+        constants,
+        |budget| attribute_facts(enum_bytes, enum_attributes, enum_pool, budget),
+        |owner, budget| resolve_dependency(owner, budget),
+        |(bytes, facts)| (bytes.as_slice(), facts),
+        |(bytes, facts), budget| {
+            let pool = class_constant_pool(bytes, budget)?;
+            let attributes = attribute_facts(bytes, &facts.attributes, &pool, budget)?;
+            Ok((pool, attributes))
+        },
+        budget,
+    )
+}
+
+/// Outcome of projecting an ordinary proved enum group (including any static suffix and terminal
+/// constructor body emission) into class-source projection texts.
+pub enum OrdinaryEnumProjectionOutcome {
+    Projected(Option<ClassSourceEnumProjectionTexts>),
+    Stopped { reason: String },
+}
+
+/// Borrowed inputs for projecting a proved ordinary enum group into class-source texts.
+pub struct OrdinaryEnumProjectionInput<'a> {
+    pub group: &'a ProvedOrdinaryEnumConstantGroup,
+    pub declaration: &'a ClassSourceDeclaration,
+    pub field_headers: &'a [MemberHeader],
+    pub fields: &'a [ClassSourceField],
+    pub method_headers: &'a [MemberHeader],
+    pub methods: &'a [ClassSourceMethod],
+    pub constructor_signatures: &'a EnumConstructorSignatures,
+    pub code_candidates: &'a [EnumMethodCodeCandidate],
+    pub initializer_candidates: &'a [ClassInitializerCandidates],
+    pub source_names: SourceClassNames<'a>,
+    pub class_provenance: Option<Provenance>,
+}
+
+/// Emit any static/map `<clinit>` suffix and terminal constructor body for a proved ordinary enum
+/// group, then prepare its complete class-source projection texts.
+pub fn project_ordinary_enum_source(
+    input: OrdinaryEnumProjectionInput<'_>,
+    execution: &mut ExecutionReport,
+    diagnostics: &mut Vec<Diagnostic>,
+    budget: &mut Budget,
+) -> OrdinaryEnumProjectionOutcome {
+    let OrdinaryEnumProjectionInput {
+        group,
+        declaration,
+        field_headers,
+        fields,
+        method_headers,
+        methods,
+        constructor_signatures,
+        code_candidates,
+        initializer_candidates,
+        source_names,
+        class_provenance,
+    } = input;
+    let enum_methods = enum_method_views(methods);
+    let mut projection_tail: Option<Option<(u64, String)>> = None;
+    if has_only_terminal_initializer_return(
+        group,
+        code_candidates,
+        initializer_candidates,
+        constructor_signatures,
+        &enum_methods,
+    ) {
+        projection_tail = Some(None);
+    } else {
+        let enum_fields = enum_field_views(fields);
+        match prove_static_assignment_suffix(EnumStaticAssignmentInput {
+            group,
+            owner: &declaration.item.declaration.this_class.raw().0,
+            field_headers,
+            source_fields: &enum_fields,
+            method_headers,
+            source_methods: &enum_methods,
+            code_candidates,
+            initializer_candidates,
+            budget,
+        }) {
+            Ok(Some(suffix)) => {
+                match crate::report::emit_class_initializer_value(
+                    &suffix.value,
+                    &suffix.initializer_member,
+                    source_names,
+                    budget,
+                ) {
+                    Ok(fragment) => {
+                        let initializer_text = format!(
+                            "    static {{\n        {}{};\n    }}\n",
+                            suffix.field_name, fragment
+                        );
+                        projection_tail = Some(Some((suffix.field_index, initializer_text)));
+                    }
+                    Err(stop) => {
+                        let (stop_execution_report, diagnostic) =
+                            initializer_projection_stop(&stop, budget, class_provenance);
+                        merge_execution(execution, stop_execution_report);
+                        diagnostics.push(diagnostic);
+                        return OrdinaryEnumProjectionOutcome::Stopped {
+                            reason: format!("enum static suffix expression stopped: {stop:?}"),
+                        };
+                    }
+                }
+            }
+            Ok(None) => {
+                match prove_map_initializer_suffix(EnumStaticAssignmentInput {
+                    group,
+                    owner: &declaration.item.declaration.this_class.raw().0,
+                    field_headers,
+                    source_fields: &enum_fields,
+                    method_headers,
+                    source_methods: &enum_methods,
+                    code_candidates,
+                    initializer_candidates,
+                    budget,
+                }) {
+                    Ok(Some(suffix)) => {
+                        match crate::report::emit_class_enum_initializer_statements(
+                            &suffix.statements,
+                            &suffix.initializer_member,
+                            source_names,
+                            budget,
+                        ) {
+                            Ok(statements) => {
+                                let initializer_text =
+                                    format!("    static {{\n{statements}    }}\n");
+                                projection_tail =
+                                    Some(Some((suffix.field_index, initializer_text)));
+                            }
+                            Err(stop) => {
+                                let (stop_execution_report, diagnostic) =
+                                    initializer_projection_stop(&stop, budget, class_provenance);
+                                merge_execution(execution, stop_execution_report);
+                                diagnostics.push(diagnostic);
+                                return OrdinaryEnumProjectionOutcome::Stopped {
+                                    reason: format!("enum map suffix emission stopped: {stop:?}"),
+                                };
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let stop = crate::class_unit::stop_execution(&error, budget);
+                        merge_execution(execution, stop);
+                        diagnostics
+                            .push(crate::class_unit::stop_diagnostic(&error, class_provenance));
+                        return OrdinaryEnumProjectionOutcome::Stopped {
+                            reason: format!("enum map suffix proof stopped: {error}"),
+                        };
+                    }
+                }
+            }
+            Err(error) => {
+                let stop = crate::class_unit::stop_execution(&error, budget);
+                merge_execution(execution, stop);
+                diagnostics.push(crate::class_unit::stop_diagnostic(&error, class_provenance));
+                return OrdinaryEnumProjectionOutcome::Stopped {
+                    reason: format!("enum static suffix proof stopped: {error}"),
+                };
+            }
+        }
+    }
+
+    let Some(initializer) = projection_tail else {
+        return OrdinaryEnumProjectionOutcome::Projected(None);
+    };
+    let mut terminal_constructor_body = None;
+    if let Some(body) = group.constructor_body.as_deref()
+        && let Ok(index) = usize::try_from(group.constructor_method_index)
+        && let Some(method) = methods.get(index)
+    {
+        match crate::report::emit_class_enum_constructor_body(
+            &body.candidate,
+            &method.item.identity,
+            source_names,
+            budget,
+        ) {
+            Ok(text) => terminal_constructor_body = text,
+            Err(stop) => {
+                let error = enum_projection_stop_error(
+                    stop,
+                    "enum constructor source emission",
+                    "enum_constructor_ir_missing",
+                );
+                let stop = crate::class_unit::stop_execution(&error, budget);
+                merge_execution(execution, stop);
+                diagnostics.push(crate::class_unit::stop_diagnostic(&error, class_provenance));
+                return OrdinaryEnumProjectionOutcome::Stopped {
+                    reason: format!("enum constructor source emission stopped: {error}"),
+                };
+            }
+        }
+    }
+    match prepare_enum_constant_source_projection(
+        EnumProjectionRecords {
+            declaration,
+            fields,
+            methods,
+            constructor_signatures,
+        },
+        group,
+        terminal_constructor_body,
+        initializer,
+        budget,
+    ) {
+        Ok(projection) => OrdinaryEnumProjectionOutcome::Projected(projection),
+        Err(error) => {
+            let stop = crate::class_unit::stop_execution(&error, budget);
+            merge_execution(execution, stop);
+            diagnostics.push(crate::class_unit::stop_diagnostic(&error, class_provenance));
+            OrdinaryEnumProjectionOutcome::Stopped {
+                reason: format!("enum source projection stopped: {error}"),
+            }
+        }
+    }
+}
+
+/// Replay a settled ordinary enum group into nested-enum source projection texts, emitting any
+/// terminal constructor body internally.
+pub fn prepare_nested_ordinary_enum_projection(
+    owner_this_class: Option<&[u8]>,
+    declaration: &ClassSourceDeclaration,
+    fields: &[ClassSourceField],
+    methods: &[ClassSourceMethod],
+    constructor_signatures: &EnumConstructorSignatures,
+    group: &ProvedOrdinaryEnumConstantGroup,
+    budget: &mut Budget,
+) -> Result<std::result::Result<ClassSourceEnumProjectionTexts, String>> {
+    let terminal_constructor_body = if let Some(body) = group.constructor_body.as_deref() {
+        let Some(method) = methods
+            .iter()
+            .find(|method| method.item.index == group.constructor_method_index)
+        else {
+            return Ok(Err("nested enum constructor record is missing".to_owned()));
+        };
+        let source_names = SourceClassNames {
+            current_class: owner_this_class,
+            inner_classes: &[],
+        };
+        let emitted = crate::report::emit_class_enum_constructor_body(
+            &body.candidate,
+            &method.item.identity,
+            source_names,
+            budget,
+        )
+        .map_err(|stop| {
+            enum_projection_stop_error(
+                stop,
+                "nested enum constructor source emission",
+                "enum_constructor_ir_missing",
+            )
+        })?;
+        let Some(text) = emitted else {
+            return Ok(Err(
+                "nested enum constructor body could not be emitted".to_owned()
+            ));
+        };
+        Some(text)
+    } else {
+        None
+    };
+    let Some(enum_projection) = prepare_enum_constant_source_projection(
+        EnumProjectionRecords {
+            declaration,
+            fields,
+            methods,
+            constructor_signatures,
+        },
+        group,
+        terminal_constructor_body,
+        None,
+        budget,
+    )?
+    else {
+        return Ok(Err(
+            "nested enum physical records cannot reproduce its proved group".to_owned(),
+        ));
+    };
+    Ok(Ok(enum_projection))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::source_proof::{
-        array_descriptor, object_descriptor, value_of_descriptor, values_descriptor,
+        array_descriptor, enum_int_static_field_owner_refusal, enum_owner_has_type_name_shadow,
+        object_descriptor, value_of_descriptor, values_descriptor,
     };
 
     #[test]
@@ -596,5 +962,46 @@ mod tests {
             value_of_descriptor(b"p/Stage"),
             b"(Ljava/lang/String;)Lp/Stage;"
         );
+    }
+
+    #[test]
+    fn static_field_owner_gate_rejects_self_cross_package_and_binary_member_names() {
+        assert!(enum_int_static_field_owner_refusal(b"demo/Enum", b"demo/Enum", b"I").is_some());
+        assert!(enum_int_static_field_owner_refusal(b"demo/Enum", b"other/Ints", b"I").is_some());
+        assert!(
+            enum_int_static_field_owner_refusal(b"demo/Enum", b"demo/Outer$Ints", b"I").is_some()
+        );
+        assert!(enum_int_static_field_owner_refusal(b"demo/Enum", b"demo/Ints", b"B").is_some());
+        assert_eq!(
+            enum_int_static_field_owner_refusal(b"demo/Enum", b"demo/Ints", b"I"),
+            None
+        );
+    }
+
+    #[test]
+    fn same_enum_owner_is_rejected_before_any_dependency_read() {
+        assert!(enum_int_static_field_owner_refusal(b"demo/Enum", b"demo/Enum", b"I").is_some());
+    }
+
+    #[test]
+    fn same_package_owner_name_is_rejected_when_an_enum_member_shadows_it() {
+        let rows = [jarde_reader::classfile::InnerClassFacts {
+            class_index: 1,
+            outer_class_index: 2,
+            inner_name: Some(jarde_reader::model::JvmBytes(b"Ints".to_vec())),
+            access_flags: 0x0009,
+        }];
+        assert!(enum_owner_has_type_name_shadow(b"E", b"Ints", &rows));
+        assert!(enum_owner_has_type_name_shadow(
+            b"demo/E",
+            b"demo/Ints",
+            &rows
+        ));
+        assert!(!enum_owner_has_type_name_shadow(
+            b"demo/E",
+            b"other/Ints",
+            &rows
+        ));
+        assert!(!enum_owner_has_type_name_shadow(b"E", b"demo/Ints", &rows));
     }
 }

@@ -284,15 +284,14 @@ fn the_clause_header_names_the_row_and_the_binding_store() {
 
 #[test]
 fn verifier_valid_surroundings_outside_the_clause_keep_the_refusal() {
-    // Every negative kept the refusal mainline states: five at `jre_guard_unexplained_row` (the
-    // catch-all row, the row over the claim's own handler, the branching handler body, the double
-    // catch and the multi-catch), and the partial row at the uncovered-blocks fallback the region
-    // layer states for a handler the statement never claims. None presents a catch.
+    // Every negative outside the single-clause whole-construct contract keeps its refusal: four at
+    // `jre_guard_unexplained_row` (the catch-all row, the row over the claim's own handler, the
+    // double catch and the multi-catch), and the partial row at the uncovered-blocks fallback the
+    // region layer states for a handler the statement never claims. None presents a catch.
     let negatives = [
         ("catchAllSurround", "jre_guard_unexplained_row"),
         ("partialRow", "jre_region_uncovered_blocks"),
         ("overlapHandler", "jre_guard_unexplained_row"),
-        ("branchingHandler", "jre_guard_unexplained_row"),
         ("doubleCatch", "jre_guard_unexplained_row"),
         ("multiCatch", "jre_guard_unexplained_row"),
     ];
@@ -315,6 +314,28 @@ fn verifier_valid_surroundings_outside_the_clause_keep_the_refusal() {
             report.text
         );
     }
+    // A single whole-construct catch with bounded branching control flow now recovers cleanly.
+    let branched = member_report("N17b", N17B, "branchingHandler");
+    assert_eq!(
+        branched.quality,
+        Quality::Structured,
+        "branchingHandler recovers as a structured enclosing catch:\n{}",
+        branched.text
+    );
+    assert!(
+        branched.fallbacks.is_empty(),
+        "branchingHandler has no fallbacks: {:?}",
+        branched.fallbacks
+    );
+    assert!(
+        branched.text.contains("try (")
+            && branched
+                .text
+                .contains("} catch (java.lang.IllegalStateException")
+            && branched.text.contains("if ("),
+        "branchingHandler presents the TWR and branching catch:\n{}",
+        branched.text
+    );
 }
 
 #[test]

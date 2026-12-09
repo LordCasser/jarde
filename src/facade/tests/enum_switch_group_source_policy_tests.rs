@@ -11,6 +11,9 @@ thread_local! {
     static CONTROL: RefCell<Option<(&'static str,u64)>> = const { RefCell::new(None) };
     static OBSERVED: RefCell<Option<Observation>> = const { RefCell::new(None) };
 }
+type ObservationStarts = Option<(u64, [u64; 6])>;
+type BoundarySnapshot = Option<(UsageSnapshot, ObservationStarts)>;
+
 struct Observation {
     mode: &'static str,
     cap: u64,
@@ -18,11 +21,11 @@ struct Observation {
     real_maps: usize,
     helper_runs: Vec<serde_json::Value>,
     class_stops: Vec<serde_json::Value>,
-    first_stop: Option<(UsageSnapshot, Option<(u64, [u64; 6])>)>,
-    at_prepared: Option<(UsageSnapshot, Option<(u64, [u64; 6])>)>,
-    at_maps: Option<(UsageSnapshot, Option<(u64, [u64; 6])>)>,
+    first_stop: BoundarySnapshot,
+    at_prepared: BoundarySnapshot,
+    at_maps: BoundarySnapshot,
 }
-fn starts() -> Option<(u64, [u64; 6])> {
+fn starts() -> ObservationStarts {
     #[cfg(feature = "test-support")]
     {
         Some((
@@ -47,7 +50,7 @@ impl LedgerObserver for CancelOnMarker {
 }
 pub(super) fn at_start(
     methods: &[ClassSourceMethod],
-    candidates: &[jarde_java::enumswitch::ClassSourceEnumSwitchCandidate],
+    candidates: &[jarde_java::class_unit::sidecars::ClassSourceEnumSwitchCandidate],
     uses: &mut Vec<jarde_java::report::ClassSourceEnumSwitchFieldUse>,
     _: &Budget,
 ) {

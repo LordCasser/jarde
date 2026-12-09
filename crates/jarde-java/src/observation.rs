@@ -42,13 +42,12 @@ impl Kind {
 
 /// One owned instrumented payload. Cloning it represents a new owned value; cloning an `Arc`
 /// containing one only changes the Arc count and does not clone this token.
-#[doc(hidden)]
-pub struct Token(Kind);
+pub(crate) struct Token(Kind);
 
 impl Token {
     /// Instrument an externally constructed test candidate, without asserting recovery proof.
-    #[doc(hidden)]
-    pub fn candidate() -> Self {
+    #[cfg(test)]
+    pub(crate) fn candidate() -> Self {
         Self::new(Kind::Candidate)
     }
     pub(crate) fn new(kind: Kind) -> Self {

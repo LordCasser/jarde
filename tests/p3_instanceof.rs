@@ -493,18 +493,37 @@ fn instanceof_method_replay_and_budget_stops_preserve_atomic_text_and_sources() 
         ),
     }
 
-    // Evidence replay follows committed text. One fewer IR item than the complete run prevents
-    // only the last source-map record from being charged and leaves the body byte-for-byte stable.
+    // Evidence replay follows committed text. Measure with only SourceMap selected, since
+    // all-evidence replay charges proof records after the source map; one IR item below that
+    // total refuses the last source record and leaves the body byte-for-byte stable.
+    let source_evidence =
+        RecoveryEvidenceRequest::essential().with_kind(RecoveryEvidenceKind::SourceMap);
+    let source_complete =
+        method_recovery_with_budget(&snapshot, &identity, &source_evidence, &mut budget());
+    let OperationOutcome::Performed(source_complete) = source_complete else {
+        panic!(
+            "one physical instanceof method completes the source-map selection: {source_complete:?}"
+        )
+    };
+    let source_complete_usage_ir_items = source_complete.usage.ir_items;
+    let source_complete = source_complete.recovered.recovery();
+    assert_eq!(source_complete.text, complete.text);
+    assert_eq!(source_complete.source_map, complete.source_map);
+    assert_eq!(
+        source_complete
+            .evidence
+            .state(RecoveryEvidenceKind::SourceMap),
+        EvidenceState::Complete
+    );
+
     let mut source_limits = budget().limits().clone();
-    source_limits.ir_items = all
-        .usage
-        .ir_items
+    source_limits.ir_items = source_complete_usage_ir_items
         .checked_sub(1)
         .expect("the method charges IR and source records");
     let partial = method_recovery_with_budget(
         &snapshot,
         &identity,
-        &RecoveryEvidenceRequest::all(),
+        &source_evidence,
         &mut Budget::new(source_limits),
     );
     let OperationOutcome::Performed(partial) = partial else {
@@ -514,21 +533,35 @@ fn instanceof_method_replay_and_budget_stops_preserve_atomic_text_and_sources() 
     assert!(partial.produced());
     assert_eq!(partial.text, complete.text);
     assert_eq!(partial.representation, Representation::Java);
-    assert_eq!(partial.source_map.len() + 1, complete.source_map.len());
+    assert_eq!(
+        partial.source_map.len() + 1,
+        source_complete.source_map.len(),
+        "the one refused charge must not create its source record"
+    );
     assert!(
         partial
             .source_map
             .segments()
             .iter()
-            .zip(complete.source_map.segments())
+            .zip(source_complete.source_map.segments())
             .all(|(partial, complete)| partial == complete)
     );
     assert_eq!(
         partial.evidence.state(RecoveryEvidenceKind::SourceMap),
         EvidenceState::Partial {
             delivered: partial.source_map.len() as u64
-        }
+        },
+        "source-map exhaustion publishes only complete charged records"
     );
+    assert!(matches!(
+        partial.execution,
+        ExecutionReport::Partial {
+            reason: TerminationReason::BudgetExceeded {
+                dimension: BudgetDimension::IrItems
+            },
+            ..
+        }
+    ));
 }
 
 // ---------------------------------------------------------------------------

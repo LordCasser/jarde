@@ -62,7 +62,7 @@ pub(super) fn run_class_task(
     // its own budget; another class task opens its own port and this one is never locked.
     let mut fact_port = match crate::fact_port::FactPortImpl::open(
         operation.content,
-        &operation.environment,
+        operation.environment,
         None,
         Some(crate::fact_port::FactPortClass::Prepared {
             class: &prepared,
@@ -291,12 +291,14 @@ pub(super) fn execute_method(
         });
     }
     match crate::facade::recovery_presented(
-        operation.content,
-        operation.source_target,
-        &request,
+        crate::facade::MethodRecoveryInput {
+            content: operation.content,
+            source_target: operation.source_target,
+            request: &request,
+            evidence: operation.evidence,
+        },
         analyzed,
         Some(prepared),
-        operation.evidence,
         budget,
         Some(port),
     ) {
@@ -776,4 +778,52 @@ pub(super) fn run_workers(
         }
         WorkerOutcome { stream, failure }
     })
+}
+
+/// Runs a bounded wave of independent work items on at most `workers` scoped threads sharing an
+/// atomic work-stealing index inside the engine's single scheduling module, returning each outcome
+/// in deterministic input order.
+pub(crate) fn run_scoped_wave_bounded<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    work: impl Fn(&T) -> R + Sync,
+) -> Vec<std::result::Result<R, ()>> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let worker_count = workers.min(items.len()).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut outcomes: Vec<Option<std::result::Result<R, ()>>> =
+        (0..items.len()).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..worker_count)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = items.get(idx) else {
+                            break;
+                        };
+                        let res =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(item)))
+                                .map_err(|_| ());
+                        local.push((idx, res));
+                    }
+                    local
+                })
+            })
+            .collect();
+        for handle in handles {
+            if let Ok(local) = handle.join() {
+                for (idx, res) in local {
+                    outcomes[idx] = Some(res);
+                }
+            }
+        }
+    });
+    outcomes
+        .into_iter()
+        .map(|slot| slot.unwrap_or(Err(())))
+        .collect()
 }

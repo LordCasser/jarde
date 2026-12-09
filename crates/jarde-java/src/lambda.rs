@@ -113,9 +113,13 @@ const FACTORY_METHODS: [&str; 2] = ["metafactory", "altMetafactory"];
 const BODY_MARKER: &str = "lambda$";
 
 /// The method-handle kind of the static factory call this layer expects.
-const REF_INVOKE_STATIC: u8 = 6;
-/// The method-handle kind javac uses when a captured receiver calls its synthetic body.
-const REF_INVOKE_SPECIAL: u8 = 7;
+pub(crate) const REF_INVOKE_STATIC: u8 = 6;
+/// The method-handle kinds javac uses when a captured receiver calls its synthetic body: the
+/// special one for targets without nestmates, the virtual one for private instance companions of
+/// a nestmate-capable target (JDK 18+ `javac`). Both state an instance companion whose first
+/// captured operand is the receiver; which instance it is stays a proof of the class source.
+pub(crate) const REF_INVOKE_VIRTUAL: u8 = 5;
+pub(crate) const REF_INVOKE_SPECIAL: u8 = 7;
 
 /// The handle kinds whose invocation supplies the receiver first.
 const REF_RECEIVER_KINDS: [u8; 3] = [5, 7, 9];
@@ -182,10 +186,11 @@ pub struct ArrayHelperCandidate {
     pub descriptor: JvmBytes,
 }
 
-/// One same-run LambdaMetafactory reference to an unbound, same-class int lambda body.
+/// One same-run LambdaMetafactory reference to a same-class synthetic lambda body.
 ///
 /// This identifies a method that may be considered by class-source projection. The complete
-/// member declaration, body and class-wide use census remain separate proof obligations.
+/// member declaration, body and class-wide use census remain separate proof obligations; for a
+/// kind 5 implementation so does the proof that the site's arrow forwards on the caller's `this`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SyntheticLambdaHelperCandidate {
     pub call_site: u32,
@@ -990,6 +995,26 @@ pub(crate) fn plan(
             )),
         });
     }
+    // A named implementation that is the raw `_` is spellable for the Java 7/8 targets, but
+    // Java 9+ made a lone `_` a keyword: neither `Owner::_` nor a fallback lambda calling `_()`
+    // is legal source there. The site stays a refused plan with its physical provenance, exactly
+    // as for an unspellable name; the Java 7/8 targets keep the faithful method reference.
+    if !implementation.constructs()
+        && !implementation.is_generated_body()
+        && implementation.raw_name.0 == b"_"
+        && profile.java_release() >= 9
+    {
+        return Ok(Verdict {
+            evidence,
+            outcome: Err(Refusal::shape(
+                "jre_lambda_implementation_name",
+                format!(
+                    "the implementation at BCI {at} names the raw method `_`, which the Java {} source target cannot write as a method reference or call",
+                    profile.java_release()
+                ),
+            )),
+        });
+    }
     Ok(Verdict {
         evidence,
         outcome: Ok(Plan {
@@ -1346,10 +1371,12 @@ pub fn array_helper_candidates(ir: &jarde_jvm::method_ir::MethodIr) -> Vec<Array
 }
 
 /// Finds same-class `lambda$` implementations behind verified `LambdaMetafactory` sites: any
-/// descriptor, any parameter types, javac's static kind or its captured-`this` special one. These
-/// are candidates only: class-source still proves their declaration, body, single use, and every
-/// class-wide reference before changing any output (the body-inlining and rename channel,
-/// change `recover-lambda-inline-bodies`).
+/// descriptor, any parameter types, javac's static kind or one of its two captured-receiver kinds
+/// (the kind is kept raw on each candidate). These are candidates only: class-source still proves
+/// their declaration, body, single use, and every class-wide reference before changing any output
+/// (the body-inlining and rename channel, change `recover-lambda-inline-bodies`). A virtual (kind
+/// 5) companion is bound to whatever instance the site captured, so the class source admits it only
+/// when the arrow at that same site forwards on the caller's own `this`.
 pub fn synthetic_lambda_helper_candidates(
     ir: &jarde_jvm::method_ir::MethodIr,
 ) -> Vec<SyntheticLambdaHelperCandidate> {
@@ -1391,7 +1418,8 @@ pub fn synthetic_lambda_helper_candidates(
         else {
             continue;
         };
-        if ![REF_INVOKE_STATIC, REF_INVOKE_SPECIAL].contains(&implementation_kind)
+        if ![REF_INVOKE_STATIC, REF_INVOKE_VIRTUAL, REF_INVOKE_SPECIAL]
+            .contains(&implementation_kind)
             || implementation_owner != owner
             || !implementation_name.0.starts_with(BODY_MARKER.as_bytes())
         {
@@ -2535,8 +2563,8 @@ mod tests {
         );
         assert!(
             adaptation_plan_for_test(
-                &[fake_type.clone()],
-                &[fake_type.clone()],
+                std::slice::from_ref(&fake_type),
+                std::slice::from_ref(&fake_type),
                 (None, None),
                 &[],
                 None,

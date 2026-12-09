@@ -2324,12 +2324,13 @@ const BULK_ENTRY: &str = "recover_all";
 ///
 /// That the facade is in the set is what forces the finer check beside it: a file-level rule cannot
 /// say *which* entry of a file delegates to the operation, and the facade holds all of them.
-const BULK_NAMING_FILES: [&str; 5] = [
+const BULK_NAMING_FILES: [&str; 6] = [
     BULK_MODULE,
     "src/bulk/coordinator.rs",
     BULK_WORKER,
     "src/lib.rs",
     "src/facade.rs",
+    "src/source_tree.rs",
 ];
 
 /// The entries this guard is about, named so that it fails when it stops looking at them.

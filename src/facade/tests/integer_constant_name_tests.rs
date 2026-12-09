@@ -182,20 +182,26 @@ fn array_transaction_workspace(
         generic_return_candidates: Default::default(),
         generic_method_body_proofs: Default::default(),
         generic_signature_dispositions: Default::default(),
-        ordinary_enum_group: None,
+        nested_enum_group: None,
         generic_header: None,
+        sealed_base: None,
+        non_sealed: false,
+        folded_record: None,
+        enum_switch_table_sites: Vec::new(),
     }
 }
+
+type TwoMemberMethodAst = (
+    PhysicalMethodId,
+    jarde_java::report::ClassSourceMethodAst,
+    Option<jarde_java::report::GenericConstructorCandidate>,
+    Option<jarde_java::report::AnonymousAllocationScan>,
+);
 
 fn two_member_sample() -> (
     ClassSourceReport,
     jarde_java::class_unit::ClassRecoveryWorkspace,
-    Vec<(
-        PhysicalMethodId,
-        jarde_java::report::ClassSourceMethodAst,
-        Option<jarde_java::report::GenericConstructorCandidate>,
-        Option<jarde_java::report::AnonymousAllocationScan>,
-    )>,
+    Vec<TwoMemberMethodAst>,
 ) {
     let bytes = compiled(
         "IntegerGroupTxn",
@@ -220,15 +226,16 @@ fn two_member_sample() -> (
             continue;
         }
         let ast = ast_for_method(&snapshot, &environment, &method.item.identity, &mut budget);
-        let (_, _, original) = jarde_java::report::project_class_source_integer_constants(
-            &ast,
-            &names,
-            false,
-            true,
-            &mut budget,
-        )
-        .unwrap()
-        .unwrap();
+        let (_, _, original) =
+            jarde_java::class_unit::sidecars::project_class_source_integer_constants(
+                &ast,
+                &names,
+                false,
+                true,
+                &mut budget,
+            )
+            .unwrap()
+            .unwrap();
         method.text = method
             .integer_constant_projection_text(&original.unwrap())
             .unwrap();
@@ -379,7 +386,7 @@ fn bx_repeated_switch_span_keeps_the_method_physical() {
         name: "VALUE".into(),
         value: 3294,
     }];
-    let (body, uses, _) = jarde_java::report::project_class_source_integer_constants(
+    let (body, uses, _) = jarde_java::class_unit::sidecars::project_class_source_integer_constants(
         &ast,
         &names,
         true,
@@ -394,9 +401,11 @@ fn bx_repeated_switch_span_keeps_the_method_physical() {
     assert!(report.integer_constant_projections.is_empty());
 }
 
+type GroupEntrySnapshot = (ClassSourceReport, Option<(u64, [u64; 6])>);
+
 thread_local! {
     static GROUP_CONTROL: RefCell<Option<&'static str>> = const { RefCell::new(None) };
-    static GROUP_ENTRY: RefCell<Option<(ClassSourceReport, Option<(u64,[u64;6])>)>> = const { RefCell::new(None) };
+    static GROUP_ENTRY: RefCell<Option<GroupEntrySnapshot>> = const { RefCell::new(None) };
 }
 fn actual_starts() -> Option<(u64, [u64; 6])> {
     #[cfg(feature = "test-support")]
@@ -581,8 +590,12 @@ fn independent_commit_kept_when_integer_name_slot_is_already_written() {
         generic_return_candidates: Default::default(),
         generic_method_body_proofs: Default::default(),
         generic_signature_dispositions: Default::default(),
-        ordinary_enum_group: None,
+        nested_enum_group: None,
         generic_header: None,
+        sealed_base: None,
+        non_sealed: false,
+        folded_record: None,
+        enum_switch_table_sites: Vec::new(),
     };
     let asts = [(identity.clone(), ast, None, None)];
     let body = Slot::MethodBody {
@@ -1124,15 +1137,16 @@ fn staged_same_method_text_is_not_overwritten_after_a_valid_replay() {
             name: candidate.name.clone(),
         })
         .collect();
-    let (_, uses, original_body) = jarde_java::report::project_class_source_integer_constants(
-        &ast,
-        &names,
-        false,
-        true,
-        &mut budget,
-    )
-    .unwrap()
-    .expect("the fixture has an admitted direct int-array leaf");
+    let (_, uses, original_body) =
+        jarde_java::class_unit::sidecars::project_class_source_integer_constants(
+            &ast,
+            &names,
+            false,
+            true,
+            &mut budget,
+        )
+        .unwrap()
+        .expect("the fixture has an admitted direct int-array leaf");
     assert!(uses.iter().any(|use_site| use_site.body_range.is_some()));
     let original_body = original_body.expect("the adapter supplies the physical AST replay");
     let physical_method_text = baseline.methods[method_index]

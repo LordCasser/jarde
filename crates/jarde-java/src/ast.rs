@@ -233,16 +233,25 @@ pub enum ExprKind {
     Float(u32),
     /// A `double` literal, by the same raw-bits rule as [`ExprKind::Float`].
     Double(u64),
-    /// A string literal; the raw value is held here and escaped by the emitter, so no expression
-    /// carries an escape decision that the writer could then disagree with.
-    Str(String),
+    /// A JVM string literal with exact UTF-16 code units; the emitter owns its Java spelling.
+    Str(jarde_reader::model::JvmString),
     /// `null`.
     Null,
     /// `T.class` — a Java class literal whose type name was validated from a `CONSTANT_Class` pool
     /// entry reached by `ldc` or `ldc_w`.
     ClassLiteral { ty: String },
     /// A JVM reference type test, spelled with Java's relational precedence.
-    InstanceOf { value: Box<Expr>, ty: String },
+    ///
+    /// `binding` is the Java 16+ pattern variable of `value instanceof T name`: `None` keeps the
+    /// plain test, `Some(name)` writes the name after the type at the same precedence. The name
+    /// states no read of its own — the test reads `value` alone — and only a producer that has
+    /// proved the bound local's identity, scope and target builds `Some`; the existing producers
+    /// state `None`.
+    InstanceOf {
+        value: Box<Expr>,
+        ty: String,
+        binding: Option<String>,
+    },
     /// A type name used as an expression, as a static call's receiver: `java.lang.Math`.
     Path(String),
     /// `Outer.this`, only for an exact captured-outer read proved by class-source assembly.
@@ -276,7 +285,7 @@ pub enum ExprKind {
     /// descriptor said — the same evidence the record reads back.
     Lambda {
         params: Vec<LambdaParam>,
-        body: Box<Expr>,
+        body: LambdaBody,
     },
     /// `Qualifier::name` — a method reference, with the qualifier a type or an expression.
     MethodReference { qualifier: Box<Expr>, name: String },
@@ -422,6 +431,210 @@ pub enum ExprKind {
     /// Its type follows Java's unary numeric promotion: byte, short and char become int, while
     /// int, long, float and double keep the type the opcode produces.
     Neg { value: Box<Expr> },
+    /// `switch (selector) { case k1, k2 -> value; ... default -> value }` — a Java 14+ arrow
+    /// `switch` **expression** over an `int` selector whose result is an `int`.
+    ///
+    /// The keys of each arm come from a proved `tableswitch`/`lookupswitch` group: non-empty,
+    /// disjoint across arms, in the table's own order. The default arm is always present: a
+    /// switch with no `default` is not this node. Only a `return` position consumes it in this
+    /// slice; `yield` blocks, enum, string and pattern switches are not represented.
+    IntegerSwitch {
+        selector: Box<Expr>,
+        arms: Vec<IntegerSwitchArm>,
+        default: Box<Expr>,
+    },
+    /// A Java 21 `switch` **expression** over a reference selector with ordered type-pattern,
+    /// record-pattern, or explicit `null` arms and an optional `default` arm (`None` only when
+    /// exhaustiveness is proved, such as over a sealed selector).
+    ///
+    /// A type or record label introduces its bindings in its optional guard and result expression.
+    TypeSwitch {
+        selector: Box<Expr>,
+        arms: Vec<TypeSwitchArm>,
+        default: Option<Box<Expr>>,
+    },
+}
+
+/// One labeled arm of an [`ExprKind::TypeSwitch`], in source switch order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TypeSwitchArm {
+    /// The pattern label, independently of the result expression.
+    pub label: TypeSwitchLabel,
+    /// The arm's result expression.
+    pub value: Expr,
+}
+
+impl TypeSwitchArm {
+    /// The guard, when present, precedes the result in evaluation and source order.
+    pub(crate) fn expressions(&self) -> impl DoubleEndedIterator<Item = &Expr> {
+        self.label
+            .guard()
+            .into_iter()
+            .chain(std::iter::once(&self.value))
+    }
+
+    pub(crate) fn expressions_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        self.label
+            .guard_mut()
+            .into_iter()
+            .chain(std::iter::once(&mut self.value))
+    }
+}
+
+/// One component sub-pattern inside a Java 21 record deconstruction pattern.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RecordComponentPattern {
+    /// A type pattern binding one component (primitive or reference).
+    Type {
+        /// The source type spelling.
+        ty: String,
+        /// The local introduced by this pattern.
+        binding: String,
+    },
+    /// A nested record deconstruction pattern in declared record component order.
+    Record {
+        /// The nested record's source type spelling.
+        ty: String,
+        /// Ordered sub-patterns for the nested record's components.
+        components: Vec<RecordComponentPattern>,
+    },
+}
+
+impl RecordComponentPattern {
+    /// Visits every binding introduced by this component pattern in left-to-right source order.
+    pub fn for_each_binding(&self, visit: &mut impl FnMut(&str)) {
+        match self {
+            Self::Type { binding, .. } => visit(binding),
+            Self::Record { components, .. } => {
+                for component in components {
+                    component.for_each_binding(visit);
+                }
+            }
+        }
+    }
+
+    /// Number of nested pattern nodes in this component pattern, for budget accounting.
+    pub(crate) fn node_count(&self) -> usize {
+        match self {
+            Self::Type { .. } => 1,
+            Self::Record { components, .. } => {
+                1 + components.iter().map(Self::node_count).sum::<usize>()
+            }
+        }
+    }
+}
+
+/// A label accepted by the supported Java 21 pattern switch expression.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TypeSwitchLabel {
+    /// A type pattern with its already-proved type, binding and optional guard.
+    Type {
+        /// The source type spelling.
+        ty: String,
+        /// The local introduced by this pattern.
+        binding: String,
+        /// The boolean condition evaluated after a successful match.
+        guard: Option<Box<Expr>>,
+    },
+    /// A record deconstruction pattern with recursive component patterns and optional guard.
+    Record {
+        /// The record's source type spelling.
+        ty: String,
+        /// Ordered component sub-patterns matching the record's declared component order.
+        components: Vec<RecordComponentPattern>,
+        /// The boolean condition evaluated after a successful match.
+        guard: Option<Box<Expr>>,
+    },
+    /// The explicit null label.
+    Null,
+}
+
+impl TypeSwitchLabel {
+    /// The `when` guard attached to this pattern label, when present.
+    pub fn guard(&self) -> Option<&Expr> {
+        match self {
+            Self::Type { guard, .. } | Self::Record { guard, .. } => guard.as_deref(),
+            Self::Null => None,
+        }
+    }
+
+    /// Mutable access to the `when` guard attached to this pattern label, when present.
+    pub fn guard_mut(&mut self) -> Option<&mut Expr> {
+        match self {
+            Self::Type { guard, .. } | Self::Record { guard, .. } => guard.as_deref_mut(),
+            Self::Null => None,
+        }
+    }
+
+    /// Visits every binding introduced by this label in left-to-right source order.
+    pub fn for_each_binding(&self, visit: &mut impl FnMut(&str)) {
+        match self {
+            Self::Type { binding, .. } => visit(binding),
+            Self::Record { components, .. } => {
+                for component in components {
+                    component.for_each_binding(visit);
+                }
+            }
+            Self::Null => {}
+        }
+    }
+
+    /// Returns whether any binding introduced by this label satisfies `predicate`.
+    pub fn any_binding(&self, mut predicate: impl FnMut(&str) -> bool) -> bool {
+        let mut matched = false;
+        self.for_each_binding(&mut |binding| {
+            if !matched && predicate(binding) {
+                matched = true;
+            }
+        });
+        matched
+    }
+
+    /// Number of pattern nodes carried by this label, for budget accounting.
+    pub(crate) fn pattern_node_count(&self) -> usize {
+        match self {
+            Self::Type { .. } | Self::Null => 1,
+            Self::Record { components, .. } => {
+                1 + components
+                    .iter()
+                    .map(RecordComponentPattern::node_count)
+                    .sum::<usize>()
+            }
+        }
+    }
+}
+
+/// One arrow group of an [`ExprKind::IntegerSwitch`]: every key shares one result expression.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IntegerSwitchArm {
+    /// The `int` keys of this arm, in the switch table's order.
+    pub keys: Vec<i32>,
+    /// The arm's result expression.
+    pub value: Expr,
+}
+
+/// The body of one lambda: the two Java spellings of `->`, which never both apply to one lambda.
+///
+/// A block body is a nested lexical boundary of whatever statement holds the lambda: its own
+/// parameters shadow the enclosing names, its statements belong to the lambda and to no enclosing
+/// block, and a rule that proves something about the lambda *as one expression* (a forwarding
+/// call, a single-value body) reads [`Self::Expression`] only.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LambdaBody {
+    /// `-> expression`: the lambda's one value.
+    Expression(Box<Expr>),
+    /// `-> { statements }`: the lambda's own block.
+    Block(Vec<Stmt>),
+}
+
+impl LambdaBody {
+    /// The lambda's one value, when its body is an expression.
+    pub fn expression(&self) -> Option<&Expr> {
+        match self {
+            Self::Expression(expr) => Some(expr),
+            Self::Block(_) => None,
+        }
+    }
 }
 
 /// Which constructor one instance initializer calls first.
@@ -653,6 +866,23 @@ fn presented_of(kind: &ExprKind) -> Option<Type> {
         ExprKind::Concat { .. } => Some(Type::Reference("java.lang.String".to_string())),
         ExprKind::Not { .. } => Some(Type::Boolean),
         ExprKind::InstanceOf { .. } => Some(Type::Boolean),
+        ExprKind::IntegerSwitch { .. } => Some(Type::Int),
+        ExprKind::TypeSwitch { arms, default, .. } => {
+            if let Some(default) = default
+                && let Some(ty) = default.presented.as_ref()
+                && arms.iter().all(|arm| {
+                    arm.value.presented.as_ref() == Some(ty)
+                        || (matches!(ty, Type::Reference(_))
+                            && matches!(arm.value.kind, ExprKind::Null))
+                })
+            {
+                Some(ty.clone())
+            } else {
+                arms.iter()
+                    .find_map(|arm| arm.value.presented.clone())
+                    .or_else(|| default.as_ref().and_then(|expr| expr.presented.clone()))
+            }
+        }
         ExprKind::Neg { value } => promotion_rank(value.presented.as_ref()?).map(promoted),
         ExprKind::Binary { op, left, right } => binary_type(*op, left, right),
         ExprKind::Conditional {
@@ -780,6 +1010,22 @@ pub enum AssignOp {
     Subtract,
     /// `*=`
     Multiply,
+    /// `/=`
+    Divide,
+    /// `%=`
+    Remainder,
+    /// `&=`
+    BitwiseAnd,
+    /// `|=`
+    BitwiseOr,
+    /// `^=`
+    BitwiseXor,
+    /// `<<=`
+    LeftShift,
+    /// `>>=`
+    RightShift,
+    /// `>>>=`
+    UnsignedRightShift,
 }
 
 impl AssignOp {
@@ -790,6 +1036,14 @@ impl AssignOp {
             Self::Add => "+=",
             Self::Subtract => "-=",
             Self::Multiply => "*=",
+            Self::Divide => "/=",
+            Self::Remainder => "%=",
+            Self::BitwiseAnd => "&=",
+            Self::BitwiseOr => "|=",
+            Self::BitwiseXor => "^=",
+            Self::LeftShift => "<<=",
+            Self::RightShift => ">>=",
+            Self::UnsignedRightShift => ">>>=",
         }
     }
 }
@@ -1023,6 +1277,9 @@ pub struct Stmt {
     pub origin: OriginSet,
     /// This field write consumed a bound source field type in the builder.
     pub(crate) declared_field: bool,
+    /// This constructor call (`super(...)` / `this(...)`) consumed a bound source call binding in
+    /// the builder.
+    pub(crate) declared_call: bool,
     /// Test-support ownership token; absent from normal builds.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) observation: crate::observation::Token,
@@ -1035,6 +1292,7 @@ impl Stmt {
             kind,
             origin,
             declared_field: false,
+            declared_call: false,
             #[cfg(any(test, feature = "test-support"))]
             observation: crate::observation::Token::new(crate::observation::Kind::Stmt),
         }
@@ -1097,6 +1355,18 @@ mod tests {
             "java.lang.String"
         );
         assert_eq!(Type::Long.spell(), "long");
+        assert_eq!(AssignOp::Assign.spell(), "=");
+        assert_eq!(AssignOp::Add.spell(), "+=");
+        assert_eq!(AssignOp::Subtract.spell(), "-=");
+        assert_eq!(AssignOp::Multiply.spell(), "*=");
+        assert_eq!(AssignOp::Divide.spell(), "/=");
+        assert_eq!(AssignOp::Remainder.spell(), "%=");
+        assert_eq!(AssignOp::BitwiseAnd.spell(), "&=");
+        assert_eq!(AssignOp::BitwiseOr.spell(), "|=");
+        assert_eq!(AssignOp::BitwiseXor.spell(), "^=");
+        assert_eq!(AssignOp::LeftShift.spell(), "<<=");
+        assert_eq!(AssignOp::RightShift.spell(), ">>=");
+        assert_eq!(AssignOp::UnsignedRightShift.spell(), ">>>=");
     }
 
     #[test]

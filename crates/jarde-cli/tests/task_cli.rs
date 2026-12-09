@@ -22,11 +22,12 @@
 //!   a diagnostic — and this adapter must publish exactly that.
 
 use jarde::{
-    ArtifactInput, ArtifactSnapshot, BodyRef, Budget, BudgetOverride, ClassNameQuery, ClassRef,
-    ClassViewRequest, ConsumerKind, ConsumerSchema, Engine, EnvironmentPolicy, EnvironmentRequest,
-    LayoutMode, Limits, LoadRoot, LoaderId, MethodOperationRequest, MethodRef, MultiReleasePolicy,
-    PhysicalDefinitionId, PhysicalMethodId, PhysicalScope, PhysicalView, QueryRelation,
-    QueryRequest, QueryTarget, ReferenceGrouping, RuntimeProfile, SymbolRef, task_budget,
+    ArtifactInput, ArtifactSnapshot, BodyRef, Budget, BudgetOverride, ClassFilterBasis,
+    ClassListingFilter, ClassListingPage, ClassNameQuery, ClassRef, ClassViewRequest, ConsumerKind,
+    ConsumerSchema, Engine, EnvironmentPolicy, EnvironmentRequest, LayoutMode, Limits, LoadRoot,
+    LoaderId, MethodOperationRequest, MethodRef, MultiReleasePolicy, PhysicalDefinitionId,
+    PhysicalMethodId, PhysicalScope, PhysicalView, QueryRelation, QueryRequest, QueryTarget,
+    ReferenceGrouping, RuntimeProfile, SymbolRef, task_budget,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -219,6 +220,16 @@ impl Pool {
         let class = self.class(owner);
         let name_and_type = self.name_and_type(name, descriptor);
         let mut entry = vec![10_u8];
+        u16b(&mut entry, class);
+        u16b(&mut entry, name_and_type);
+        self.intern(entry)
+    }
+
+    /// A `CONSTANT_Fieldref` to a field on `owner`.
+    fn field_ref(&mut self, owner: &[u8], name: &[u8], descriptor: &[u8]) -> u16 {
+        let class = self.class(owner);
+        let name_and_type = self.name_and_type(name, descriptor);
+        let mut entry = vec![9_u8];
         u16b(&mut entry, class);
         u16b(&mut entry, name_and_type);
         self.intern(entry)
@@ -3270,4 +3281,626 @@ fn a_deep_concatenation_chain_is_presented_by_a_bulk_worker() {
 #[ignore = "explicit gate: build the optimized CLI with `cargo build --release -p jarde-cli --locked`"]
 fn the_deep_chain_reaches_a_bulk_worker_in_the_optimized_build() {
     the_deep_chain_reaches_a_bulk_worker(&optimized_cli());
+}
+
+#[test]
+fn list_classes_pushdown_filter_and_pagination_cli_matches_library_and_preserves_legacy_default() {
+    let temp = TempDir::new();
+    let base = base_class();
+    let caller = caller_class();
+    let other = class_file(b"q/Other", b"java/lang/Object", None, &[]);
+    let mismatched = class_file(b"q/Declared", b"java/lang/Object", None, &[]);
+    let jar = zip(&[
+        Stored {
+            name: b"META-INF/MANIFEST.MF",
+            data: b"Manifest-Version: 1.0\r\n",
+        },
+        Stored {
+            name: b"p/Base.class",
+            data: &base,
+        },
+        Stored {
+            name: b"p/Caller.class",
+            data: &caller,
+        },
+        Stored {
+            name: b"WEB-INF/classes/p/Base.class",
+            data: &base,
+        },
+        Stored {
+            name: b"p/WrongPath.class",
+            data: &mismatched,
+        },
+        Stored {
+            name: b"q/Other.class",
+            data: &other,
+        },
+    ]);
+    let path = temp.write("paged.jar", &jar);
+    let input = path_of(&path);
+
+    // 1. No filter/pagination flags preserves exact legacy ClassDeclarationListing schema
+    let legacy = run_complete(&["list-classes", "--input", input, "--format", "json"]);
+    assert!(legacy.get("candidates").is_some());
+    assert!(legacy.get("has_more").is_none());
+    let (engine, snapshot, mut budget) = open(&path, &[]);
+    let legacy_report = engine
+        .list_class_declarations(&snapshot, &PhysicalScope::SnapshotAll, &mut budget)
+        .expect("legacy list_class_declarations");
+    assert_same_document("legacy list-classes", &legacy, &legacy_report);
+
+    // 2. Filtered + paginated declarations JSON matches library and bounds class_headers
+    let page1 = run_complete(&[
+        "list-classes",
+        "--input",
+        input,
+        "--prefix",
+        "p.",
+        "--limit",
+        "2",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(page1["items"].as_array().unwrap().len(), 2);
+    assert_eq!(page1["total_candidates"], json!(5));
+    assert_eq!(page1["matched_candidates"], Value::Null);
+    assert_eq!(page1["has_more"], json!(true));
+    assert_eq!(page1["next_offset"], json!(2));
+    assert_eq!(page1["execution"]["usage"]["class_headers"], json!(2));
+
+    let filter = ClassListingFilter {
+        prefix: Some("p.".to_owned()),
+        ..ClassListingFilter::default()
+    };
+    let (engine, snapshot, mut budget) = open(&path, &[]);
+    let lib_page1 = engine
+        .list_class_declarations_filtered(
+            &snapshot,
+            &PhysicalScope::SnapshotAll,
+            &filter,
+            &ClassListingPage {
+                offset: 0,
+                limit: Some(2),
+            },
+            &mut budget,
+        )
+        .expect("library page 1");
+    assert_same_document("list-classes --prefix p. --limit 2", &page1, &lib_page1);
+
+    // 3. Second page finishes cleanly with matched_candidates populated
+    let page2 = run_complete(&[
+        "list-classes",
+        "--input",
+        input,
+        "--prefix",
+        "p.",
+        "--offset",
+        "2",
+        "--limit",
+        "2",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(page2["items"].as_array().unwrap().len(), 2);
+    assert_eq!(page2["has_more"], json!(false));
+    assert_eq!(page2["next_offset"], Value::Null);
+    assert_eq!(page2["matched_candidates"], json!(4));
+    assert_eq!(page2["execution"]["usage"]["class_headers"], json!(2));
+
+    // 4. Candidate listing filtered by package & contains reads zero headers
+    let cands = run_complete(&[
+        "list-classes",
+        "--input",
+        input,
+        "--evidence",
+        "candidates",
+        "--package",
+        "p",
+        "--contains",
+        "Base",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(cands["items"].as_array().unwrap().len(), 2);
+    assert_eq!(cands["total_candidates"], json!(5));
+    assert_eq!(cands["matched_candidates"], json!(2));
+    assert_eq!(cands["execution"]["usage"]["class_headers"], json!(0));
+    let (engine, snapshot, mut budget) = open(&path, &[]);
+    let lib_cands = engine
+        .list_class_candidates_filtered(
+            &snapshot,
+            &PhysicalScope::SnapshotAll,
+            &ClassListingFilter {
+                package: Some("p".to_owned()),
+                contains: Some("Base".to_owned()),
+                ..ClassListingFilter::default()
+            },
+            &ClassListingPage::default(),
+            &mut budget,
+        )
+        .expect("library filtered candidates");
+    assert_same_document(
+        "list-classes --evidence candidates filtered",
+        &cands,
+        &lib_cands,
+    );
+
+    // 5. --match-basis declared matches `p/WrongPath.class` declaring `q/Declared`
+    let declared = run_complete(&[
+        "list-classes",
+        "--input",
+        input,
+        "--prefix",
+        "q.",
+        "--match-basis",
+        "declared",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(declared["items"].as_array().unwrap().len(), 2);
+    assert_eq!(declared["matched_candidates"], json!(2));
+    assert_eq!(
+        declared["items"][0]["declaration"]["this_class"]["escaped"],
+        json!("q/Declared")
+    );
+    let (engine, snapshot, mut budget) = open(&path, &[]);
+    let lib_declared = engine
+        .list_class_declarations_filtered(
+            &snapshot,
+            &PhysicalScope::SnapshotAll,
+            &ClassListingFilter {
+                prefix: Some("q.".to_owned()),
+                match_basis: ClassFilterBasis::DeclaredName,
+                ..ClassListingFilter::default()
+            },
+            &ClassListingPage::default(),
+            &mut budget,
+        )
+        .expect("library declared_name filtered");
+    assert_same_document(
+        "list-classes --match-basis declared",
+        &declared,
+        &lib_declared,
+    );
+
+    // 6. --format text splits content (stdout) from bookkeeping (stderr)
+    let text_out = run(&[
+        "list-classes",
+        "--input",
+        input,
+        "--prefix",
+        "p.",
+        "--limit",
+        "2",
+        "--format",
+        "text",
+    ]);
+    assert_eq!(status(&text_out), EXIT_COMPLETE);
+    let stdout = stdout_text(&text_out);
+    let stderr = stderr_text(&text_out);
+    assert!(stdout.contains("has_more = true\n"), "{stdout}");
+    assert!(stdout.contains("next_offset = 2\n"), "{stdout}");
+    assert!(stdout.contains("total_candidates = 5\n"), "{stdout}");
+    assert!(
+        stderr.contains("execution.status = \"complete\"\n"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("coverage.artifact_structural.state = \"partial\"\n"),
+        "{stderr}"
+    );
+
+    // 7. Invalid inputs exit with EXIT_USAGE (2)
+    let zero_limit = run(&[
+        "list-classes",
+        "--input",
+        input,
+        "--limit",
+        "0",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(status(&zero_limit), EXIT_USAGE);
+    let zero_err: Value = serde_json::from_slice(&zero_limit.stderr).expect("error json");
+    assert_eq!(zero_err["error"]["code"], json!("invalid_page_limit"));
+
+    let bad_basis = run(&[
+        "list-classes",
+        "--input",
+        input,
+        "--evidence",
+        "candidates",
+        "--match-basis",
+        "declared",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(status(&bad_basis), EXIT_USAGE);
+    let basis_err: Value = serde_json::from_slice(&bad_basis.stderr).expect("error json");
+    assert_eq!(
+        basis_err["error"]["code"],
+        json!("candidate_listing_declared_filter_unsupported")
+    );
+}
+
+/// Builds a self-contained class `p/SelfFocus` with static field `count:I`, a `helper()V` method,
+/// and an `entry()V` method that reads `p/SelfFocus.count:I`, calls `p/SelfFocus.helper()V`, and
+/// calls external `java/lang/System.gc()V`.
+fn self_focus_class() -> Vec<u8> {
+    let mut pool = Pool::default();
+    let this_class = pool.class(b"p/SelfFocus");
+    let super_class = pool.class(b"java/lang/Object");
+    let field_name = pool.utf8(b"count");
+    let field_desc = pool.utf8(b"I");
+    let entry_name = pool.utf8(b"entry");
+    let helper_name = pool.utf8(b"helper");
+    let void_desc = pool.utf8(b"()V");
+    let code_attr = pool.utf8(b"Code");
+
+    let self_field = pool.field_ref(b"p/SelfFocus", b"count", b"I");
+    let self_helper = pool.method_ref(b"p/SelfFocus", b"helper", b"()V");
+    let ext_gc = pool.method_ref(b"java/lang/System", b"gc", b"()V");
+
+    // entry(): getstatic count; pop; invokestatic helper; invokestatic System.gc; return
+    let mut entry_code = Vec::new();
+    entry_code.push(0xb2); // getstatic
+    u16b(&mut entry_code, self_field);
+    entry_code.push(0x57); // pop
+    entry_code.push(0xb8); // invokestatic
+    u16b(&mut entry_code, self_helper);
+    entry_code.push(0xb8); // invokestatic
+    u16b(&mut entry_code, ext_gc);
+    entry_code.push(0xb1); // return
+
+    let helper_code = vec![0xb1_u8]; // return
+
+    let mut out = 0xcafe_babe_u32.to_be_bytes().to_vec();
+    u16b(&mut out, 0);
+    u16b(&mut out, 52);
+    u16b(
+        &mut out,
+        u16::try_from(pool.entries.len() + 1).expect("pool fits u16"),
+    );
+    for entry in &pool.entries {
+        out.extend_from_slice(entry);
+    }
+    u16b(&mut out, 0x0021);
+    u16b(&mut out, this_class);
+    u16b(&mut out, super_class);
+    u16b(&mut out, 0); // interfaces
+    // 1 field: private static int count
+    u16b(&mut out, 1);
+    u16b(&mut out, 0x000a);
+    u16b(&mut out, field_name);
+    u16b(&mut out, field_desc);
+    u16b(&mut out, 0);
+    // 2 methods: entry()V and helper()V
+    u16b(&mut out, 2);
+    for (name_idx, code, max_stack) in [
+        (entry_name, entry_code.as_slice(), 1_u16),
+        (helper_name, helper_code.as_slice(), 0_u16),
+    ] {
+        u16b(&mut out, 0x0009);
+        u16b(&mut out, name_idx);
+        u16b(&mut out, void_desc);
+        u16b(&mut out, 1);
+        u16b(&mut out, code_attr);
+        let mut attr = Vec::new();
+        u16b(&mut attr, max_stack);
+        u16b(&mut attr, 0);
+        u32b(&mut attr, u32::try_from(code.len()).expect("code fits u32"));
+        attr.extend_from_slice(code);
+        u16b(&mut attr, 0);
+        u16b(&mut attr, 0);
+        u32b(&mut out, u32::try_from(attr.len()).expect("attr fits u32"));
+        out.extend_from_slice(&attr);
+    }
+    u16b(&mut out, 0);
+    out
+}
+
+#[test]
+fn focus_cli_include_same_class_and_include_external_flags() {
+    let temp = TempDir::new();
+    let self_cls = self_focus_class();
+    let jar = zip(&[Stored {
+        name: b"p/SelfFocus.class",
+        data: &self_cls,
+    }]);
+    let path = temp.write("focus_opt_in.jar", &jar);
+    let input = path_of(&path);
+
+    // 1) Default `focus` (without flags) omits same-class self-edges and external_symbols.
+    let default_doc = run_complete(&[
+        "focus",
+        "--input",
+        input,
+        "--class-name",
+        "p.SelfFocus",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        default_doc["closure"]["edges"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "default focus must not include self-edges: {default_doc}"
+    );
+    assert!(
+        default_doc["closure"]["external_symbols"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "default focus must leave external_symbols empty: {default_doc}"
+    );
+    let default_labels: Vec<&str> = default_doc["closure"]["coverage_labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!default_labels.contains(&"same_class_refs"));
+    assert!(!default_labels.contains(&"external_symbols"));
+
+    // 2) `focus --include-same-class --include-external` exposes self-edges, external symbols, and
+    //    both coverage labels, matching library FocusSession output.
+    let opt_in_doc = run_complete(&[
+        "focus",
+        "--input",
+        input,
+        "--class-name",
+        "p.SelfFocus",
+        "--include-same-class",
+        "--include-external",
+        "--format",
+        "json",
+    ]);
+    let edges = opt_in_doc["closure"]["edges"].as_array().unwrap();
+    assert!(
+        edges.iter().any(|e| {
+            e["from"] == e["to"]
+                && e["kind"] == json!("calls")
+                && e["member"] == json!("helper:()V")
+        }),
+        "expected same-class helper:()V call edge: {edges:?}"
+    );
+    assert!(
+        edges.iter().any(|e| {
+            e["from"] == e["to"]
+                && e["kind"] == json!("references_field")
+                && e["member"] == json!("count:I")
+        }),
+        "expected same-class count:I field edge: {edges:?}"
+    );
+    let externals = opt_in_doc["closure"]["external_symbols"]
+        .as_array()
+        .unwrap();
+    assert!(
+        externals.iter().any(|s| {
+            s["target_class"] == json!("java/lang/System")
+                && s["kind"] == json!("calls")
+                && s["member"] == json!("gc:()V")
+        }),
+        "expected external java/lang/System.gc:()V symbol: {externals:?}"
+    );
+    assert!(
+        !externals
+            .iter()
+            .any(|s| s["target_class"] == json!("p/SelfFocus")),
+        "in-snapshot class must not appear in external_symbols: {externals:?}"
+    );
+    let labels: Vec<&str> = opt_in_doc["closure"]["coverage_labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(labels.contains(&"same_class_refs"), "{labels:?}");
+    assert!(labels.contains(&"external_symbols"), "{labels:?}");
+
+    // 3) Method-scoped CLI focus with `--method entry --include-same-class --include-external`.
+    let method_doc = run_complete(&[
+        "focus",
+        "--input",
+        input,
+        "--class-name",
+        "p.SelfFocus",
+        "--method",
+        "entry",
+        "--descriptor",
+        "()V",
+        "--include-same-class",
+        "--include-external",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        method_doc["closure"]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["from"] == e["to"] && e["member"] == json!("helper:()V")),
+        "method CLI focus must include same-class call edge: {method_doc}"
+    );
+    assert!(
+        method_doc["closure"]["external_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["target_class"] == json!("java/lang/System")
+                && s["member"] == json!("gc:()V")),
+        "method CLI focus must include external System.gc symbol: {method_doc}"
+    );
+    let method_labels: Vec<&str> = method_doc["closure"]["coverage_labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !method_labels.contains(&"same_class_refs") && !method_labels.contains(&"external_symbols"),
+        "method-scoped focus must not claim class-level opt-in coverage: {method_labels:?}"
+    );
+}
+
+#[test]
+fn class_source_and_recover_cli_style_flags_default_canonical_support_ergonomic_and_reject_source_map()
+ {
+    let temp = TempDir::new();
+    let self_cls = self_focus_class();
+    let jar = zip(&[Stored {
+        name: b"p/SelfFocus.class",
+        data: &self_cls,
+    }]);
+    let path = temp.write("style_views.jar", &jar);
+    let input = path_of(&path);
+
+    // 1) `class-source` defaults explicitly to `canonical` (keeps banners and `extends java.lang.Object`).
+    let default_cs = run_complete(&[
+        "class-source",
+        "--input",
+        input,
+        "--class",
+        "p.SelfFocus",
+        "--format",
+        "json",
+    ]);
+    let default_cs_text = default_cs["text"].as_str().unwrap();
+    assert!(
+        default_cs_text.contains("// jarde: presentation of `p/SelfFocus`"),
+        "default class-source must stay canonical:\n{default_cs_text}"
+    );
+    assert!(
+        default_cs_text.contains("extends java.lang.Object"),
+        "default class-source must stay canonical:\n{default_cs_text}"
+    );
+
+    // 2) `class-source --style ergonomic` passes `essential()` (no SourceMap), shortens `java.lang.System`,
+    //    strips boilerplate banners, omits `extends java.lang.Object` and trailing void `return;`.
+    let ergo_cs = run_complete(&[
+        "class-source",
+        "--input",
+        input,
+        "--class",
+        "p.SelfFocus",
+        "--style",
+        "ergonomic",
+        "--format",
+        "json",
+    ]);
+    let ergo_cs_text = ergo_cs["text"].as_str().unwrap();
+    assert!(
+        !ergo_cs_text.contains("// jarde: presentation"),
+        "{ergo_cs_text}"
+    );
+    assert!(!ergo_cs_text.contains("// @method"), "{ergo_cs_text}");
+    assert!(
+        !ergo_cs_text.contains("extends java.lang.Object"),
+        "{ergo_cs_text}"
+    );
+    assert!(ergo_cs_text.contains("System.gc();"), "{ergo_cs_text}");
+    assert!(!ergo_cs_text.contains("return;"), "{ergo_cs_text}");
+
+    // 3) `class-source --style ergonomic --evidence source_map` is refused (exit 2, `ergonomic_source_map_unsupported`).
+    let cs_conflict = run(&[
+        "class-source",
+        "--input",
+        input,
+        "--class",
+        "p.SelfFocus",
+        "--style",
+        "ergonomic",
+        "--evidence",
+        "source_map",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(cs_conflict.status.code(), Some(EXIT_USAGE));
+    let cs_err: Value = serde_json::from_slice(&cs_conflict.stderr).expect("error json");
+    assert_eq!(
+        cs_err["error"]["code"],
+        json!("ergonomic_source_map_unsupported"),
+        "{cs_err}"
+    );
+
+    // 4) `recover` defaults explicitly to `canonical`.
+    let default_rec = run_complete(&[
+        "recover",
+        "--input",
+        input,
+        "--class-name",
+        "p.SelfFocus",
+        "--method-name",
+        "entry",
+        "--descriptor",
+        "()V",
+        "--format",
+        "json",
+    ]);
+    let default_rec_text = default_rec["recovered"]["recovery"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        default_rec_text.contains("// @method entry()V"),
+        "{default_rec_text}"
+    );
+    assert!(default_rec_text.contains("return;"), "{default_rec_text}");
+
+    // 5) `recover --style ergonomic` strips boilerplate, elides bare-root trailing `return;`,
+    //    never inserts `import`, and keeps `artifact.binding.text_bytes` in sync with `text`.
+    let ergo_rec = run_complete(&[
+        "recover",
+        "--input",
+        input,
+        "--class-name",
+        "p.SelfFocus",
+        "--method-name",
+        "entry",
+        "--descriptor",
+        "()V",
+        "--style",
+        "ergonomic",
+        "--format",
+        "json",
+    ]);
+    let ergo_rec_text = ergo_rec["recovered"]["recovery"]["text"].as_str().unwrap();
+    assert!(ergo_rec_text.starts_with("{\n"), "{ergo_rec_text}");
+    assert!(!ergo_rec_text.contains("// @method"), "{ergo_rec_text}");
+    assert!(!ergo_rec_text.contains("import "), "{ergo_rec_text}");
+    assert!(
+        ergo_rec_text.contains("java.lang.System.gc();"),
+        "{ergo_rec_text}"
+    );
+    assert!(!ergo_rec_text.contains("return;"), "{ergo_rec_text}");
+    let binding_bytes = ergo_rec["recovered"]["recovery"]["artifact"]["binding"]["text_bytes"]
+        .as_u64()
+        .expect("ergonomic method binding text_bytes");
+    assert_eq!(binding_bytes, ergo_rec_text.len() as u64);
+
+    // 6) `recover --style ergonomic --evidence source_map` is refused (exit 2).
+    let rec_conflict = run(&[
+        "recover",
+        "--input",
+        input,
+        "--class-name",
+        "p.SelfFocus",
+        "--method-name",
+        "entry",
+        "--descriptor",
+        "()V",
+        "--style",
+        "ergonomic",
+        "--evidence",
+        "source_map",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(rec_conflict.status.code(), Some(EXIT_USAGE));
+    let rec_err: Value = serde_json::from_slice(&rec_conflict.stderr).expect("error json");
+    assert_eq!(
+        rec_err["error"]["code"],
+        json!("ergonomic_source_map_unsupported"),
+        "{rec_err}"
+    );
 }

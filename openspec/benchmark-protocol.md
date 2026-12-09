@@ -63,7 +63,7 @@
 
 1. **按需单请求**（进程级）：记录 `jarde-cli` 对单方法/entry 的 wall time，以及 jadx `--single-class` 的类级 wall time。两者交付单位不同，必须分列，不直接宣称同口径加速；要作同口径对照，须另行固定相同类/方法集合与输出工作。
 2. **逐 artifact sweep**（旧调用方式的比较臂）：**每个 artifact 一个 snapshot**，**每个方法请求一个新 `Budget`**；容器声明见下，保留抽样规则作为历史比较锚点。
-3. **全量批量导出**（2026-09-21 新规划）：以 [add-parallel-bulk-recovery](changes/add-parallel-bulk-recovery/design.md) 为实现和验收依据，一次进程/操作共享总预算，以固定物理范围全部声明为分母，记录无 Body、失败、仅解释及未知后缀。该能力尚未实施，不把以下比较臂写成已经跑出的数据。
+3. **全量批量导出**（2026-09-21 新规划）：以 [add-parallel-bulk-recovery](changes/archive/2026-12-07-add-parallel-bulk-recovery/design.md) 为实现和验收依据，一次进程/操作共享总预算，以固定物理范围全部声明为分母，记录无 Body、失败、仅解释及未知后缀。该能力尚未实施，不把以下比较臂写成已经跑出的数据。
 
 新全量 campaign 固定 A–E：A 为旧逐方法无 store，B 为同形状共享 store 且从空开始，C 为 prepared class 的串行 bulk，D 为 C 的 2/4/6 worker，E 为零/超容量、慢 sink 和大类倾斜。先以各路径支持的同一方法集合及行为基线核对语义，再测性能；B 的 warm 请求 p50 不能替代 B 的冷总耗时。C/D 使用同一 JSONL schema 和输出范围，普通单请求默认 cache 策略不随 bulk 改动。
 
@@ -110,7 +110,7 @@
 - **性能与质量分开对齐。** 全范围运行的时间对应其全部实际工作，保留方法/字节分母及范围差异；输出后删除重复行不能把该总时间变成共同集合耗时。严格同工作集性能需预先固定双方可选的同一组物理输入/定义并重跑；工具无法选择时报告产品场景差异。质量可在已一一映射的共同集合上比较，但未匹配项另列，不从任一工具完整覆盖率分母中静默消失。
 - jadx 不是正确性证明；一致性指标也不是。行为等价只用受控、可编译的 fixture 做编译/执行对照。
 
-S2-009 的实际区分见 [bulk verification 的来源复核](changes/add-parallel-bulk-recovery/verification.md#11-s2-009-同名多-origin-复核)：57,180 条物理方法记录、56,892 个完整类名签名键、历史 jadx 56,882 个键；288 条重复签名物理记录和 10 个另一版本独有签名不能混称为“物理只多 10 个”。
+S2-009 的实际区分见 [bulk verification 的来源复核](changes/archive/2026-12-07-add-parallel-bulk-recovery/verification.md#11-s2-009-同名多-origin-复核)：57,180 条物理方法记录、56,892 个完整类名签名键、历史 jadx 56,882 个键；288 条重复签名物理记录和 10 个另一版本独有签名不能混称为“物理只多 10 个”。
 
 ## 预期变化（用于核对，不作为结论）
 

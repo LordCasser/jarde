@@ -2,8 +2,8 @@
 //! These assertions exercise the low-level type arena only; they authorize no source projection.
 
 use crate::generic_types::{
-    bind_declared_field_type, bind_declared_parameters, bind_declared_type,
-    declared_class_declaration, declared_class_types, declared_member_types,
+    DeclaredParametersInput, bind_declared_field_type, bind_declared_parameters,
+    bind_declared_type, declared_class_declaration, declared_class_types, declared_member_types,
     declared_method_declaration, declared_supertype, prove_declared_relations,
 };
 use crate::report::{DeclaredGenericMemberTypes, DeclaredGenericType, DeclaredGenericTypes};
@@ -107,10 +107,12 @@ fn class_header(bytes: &[u8], loader: &str) -> ReferenceClassHeader {
         .expect("fixture generic signatures parse and match physical erasures")
 }
 
+type RecordedHeaderLookup = (String, Vec<u8>, Option<(LoaderId, PhysicalDefinitionId)>);
+
 #[derive(Default)]
 struct Headers {
     selected: BTreeMap<(String, Vec<u8>), ReferenceClassHeader>,
-    lookups: Vec<(String, Vec<u8>, Option<(LoaderId, PhysicalDefinitionId)>)>,
+    lookups: Vec<RecordedHeaderLookup>,
 }
 
 impl Headers {
@@ -476,11 +478,13 @@ fn list_to_array_declaration_candidate(
     let mut types = DeclaredGenericTypes::default();
     let class_scope = bind_declared_parameters(
         &mut types,
-        &list,
-        None,
-        &class_signature.type_parameters,
-        &class_proof.type_parameters,
-        &[],
+        DeclaredParametersInput {
+            header: &list,
+            method: None,
+            parameters: &class_signature.type_parameters,
+            erasures: &class_proof.type_parameters,
+            enclosing: &[],
+        },
         headers,
         budget,
     )
@@ -515,11 +519,13 @@ fn list_to_array_declaration_candidate(
     types.method_signature = Some(signature.clone());
     let variables = bind_declared_parameters(
         &mut types,
-        &list,
-        Some((b"toArray", b"([Ljava/lang/Object;)[Ljava/lang/Object;")),
-        &signature.type_parameters,
-        &proof.type_parameters,
-        &class_scope,
+        DeclaredParametersInput {
+            header: &list,
+            method: Some((b"toArray", b"([Ljava/lang/Object;)[Ljava/lang/Object;")),
+            parameters: &signature.type_parameters,
+            erasures: &proof.type_parameters,
+            enclosing: &class_scope,
+        },
         headers,
         budget,
     )
@@ -609,13 +615,39 @@ fn declared_method_header_refuses_unproved_slots_types_and_throws() {
         .unwrap()
         .is_none()
     );
-    assert!(
+    // JVMS §4.7.9.1 omits `^` throws entries when all thrown types are concrete classes, so an
+    // empty `signature.throws` preserves the physical `Exceptions` list.
+    assert_eq!(
         declared_method_declaration(
             &types,
             &[(1, "values".to_owned())],
             b"toArray",
             flags,
             &["java.io.IOException".to_owned()],
+            &mut budget,
+        )
+        .unwrap()
+        .as_deref(),
+        Some(
+            "public abstract <T extends java.lang.Object> T[] toArray(T[] values) throws java.io.IOException"
+        )
+    );
+    // A non-empty `signature.throws` with a length mismatch or forged non-Throwable type variable
+    // must still be refused.
+    let mut forged_throws = types.clone();
+    forged_throws
+        .method_signature
+        .as_mut()
+        .unwrap()
+        .throws
+        .push(SignatureType::TypeVariable(b"T".to_vec()));
+    assert!(
+        declared_method_declaration(
+            &forged_throws,
+            &[(1, "values".to_owned())],
+            b"toArray",
+            flags,
+            &["java.lang.Object".to_owned()],
             &mut budget,
         )
         .unwrap()
@@ -945,11 +977,13 @@ fn same_named_class_and_method_variables_have_distinct_scopes_and_shadowing() {
             .unwrap();
     let class_scope = bind_declared_parameters(
         &mut types,
-        &header,
-        None,
-        &class_signature.type_parameters,
-        &class_proof.type_parameters,
-        &[],
+        DeclaredParametersInput {
+            header: &header,
+            method: None,
+            parameters: &class_signature.type_parameters,
+            erasures: &class_proof.type_parameters,
+            enclosing: &[],
+        },
         &mut headers,
         &mut budget,
     )
@@ -971,11 +1005,13 @@ fn same_named_class_and_method_variables_have_distinct_scopes_and_shadowing() {
     .unwrap();
     let method_scope = bind_declared_parameters(
         &mut types,
-        &header,
-        Some((b"shadow", b"()V")),
-        &method_signature.type_parameters,
-        &method_proof.type_parameters,
-        &class_scope,
+        DeclaredParametersInput {
+            header: &header,
+            method: Some((b"shadow", b"()V")),
+            parameters: &method_signature.type_parameters,
+            erasures: &method_proof.type_parameters,
+            enclosing: &class_scope,
+        },
         &mut headers,
         &mut budget,
     )

@@ -43,17 +43,20 @@ fn predicate_context(class: &[u8], name: &str, descriptor: &str) -> PredicateCon
     let normal = crate::normal_flow::NormalFlowView::build(canonical, &mut budget)
         .expect("fixture normal-flow view");
     let regions = crate::region::recover(
-        canonical,
-        &normal,
-        ssa,
-        &operations,
-        ir.constant_pool(),
-        &crate::concat::Plan::empty(),
-        &crate::init::Sites::empty(),
-        code,
-        Some(declaration.access_flags() & 0x0020 != 0),
-        matches!(return_type(descriptor).as_ref(), Some(Type::Boolean)),
-        &crate::pass::JAVA_8,
+        crate::region::RegionRecoveryInput {
+            canonical,
+            view: &normal,
+            ssa,
+            operations: &operations,
+            pool: ir.constant_pool(),
+            chains: &crate::concat::Plan::empty(),
+            sites: &crate::init::Sites::empty(),
+            code,
+            method_synchronized: Some(declaration.access_flags() & 0x0020 != 0),
+            return_is_boolean: matches!(return_type(descriptor).as_ref(), Some(Type::Boolean)),
+            profile: &crate::pass::JAVA_8,
+            guarded_type_switch: None,
+        },
         &mut budget,
     )
     .expect("fixture regions")
@@ -65,10 +68,12 @@ fn predicate_context(class: &[u8], name: &str, descriptor: &str) -> PredicateCon
         canonical,
         &operations,
         &regions,
-        code.max_locals,
-        declaration.parameter_slots(),
-        &debug_locals,
-        &resources,
+        reuse::ReuseSlotInputs {
+            slots: code.max_locals,
+            parameters: declaration.parameter_slots(),
+            debug: &debug_locals,
+            resources: &resources,
+        },
         &mut budget,
     )
     .expect("fixture split-aware reuse plan");

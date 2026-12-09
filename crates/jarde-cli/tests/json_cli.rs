@@ -1851,12 +1851,13 @@ fn the_nested_eval_sample_crosses_the_wire_field_by_field() {
     assert_eq!(report["content"], "contains_statements", "{report}");
 }
 
-/// A neighboring terminal tree with division cannot use the bounded pure-arithmetic
-/// parameter snapshot proof. Preserve refusal coverage beside the newly structured sample.
+/// A neighboring terminal tree with division is now proved by the unified overwritten-local
+/// snapshot proof, while an unsupported `lcmp` store neighbor keeps wire-level refusal coverage
+/// without leaking a dead `saved` declaration.
 #[test]
 fn a_nested_division_boundary_crosses_the_wire_field_by_field() {
     let temp = TempDir::new();
-    // (old arg0 + 1) + (updated arg0 / 2): division is outside the snapshot proof.
+    // (old arg0 + 1) + (updated arg0 / 2): unified snapshot proof preserves evaluation order.
     // BCI 0 loads the old parameter, BCI 3 increments it, and BCI 10 returns the sum.
     let bytes = class_with_descriptor(
         &[0x1a, 0x04, 0x60, 0x84, 0, 1, 0x1a, 0x05, 0x6c, 0x60, 0xac],
@@ -1871,21 +1872,55 @@ fn a_nested_division_boundary_crosses_the_wire_field_by_field() {
     let text = report["text"]
         .as_str()
         .expect("the report carries its text");
+    assert!(text.contains("int saved0 = arg0;"), "{text}");
     assert!(text.contains("arg0 = arg0 + 1;"), "{text}");
-    assert!(!text.contains("int saved"), "{text}");
-    assert!(!text.contains("return arg0 + 1 +"), "{text}");
-    assert_eq!(quoted_bcis(text), vec![10, 0], "{text}");
-    assert!(text.contains("BCI 10") && text.contains("BCI 0"), "{text}");
+    assert!(text.contains("return saved0 + 1 + arg0 / 2;"), "{text}");
+    assert!(
+        text.find("int saved0 = arg0;").unwrap() < text.find("arg0 = arg0 + 1;").unwrap(),
+        "{text}"
+    );
+    assert!(quoted_bci_set(text).is_empty(), "{text}");
     for bci in [0, 3, 10] {
         assert!(
             !wire_text_of_bci(report, bci).is_empty(),
             "BCI {bci}: {report}"
         );
     }
-    assert_eq!(report["representation"], "mixed", "{report}");
-    assert_eq!(report["quality"], "fallback", "{report}");
+    assert_eq!(report["representation"], "java", "{report}");
+    assert_eq!(report["quality"], "structured", "{report}");
     assert_eq!(report["outcome"], "produced", "{report}");
     assert_eq!(report["content"], "contains_statements", "{report}");
+
+    // Refusal control: an unsupported `lcmp` store between the stale load and return stays
+    // refused across the wire with zero dead `saved` declaration.
+    let refused_bytes = class_with_descriptor(
+        &[
+            0x1a, 0x04, 0x60, 0x84, 0, 1, 0x09, 0x0a, 0x94, 0x3c, 0x1b, 0x60, 0xac,
+        ],
+        &[],
+        5,
+        2,
+        b"(II)I",
+    );
+    let refused_path = temp.write("Refused.class", &refused_bytes);
+    let refused_value = one_recovery_through_both_entry_paths(&refused_path, b"run", b"(II)I");
+    let refused_report = &refused_value["result"]["report"];
+    let refused_text = refused_report["text"]
+        .as_str()
+        .expect("the refused report carries its text");
+    assert!(refused_text.contains("arg0 = arg0 + 1;"), "{refused_text}");
+    assert!(!refused_text.contains("int saved"), "{refused_text}");
+    assert!(!quoted_bci_set(refused_text).is_empty(), "{refused_text}");
+    assert_eq!(
+        refused_report["representation"], "mixed",
+        "{refused_report}"
+    );
+    assert_eq!(refused_report["quality"], "fallback", "{refused_report}");
+    assert_eq!(refused_report["outcome"], "produced", "{refused_report}");
+    assert_eq!(
+        refused_report["content"], "contains_statements",
+        "{refused_report}"
+    );
 }
 
 #[test]

@@ -1,0 +1,8 @@
+positive:null:false:1
+positive:string:true:1
+positive:integer:false:1
+positive:object:false:1
+positive:null:false:5
+positive:string:false:5
+positive:integer:false:5
+positive:object:false:5

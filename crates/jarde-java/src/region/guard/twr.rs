@@ -98,12 +98,16 @@ pub(super) fn twr_return_tail(
         if stack_inputs.len() != 1 {
             continue;
         }
-        let Definition::Instruction { bci: producer, .. } = facts.ssa.value(stack_inputs[0]).def()
-        else {
-            continue;
-        };
-        if body.0 <= *producer && *producer < store_bci {
-            stores.push((store_bci, stack_inputs[0]));
+        match facts.ssa.value(stack_inputs[0]).def() {
+            Definition::Instruction { bci: producer, .. }
+                if body.0 <= *producer && *producer < store_bci =>
+            {
+                stores.push((store_bci, stack_inputs[0]));
+            }
+            Definition::Entry { .. } => {
+                stores.push((store_bci, stack_inputs[0]));
+            }
+            _ => {}
         }
     }
     let [(store_bci, _)] = stores.as_slice() else {
@@ -898,12 +902,12 @@ pub(super) fn resources(
             .all(|row| row.catch_type_index.is_none())
         && let Some(plan) = prove_nested_return_finally(facts, current)?
     {
-        return Ok(Verdict::Claimed(plan));
+        return Ok(Verdict::Claimed(Box::new(plan)));
     }
     if FINALLY.admits(profile)
         && let Some(plan) = prove_exception_only_finally(facts, current)?
     {
-        return Ok(Verdict::Claimed(plan));
+        return Ok(Verdict::Claimed(Box::new(plan)));
     }
     // A catch-all copy is only a candidate. Claim it after the complete certificate and the
     // straight-body presentation gate both pass; otherwise preserve the original refusal — unless
@@ -998,7 +1002,7 @@ pub(super) fn resources(
                     })
                 })
             {
-                return Ok(Verdict::Claimed(Plan {
+                return Ok(Verdict::Claimed(Box::new(Plan {
                     shape: Shape::Finally {
                         cleanup: proof.normal_cleanup,
                         completion: FinallyCompletion::SavedReturn {
@@ -1016,7 +1020,7 @@ pub(super) fn resources(
                     finally_fallthrough: proof.fallthrough,
                     nested_finally: None,
                     facts: proof.origins,
-                }));
+                })));
             }
             return Ok(Verdict::refused(None, Unproven::FinallyCopy, at));
         }
@@ -1228,7 +1232,7 @@ pub(super) fn resources(
         }
         facts.charge(row.start_bci)?;
         match twr(facts, profile, current, row) {
-            Ok(plan) => return Ok(Verdict::Claimed(plan)),
+            Ok(plan) => return Ok(Verdict::Claimed(Box::new(plan))),
             // A copy the rest of the shape does not prove is no header of this rule: the row is read
             // as the `catch` its own table names, exactly as one after an ordinary assignment is.
             Err(TwrFailure::Stop(reason)) => return Err(reason),
@@ -1255,6 +1259,119 @@ pub(super) fn resources(
         .or(failure)
         .unwrap_or((Unproven::Handler, start));
     Ok(Verdict::refused((!deferred).then_some(&TWR), unproven, at))
+}
+
+/// Validates a TWR body range `[body.0, body.1)`, returning:
+/// * `Ok(Some(false))` when the body fits the straight-line statement subset;
+/// * `Ok(Some(true))` when the body contains bounded single-entry internal control flow whose
+///   normal exits all land at `body.1` (the start of normal close) without returning early,
+///   re-entering pre-body resource initialisation, or bypassing close;
+/// * `Ok(None)` when the body violates these structural invariants.
+fn twr_body_admissible(
+    facts: &mut Facts<'_>,
+    body: (u32, u32),
+) -> Result<Option<bool>, StopReason> {
+    if body.0 >= body.1 {
+        return Ok(None);
+    }
+    if facts.statement_free_with_discarded_calls(body) {
+        return Ok(Some(false));
+    }
+    let Some(entry_block) = facts.block_of(body.0).cloned() else {
+        return Ok(None);
+    };
+    let body_blocks = facts.blocks_in(body);
+    if body_blocks.is_empty() || !body_blocks.contains(&entry_block) {
+        return Ok(None);
+    }
+    let mut body_nodes = BTreeSet::new();
+    for block in &body_blocks {
+        let Some(node) = facts.view.index_of(block) else {
+            return Ok(None);
+        };
+        body_nodes.insert(node);
+    }
+    for block in &body_blocks {
+        facts.charge(block.bci())?;
+        if block != &entry_block {
+            if block.bci() < body.0 {
+                return Ok(None);
+            }
+            let Some(node) = facts.view.index_of(block) else {
+                return Ok(None);
+            };
+            if facts
+                .view
+                .predecessors(node)
+                .iter()
+                .any(|pred| !body_nodes.contains(pred))
+            {
+                return Ok(None);
+            }
+            if facts
+                .handlers
+                .iter()
+                .any(|handler| handler.handler_bci == block.bci())
+            {
+                return Ok(None);
+            }
+        }
+        let bcis: Vec<u32> = facts
+            .in_block(block)
+            .iter()
+            .map(|instruction| instruction.bci())
+            .filter(|bci| body.0 <= *bci && *bci < body.1)
+            .collect();
+        for bci in bcis {
+            facts.charge(bci)?;
+            match facts.op(bci) {
+                Some(Operation::Return | Operation::Monitor { .. }) | None => return Ok(None),
+                Some(Operation::Other) if !facts.discarded_call_pop(bci) => return Ok(None),
+                _ => {}
+            }
+        }
+        if facts.end_of(block) <= body.1 {
+            for succ in facts.view.successor_ids(block) {
+                if entry_block.bci() < body.0 && succ == entry_block {
+                    return Ok(None);
+                }
+                if !body_blocks.contains(&succ) && succ.bci() != body.1 {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    for edge in facts.canonical.edges() {
+        if body_blocks.contains(edge.from()) {
+            facts.charge(edge.from().bci())?;
+            if matches!(edge.kind(), CanonicalEdgeKind::Call { .. }) {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(true))
+}
+
+/// Whether the pre-TWR lead `[lead.0, lead.1)` in `current` consists solely of unprotected
+/// straight-line statements that may legally render ahead of `try (...)`.
+fn valid_twr_lead(
+    facts: &mut Facts<'_>,
+    current: &CanonicalBlockId,
+    lead: (u32, u32),
+) -> Result<bool, StopReason> {
+    if lead.0 >= lead.1 {
+        return Ok(lead.0 == lead.1);
+    }
+    if !facts.statement_free_with_discarded_calls(lead) {
+        return Ok(false);
+    }
+    for bci in facts.bcis(lead) {
+        facts.charge(bci)?;
+        if facts.block_of(bci) != Some(current) || !facts.covering(bci).is_empty() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// One proved `try`-with-resources, from the shape's innermost row outwards.
@@ -1323,7 +1440,10 @@ pub(super) fn twr<'a>(
         Some(parts) if parts.split == chain.len() => (parts.row.start_bci, parts.row.end_bci),
         _ => (innermost_level.start_bci, innermost_level.end_bci),
     };
-    if body.0 >= body.1 || !facts.statement_free_with_discarded_calls(body) {
+    let Some(structured_body) = twr_body_admissible(facts, body)? else {
+        return Err((Unproven::Body, body.0).into());
+    };
+    if structured_body && inner.is_some() {
         return Err((Unproven::Body, body.0).into());
     }
     // The normal path closes the resources in the reverse order of the header: the chain is matched
@@ -1599,14 +1719,14 @@ pub(super) fn twr<'a>(
         .block_of(at)
         .filter(|block| at > block.bci() && **block != *current)
     {
-        let end = facts.end_of(&block);
+        let end = facts.end_of(block);
         let presentable = facts.bcis((at, end)).into_iter().all(|bci| {
             facts.statement_carried(bci) || matches!(facts.op(bci), Some(Operation::Return))
         });
         for bci in facts.bcis((at, end)) {
             facts.charge(bci)?;
         }
-        if presentable && facts.view.successor_ids(&block).is_empty() && at < end {
+        if presentable && facts.view.successor_ids(block).is_empty() && at < end {
             trail = Some((at, end));
             None
         } else {
@@ -1623,6 +1743,10 @@ pub(super) fn twr<'a>(
     let enclosure = enclosing_clauses(
         facts,
         current,
+        resources
+            .first()
+            .map(|resource| resource.init.0)
+            .unwrap_or(start),
         &rows,
         handlers[0].span.1,
         continuation.as_ref(),
@@ -1632,6 +1756,22 @@ pub(super) fn twr<'a>(
     // would drop the clause the trailing certificate owns. The whole method keeps its refusal.
     if enclosure.is_some() && trailing_finally.is_some() {
         return Err((Unproven::FinallyCopy, at).into());
+    }
+    // The JVM dispatches in table order, so every clause row comes **after** the statement's own:
+    // a clause row ahead of them would hand the body's exception straight to the user's `catch`,
+    // past the close and the suppression. javac writes its synthetic rows first; a table that
+    // does not is not this lowering.
+    if let Some(enclosure) = &enclosure {
+        let last_own = rows.iter().copied().max();
+        for clause in &enclosure.clauses {
+            facts.charge(clause.start_bci)?;
+            if last_own.is_some_and(|last_own| clause.ordinal < last_own) {
+                return Err((Unproven::Unexplained, clause.start_bci).into());
+            }
+        }
+        // The clause's rows are the statement's own from here on: the cleanup's exception edges
+        // into the user's handler are ones this proof explains.
+        rows.extend(enclosure.clauses.iter().map(|clause| clause.ordinal));
     }
     for row in facts.handlers {
         if rows.contains(&row.ordinal) {
@@ -1674,6 +1814,10 @@ pub(super) fn twr<'a>(
     // its clause when [`enclosing_clauses`] proves the handler; what the proof cannot carry keeps
     // the refusal the unexplained-row check states.
     // Every instruction between the statement's own start and its join belongs to the shape.
+    let lead = (start, resources.first().map(|r| r.init.0).unwrap_or(start));
+    if lead.0 < lead.1 && valid_twr_lead(facts, current, lead)? {
+        pieces.push(lead);
+    }
     for resource in &resources {
         pieces.push(resource.init);
     }
@@ -1721,7 +1865,6 @@ pub(super) fn twr<'a>(
     }
     let mut owned =
         facts.cleanup_blocks(&facts.blocks_in((start, claimed_end)), &cleanup_bcis, &rows)?;
-    let lead = (start, resources.first().map(|r| r.init.0).unwrap_or(start));
     let mut facts_read: Vec<u32> = Vec::new();
     if let Some((load_bci, return_bci, store_bci)) = return_tail.as_ref() {
         facts_read.extend([*load_bci, *return_bci, *store_bci]);
@@ -1746,7 +1889,7 @@ pub(super) fn twr<'a>(
     facts_read.extend(cleanup_bcis.iter().copied());
     let _ = innermost_handler;
     let enclosing = enclosure.and_then(|enclosure| {
-        let (row, parameter) = enclosure.enclosing?;
+        let (row, proved) = enclosure.enclosing?;
         let handler = facts.row_handler(row)?;
         let body = (row.handler_bci, facts.end_of(&handler));
         // The clause's binding store is the proof's own reading: with it in the facts, the
@@ -1756,24 +1899,35 @@ pub(super) fn twr<'a>(
         Some(Box::new(EnclosingCatch {
             row_ordinal: row.ordinal,
             catch_type: row.catch_type_index?,
-            parameter,
+            parameter: proved.parameter,
             handler,
             body,
+            blocks: proved.blocks,
+            continuation: continuation.clone(),
+            structured: proved.structured,
         }))
     });
     facts_read.sort_unstable();
     facts_read.dedup();
-    // The clause's handler block is the statement's own: the catch presents its statements, and a
-    // live block no statement reached would be named by the uncovered-blocks scan instead of
-    // written. A block the claim already holds (the handler shared the statement's blocks) stays
-    // where it is.
+    // Every block of the clause's handler is owned by the statement. A structured handler must be
+    // disjoint from the TWR body/cleanup blocks so the walker never visits one block twice.
     if let Some(clause) = &enclosing {
-        let handler = clause.handler();
-        if !owned.contains(handler) {
-            owned.push(handler.clone());
-            owned.sort_by_key(CanonicalBlockId::bci);
+        if clause.is_structured() && clause.blocks().iter().any(|block| owned.contains(block)) {
+            return Err((Unproven::Handler, clause.handler().bci()).into());
         }
+        for block in clause.blocks() {
+            if !owned.contains(block) {
+                owned.push(block.clone());
+            }
+        }
+        owned.sort_by_key(CanonicalBlockId::bci);
     }
+    let body_rows: Vec<u32> = facts
+        .handlers
+        .iter()
+        .filter(|row| rows.contains(&row.ordinal) && row.start_bci < body.1 && row.end_bci > start)
+        .map(|row| row.ordinal)
+        .collect();
     Ok(Plan {
         shape: Shape::Resources {
             resources,
@@ -1782,6 +1936,8 @@ pub(super) fn twr<'a>(
             inner_finally,
             trailing_finally,
             trail,
+            structured_body,
+            body_rows,
         },
         lead,
         body,
@@ -2192,6 +2348,12 @@ fn lead_close_arm(
     Ok(*call_bci)
 }
 
+fn catches_throwable(facts: &Facts<'_>, row: &ExceptionHandlerFact) -> bool {
+    row.catch_type_index.is_none_or(|index| {
+        cp_class_name(facts.pool, index).is_ok_and(|name| name.0 == b"java/lang/Throwable")
+    })
+}
+
 /// One level's handler in the JDK 8 shape: [`close_of_level`]'s proof for the double-guarded group,
 /// with the suppression the group's protected close performs read into the **lead**.
 ///
@@ -2218,6 +2380,9 @@ fn lead_close_handler(
     let Some(guard) = facts.innermost(close_bci).cloned() else {
         return Err((Unproven::CloseGuard, close_bci));
     };
+    if !catches_throwable(facts, &guard) {
+        return Err((Unproven::CloseGuard, close_bci));
+    }
     let guard_entry = facts
         .row_handler(&guard)
         .ok_or((Unproven::CloseGuard, guard.handler_bci))?;
@@ -2406,6 +2571,12 @@ fn twr_lead(
     };
     facts.charge(lead.store)?;
     facts.charge(relay.rethrow)?;
+    if !catches_throwable(facts, relay.row) {
+        return Ok(LeadReading::Refused((
+            Unproven::Handler,
+            relay.row.handler_bci,
+        )));
+    }
     let (init, slot) = match lead_initialisation(facts, start, &lead) {
         Ok(initialisation) => initialisation,
         Err(cause) => return Ok(LeadReading::Refused(cause)),
@@ -2424,9 +2595,9 @@ fn twr_lead(
     for bci in facts.bcis(body) {
         facts.charge(bci)?;
     }
-    if body.0 >= body.1 || !facts.statement_free_with_discarded_calls(body) {
+    let Some(structured_body) = twr_body_admissible(facts, body)? else {
         return Ok(LeadReading::Refused((Unproven::Body, body.0)));
-    }
+    };
     let Some((close_at, at)) = lead_normal_close(facts, body.1, slot, &lead) else {
         return Ok(LeadReading::Refused((Unproven::CloseOrder, body.1)));
     };
@@ -2462,24 +2633,59 @@ fn twr_lead(
         .as_ref()
         .map(|(_, return_bci, _)| facts.span_end(*return_bci))
         .unwrap_or(at);
-    let rows: Vec<u32> = vec![
+    let mut rows: Vec<u32> = vec![
         level.ordinal,
         relay.row.ordinal,
         relay.catcher.ordinal,
         handler.guard.ordinal,
         normal_guard.ordinal,
     ];
+    let continuation_target = join.as_ref().map(|join| continuation_of(facts, join));
+    let enclosure = enclosing_clauses(
+        facts,
+        current,
+        init.0,
+        &rows,
+        handler.span.1,
+        continuation_target.as_ref(),
+    );
+    if let Some(enclosure) = &enclosure {
+        let last_own = rows.iter().copied().max();
+        for clause in &enclosure.clauses {
+            facts.charge(clause.start_bci)?;
+            if last_own.is_some_and(|last_own| clause.ordinal < last_own) {
+                return Ok(LeadReading::Refused((
+                    Unproven::Unexplained,
+                    clause.start_bci,
+                )));
+            }
+        }
+        rows.extend(enclosure.clauses.iter().map(|clause| clause.ordinal));
+    }
     for row in facts.handlers {
         if rows.contains(&row.ordinal) {
             continue;
         }
-        if facts
+        let covers = facts
             .bcis((start, claimed_end))
             .into_iter()
-            .any(|bci| row.start_bci <= bci && bci < row.end_bci)
-        {
+            .any(|bci| row.start_bci <= bci && bci < row.end_bci);
+        if !covers {
+            continue;
+        }
+        let enclosed = enclosure.as_ref().is_some_and(|enclosure| {
+            enclosure
+                .clauses
+                .iter()
+                .any(|clause| clause.handler_bci == row.handler_bci)
+        });
+        if !enclosed {
             return Ok(LeadReading::Refused((Unproven::Unexplained, row.start_bci)));
         }
+    }
+    let lead_prefix = (start, init.0);
+    if lead_prefix.0 < lead_prefix.1 && valid_twr_lead(facts, current, lead_prefix)? {
+        pieces.push(lead_prefix);
     }
     pieces.extend([
         init,
@@ -2516,9 +2722,8 @@ fn twr_lead(
             Err(TwrFailure::Stop(reason)) => return Err(reason),
         };
     // The lead is written exactly twice, and by the two instructions the proof read: the pair that
-    // blanks it and the relay's store of the primary. Any other write inside the statement would
-    // make the second guard of either close group mean something other than "there is no primary
-    // yet", which is the only reading that keeps the plain arm's close from swallowing a failure.
+    // blanks it and the relay's store of the primary. Check this over the TWR's own blocks before
+    // merging any enclosing catch handler blocks (which may lawfully reuse the compiler slot).
     let mut written: Vec<u32> = Vec::new();
     for block in &owned {
         for instruction in facts.in_block(block) {
@@ -2535,7 +2740,6 @@ fn twr_lead(
     if written != [lead.store, relay.primary_store] {
         return Ok(LeadReading::Refused((Unproven::ResourceSlot, lead.store)));
     }
-    owned.sort_by_key(CanonicalBlockId::bci);
     let mut facts_read: Vec<u32> = Vec::new();
     if let Some((load_bci, return_bci, store_bci)) = return_tail.as_ref() {
         facts_read.extend([*load_bci, *return_bci, *store_bci]);
@@ -2552,9 +2756,45 @@ fn twr_lead(
         facts_read.extend(facts.bcis((normal_entry.bci(), facts.span_end(last.bci()))));
     }
     facts_read.extend(cleanup_bcis.iter().copied());
+    let enclosing = enclosure.and_then(|enclosure| {
+        let (row, proved) = enclosure.enclosing?;
+        let handler = facts.row_handler(row)?;
+        let body = (row.handler_bci, facts.end_of(&handler));
+        facts_read.push(row.handler_bci);
+        Some(Box::new(EnclosingCatch {
+            row_ordinal: row.ordinal,
+            catch_type: row.catch_type_index?,
+            parameter: proved.parameter,
+            handler,
+            body,
+            blocks: proved.blocks,
+            continuation: continuation_target.clone(),
+            structured: proved.structured,
+        }))
+    });
     facts_read.sort_unstable();
     facts_read.dedup();
-    Ok(LeadReading::Claimed(Plan {
+    if let Some(clause) = &enclosing {
+        if clause.is_structured() && clause.blocks().iter().any(|block| owned.contains(block)) {
+            return Ok(LeadReading::Refused((
+                Unproven::Handler,
+                clause.handler().bci(),
+            )));
+        }
+        for block in clause.blocks() {
+            if !owned.contains(block) {
+                owned.push(block.clone());
+            }
+        }
+    }
+    owned.sort_by_key(CanonicalBlockId::bci);
+    let body_rows: Vec<u32> = facts
+        .handlers
+        .iter()
+        .filter(|row| rows.contains(&row.ordinal) && row.start_bci < body.1 && row.end_bci > start)
+        .map(|row| row.ordinal)
+        .collect();
+    Ok(LeadReading::Claimed(Box::new(Plan {
         shape: Shape::Resources {
             resources: vec![Resource {
                 slot,
@@ -2567,16 +2807,18 @@ fn twr_lead(
             inner_finally: None,
             trailing_finally: None,
             trail: None,
+            structured_body,
+            body_rows,
         },
-        lead: (start, init.0),
+        lead: lead_prefix,
         body,
         owned,
         join,
-        enclosing: None,
+        enclosing,
         finally_fallthrough: None,
         nested_finally: None,
         facts: facts_read,
-    }))
+    })))
 }
 
 /// What reading one catch-all row as the older lowering's level concludes.
@@ -2594,5 +2836,5 @@ enum LeadReading {
     /// the link, so the refusal names what is missing rather than "not a `try`".
     Refused(Cause),
     /// The shape is proved.
-    Claimed(Plan),
+    Claimed(Box<Plan>),
 }

@@ -77,6 +77,120 @@ fn transfer_gateway_keeps_its_second_instruction_in_both_evidence_modes() {
 }
 
 #[test]
+fn dead_instruction_outside_the_canonical_graph_has_its_own_region_quote() {
+    let bytes = include_bytes!("fixtures/p3-shared-tail/Cf03Ambiguous.class");
+    let engine = Engine::new();
+    let mut budget = task_budget(&[]).unwrap();
+    let snapshot = engine
+        .open(ArtifactInput::bytes(bytes.to_vec()), &mut budget)
+        .unwrap();
+    let content = slice::from_ref(&snapshot);
+    let bytecode = engine
+        .inspect_method_bytecode(
+            &snapshot,
+            ClassTarget::Root,
+            MethodSelector {
+                name: JvmBytes(b"f".to_vec()),
+                descriptor: JvmBytes(b"(ZII)I".to_vec()),
+            },
+            &mut budget,
+        )
+        .unwrap();
+    let body = bytecode.inspection;
+    assert!(body.stopped_at.is_none());
+    let request = MethodAnalysisRequest {
+        environment: EnvironmentRequest {
+            snapshot: snapshot.id().clone(),
+            scope: PhysicalScope::SnapshotAll,
+            policy: EnvironmentPolicy::SingleClass,
+            profile: RuntimeProfile {
+                java_release: 8,
+                multi_release: MultiReleasePolicy::Disabled,
+                layout: LayoutMode::Generic,
+            },
+            loader: LoaderId("app".to_owned()),
+        }
+        .build(content)
+        .unwrap(),
+        method: PhysicalMethodId {
+            owner: PhysicalDefinitionId {
+                location: bytecode.source.location,
+                class_bytes: bytecode.source.class_bytes,
+                variant: PhysicalVariant::Base,
+            },
+            name: body.selector.name,
+            descriptor: body.selector.descriptor,
+        },
+        stages: AnalysisStage::ALL.to_vec(),
+    };
+    let recover = |evidence| {
+        engine
+            .recover_method_with_evidence(
+                content,
+                jarde::SourceTarget::JAVA_8,
+                &request,
+                &evidence,
+                &mut task_budget(&[]).unwrap(),
+            )
+            .unwrap()
+    };
+    let default = recover(RecoveryEvidenceRequest::default());
+    let all = recover(RecoveryEvidenceRequest::all());
+    let full = all.recovery();
+    assert_eq!(default.recovery().text, full.text);
+    assert!(default.recovery().source_map.is_empty());
+
+    // The goto at 15 skips the athrow at 18. No branch or handler enters it.
+    let overlap = [
+        0, 1, 4, 5, 8, 11, 12, 15, 19, 20, 23, 25, 26, 27, 30, 33, 34, 35,
+    ];
+    let segments = full.source_map.segments();
+    assert_eq!(segments.len(), 2);
+    assert_eq!(full.regions.len(), 2);
+    let mut mapped = Vec::new();
+    for (code, expected, has_blocks) in [
+        ("jre_region_ownership_overlap", overlap.as_slice(), true),
+        ("jre_region_unaccounted_instruction", &[18][..], false),
+    ] {
+        assert!(full.fallbacks.contains(&code));
+        let region = full.regions.iter().find(|r| r.code == Some(code)).unwrap();
+        assert!(!region.structured);
+        assert_eq!(!region.blocks.is_empty(), has_blocks, "{code}");
+        let message = region.message.as_deref().unwrap();
+        let quote = segments
+            .iter()
+            .find(|s| {
+                s.text(&full.text)
+                    .lines()
+                    .any(|line| line.trim().strip_prefix("// ") == Some(message))
+            })
+            .expect("the mapped quote states its Region refusal");
+        let quoted_bcis: Vec<u32> = quote
+            .text(&full.text)
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("// @bytecode "))
+            .unwrap()
+            .split_whitespace()
+            .map(|bci| bci.parse().unwrap())
+            .collect();
+        assert_eq!(quoted_bcis, expected, "{code}");
+        let origins = quote.origin();
+        let bcis: Vec<_> = std::iter::once(origins.primary())
+            .chain(origins.derived())
+            .map(|anchor| {
+                assert_eq!(anchor.method(), Some(&request.method), "{code}");
+                anchor.bci()
+            })
+            .collect();
+        assert_eq!(bcis, expected, "{code}");
+        mapped.extend(bcis);
+    }
+    mapped.sort_unstable();
+    let decoded: Vec<_> = body.instructions.iter().map(|insn| insn.bci).collect();
+    assert_eq!(mapped, decoded);
+}
+
+#[test]
 fn exhausted_source_budget_cannot_publish_a_complete_recovery() {
     let complete = source(&RecoveryEvidenceRequest::essential());
     let (snapshot, request) = opened();

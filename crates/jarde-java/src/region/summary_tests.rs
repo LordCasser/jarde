@@ -100,6 +100,7 @@ fn find_region<'a>(region: &'a Region, keep: &impl Fn(&Region) -> bool) -> Optio
         Region::Straight { .. }
         | Region::TwoExitReturn { .. }
         | Region::SharedTailEarlyReturn { .. }
+        | Region::GuardedTypeSwitch { .. }
         | Region::EntrySplitLoop { .. }
         | Region::LoopBreak { .. }
         | Region::LoopContinue { .. }
@@ -1402,6 +1403,7 @@ fn first_try_mut(region: &mut Region) -> Option<&mut Region> {
         Region::Straight { .. }
         | Region::TwoExitReturn { .. }
         | Region::SharedTailEarlyReturn { .. }
+        | Region::GuardedTypeSwitch { .. }
         | Region::EntrySplitLoop { .. }
         | Region::LoopBreak { .. }
         | Region::LoopContinue { .. }
@@ -2345,7 +2347,7 @@ fn a43_the_shared_join_finally_keeps_its_boundary_and_reads_one_clause() {
             // The join's own `return` stays a terminal of the run after the statement, and the
             // cleanup's rethrow stays the statement's. Neither moved.
             assert_eq!(
-                terminals_of(&tail),
+                terminals_of(tail),
                 vec![(39, RegionTerminalKind::Return)],
                 "the join return is the tail candidate's terminal"
             );

@@ -288,7 +288,10 @@ fn constant(
             Operation::Push(ConstantValue::Double(*bits))
         }
         Ok(CpEntryKind::String { value, .. }) => {
-            Operation::Push(ConstantValue::String(lossy(value)))
+            match jarde_reader::model::JvmString::from_mutf8(value.0.clone()) {
+                Some(value) => Operation::Push(ConstantValue::String(value)),
+                None => Operation::Other,
+            }
         }
         Ok(CpEntryKind::Class { name, .. }) if matches!(opcode, 0x12 | 0x13) => {
             match class_literal_type(name) {
@@ -316,10 +319,10 @@ fn class_literal_type(name: &jarde_reader::model::JvmBytes) -> Option<String> {
     if name.0.first() == Some(&b'[') {
         let facts = descriptor_facts(&name.0, DescriptorKind::Field).ok()?;
         let component = facts.single()?;
-        if let Some(object) = component.object_name() {
-            if !source_internal_name(&object.to_unicode()?) {
-                return None;
-            }
+        if let Some(object) = component.object_name()
+            && !source_internal_name(&object.to_unicode()?)
+        {
+            return None;
         }
         return match crate::lambda::type_of_component(component)? {
             Type::Reference(spelling) => Some(spelling),
@@ -872,6 +875,7 @@ fn absolute(bci: u32, offset: i32) -> Option<u32> {
 /// The read never fails and never panics. A payload a class file should not hold is evidence this
 /// layer can state but cannot spell, and one replacement character per sequence is the whole of the
 /// difference between those bytes and the text.
+#[cfg(test)]
 fn lossy(bytes: &jarde_reader::model::JvmBytes) -> String {
     /// What one sequence with no Modified UTF-8 reading is written as.
     const REPLACEMENT: char = '\u{fffd}';

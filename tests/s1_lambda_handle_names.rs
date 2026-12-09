@@ -148,7 +148,7 @@ fn omitted_lambda_helper_remains_a_mentions_symbol_target() {
     };
     let report = match engine
         .class_source_with_evidence(
-            &[snapshot.clone()],
+            std::slice::from_ref(&snapshot),
             &request,
             &RecoveryEvidenceRequest::essential(),
             &mut budget,

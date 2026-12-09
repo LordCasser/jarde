@@ -3,10 +3,13 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::mem;
 
+#[cfg(test)]
 use jarde_java::artifact::ArtifactDependency;
 use jarde_java::port::{
-    DependencyResult, MemberUseScan, RecoveryFactPort, RecoveryHeaders, ReferenceClassHeader,
-    scan_member_uses,
+    CensusConsumer, CensusMemberRefHit, CensusOperation, CensusOwnerHit, CensusOwnerTarget,
+    ClassScopeCensusPort, DeclarationCensusOutcome, DependencyProofFailure, DependencyResult,
+    ExternalMentionOutcome, FactPortEffects, MemberUseScan, OwnerCensusOutcome, OwnerCensusScan,
+    RecoveryFactPort, RecoveryHeaders, ReferenceClassHeader, scan_member_uses,
 };
 use jarde_jvm::engine::{
     HeaderDemandOutcome, HeaderDemandReport, HeaderDemandScope, SelectedHeader,
@@ -14,19 +17,30 @@ use jarde_jvm::engine::{
 use jarde_jvm::environment::ResolutionEnvironment;
 use jarde_jvm::ir::AnalysisStage;
 use jarde_jvm::method_ir::{MethodIr, MethodIrAnalysis};
-use jarde_jvm::resolver::{HeaderRead, ReadReason, ReferenceUse, ResolvedMemberRef};
-use jarde_reader::artifact::ArtifactSnapshot;
+use jarde_jvm::resolver::{
+    DeclarationRefQuery, HeaderRead, ReadReason, ReferenceUse, ResolutionAnalysis,
+    ResolvedMemberRef,
+};
+use jarde_query::query::{
+    ConsumerKind, ConsumerSchema, QueryAnalysis, QueryRelation, QueryRequest, QueryTarget,
+    XrefCertainty, XrefOperation, XrefTarget,
+};
+use jarde_query::xref::{
+    CandidateFilter, ScanReadPolicy, scan_candidates_with_policy_and_prefilter,
+};
+use jarde_reader::artifact::{ArtifactSnapshot, EntryReadMode};
 use jarde_reader::budget::Budget;
 use jarde_reader::error::Result as ReaderResult;
 use jarde_reader::model::{
-    Diagnostic, ExecutionReport, PhysicalDefinitionId, PhysicalMethodId, SymbolRef,
+    CoverageState, Diagnostic, ExecutionReport, JvmBytes, PhysicalDefinitionId, PhysicalMethodId,
+    Provenance, SnapshotId, SymbolRef,
 };
 use jarde_reader::prepared::{PreparedClass, PreparedClassRead};
-use jarde_reader::view::LoaderId;
+use jarde_reader::view::{LoadRoot, LoaderId, PhysicalScope};
 
 use crate::facade::{
-    DependencyProofFailure, dependency_resolution, ends_the_request, merge_execution,
-    note_recovery_dependency, stop_execution,
+    ExactCensusIndex, dependency_resolution, ends_the_request, error_ends_the_request,
+    merge_execution, note_recovery_dependency, stop_diagnostic, stop_execution,
 };
 
 type ProofResult<T> = Result<T, DependencyProofFailure>;
@@ -81,76 +95,76 @@ struct MemberIrDemand {
     stages: Vec<AnalysisStage>,
 }
 
-#[derive(Default)]
-pub(crate) struct FactPortEffects {
-    pub(crate) dependencies: Vec<ArtifactDependency>,
-    pub(crate) execution: Option<ExecutionReport>,
-    pub(crate) stop: Option<DependencyProofFailure>,
+fn effects_check_active(effects: &FactPortEffects) -> ProofResult<()> {
+    match &effects.stop {
+        Some(stop) => Err(stop.clone()),
+        None => Ok(()),
+    }
 }
 
-impl FactPortEffects {
-    fn check_active(&self) -> ProofResult<()> {
-        match &self.stop {
-            Some(stop) => Err(stop.clone()),
-            None => Ok(()),
+fn effects_merge_execution(effects: &mut FactPortEffects, incoming: ExecutionReport) {
+    match &mut effects.execution {
+        Some(execution) => merge_execution(execution, incoming),
+        None => effects.execution = Some(incoming),
+    }
+}
+
+fn effects_note_report(
+    effects: &mut FactPortEffects,
+    execution: &ExecutionReport,
+    diagnostics: &[Diagnostic],
+) {
+    if ends_the_request(execution) {
+        effects
+            .stop
+            .get_or_insert_with(|| DependencyProofFailure::Report {
+                execution: Box::new(execution.clone()),
+                diagnostics: diagnostics.to_vec(),
+            });
+    }
+    effects_merge_execution(effects, execution.clone());
+}
+
+fn effects_track_error<T>(
+    effects: &mut FactPortEffects,
+    result: ReaderResult<T>,
+    budget: &Budget,
+) -> ProofResult<T> {
+    result.map_err(|error| {
+        let execution = stop_execution(&error, budget);
+        let failure = DependencyProofFailure::Error(error);
+        if ends_the_request(&execution) {
+            effects.stop.get_or_insert_with(|| failure.clone());
+            effects_merge_execution(effects, execution);
         }
-    }
+        failure
+    })
+}
 
-    fn merge_execution(&mut self, incoming: ExecutionReport) {
-        match &mut self.execution {
-            Some(execution) => merge_execution(execution, incoming),
-            None => self.execution = Some(incoming),
+fn effects_note_inputs(
+    effects: &mut FactPortEffects,
+    reads: &[HeaderRead],
+    mut selected: Option<(&LoaderId, &PhysicalDefinitionId)>,
+    budget: &mut Budget,
+) -> ProofResult<()> {
+    let result = (|| {
+        for read in reads {
+            if selected == Some((&read.loader, &read.definition)) {
+                selected = None;
+            }
+            note_recovery_dependency(
+                &mut effects.dependencies,
+                &read.loader,
+                &read.definition,
+                budget,
+            )?;
         }
-    }
-
-    fn note_report(&mut self, execution: &ExecutionReport, diagnostics: &[Diagnostic]) {
-        if ends_the_request(execution) {
-            self.stop
-                .get_or_insert_with(|| DependencyProofFailure::Report {
-                    execution: Box::new(execution.clone()),
-                    diagnostics: diagnostics.to_vec(),
-                });
+        if let Some((loader, definition)) = selected {
+            note_recovery_dependency(&mut effects.dependencies, loader, definition, budget)?;
         }
-        self.merge_execution(execution.clone());
-    }
-
-    fn track_error<T>(&mut self, result: ReaderResult<T>, budget: &Budget) -> ProofResult<T> {
-        result.map_err(|error| {
-            let execution = stop_execution(&error, budget);
-            let failure = DependencyProofFailure::Error(error);
-            if ends_the_request(&execution) {
-                self.stop.get_or_insert_with(|| failure.clone());
-                self.merge_execution(execution);
-            }
-            failure
-        })
-    }
-
-    fn note_inputs(
-        &mut self,
-        reads: &[HeaderRead],
-        mut selected: Option<(&LoaderId, &PhysicalDefinitionId)>,
-        budget: &mut Budget,
-    ) -> ProofResult<()> {
-        let result = (|| {
-            for read in reads {
-                if selected == Some((&read.loader, &read.definition)) {
-                    selected = None;
-                }
-                note_recovery_dependency(
-                    &mut self.dependencies,
-                    &read.loader,
-                    &read.definition,
-                    budget,
-                )?;
-            }
-            if let Some((loader, definition)) = selected {
-                note_recovery_dependency(&mut self.dependencies, loader, definition, budget)?;
-            }
-            Ok(())
-        })();
-        self.track_error(result, budget)
-    }
+        Ok(())
+    })();
+    effects_track_error(effects, result, budget)
 }
 
 pub(crate) struct FactPortImpl<'a> {
@@ -171,7 +185,24 @@ impl<'a> FactPortImpl<'a> {
         enclosing: Option<&'a PhysicalMethodId>,
         current_class: Option<FactPortClass<'a>>,
     ) -> ReaderResult<Self> {
-        let scope = HeaderDemandScope::open(content, environment, enclosing)?;
+        Self::open_with_read_mode(
+            content,
+            environment,
+            enclosing,
+            current_class,
+            EntryReadMode::Direct,
+        )
+    }
+
+    pub(crate) fn open_with_read_mode(
+        content: &'a [ArtifactSnapshot],
+        environment: &'a ResolutionEnvironment,
+        enclosing: Option<&'a PhysicalMethodId>,
+        current_class: Option<FactPortClass<'a>>,
+        read_mode: EntryReadMode,
+    ) -> ReaderResult<Self> {
+        let scope =
+            HeaderDemandScope::open_with_read_mode(content, environment, enclosing, read_mode)?;
         let scope = match &current_class {
             Some(FactPortClass::Driver { ir, .. }) => scope.with_method_ir(ir),
             Some(FactPortClass::Prepared { class, definition }) => {
@@ -221,7 +252,7 @@ impl<'a> FactPortImpl<'a> {
         budget: &mut Budget,
     ) -> ProofResult<DependencyResult<SelectedHeader>> {
         let report = self.demand_header(loader, owner, ReadReason::RequestedDefinition, budget)?;
-        self.effects.check_active()?;
+        effects_check_active(&self.effects)?;
         if !matches!(report.execution, ExecutionReport::Complete { .. })
             || !report.environment_problems.is_empty()
         {
@@ -271,7 +302,7 @@ impl<'a> FactPortImpl<'a> {
                 &facts.constant_pool,
                 budget,
             );
-            header = match self.effects.track_error(parsed, budget) {
+            header = match effects_track_error(&mut self.effects, parsed, budget) {
                 Ok(header) => header,
                 Err(_) if self.effects.stop.is_none() => return Ok(DependencyResult::Unknown),
                 Err(stopped) => return Err(stopped),
@@ -315,16 +346,15 @@ impl RecoveryHeaders for FactPortImpl<'_> {
         use_kind: ReferenceUse,
         budget: &mut Budget,
     ) -> ProofResult<DependencyResult<ResolvedMemberRef>> {
-        self.effects.check_active()?;
+        effects_check_active(&self.effects)?;
         let resolved = self
             .scope
             .resolve_member(self.enclosing.as_ref(), symbol, use_kind, budget);
-        let (report, support) = self.effects.track_error(resolved, budget)?;
-        self.effects
-            .note_report(&report.execution, &report.diagnostics);
-        self.effects.check_active()?;
+        let (report, support) = effects_track_error(&mut self.effects, resolved, budget)?;
+        effects_note_report(&mut self.effects, &report.execution, &report.diagnostics);
+        effects_check_active(&self.effects)?;
         // Binding support includes the headers already held by the scope.
-        self.effects.note_inputs(&support, None, budget)?;
+        effects_note_inputs(&mut self.effects, &support, None, budget)?;
         Ok(match dependency_resolution(&report) {
             DependencyResult::Found(()) => report
                 .resolved
@@ -356,14 +386,13 @@ impl RecoveryFactPort for FactPortImpl<'_> {
         reason: ReadReason,
         budget: &mut Budget,
     ) -> ProofResult<HeaderDemandReport> {
-        self.effects.check_active()?;
+        effects_check_active(&self.effects)?;
         let before = self.scope.confirmed_reads().len();
         let demanded = self
             .scope
             .demand_from_loader(initiating_loader, owner, reason, budget);
-        let report = self.effects.track_error(demanded, budget)?;
-        self.effects
-            .note_report(&report.execution, &report.diagnostics);
+        let report = effects_track_error(&mut self.effects, demanded, budget)?;
+        effects_note_report(&mut self.effects, &report.execution, &report.diagnostics);
         if self.effects.stop.is_none() {
             let selected = match &report.outcome {
                 HeaderDemandOutcome::Found(header) => {
@@ -371,8 +400,12 @@ impl RecoveryFactPort for FactPortImpl<'_> {
                 }
                 _ => None,
             };
-            self.effects
-                .note_inputs(&self.scope.confirmed_reads()[before..], selected, budget)?;
+            effects_note_inputs(
+                &mut self.effects,
+                &self.scope.confirmed_reads()[before..],
+                selected,
+                budget,
+            )?;
         }
         Ok(report)
     }
@@ -385,8 +418,8 @@ impl RecoveryFactPort for FactPortImpl<'_> {
         reason: ReadReason,
         budget: &mut Budget,
     ) -> ProofResult<&MethodIrAnalysis> {
-        self.effects.check_active()?;
-        self.effects.track_error(budget.poll(), budget)?;
+        effects_check_active(&self.effects)?;
+        effects_track_error(&mut self.effects, budget.poll(), budget)?;
         self.incomplete_ir = None;
         let demand = MemberIrDemand {
             loader: defining_loader.clone(),
@@ -412,11 +445,10 @@ impl RecoveryFactPort for FactPortImpl<'_> {
                     prepared,
                     budget,
                 );
-                let analysis = self.effects.track_error(demanded, budget)?;
+                let analysis = effects_track_error(&mut self.effects, demanded, budget)?;
                 let report = analysis.report();
-                self.effects
-                    .note_report(&report.execution, &report.diagnostics);
-                self.effects.check_active()?;
+                effects_note_report(&mut self.effects, &report.execution, &report.diagnostics);
+                effects_check_active(&self.effects)?;
                 if matches!(report.execution, ExecutionReport::Complete { .. }) {
                     entry.insert(analysis)
                 } else {
@@ -427,7 +459,7 @@ impl RecoveryFactPort for FactPortImpl<'_> {
         let report = analysis.report();
         let selected = matches!(report.execution, ExecutionReport::Complete { .. })
             .then_some((&report.loader, &report.method.owner));
-        self.effects.note_inputs(&report.reads, selected, budget)?;
+        effects_note_inputs(&mut self.effects, &report.reads, selected, budget)?;
         Ok(analysis)
     }
 
@@ -458,7 +490,412 @@ impl RecoveryFactPort for FactPortImpl<'_> {
                 budget,
             )
         };
-        self.effects.track_error(scanned, budget)
+        effects_track_error(&mut self.effects, scanned, budget)
+    }
+
+    fn set_enclosing(&mut self, enclosing: Option<&PhysicalMethodId>) {
+        FactPortImpl::set_enclosing(self, enclosing);
+    }
+
+    fn known_generic_from(&self, loader: &LoaderId, owner: &[u8]) -> Option<&ReferenceClassHeader> {
+        FactPortImpl::known_generic_from(self, loader, owner)
+    }
+
+    fn take_effects(&mut self) -> FactPortEffects {
+        FactPortImpl::take_effects(self)
+    }
+}
+
+/// Thin root-crate adapter implementing [`ClassScopeCensusPort`] over `ArtifactSnapshot`,
+/// `ResolutionEnvironment`, `EntryReadMode`, and optional read-only `ExactCensusIndex`.
+pub(crate) struct CensusPortImpl<'a> {
+    content: &'a [ArtifactSnapshot],
+    environment: &'a ResolutionEnvironment,
+    read_mode: EntryReadMode,
+    census_index: Option<&'a ExactCensusIndex>,
+    #[cfg(test)]
+    test_owner_child: Option<PhysicalDefinitionId>,
+    #[cfg(test)]
+    test_load_roots: Option<Vec<LoadRoot>>,
+}
+
+impl<'a> CensusPortImpl<'a> {
+    pub(crate) fn new(
+        content: &'a [ArtifactSnapshot],
+        environment: &'a ResolutionEnvironment,
+        read_mode: EntryReadMode,
+        census_index: Option<&'a ExactCensusIndex>,
+    ) -> Self {
+        Self {
+            content,
+            environment,
+            read_mode,
+            census_index,
+            #[cfg(test)]
+            test_owner_child: None,
+            #[cfg(test)]
+            test_load_roots: None,
+        }
+    }
+
+    fn scan_policy(&self) -> ScanReadPolicy {
+        match self.read_mode {
+            EntryReadMode::Direct => ScanReadPolicy::WalkedLinear,
+            EntryReadMode::RetainedRoot => ScanReadPolicy::RetainedRoot,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_owner_policy(
+        mut self,
+        child: PhysicalDefinitionId,
+        load_roots: Vec<LoadRoot>,
+    ) -> Self {
+        self.test_owner_child = Some(child);
+        self.test_load_roots = Some(load_roots);
+        self
+    }
+}
+
+fn to_query_consumer(consumer: CensusConsumer) -> ConsumerKind {
+    match consumer {
+        CensusConsumer::Invocation => ConsumerKind::Invocation,
+        CensusConsumer::Field => ConsumerKind::Field,
+        CensusConsumer::Type => ConsumerKind::Type,
+        CensusConsumer::Constant => ConsumerKind::Constant,
+        CensusConsumer::Exception => ConsumerKind::Exception,
+        CensusConsumer::Signature => ConsumerKind::Signature,
+        CensusConsumer::Annotation => ConsumerKind::Annotation,
+        CensusConsumer::InnerNest => ConsumerKind::InnerNest,
+        CensusConsumer::Module => ConsumerKind::Module,
+        CensusConsumer::Bootstrap => ConsumerKind::Bootstrap,
+        CensusConsumer::Resource => ConsumerKind::Resource,
+        CensusConsumer::Verification => ConsumerKind::Verification,
+        CensusConsumer::Debug => ConsumerKind::Debug,
+    }
+}
+
+fn from_query_consumer(consumer: ConsumerKind) -> CensusConsumer {
+    match consumer {
+        ConsumerKind::Invocation => CensusConsumer::Invocation,
+        ConsumerKind::Field => CensusConsumer::Field,
+        ConsumerKind::Type => CensusConsumer::Type,
+        ConsumerKind::Constant => CensusConsumer::Constant,
+        ConsumerKind::Exception => CensusConsumer::Exception,
+        ConsumerKind::Signature => CensusConsumer::Signature,
+        ConsumerKind::Annotation => CensusConsumer::Annotation,
+        ConsumerKind::InnerNest => CensusConsumer::InnerNest,
+        ConsumerKind::Module => CensusConsumer::Module,
+        ConsumerKind::Bootstrap => CensusConsumer::Bootstrap,
+        ConsumerKind::Resource => CensusConsumer::Resource,
+        ConsumerKind::Verification => CensusConsumer::Verification,
+        ConsumerKind::Debug => CensusConsumer::Debug,
+    }
+}
+
+fn from_query_operation(operation: XrefOperation) -> CensusOperation {
+    match operation {
+        XrefOperation::ConstantPoolEntry => CensusOperation::ConstantPoolEntry,
+        XrefOperation::InvokeVirtual => CensusOperation::InvokeVirtual,
+        XrefOperation::InvokeSpecial => CensusOperation::InvokeSpecial,
+        XrefOperation::InvokeStatic => CensusOperation::InvokeStatic,
+        XrefOperation::InvokeInterface => CensusOperation::InvokeInterface,
+        XrefOperation::InvokeDynamic => CensusOperation::InvokeDynamic,
+        XrefOperation::GetField => CensusOperation::GetField,
+        XrefOperation::GetStatic => CensusOperation::GetStatic,
+        XrefOperation::PutField => CensusOperation::PutField,
+        XrefOperation::PutStatic => CensusOperation::PutStatic,
+        XrefOperation::New => CensusOperation::New,
+        XrefOperation::NewArray => CensusOperation::NewArray,
+        XrefOperation::MultiNewArray => CensusOperation::MultiNewArray,
+        XrefOperation::CheckCast => CensusOperation::CheckCast,
+        XrefOperation::InstanceOf => CensusOperation::InstanceOf,
+        XrefOperation::Ldc => CensusOperation::Ldc,
+        XrefOperation::ConstantValue => CensusOperation::ConstantValue,
+        XrefOperation::ExceptionHandler => CensusOperation::ExceptionHandler,
+        XrefOperation::ExceptionsAttribute => CensusOperation::ExceptionsAttribute,
+        XrefOperation::SuperClass => CensusOperation::SuperClass,
+        XrefOperation::Interface => CensusOperation::Interface,
+        XrefOperation::FieldDescriptor => CensusOperation::FieldDescriptor,
+        XrefOperation::MethodDescriptor => CensusOperation::MethodDescriptor,
+        XrefOperation::GenericSignature => CensusOperation::GenericSignature,
+        XrefOperation::RecordComponent => CensusOperation::RecordComponent,
+        XrefOperation::Annotation => CensusOperation::Annotation,
+        XrefOperation::TypeAnnotation => CensusOperation::TypeAnnotation,
+        XrefOperation::AnnotationDefault => CensusOperation::AnnotationDefault,
+        XrefOperation::InnerClass => CensusOperation::InnerClass,
+        XrefOperation::EnclosingMethod => CensusOperation::EnclosingMethod,
+        XrefOperation::NestHost => CensusOperation::NestHost,
+        XrefOperation::NestMembers => CensusOperation::NestMembers,
+        XrefOperation::PermittedSubclasses => CensusOperation::PermittedSubclasses,
+        XrefOperation::ModuleUses => CensusOperation::ModuleUses,
+        XrefOperation::ModuleProvides => CensusOperation::ModuleProvides,
+        XrefOperation::BootstrapMethod => CensusOperation::BootstrapMethod,
+        XrefOperation::BootstrapArgument => CensusOperation::BootstrapArgument,
+        XrefOperation::ManifestMainClass => CensusOperation::ManifestMainClass,
+        XrefOperation::ManifestAgent => CensusOperation::ManifestAgent,
+        XrefOperation::ManifestClassPath => CensusOperation::ManifestClassPath,
+        XrefOperation::ManifestAutomaticModuleName => CensusOperation::ManifestAutomaticModuleName,
+        XrefOperation::ManifestMultiRelease => CensusOperation::ManifestMultiRelease,
+        XrefOperation::ServiceProvider => CensusOperation::ServiceProvider,
+    }
+}
+
+fn scannable_owner_ranges(load_roots: &[LoadRoot]) -> Option<Vec<(SnapshotId, PhysicalScope)>> {
+    let mut ranges = Vec::<(SnapshotId, PhysicalScope)>::new();
+    let mut unscannable_root = false;
+    for load_root in load_roots {
+        let range = match load_root {
+            LoadRoot::StandaloneClass { snapshot } => {
+                Some((snapshot.clone(), PhysicalScope::SnapshotAll))
+            }
+            LoadRoot::Container { origin, prefix } => {
+                if !prefix.0.is_empty() || !origin.steps.is_empty() {
+                    unscannable_root = true;
+                }
+                Some((
+                    origin.snapshot.clone(),
+                    PhysicalScope::ArtifactTree {
+                        root_container: origin.root_container.clone(),
+                    },
+                ))
+            }
+            LoadRoot::External { .. } => None,
+        };
+        if let Some(range) = range {
+            if !ranges.contains(&range) {
+                ranges.push(range);
+            }
+        } else {
+            unscannable_root = true;
+        }
+    }
+    (!unscannable_root && !ranges.is_empty()).then_some(ranges)
+}
+
+impl ClassScopeCensusPort for CensusPortImpl<'_> {
+    fn census_owner_references(
+        &mut self,
+        owner: &[u8],
+        budget: &mut Budget,
+    ) -> ReaderResult<OwnerCensusOutcome> {
+        #[cfg(test)]
+        let load_roots = self
+            .test_load_roots
+            .as_deref()
+            .unwrap_or(&self.environment.runtime.load_domain.roots);
+        #[cfg(not(test))]
+        let load_roots = &self.environment.runtime.load_domain.roots;
+
+        let Some(ranges) = scannable_owner_ranges(load_roots) else {
+            return Ok(OwnerCensusOutcome::ScopeUnscannable);
+        };
+        let consumers = ConsumerSchema::new(
+            1,
+            [
+                ConsumerKind::Invocation,
+                ConsumerKind::Field,
+                ConsumerKind::Type,
+                ConsumerKind::Constant,
+                ConsumerKind::Exception,
+                ConsumerKind::Signature,
+                ConsumerKind::Annotation,
+                ConsumerKind::InnerNest,
+                ConsumerKind::Module,
+                ConsumerKind::Bootstrap,
+                ConsumerKind::Resource,
+            ],
+        );
+        let mut scans = Vec::with_capacity(ranges.len());
+        for (snapshot_id, scope) in ranges {
+            budget.poll()?;
+            let Some(snapshot) = self
+                .content
+                .iter()
+                .find(|candidate| candidate.id() == &snapshot_id)
+            else {
+                return Ok(OwnerCensusOutcome::SnapshotMissing { scans });
+            };
+            #[cfg(test)]
+            if let Some(child) = &self.test_owner_child {
+                crate::facade::owner_census_policy_tests::before_scan(child, budget);
+            }
+            let scan_result = scan_candidates_with_policy_and_prefilter(
+                snapshot,
+                &scope,
+                &consumers,
+                CandidateFilter::Owner {
+                    owner: JvmBytes(owner.to_vec()),
+                },
+                0,
+                self.scan_policy(),
+                budget,
+                &mut |loc| {
+                    self.census_index
+                        .is_none_or(|index| index.may_mention_owner(loc, owner))
+                },
+            );
+            #[cfg(test)]
+            let scan_result = match &self.test_owner_child {
+                Some(child) => {
+                    crate::facade::owner_census_policy_tests::scanned(child, scan_result)
+                }
+                None => scan_result,
+            };
+            let scan = scan_result?;
+            let hits = scan
+                .items
+                .into_iter()
+                .map(|item| CensusOwnerHit {
+                    location: item.source.location,
+                    target: match item.target {
+                        XrefTarget::Symbol { value } => CensusOwnerTarget::Symbol(value),
+                        XrefTarget::Literal { .. } => CensusOwnerTarget::Literal,
+                    },
+                    operation: from_query_operation(item.operation),
+                    consumer: item.consumer.map(from_query_consumer),
+                    evidence_bci: item.evidence.bci,
+                    evidence_opcode: item.evidence.opcode,
+                    exact: item.certainty == XrefCertainty::Exact,
+                })
+                .collect();
+            let mapped = OwnerCensusScan {
+                snapshot: snapshot_id,
+                scope,
+                hits,
+                has_more: scan.has_more,
+                artifact_structural_state: scan.coverage.dimensions.artifact_structural.state,
+                unknown_candidates: scan.coverage.unknown_candidates,
+                unsupported_categories_empty: scan.coverage.unsupported_categories.is_empty(),
+                execution: scan.execution,
+                diagnostics: scan.diagnostics,
+            };
+            let complete = mapped.is_complete();
+            scans.push(mapped);
+            if !complete {
+                break;
+            }
+        }
+        Ok(OwnerCensusOutcome::Scanned { scans })
+    }
+
+    fn has_external_method_mentions(
+        &mut self,
+        owner: &[u8],
+        method: &PhysicalMethodId,
+        provenance: Option<Provenance>,
+        budget: &mut Budget,
+    ) -> ExternalMentionOutcome {
+        let Some(snapshot) = self
+            .content
+            .iter()
+            .find(|candidate| candidate.id() == &self.environment.runtime.physical.snapshot)
+        else {
+            return ExternalMentionOutcome::PresentOrIncomplete;
+        };
+        let symbol = SymbolRef::Method {
+            owner: JvmBytes(owner.to_vec()),
+            name: method.name.clone(),
+            descriptor: method.descriptor.clone(),
+        };
+        let request = QueryRequest {
+            relation: QueryRelation::MentionsSymbol,
+            target: QueryTarget::Symbol {
+                value: symbol.clone(),
+            },
+            physical: self.environment.runtime.physical.clone(),
+            consumers: ConsumerSchema::new(
+                1,
+                [
+                    ConsumerKind::Invocation,
+                    ConsumerKind::Constant,
+                    ConsumerKind::Bootstrap,
+                ],
+            ),
+            max_items: 1,
+            cursor: None,
+        };
+        match jarde_query::query::execute_with_policy_and_prefilter(
+            snapshot,
+            &request,
+            self.scan_policy(),
+            budget,
+            &mut |loc| {
+                self.census_index
+                    .is_none_or(|index| index.may_mention_symbol(loc, &symbol))
+            },
+        ) {
+            Ok(report) if ends_the_request(&report.execution) => ExternalMentionOutcome::Stopped {
+                execution: Box::new(report.execution),
+                diagnostics: report.diagnostics,
+            },
+            Ok(report)
+                if report.analysis == QueryAnalysis::Performed
+                    && matches!(report.execution, ExecutionReport::Complete { .. })
+                    && report.coverage.dimensions.artifact_structural.state
+                        == CoverageState::CompleteWithinSchema
+                    && !report.page.has_more
+                    && report.items.is_empty() =>
+            {
+                ExternalMentionOutcome::None
+            }
+            Ok(_) => ExternalMentionOutcome::PresentOrIncomplete,
+            Err(error) if error_ends_the_request(&error, budget) => {
+                ExternalMentionOutcome::Stopped {
+                    execution: Box::new(stop_execution(&error, budget)),
+                    diagnostics: vec![stop_diagnostic(&error, provenance)],
+                }
+            }
+            Err(_) => ExternalMentionOutcome::PresentOrIncomplete,
+        }
+    }
+
+    fn census_declaration_references(
+        &mut self,
+        declaration: &ResolvedMemberRef,
+        consumers: &[CensusConsumer],
+        budget: &mut Budget,
+    ) -> ReaderResult<DeclarationCensusOutcome> {
+        let query = DeclarationRefQuery {
+            environment: self.environment.clone(),
+            declaration: declaration.clone(),
+            scope: self.environment.runtime.physical.scope.clone(),
+            consumers: ConsumerSchema::new(1, consumers.iter().copied().map(to_query_consumer)),
+            max_items: 0,
+        };
+        let scanned = jarde_jvm::declaration_references_with_scan_policy_and_prefilter(
+            self.content,
+            &query,
+            self.scan_policy(),
+            budget,
+            &mut |loc| {
+                self.census_index.is_none_or(|index| {
+                    index.may_mention_declaration_member(loc, &query.declaration.member)
+                })
+            },
+        )?;
+        let complete = scanned.analysis == ResolutionAnalysis::Performed
+            && scanned.environment_problems.is_empty()
+            && scanned.unsupported_categories.is_empty()
+            && scanned.unresolved_candidates == 0
+            && !scanned.has_more
+            && matches!(scanned.execution, ExecutionReport::Complete { .. })
+            && scanned.coverage.artifact_structural.state == CoverageState::CompleteWithinSchema
+            && scanned.coverage.runtime_resolution.state == CoverageState::CompleteWithinSchema;
+        let hits = scanned
+            .items
+            .into_iter()
+            .map(|item| CensusMemberRefHit {
+                consumer: from_query_consumer(item.consumer),
+                operation: from_query_operation(item.operation),
+                origin: item.origin,
+            })
+            .collect();
+        Ok(DeclarationCensusOutcome {
+            complete,
+            hits,
+            execution: scanned.execution,
+        })
     }
 }
 

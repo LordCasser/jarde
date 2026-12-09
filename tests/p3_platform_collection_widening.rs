@@ -322,13 +322,16 @@ fn table_out_presentations_keep_the_refusal_and_the_original_runtime() {
     // Seven table-out calls were refused when this slice landed; `EnumSet`'s own rows moved out of
     // the refusal set when `recover-enum-argument-widening` landed the enum family's javadoc rows
     // (its `AbstractSet` superclass and the `Set`/`Collection`/`Iterable` columns), which is what
-    // its `OB.flags` anchor's `retainAll(EnumSet)` companion needed. The other six refusals below
-    // are the ones this slice's closed domain still exists for.
+    // its `OB.flags` anchor's `retainAll(EnumSet)` companion needed. `ConcurrentHashMap` and
+    // `IdentityHashMap` moved out of the refusal set when the verified core JDK direct-parent
+    // tables expanded to cover standard `java/util` and `java/util/concurrent` map hierarchies.
+    // The four remaining refusals below (`CWN$MyList`, `CWN$MySubList`, `CWN$Kind`,
+    // `java.util.Date`) are the true out-of-table controls that stay refused.
     assert_eq!(
         text.matches("no safe reference conversion evidence")
             .count(),
-        6,
-        "the six remaining table-out calls stay refused:\n{text}"
+        4,
+        "the four remaining table-out calls stay refused:\n{text}"
     );
 
     // A user class that reaches `List` only through `AbstractList`: no row states the user type.
@@ -342,28 +345,21 @@ fn table_out_presentations_keep_the_refusal_and_the_original_runtime() {
         my_list.contains("presents `CWN$MySubList` but the invocation requires `java.util.List`"),
         "{my_list}"
     );
-    // The `java.util` subpackage.
+    // `ConcurrentHashMap`, `EnumSet`, and `IdentityHashMap` are now proved from the verified
+    // platform direct-parent table (no refusal sentence remains for them).
     assert!(
-        my_list.contains(
-            "presents `java.util.concurrent.ConcurrentHashMap` but the invocation requires `java.util.Map`"
-        ),
-        "{my_list}"
+        !my_list.contains("presents `java.util.concurrent.ConcurrentHashMap`"),
+        "ConcurrentHashMap is answered by the verified platform direct-parent table now:\n{my_list}"
     );
-    // The `java.util` types this slice leaves out of the enumerated domain — except `EnumSet`,
-    // which `recover-enum-argument-widening` answers from the enum family's own javadoc rows (see
-    // the count above): the refusal sentence for that pair is gone from the text, and the pair's
-    // presented call is pinned where the enum change's own anchors live.
     assert!(
         !my_list.contains("presents `java.util.EnumSet`"),
-        "EnumSet is answered by the enum family's table now:\n{my_list}"
+        "EnumSet is answered by the verified platform direct-parent table now:\n{my_list}"
     );
     assert!(
-        my_list.contains(
-            "presents `java.util.IdentityHashMap` but the invocation requires `java.util.Map`"
-        ),
-        "{my_list}"
+        !my_list.contains("presents `java.util.IdentityHashMap`"),
+        "IdentityHashMap is answered by the verified platform direct-parent table now:\n{my_list}"
     );
-    // A `java.util` type outside the collection hierarchy, and the enum constant family.
+    // A `java.util` type outside the verified platform table, and the user enum constant family.
     assert!(
         my_list.contains(
             "presents `java.util.Date` but the invocation requires `java.lang.Comparable`"

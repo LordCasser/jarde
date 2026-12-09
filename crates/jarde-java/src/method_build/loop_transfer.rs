@@ -245,6 +245,7 @@ fn walk_for(region: &Region, found: &mut Option<CountedFor>) -> bool {
             true
         }
         Region::Loop { .. }
+        | Region::GuardedTypeSwitch { .. }
         | Region::EntrySplitLoop { .. }
         | Region::Try { .. }
         | Region::Guard { .. }

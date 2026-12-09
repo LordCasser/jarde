@@ -1033,3 +1033,129 @@ fn a_refused_entry_is_reported_with_the_quota_it_needed() {
         "a later observation does not replace the stop the first refusal recorded"
     );
 }
+
+/// Attaching an observer keeps the exact `Budget -> OperationLedger` event sequence (`Checkpoint`,
+/// `Probe`, `Charge`, `Depth`) and real-time deadline checks on finite deadlines.
+#[test]
+fn budget_with_observed_ledger_preserves_exact_site_sequence_and_realtime_deadlines() {
+    let mut headroom = limits(64);
+    headroom.elapsed_millis = 10_000;
+    headroom.analysis_steps = 1;
+    headroom.nested_depth = 2;
+    headroom.dependency_depth = 3;
+
+    let entry = Budget::new(headroom.clone());
+    let census = Arc::new(Census::default());
+    let ledger = OperationLedger::new(&entry).with_observer(census.clone());
+
+    let mut worker_limits = limits(64);
+    worker_limits.elapsed_millis = 10_000;
+    let mut worker = Budget::new(worker_limits);
+    worker.with_ledger(ledger.clone(), UsageOwner::Methods);
+
+    assert!(!ledger.is_stopped());
+
+    worker.poll().unwrap();
+    worker
+        .check(CountedBudgetDimension::AnalysisSteps, 1)
+        .unwrap();
+    worker
+        .charge(CountedBudgetDimension::AnalysisSteps, 1)
+        .unwrap();
+    worker.check_nested_depth(2).unwrap();
+    worker.observe_dependency_depth(3).unwrap();
+
+    // Depth refusal reports `Checkpoint` + `Depth` with refusal on `NestedDepth`, and does not stop
+    // the operation.
+    assert!(matches!(
+        worker.check_nested_depth(3),
+        Err(Error::BudgetExceeded {
+            dimension: BudgetDimension::NestedDepth,
+            ..
+        })
+    ));
+    assert!(!ledger.is_stopped());
+
+    // Counted-dimension refusal reports `Checkpoint` + `Charge` with refusal on `AnalysisSteps`
+    // and stops the operation.
+    assert!(matches!(
+        worker.charge(CountedBudgetDimension::AnalysisSteps, 1),
+        Err(Error::BudgetExceeded {
+            dimension: BudgetDimension::AnalysisSteps,
+            ..
+        })
+    ));
+    assert!(ledger.is_stopped());
+
+    let sites: Vec<LedgerSite> = census.entries().into_iter().map(|(site, _)| site).collect();
+    assert_eq!(
+        sites,
+        vec![
+            LedgerSite::Checkpoint,
+            LedgerSite::Checkpoint,
+            LedgerSite::Probe,
+            LedgerSite::Checkpoint,
+            LedgerSite::Charge(UsageOwner::Methods),
+            LedgerSite::Checkpoint,
+            LedgerSite::Depth(UsageOwner::Methods),
+            LedgerSite::Checkpoint,
+            LedgerSite::Depth(UsageOwner::Methods),
+            LedgerSite::Checkpoint,
+            LedgerSite::Depth(UsageOwner::Methods),
+            LedgerSite::Checkpoint,
+            LedgerSite::Charge(UsageOwner::Methods),
+        ],
+        "observed budgets must invoke every Checkpoint, Probe, Charge and Depth site identically"
+    );
+    assert_eq!(
+        census.refusals(),
+        vec![
+            (
+                LedgerSite::Depth(UsageOwner::Methods),
+                Some(BudgetDimension::NestedDepth),
+            ),
+            (
+                LedgerSite::Charge(UsageOwner::Methods),
+                Some(BudgetDimension::AnalysisSteps),
+            ),
+        ]
+    );
+
+    // Observer-driven delay on a 1_000 ms finite deadline must be caught immediately on the very
+    // next poll.
+    #[derive(Debug, Default)]
+    struct SleepOnFirstCharge(std::sync::atomic::AtomicBool);
+    impl LedgerObserver for SleepOnFirstCharge {
+        fn entry(&self, site: LedgerSite, _timing: Option<LedgerEntryTiming>) {
+            if matches!(site, LedgerSite::Charge(_)) && !self.0.swap(true, Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1_050));
+            }
+        }
+        fn refusal(&self, _site: LedgerSite, _dimension: Option<BudgetDimension>) {}
+    }
+
+    let mut one_sec = limits(64);
+    one_sec.elapsed_millis = 1_000;
+    let delayed_entry = Budget::new(one_sec.clone());
+    let delayed_ledger =
+        OperationLedger::new(&delayed_entry).with_observer(Arc::new(SleepOnFirstCharge::default()));
+    let mut delayed_worker = Budget::new(one_sec);
+    delayed_worker.with_ledger(delayed_ledger.clone(), UsageOwner::Methods);
+
+    delayed_worker.poll().unwrap();
+    delayed_worker
+        .charge(CountedBudgetDimension::AnalysisSteps, 1)
+        .expect("charge completes before the observer sleeps past the 1_000 ms deadline");
+    assert!(
+        matches!(
+            delayed_worker.poll(),
+            Err(Error::BudgetExceeded {
+                dimension: BudgetDimension::ElapsedMillis,
+                limit: 1_000,
+                ..
+            })
+        ),
+        "an observed 1_000 ms ledger must check the real clock on the very next poll"
+    );
+    assert!(delayed_ledger.is_stopped());
+}

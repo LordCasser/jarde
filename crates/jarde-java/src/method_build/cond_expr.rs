@@ -178,7 +178,21 @@ impl From<StopReason> for ValueRenderFailure {
 #[derive(Clone, Debug)]
 pub(crate) enum ConditionalBranchPlan {
     Folded(ValueId),
+    SplitReturn(Box<ConditionalReturnSplit>),
     Refused(String, Option<Vec<u32>>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ConditionalReturnSplit {
+    pub(crate) consumer_bci: u32,
+    pub(crate) arms: [Stmt; 2],
+    pub(crate) arm_blocks: BTreeSet<CanonicalBlockId>,
+}
+
+pub(crate) struct ConditionalValueDraft {
+    pub(crate) expression: Expr,
+    pub(crate) test: Expr,
+    pub(crate) arm_sources: [BTreeSet<u32>; 2],
 }
 
 impl From<String> for ConditionalValueBuildError {
@@ -662,6 +676,55 @@ pub(crate) fn prove_conditional_value_with_forward(
     }))
 }
 
+/// Restrict a proved conditional's consumer to a physical terminal reference return with no
+/// other value on the stack at the join.
+pub(crate) fn prove_terminal_conditional_return(
+    proof: &ConditionalValueProof,
+    canonical: &CanonicalCfg,
+    ssa: &SsaTable,
+    budget: &mut Budget,
+) -> Result<bool, StopReason> {
+    let at = proof.consumer_bci;
+    if proof.branch.is_clone() || proof.join.is_clone() || proof.stack_depth != 0 {
+        return Ok(false);
+    }
+    let Some(join) = ssa.block(&proof.join) else {
+        return Ok(false);
+    };
+    let [instruction] = join.instructions() else {
+        return Ok(false);
+    };
+    let operand = (Slot::Stack(0), proof.phi);
+    if instruction.bci() != at || instruction.opcode() != 0xb0 || instruction.reads() != [operand] {
+        return Ok(false);
+    }
+    for &(slot, value) in join.entry() {
+        charge(budget, CountedBudgetDimension::AnalysisSteps, 1, Some(at))?;
+        if matches!(slot, Slot::Stack(_)) && (slot, value) != operand {
+            return Ok(false);
+        }
+    }
+    for block in canonical.blocks() {
+        charge(budget, CountedBudgetDimension::AnalysisSteps, 1, Some(at))?;
+        if block.id() == &proof.join {
+            if block.blocks() != [at]
+                || block.end_bci().checked_sub(1) != Some(at)
+                || !block.protected().is_empty()
+            {
+                return Ok(false);
+            }
+            break;
+        }
+    }
+    for edge in canonical.edges() {
+        charge(budget, CountedBudgetDimension::AnalysisSteps, 1, Some(at))?;
+        if edge.from() == &proof.join {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn exactly_one_use<T>(uses: &[T]) -> Result<&T, ConditionalValueRefusal> {
     let [use_record] = uses else {
         return Err(ConditionalValueRefusal::PhiUseCount);
@@ -672,6 +735,8 @@ pub(crate) fn exactly_one_use<T>(uses: &[T]) -> Result<&T, ConditionalValueRefus
 /// Proves the narrow two-join shape before any child value is made visible to the builder.
 /// Both joins, the ordered bridge instructions and their SSA uses are independent facts; a
 /// syntactic `Sequence(If, Straight)` alone never licenses moving a call into an expression.
+/// A proved two-layer forward statement bypass is not that value: the existing `If` lowering
+/// already presents its arms, empty-arm `goto`, and shared tail.
 pub(crate) fn prove_intermediate_join_value(
     region: &Region,
     canonical: &CanonicalCfg,
@@ -683,6 +748,7 @@ pub(crate) fn prove_intermediate_join_value(
         prefix,
         then_arm,
         else_arm,
+        join: Some(_),
         ..
     } = region
     else {
@@ -715,14 +781,301 @@ pub(crate) fn prove_intermediate_join_value(
     {
         return Ok(IntermediateJoinAttempt::NotCandidate);
     }
-    Ok(
-        match prove_intermediate_join_candidate(region, canonical, ssa, operations, budget)? {
-            Some(proof) => IntermediateJoinAttempt::Proved(proof),
-            None => IntermediateJoinAttempt::Refused(
-                "the intermediate join, bridge and outer conditional do not form a closed value",
-            ),
-        },
-    )
+    let candidate = prove_intermediate_join_candidate(region, canonical, ssa, operations, budget)?;
+    // The value proof owns a closed stack join. Only a failure of that proof can be the
+    // statement bypass; a proved value keeps its original expression path, including its budget.
+    if candidate.is_none()
+        && proved_two_layer_statement_bypass(region, canonical, ssa, operations, budget)?
+    {
+        return Ok(IntermediateJoinAttempt::NotCandidate);
+    }
+    Ok(match candidate {
+        Some(proof) => IntermediateJoinAttempt::Proved(proof),
+        None => IntermediateJoinAttempt::Refused(
+            "the intermediate join, bridge and outer conditional do not form a closed value",
+        ),
+    })
+}
+
+struct TwoLayerArmShape<'a> {
+    branch: &'a CanonicalBlockId,
+    branch_bci: u32,
+    outer_join: &'a CanonicalBlockId,
+    sibling: &'a [CanonicalBlockId],
+    inner_branch: &'a CanonicalBlockId,
+    inner_join: &'a CanonicalBlockId,
+    inner_then: &'a [CanonicalBlockId],
+    inner_else: &'a [CanonicalBlockId],
+    bridge: &'a [CanonicalBlockId],
+}
+
+fn two_layer_arm_shape(region: &Region) -> Option<TwoLayerArmShape<'_>> {
+    let Region::If {
+        prefix,
+        branch,
+        branch_bci,
+        then_arm,
+        else_arm,
+        join: Some(outer_join),
+    } = region
+    else {
+        return None;
+    };
+    if !prefix.is_empty() || branch.is_clone() {
+        return None;
+    }
+    let (sequence, sibling) = match (then_arm.as_ref(), else_arm.as_ref()) {
+        (Region::Sequence { regions }, Region::Straight { blocks }) => {
+            (regions.as_slice(), blocks.as_slice())
+        }
+        (Region::Straight { blocks }, Region::Sequence { regions }) => {
+            (regions.as_slice(), blocks.as_slice())
+        }
+        _ => return None,
+    };
+    let [inner, Region::Straight { blocks: bridge }] = sequence else {
+        return None;
+    };
+    let Region::If {
+        prefix: inner_prefix,
+        branch: inner_branch,
+        then_arm: inner_then,
+        else_arm: inner_else,
+        join: Some(inner_join),
+        ..
+    } = inner
+    else {
+        return None;
+    };
+    let (Region::Straight { blocks: inner_then }, Region::Straight { blocks: inner_else }) =
+        (inner_then.as_ref(), inner_else.as_ref())
+    else {
+        return None;
+    };
+    if !inner_prefix.is_empty()
+        || sibling.is_empty()
+        || bridge.is_empty()
+        || inner_then.is_empty()
+        || inner_else.is_empty()
+        || inner_join != &bridge[0]
+        || inner_join == outer_join
+        || inner_branch == branch
+    {
+        return None;
+    }
+    Some(TwoLayerArmShape {
+        branch,
+        branch_bci: *branch_bci,
+        outer_join,
+        sibling,
+        inner_branch,
+        inner_join,
+        inner_then,
+        inner_else,
+        bridge,
+    })
+}
+
+/// The two-layer tree is a statement bypass when each layer has one ordinary `goto`/`goto_w`
+/// to its own forward join, the inner join is the straight bridge entry, and neither join
+/// carries a stack value. Extra owners, handler ranges, and crossing stack values stay refusals.
+fn proved_two_layer_statement_bypass(
+    region: &Region,
+    canonical: &CanonicalCfg,
+    ssa: &SsaTable,
+    operations: &Operations,
+    budget: &mut Budget,
+) -> Result<bool, StopReason> {
+    let Some(shape) = two_layer_arm_shape(region) else {
+        return Ok(false);
+    };
+    let at = shape.branch_bci;
+    poll(budget, Some(at))?;
+    // The root is not a clone, so its path is empty. Matching that path is the clone check.
+    let owners = [
+        std::slice::from_ref(shape.branch),
+        shape.sibling,
+        std::slice::from_ref(shape.inner_branch),
+        shape.inner_then,
+        shape.inner_else,
+        shape.bridge,
+    ];
+    charge(
+        budget,
+        CountedBudgetDimension::IrItems,
+        u64::try_from(owners.iter().map(|blocks| blocks.len()).sum::<usize>()).unwrap_or(u64::MAX),
+        Some(at),
+    )?;
+    let mut owned = BTreeSet::new();
+    for block in owners.into_iter().flatten() {
+        poll(budget, Some(block.bci()))?;
+        if block.path() != shape.branch.path() || !owned.insert(block) {
+            return Ok(false);
+        }
+    }
+    if owned.contains(shape.outer_join) {
+        return Ok(false);
+    }
+    charge(
+        budget,
+        CountedBudgetDimension::AnalysisSteps,
+        u64::try_from(canonical.blocks().len()).unwrap_or(u64::MAX),
+        Some(at),
+    )?;
+    for block in canonical.blocks() {
+        poll(budget, Some(block.id().bci()))?;
+        if owned.contains(block.id()) && !block.protected().is_empty() {
+            return Ok(false);
+        }
+    }
+    if !join_entry_has_no_stack(ssa, shape.inner_join, budget)?
+        || !join_entry_has_no_stack(ssa, shape.outer_join, budget)?
+    {
+        return Ok(false);
+    }
+    let then_goto =
+        single_forward_goto(shape.inner_then, shape.inner_join, ssa, operations, budget)?;
+    let else_goto =
+        single_forward_goto(shape.inner_else, shape.inner_join, ssa, operations, budget)?;
+    let (inner_bypass, inner_rest) = match (then_goto, else_goto) {
+        (true, false) => (&shape.inner_then[0], shape.inner_else),
+        (false, true) => (&shape.inner_else[0], shape.inner_then),
+        _ => return Ok(false),
+    };
+    if !single_forward_goto(shape.sibling, shape.outer_join, ssa, operations, budget)? {
+        return Ok(false);
+    }
+    let outer_bypass = &shape.sibling[0];
+    let mut expected: BTreeMap<&CanonicalBlockId, BTreeSet<&CanonicalBlockId>> = BTreeMap::new();
+    expected
+        .entry(shape.branch)
+        .or_default()
+        .insert(outer_bypass);
+    expected
+        .entry(shape.branch)
+        .or_default()
+        .insert(shape.inner_branch);
+    expected
+        .entry(outer_bypass)
+        .or_default()
+        .insert(shape.outer_join);
+    expected
+        .entry(shape.inner_branch)
+        .or_default()
+        .insert(inner_bypass);
+    expected
+        .entry(shape.inner_branch)
+        .or_default()
+        .insert(&inner_rest[0]);
+    expected
+        .entry(inner_bypass)
+        .or_default()
+        .insert(shape.inner_join);
+    push_forward_chain(&mut expected, inner_rest, shape.inner_join);
+    push_forward_chain(&mut expected, shape.bridge, shape.outer_join);
+    charge(
+        budget,
+        CountedBudgetDimension::IrEdges,
+        u64::try_from(canonical.edges().len()).unwrap_or(u64::MAX),
+        Some(at),
+    )?;
+    for edge in canonical.edges() {
+        poll(budget, Some(at))?;
+        let from_owned = owned.contains(edge.from());
+        let to_owned = owned.contains(edge.to());
+        let to_join = edge.to() == shape.outer_join;
+        let from_join = edge.from() == shape.outer_join;
+        if (from_owned || to_owned || to_join || from_join)
+            && edge.kind() != CanonicalEdgeKind::Normal
+        {
+            return Ok(false);
+        }
+        // The outer join is outside the owners: it cannot re-enter them, and only the two
+        // owned exits may enter it. The root is the only owned block an outside edge may enter.
+        if (from_join && to_owned)
+            || (!from_owned && to_owned && edge.to() != shape.branch)
+            || (!from_owned && to_join)
+        {
+            return Ok(false);
+        }
+        if from_owned {
+            let Some(destinations) = expected.get_mut(edge.from()) else {
+                return Ok(false);
+            };
+            if !destinations.remove(edge.to()) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(expected
+        .values()
+        .all(|destinations| destinations.is_empty()))
+}
+
+fn push_forward_chain<'a>(
+    expected: &mut BTreeMap<&'a CanonicalBlockId, BTreeSet<&'a CanonicalBlockId>>,
+    blocks: &'a [CanonicalBlockId],
+    terminal: &'a CanonicalBlockId,
+) {
+    for pair in blocks.windows(2) {
+        expected.entry(&pair[0]).or_default().insert(&pair[1]);
+    }
+    if let Some(last) = blocks.last() {
+        expected.entry(last).or_default().insert(terminal);
+    }
+}
+
+fn join_entry_has_no_stack(
+    ssa: &SsaTable,
+    join: &CanonicalBlockId,
+    budget: &mut Budget,
+) -> Result<bool, StopReason> {
+    let at = join.bci();
+    poll(budget, Some(at))?;
+    let Some(block) = ssa.block(join) else {
+        return Ok(false);
+    };
+    let slots = u64::try_from(block.entry().len())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    charge(
+        budget,
+        CountedBudgetDimension::AnalysisSteps,
+        slots,
+        Some(at),
+    )?;
+    Ok(!block
+        .entry()
+        .iter()
+        .any(|(slot, _)| matches!(slot, Slot::Stack(_))))
+}
+
+fn single_forward_goto(
+    blocks: &[CanonicalBlockId],
+    join: &CanonicalBlockId,
+    ssa: &SsaTable,
+    operations: &Operations,
+    budget: &mut Budget,
+) -> Result<bool, StopReason> {
+    let [block_id] = blocks else {
+        return Ok(false);
+    };
+    let at = block_id.bci();
+    poll(budget, Some(at))?;
+    let Some(block) = ssa.block(block_id) else {
+        return Ok(false);
+    };
+    let [instruction] = block.instructions() else {
+        return Ok(false);
+    };
+    charge(budget, CountedBudgetDimension::IrItems, 1, Some(at))?;
+    let bci = instruction.bci();
+    Ok(matches!(instruction.opcode(), 0xa7 | 0xc8)
+        && matches!(operations.get(bci), Some(Operation::Transfer))
+        && instruction.reads().is_empty()
+        && instruction.writes().is_empty()
+        && instruction.copies().is_empty()
+        && join.bci() > bci)
 }
 
 pub(crate) fn prove_intermediate_join_candidate(
@@ -1186,14 +1539,13 @@ pub(crate) fn prove_conditional_tree_value(
                     } else {
                         Some(&blocks[index - 1])
                     };
-                    if let Some(expected) = expected {
-                        if shape
+                    if let Some(expected) = expected
+                        && shape
                             .entry_parent
                             .insert(block.clone(), expected.clone())
                             .is_some()
-                        {
-                            return Ok(false);
-                        }
+                    {
+                        return Ok(false);
                     }
                 }
                 shape
@@ -1220,14 +1572,13 @@ pub(crate) fn prove_conditional_tree_value(
                 if !shape.blocks.insert(branch.clone()) {
                     return Ok(false);
                 }
-                if let Some(parent) = parent {
-                    if shape
+                if let Some(parent) = parent
+                    && shape
                         .entry_parent
                         .insert(branch.clone(), parent.clone())
                         .is_some()
-                    {
-                        return Ok(false);
-                    }
+                {
+                    return Ok(false);
                 }
                 let Some(then_entry) = region_entry(then_arm) else {
                     return Ok(false);
@@ -1334,10 +1685,11 @@ pub(crate) fn prove_conditional_tree_value(
         if (from_owned || to_owned) && edge.kind() != CanonicalEdgeKind::Normal {
             return Ok(None);
         }
-        if to_owned && edge.to() != root_branch {
-            if shape.entry_parent.get(edge.to()) != Some(edge.from()) {
-                return Ok(None);
-            }
+        if to_owned
+            && edge.to() != root_branch
+            && shape.entry_parent.get(edge.to()) != Some(edge.from())
+        {
+            return Ok(None);
         }
         if from_owned {
             if edge.kind() != CanonicalEdgeKind::Normal {
@@ -1349,10 +1701,8 @@ pub(crate) fn prove_conditional_tree_value(
                 return Ok(None);
             }
         }
-        if edge.to() == join {
-            if edge.kind() != CanonicalEdgeKind::Normal || !from_owned {
-                return Ok(None);
-            }
+        if edge.to() == join && (edge.kind() != CanonicalEdgeKind::Normal || !from_owned) {
+            return Ok(None);
         }
         if edge.to() == root_branch && edge.kind() != CanonicalEdgeKind::Normal {
             return Ok(None);
@@ -1721,21 +2071,42 @@ pub(crate) fn prove_carried_conditional_use(
             .filter(|usage| usage.block() == &next.join && usage.bci().is_none())
             .count()
             != 2
-        || !uses
-            .iter()
-            .any(|usage| usage.block() == &next.join && usage.bci() == Some(next.consumer_bci))
-        || final_block
-            .instructions()
-            .iter()
-            .filter(|instruction| instruction.bci() == next.consumer_bci)
-            .flat_map(|instruction| instruction.reads())
-            .filter(|(read_slot, read_value)| *read_slot == slot && *read_value == value)
-            .count()
-            != 1
     {
         return Ok(None);
     }
-    Ok(Some(next.consumer_bci))
+    let Some(consumer_bci) = uses.iter().find_map(|usage| {
+        (usage.block() == &next.join)
+            .then_some(usage.bci())
+            .flatten()
+    }) else {
+        return Ok(None);
+    };
+    if consumer_bci < next.consumer_bci {
+        return Ok(None);
+    }
+    // Ensure `slot` stays intact in `next.join` until `consumer_bci` reads `(slot, value)` once.
+    let mut consumer_reads = 0usize;
+    for instruction in final_block.instructions() {
+        if instruction.bci() < consumer_bci {
+            if instruction
+                .writes()
+                .iter()
+                .any(|(written_slot, _)| *written_slot == slot)
+            {
+                return Ok(None);
+            }
+        } else if instruction.bci() == consumer_bci {
+            consumer_reads += instruction
+                .reads()
+                .iter()
+                .filter(|(read_slot, read_value)| *read_slot == slot && *read_value == value)
+                .count();
+        }
+    }
+    if consumer_reads != 1 {
+        return Ok(None);
+    }
+    Ok(Some(consumer_bci))
 }
 
 /// A saved stack producer carried through one complete, top-level forward diamond.
@@ -1747,41 +2118,66 @@ pub(crate) struct ForwardConditionalCarry {
     pub(crate) join: CanonicalBlockId,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ForwardCarryIr<'a> {
+    pub(crate) canonical: &'a CanonicalCfg,
+    pub(crate) ssa: &'a SsaTable,
+    pub(crate) operations: &'a Operations,
+    pub(crate) code: &'a MethodCodeFacts,
+}
+
 pub(crate) fn prove_forward_conditional_carry(
     value: ValueId,
     regions: &[Region],
     folded: Option<ValueId>,
-    canonical: &CanonicalCfg,
-    ssa: &SsaTable,
-    operations: &Operations,
-    code: &MethodCodeFacts,
+    ir: ForwardCarryIr<'_>,
     budget: &mut Budget,
 ) -> Result<Option<ForwardConditionalCarry>, StopReason> {
-    let [
+    let ForwardCarryIr {
+        canonical,
+        ssa,
+        operations,
+        code,
+    } = ir;
+    let Some(
         region @ Region::If {
-            prefix,
             branch,
             branch_bci,
             then_arm,
             else_arm,
             join: Some(join),
+            ..
         },
-        Region::Straight { blocks },
-    ] = regions
+    ) = regions.first()
     else {
         return Ok(None);
     };
-    if !prefix.is_empty()
-        || blocks.len() != 1
-        || blocks.first() != Some(join)
+    let Some(Region::Straight { blocks }) = regions.get(1) else {
+        return Ok(None);
+    };
+    let is_string_builder_ref = matches!(
+        ssa.value(value).ty(),
+        Value::Ref(RefType::Named { name, .. })
+            if matches!(
+                name.as_slice(),
+                b"Ljava/lang/StringBuilder;"
+                    | b"Ljava/lang/StringBuffer;"
+                    | b"java/lang/StringBuilder"
+                    | b"java/lang/StringBuffer"
+            )
+    );
+    if blocks.first() != Some(join)
         || code.exception_handler_count != 0
         || folded.is_none()
         || ssa.value(value).uses().len() != 3
-        // This admission is for an integer expression carry, not an object receiver whose
-        // construction/concat ownership still belongs to its existing complete-chain proof.
-        || ssa.value(value).ty() != &Value::Int
-        || canonical.blocks().len() != 4
-        || !canonical.unreachable().is_empty()
+        || is_string_builder_ref
+        || matches!(
+            ssa.value(value).ty(),
+            Value::Top
+                | Value::Uninitialized { .. }
+                | Value::UninitializedThis
+                | Value::ReturnAddress
+        )
     {
         return Ok(None);
     }
@@ -1822,12 +2218,15 @@ pub(crate) fn prove_forward_conditional_carry(
         .unwrap_or(u64::MAX),
         Some(*producer),
     )?;
-    if canonical
-        .blocks()
-        .iter()
-        .any(|block| !block.id().path().is_empty())
+    let diamond = [branch, &then_blocks[0], &else_blocks[0], join];
+    if diamond.iter().any(|b| !b.path().is_empty())
+        || regions[2..]
+            .iter()
+            .any(|later| later.blocks().iter().any(|b| diamond.contains(b)))
         || canonical.edges().iter().any(|edge| {
-            edge.kind() != CanonicalEdgeKind::Normal || edge.from().bci() >= edge.to().bci()
+            diamond.contains(&edge.from())
+                && (edge.kind() != CanonicalEdgeKind::Normal
+                    || (diamond.contains(&edge.to()) && edge.from().bci() >= edge.to().bci()))
         })
     {
         return Ok(None);
@@ -1859,10 +2258,28 @@ pub(crate) fn prove_forward_conditional_carry(
     else {
         return Ok(None);
     };
-    if folded != Some(proof.phi)
-        || proof.join != *join
-        || prove_carried_conditional_use(value, *slot, &proof, region, canonical, ssa, budget)?
-            != Some(proof.consumer_bci)
+    if folded != Some(proof.phi) || proof.join != *join {
+        return Ok(None);
+    }
+    let Some(consumer_bci) =
+        prove_carried_conditional_use(value, *slot, &proof, region, canonical, ssa, budget)?
+    else {
+        return Ok(None);
+    };
+    // Never hoist a saved binding in front of a `this(...)` / `super(...)` constructor delegation.
+    if let Some(Operation::Invoke(call)) = operations.get(consumer_bci)
+        && call.name() == "<init>"
+        && ssa.block(join).is_some_and(|join_block| {
+            join_block
+                .instructions()
+                .iter()
+                .find(|i| i.bci() == consumer_bci)
+                .is_some_and(|i| {
+                    i.reads()
+                        .iter()
+                        .any(|(_, v)| matches!(ssa.value(*v).ty(), Value::UninitializedThis))
+                })
+        })
     {
         return Ok(None);
     }
@@ -1872,7 +2289,7 @@ pub(crate) fn prove_forward_conditional_carry(
     poll(budget, Some(*producer))?;
     Ok(Some(ForwardConditionalCarry {
         producer: *producer,
-        consumer: proof.consumer_bci,
+        consumer: consumer_bci,
         join: join.clone(),
     }))
 }
@@ -2173,18 +2590,18 @@ pub(crate) fn prove_short_circuit_value(
                 ShortCircuitValueRefusal::Test,
             ));
         }
+        let view = ShortCircuitBlockView {
+            block,
+            instruction_index: &instruction_index,
+            ssa,
+            operations,
+        };
+        let mut trace = ShortCircuitTraceState {
+            dependencies: &mut dependencies,
+            active: &mut active,
+        };
         for (_, value) in branch_instruction.reads() {
-            if !short_circuit_test_sources(
-                *value,
-                block,
-                &instruction_index,
-                ssa,
-                operations,
-                &mut dependencies,
-                &mut active,
-                0,
-                *branch_bci,
-            ) {
+            if !short_circuit_test_sources(&view, &mut trace, *value, 0, *branch_bci) {
                 return Ok(ShortCircuitValueAttempt::Refused(
                     ShortCircuitValueRefusal::TestEffect,
                 ));
@@ -2728,18 +3145,19 @@ pub(crate) fn short_circuit_array_operands(
         .map(|instruction| (instruction.bci(), instruction))
         .collect::<HashMap<_, _>>();
     let mut test_bcis = HashSet::new();
+    let view = ShortCircuitBlockView {
+        block: source_block,
+        instruction_index: &instruction_index,
+        ssa,
+        operations,
+    };
     for (_, value) in branch.reads() {
-        if !short_circuit_test_sources(
-            *value,
-            source_block,
-            &instruction_index,
-            ssa,
-            operations,
-            &mut test_bcis,
-            &mut HashSet::new(),
-            0,
-            first_test_bci,
-        ) {
+        let mut active = HashSet::new();
+        let mut trace = ShortCircuitTraceState {
+            dependencies: &mut test_bcis,
+            active: &mut active,
+        };
+        if !short_circuit_test_sources(&view, &mut trace, *value, 0, first_test_bci) {
             return Ok(false);
         }
     }
@@ -2999,6 +3417,14 @@ pub(crate) fn merge_index(ssa: &SsaTable) -> BTreeMap<(CanonicalBlockId, ValueId
     merges
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct LocalAssignmentMethodEnv<'a> {
+    pub(crate) names: &'a NameTable,
+    pub(crate) reuse: &'a reuse::Plan,
+    pub(crate) parameters: u16,
+    pub(crate) parameter_types: &'a BTreeMap<u16, Type>,
+}
+
 /// Only physical copies whose local is already named and typed by the lexical plan are admitted.
 /// A local whose first write would ordinarily declare it is declared at the same region's start:
 /// the assignment expression itself must not contain a Java declaration.
@@ -3006,13 +3432,16 @@ pub(crate) fn prove_local_assignments(
     regions: &[Region],
     ssa: &SsaTable,
     operations: &Operations,
-    names: &NameTable,
-    reuse: &reuse::Plan,
+    env: LocalAssignmentMethodEnv<'_>,
     declarations: &mut Declarations,
-    parameters: u16,
-    parameter_types: &BTreeMap<u16, Type>,
     budget: &mut Budget,
 ) -> Result<BTreeMap<u32, LocalAssignment>, StopReason> {
+    let LocalAssignmentMethodEnv {
+        names,
+        reuse,
+        parameters,
+        parameter_types,
+    } = env;
     if !operations
         .iter()
         .any(|(_, operation)| matches!(operation, Operation::Duplicate))
@@ -3072,9 +3501,18 @@ pub(crate) fn prove_local_assignments(
             // statement the guard presents — stays unvisited, and a protected range the walk reads
             // as a `try` is still entered by no proof of this one.
             Region::Guard {
-                body: Some(body), ..
-            } => pending.push(body),
-            Region::Try { .. } | Region::Guard { .. } => {}
+                body,
+                enclosing_catch,
+                ..
+            } => {
+                if let Some(body) = body {
+                    pending.push(body);
+                }
+                if let Some(clause) = enclosing_catch {
+                    pending.push(clause.body());
+                }
+            }
+            Region::Try { .. } => {}
             Region::Loop { tests, .. } => {
                 charge(
                     budget,
@@ -3299,18 +3737,33 @@ pub(crate) fn prove_local_assignments(
     Ok(proved)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ShortCircuitBlockView<'a> {
+    pub(crate) block: &'a CanonicalBlockId,
+    pub(crate) instruction_index: &'a HashMap<u32, &'a SsaInstruction>,
+    pub(crate) ssa: &'a SsaTable,
+    pub(crate) operations: &'a Operations,
+}
+
+pub(crate) struct ShortCircuitTraceState<'a> {
+    pub(crate) dependencies: &'a mut HashSet<u32>,
+    pub(crate) active: &'a mut HashSet<ValueId>,
+}
+
 pub(crate) fn short_circuit_test_sources(
+    view: &ShortCircuitBlockView<'_>,
+    state: &mut ShortCircuitTraceState<'_>,
     value: ValueId,
-    block: &CanonicalBlockId,
-    instruction_index: &HashMap<u32, &SsaInstruction>,
-    ssa: &SsaTable,
-    operations: &Operations,
-    dependencies: &mut HashSet<u32>,
-    active: &mut HashSet<ValueId>,
     depth: usize,
     reader_bci: u32,
 ) -> bool {
-    if depth > MAX_VALUE_DEPTH || !active.insert(value) {
+    let ShortCircuitBlockView {
+        block,
+        instruction_index,
+        ssa,
+        operations,
+    } = *view;
+    if depth > MAX_VALUE_DEPTH || !state.active.insert(value) {
         return false;
     }
     let result = match ssa.value(value).def() {
@@ -3326,20 +3779,16 @@ pub(crate) fn short_circuit_test_sources(
             if let Some(assignment) =
                 local_assignment_at(ssa, operations, block, *bci, value, reader_bci)
             {
-                let complete = dependencies.insert(assignment.duplicate)
-                    && dependencies.insert(assignment.store)
+                let complete = state.dependencies.insert(assignment.duplicate)
+                    && state.dependencies.insert(assignment.store)
                     && short_circuit_test_sources(
+                        view,
+                        state,
                         assignment.source,
-                        block,
-                        instruction_index,
-                        ssa,
-                        operations,
-                        dependencies,
-                        active,
                         depth + 1,
                         assignment.duplicate,
                     );
-                active.remove(&value);
+                state.active.remove(&value);
                 return complete;
             }
             let instruction = instruction_index.get(bci).copied();
@@ -3372,16 +3821,12 @@ pub(crate) fn short_circuit_test_sources(
                                 | Operation::Invoke(_)
                         )
                     )
-                    && dependencies.insert(*bci)
+                    && state.dependencies.insert(*bci)
                     && stack_operands(instruction).iter().all(|(_, operand)| {
                         short_circuit_test_sources(
+                            view,
+                            state,
                             *operand,
-                            block,
-                            instruction_index,
-                            ssa,
-                            operations,
-                            dependencies,
-                            active,
                             depth + 1,
                             instruction.bci(),
                         )
@@ -3390,7 +3835,7 @@ pub(crate) fn short_circuit_test_sources(
         }
         _ => false,
     };
-    active.remove(&value);
+    state.active.remove(&value);
     result
 }
 
@@ -3486,182 +3931,175 @@ pub(crate) fn prune_proved_iterator_ancestor_declarations(
             Some(anchor),
         )?;
 
-        let mut loop_count = 0usize;
-        let mut declaration_count = 0usize;
-        let mut declaration_anchor_nodes = 0usize;
-        let mut loop_anchor_nodes = 0usize;
-        let mut declaration_is_visible = false;
-        let mut loop_origin_has_accesses = false;
-        fn inspect(
-            body: &[Stmt],
-            inherited_visible: bool,
+        struct AncestorInspection<'a> {
             test_bci: u32,
             anchor: u32,
-            iterator_type: &str,
-            name: &str,
-            budget: &mut Budget,
-            loop_count: &mut usize,
-            declaration_count: &mut usize,
-            declaration_anchor_nodes: &mut usize,
-            loop_anchor_nodes: &mut usize,
-            visible_loop: &mut bool,
-            loop_origin_has_accesses: &mut bool,
-            allow_declaration: bool,
-        ) -> Result<(), StopReason> {
-            let mut visible = inherited_visible;
-            for statement in body {
-                let bci = statement.origin.primary().bci();
-                poll(budget, Some(bci))?;
-                charge(budget, CountedBudgetDimension::AnalysisSteps, 1, Some(bci))?;
-                if bci == anchor {
-                    *declaration_anchor_nodes += 1;
-                }
-                let primary_is_own_direct = statement.origin.primary().provenance()
-                    == Provenance::Direct
-                    && statement.origin.primary().method().is_none();
-                let matching_declaration = if bci == anchor && primary_is_own_direct {
-                    if let StmtKind::Declare {
-                        ty: Type::Reference(declared_type),
-                        name: declared_name,
-                        value: None,
-                        ..
-                    } = &statement.kind
-                    {
-                        charge(
-                            budget,
-                            CountedBudgetDimension::AnalysisSteps,
-                            u64::try_from(declared_type.len().saturating_add(declared_name.len()))
+            iterator_type: &'a str,
+            name: &'a str,
+            loop_count: usize,
+            declaration_count: usize,
+            declaration_anchor_nodes: usize,
+            loop_anchor_nodes: usize,
+            visible_loop: bool,
+            loop_origin_has_accesses: bool,
+        }
+        impl AncestorInspection<'_> {
+            fn inspect(
+                &mut self,
+                body: &[Stmt],
+                inherited_visible: bool,
+                allow_declaration: bool,
+                budget: &mut Budget,
+            ) -> Result<(), StopReason> {
+                let mut visible = inherited_visible;
+                for statement in body {
+                    let bci = statement.origin.primary().bci();
+                    poll(budget, Some(bci))?;
+                    charge(budget, CountedBudgetDimension::AnalysisSteps, 1, Some(bci))?;
+                    if bci == self.anchor {
+                        self.declaration_anchor_nodes += 1;
+                    }
+                    let primary_is_own_direct = statement.origin.primary().provenance()
+                        == Provenance::Direct
+                        && statement.origin.primary().method().is_none();
+                    let matching_declaration = if bci == self.anchor && primary_is_own_direct {
+                        if let StmtKind::Declare {
+                            ty: Type::Reference(declared_type),
+                            name: declared_name,
+                            value: None,
+                            ..
+                        } = &statement.kind
+                        {
+                            charge(
+                                budget,
+                                CountedBudgetDimension::AnalysisSteps,
+                                u64::try_from(
+                                    declared_type.len().saturating_add(declared_name.len()),
+                                )
                                 .unwrap_or(u64::MAX),
-                            Some(anchor),
-                        )?;
-                        declared_type == iterator_type && declared_name == name
+                                Some(self.anchor),
+                            )?;
+                            declared_type == self.iterator_type && declared_name == self.name
+                        } else {
+                            false
+                        }
                     } else {
                         false
-                    }
-                } else {
-                    false
-                };
-                if matching_declaration {
-                    *declaration_count += 1;
-                    if allow_declaration {
-                        visible = true;
-                    }
-                }
-                if bci == test_bci {
-                    *loop_anchor_nodes += 1;
-                }
-                if matches!(&statement.kind, StmtKind::ForEach { .. }) && bci == test_bci {
-                    *loop_count += 1;
-                    if visible
-                        && statement.origin.primary().provenance() == Provenance::Direct
-                        && statement.origin.primary().method().is_none()
-                    {
-                        charge(
-                            budget,
-                            CountedBudgetDimension::AnalysisSteps,
-                            u64::try_from(statement.origin.derived().len().saturating_add(1))
-                                .unwrap_or(u64::MAX),
-                            Some(test_bci),
-                        )?;
-                        *visible_loop = true;
-                        *loop_origin_has_accesses =
-                            statement.origin.derived().iter().any(|origin| {
-                                origin.bci() == anchor
-                                    && origin.provenance() == Provenance::Derived
-                                    && origin.method().is_none()
-                            });
-                    }
-                }
-                macro_rules! visit {
-                    ($children:expr, $allow:expr) => {
-                        inspect(
-                            $children,
-                            visible,
-                            test_bci,
-                            anchor,
-                            iterator_type,
-                            name,
-                            budget,
-                            loop_count,
-                            declaration_count,
-                            declaration_anchor_nodes,
-                            loop_anchor_nodes,
-                            visible_loop,
-                            loop_origin_has_accesses,
-                            $allow,
-                        )?
                     };
+                    if matching_declaration {
+                        self.declaration_count += 1;
+                        if allow_declaration {
+                            visible = true;
+                        }
+                    }
+                    if bci == self.test_bci {
+                        self.loop_anchor_nodes += 1;
+                    }
+                    if matches!(&statement.kind, StmtKind::ForEach { .. }) && bci == self.test_bci {
+                        self.loop_count += 1;
+                        if visible
+                            && statement.origin.primary().provenance() == Provenance::Direct
+                            && statement.origin.primary().method().is_none()
+                        {
+                            charge(
+                                budget,
+                                CountedBudgetDimension::AnalysisSteps,
+                                u64::try_from(statement.origin.derived().len().saturating_add(1))
+                                    .unwrap_or(u64::MAX),
+                                Some(self.test_bci),
+                            )?;
+                            self.visible_loop = true;
+                            self.loop_origin_has_accesses =
+                                statement.origin.derived().iter().any(|origin| {
+                                    origin.bci() == self.anchor
+                                        && origin.provenance() == Provenance::Derived
+                                        && origin.method().is_none()
+                                });
+                        }
+                    }
+                    macro_rules! visit {
+                        ($children:expr, $allow:expr) => {
+                            self.inspect($children, visible, $allow, budget)?
+                        };
+                    }
+                    match &statement.kind {
+                        StmtKind::If {
+                            then_body,
+                            else_body,
+                            ..
+                        } => {
+                            visit!(then_body, true);
+                            visit!(else_body, true);
+                        }
+                        StmtKind::While { body, .. }
+                        | StmtKind::DoWhile { body, .. }
+                        | StmtKind::ForEach { body, .. }
+                        | StmtKind::Synchronized { body, .. } => visit!(body, true),
+                        StmtKind::For {
+                            init, update, body, ..
+                        } => {
+                            visit!(std::slice::from_ref(init.as_ref()), false);
+                            visit!(std::slice::from_ref(update.as_ref()), false);
+                            visit!(body, true);
+                        }
+                        StmtKind::Switch { arms, .. } => {
+                            for arm in arms {
+                                poll(budget, Some(bci))?;
+                                charge(
+                                    budget,
+                                    CountedBudgetDimension::AnalysisSteps,
+                                    1,
+                                    Some(bci),
+                                )?;
+                                visit!(&arm.body, true);
+                            }
+                        }
+                        StmtKind::Try {
+                            body,
+                            catches,
+                            finally_body,
+                            ..
+                        } => {
+                            visit!(body, true);
+                            for catch in catches {
+                                poll(budget, Some(bci))?;
+                                charge(
+                                    budget,
+                                    CountedBudgetDimension::AnalysisSteps,
+                                    1,
+                                    Some(bci),
+                                )?;
+                                visit!(&catch.body, true);
+                            }
+                            if let Some(finally_body) = finally_body {
+                                visit!(finally_body, true);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
-                match &statement.kind {
-                    StmtKind::If {
-                        then_body,
-                        else_body,
-                        ..
-                    } => {
-                        visit!(then_body, true);
-                        visit!(else_body, true);
-                    }
-                    StmtKind::While { body, .. }
-                    | StmtKind::DoWhile { body, .. }
-                    | StmtKind::ForEach { body, .. }
-                    | StmtKind::Synchronized { body, .. } => visit!(body, true),
-                    StmtKind::For {
-                        init, update, body, ..
-                    } => {
-                        visit!(std::slice::from_ref(init.as_ref()), false);
-                        visit!(std::slice::from_ref(update.as_ref()), false);
-                        visit!(body, true);
-                    }
-                    StmtKind::Switch { arms, .. } => {
-                        for arm in arms {
-                            poll(budget, Some(bci))?;
-                            charge(budget, CountedBudgetDimension::AnalysisSteps, 1, Some(bci))?;
-                            visit!(&arm.body, true);
-                        }
-                    }
-                    StmtKind::Try {
-                        body,
-                        catches,
-                        finally_body,
-                        ..
-                    } => {
-                        visit!(body, true);
-                        for catch in catches {
-                            poll(budget, Some(bci))?;
-                            charge(budget, CountedBudgetDimension::AnalysisSteps, 1, Some(bci))?;
-                            visit!(&catch.body, true);
-                        }
-                        if let Some(finally_body) = finally_body {
-                            visit!(finally_body, true);
-                        }
-                    }
-                    _ => {}
-                }
+                Ok(())
             }
-            Ok(())
         }
-        inspect(
-            statements,
-            false,
+        let mut inspection = AncestorInspection {
             test_bci,
             anchor,
             iterator_type,
             name,
-            budget,
-            &mut loop_count,
-            &mut declaration_count,
-            &mut declaration_anchor_nodes,
-            &mut loop_anchor_nodes,
-            &mut declaration_is_visible,
-            &mut loop_origin_has_accesses,
-            true,
-        )?;
-        if loop_count != 1
-            || declaration_count != 1
-            || declaration_anchor_nodes != 1
-            || loop_anchor_nodes != 1
-            || !declaration_is_visible
-            || !loop_origin_has_accesses
+            loop_count: 0,
+            declaration_count: 0,
+            declaration_anchor_nodes: 0,
+            loop_anchor_nodes: 0,
+            visible_loop: false,
+            loop_origin_has_accesses: false,
+        };
+        inspection.inspect(statements, false, true, budget)?;
+        if inspection.loop_count != 1
+            || inspection.declaration_count != 1
+            || inspection.declaration_anchor_nodes != 1
+            || inspection.loop_anchor_nodes != 1
+            || !inspection.visible_loop
+            || !inspection.loop_origin_has_accesses
             || *statement_count == 0
         {
             continue;
@@ -3768,11 +4206,9 @@ pub(crate) fn prune_proved_iterator_ancestor_declarations(
                                 }
                             }
                         }
-                        if !removed {
-                            if let Some(finally_body) = finally_body {
-                                removed =
-                                    remove_one(finally_body, anchor, iterator_type, name, budget)?;
-                            }
+                        if !removed && let Some(finally_body) = finally_body {
+                            removed =
+                                remove_one(finally_body, anchor, iterator_type, name, budget)?;
                         }
                         removed
                     }

@@ -20,22 +20,32 @@
 //! class, no `Signature` anywhere) is the control for that reading: at the parent commit `dccd21c3`
 //! it renders `static Box b = new P1$Box;`, the whole argument list eaten.
 //!
-//! The tests below pin the fixed declarations whole, assert that no non-comment line of a fold
-//! render keeps a `$`-pool name (the fold's own contract: every reference to a folded member is
-//! re-spelled), and keep the patrol's `f3` instance-field degradation and the refusal markers byte
-//! for byte. The ignored replay strips the presentations the way the patrol's own stripped sources
-//! were made (comment lines dropped), compiles each anchor with the installed `javac --release 8`
-//! and, when a real javac 8 is present, with that one too, runs both under `-Xverify:all` and
-//! compares every answer with the fixture's own class files.
+//! The tests below pin the fixed declarations whole and keep the patrol's `f3` instance-field
+//! degradation, the method channels and the refusal markers byte for byte. The initializer's
+//! spelling follows the posture the PlainJar physical domain publishes a family in, so the file
+//! locks the two postures these four classes are in today:
 //!
-//! `SG` and `P1` compile as whole units, so their replay needs no edit beyond the strip. `MN` and
-//! `RG` do **not**: with the parse error gone their only remaining error is the nested `Hold<T>`'s
-//! own erasure pair (`T v;` projected beside `Hold(java.lang.Object arg1)`, whose `Signature` the
-//! projection domain refuses) — a pre-existing open item of that domain, present in the class's
-//! single-class presentation too, which this change does not touch. Their replay therefore
-//! hand-corrects that one pair (`Hold(java.lang.Object arg1)` → `Hold(T arg1)`) and compares the
-//! answer with the fixture's own run, so the change's field-initializer text is measured end to end
-//! without claiming the projection domain's gap.
+//! - `SG`/`P1` — `PreparedStatic { projection: Projected }`: the fold carries the nested
+//!   declaration under its source short name (`Hold`, `Box`) and re-spells every reference to it,
+//!   so no non-comment line of that unit keeps a `$`-pool name — a pool name left in it is
+//!   exactly the signature the eaten text left behind;
+//! - `MN`/`RG` — `Prepared { projection: Refused }`: the narrow channel's family, whose capture
+//!   and call proofs are not complete, so the root keeps the member's pool-spelled binary name
+//!   (`MN$Hold`, `RG$Hold`) for every reference the fold did not prove, and the child is published
+//!   as a class of its own.
+//!
+//! In both postures the static initializer is whole: `new MN$Hold((java.lang.Object) "a")`,
+//! `new Box(1)`.
+//!
+//! The ignored replay strips the presentations the way the patrol's own stripped sources were
+//! made (comment lines dropped), compiles each family with the installed `javac --release 8` and,
+//! when a real javac 8 is present, with that one too, runs both under `-Xverify:all` and compares
+//! every answer with the fixture's own class files. The units it compiles follow the report's
+//! projection state, and no source is edited by hand: a folded root already declares its member,
+//! and a second unit for the child would declare it twice (javac reads a top-level `SG$Hold` as a
+//! duplicate of `SG.Hold`); a refused root keeps the pool name, which is a legal top-level class
+//! name, so the child's own presentation — read from the same snapshot — is compiled beside the
+//! root as exactly that class.
 //!
 //! `project_static_fold_owner_texts` is private to `src/facade.rs`; this file names it in prose only.
 
@@ -288,43 +298,43 @@ fn zip_of(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
 // The presented texts, pinned whole (the p3 surface tests' own convention).
 // -------------------------------------------------------------------------------------------
 
-/// `MN.f1`/`MN.f2`: the patrol's broken declarations, now the bare-type correct form the instance
-/// field `f3` has always rendered — the constructor's erased descriptor, cast written out, the
-/// folded class spelled as the source nesting its declaration states. Both legs answer byte for
-/// byte.
-const MN_F1: &str = "    static Hold f1 = new Hold((java.lang.Object) \"a\");\n";
-const MN_F2: &str = "    static Hold f2 = new Hold((java.lang.Object) \"b\");\n";
+/// `MN.f1`/`MN.f2`: the patrol's broken declarations, now whole — the constructor's erased
+/// descriptor, cast written out — in the posture `MN` is published in: the fold projection is
+/// refused, so the member keeps its pool-spelled binary name. Both legs answer byte for byte.
+const MN_F1: &str = "    static MN$Hold f1 = new MN$Hold((java.lang.Object) \"a\");\n";
+const MN_F2: &str = "    static MN$Hold f2 = new MN$Hold((java.lang.Object) \"b\");\n";
 
 /// `MN.f3`: the instance field's own degradation path, byte for byte what it was before the change
 /// — its initializer stays in the constructor and never enters the declaration.
-const MN_F3: &str = "    Hold f3;\n";
+const MN_F3: &str = "    MN$Hold f3;\n";
 const MN_F3_CTOR: &str =
-    "        this.f3 = new Hold((java.lang.Object) java.lang.Integer.valueOf(5));\n";
+    "        this.f3 = new MN$Hold((java.lang.Object) java.lang.Integer.valueOf(5));\n";
 
-/// `RG.field`: the patrol's second anchor, same shape, same fix.
-const RG_FIELD: &str = "    static Hold field = new Hold((java.lang.Object) \"sf\");\n";
+/// `RG.field`: the patrol's second anchor, same shape, same fix, same posture.
+const RG_FIELD: &str = "    static RG$Hold field = new RG$Hold((java.lang.Object) \"sf\");\n";
 
 /// `RG.nested`: the nested diamond the patrol recorded as `new RG$Holdava.lang.Object) new
 /// RG$HolHold.lang.Object) java.lang.Integer.valueOf(5)))` — two argument prefixes eaten, one `)`
-/// too many. Re-spelled, both occurrences land where the scan stated them.
-const RG_NESTED: &str = "    static Hold nested = new Hold((java.lang.Object) new Hold((java.lang.Object) java.lang.Integer.valueOf(5)));\n";
+/// too many. Every occurrence now lands where the scan stated it.
+const RG_NESTED: &str = "    static RG$Hold nested = new RG$Hold((java.lang.Object) new RG$Hold((java.lang.Object) java.lang.Integer.valueOf(5)));\n";
 
 /// `RG.consume`'s local and `RG.newInner`'s returned construction: the method channels were never
 /// broken (they rewrite from the last edit backwards), and they stay exactly as they were.
-const RG_LOCAL: &str = "        Hold local3 = new RG().newInner();\n";
-const RG_NEW_INNER: &str = "        return new Hold((java.lang.Object) \"in\");\n";
+const RG_LOCAL: &str = "        RG$Hold local3 = new RG().newInner();\n";
+const RG_NEW_INNER: &str = "        return new RG$Hold((java.lang.Object) \"in\");\n";
 
 /// `SG` — this change's compile-clean anchor: the same refused static generic fields as `MN`, over
-/// a nested `Hold<T>` whose members carry no `Signature` at all.
+/// a nested `Hold<T>` whose members carry no `Signature` at all; its family folds, so the short
+/// name is the fold's spelling.
 const SG_F1: &str = "    static Hold f1 = new Hold((java.lang.Object) \"a\");\n";
 const SG_F2: &str = "    static Hold f2 = new Hold((java.lang.Object) \"b\");\n";
 const SG_F3: &str = "    Hold f3;\n";
 
 /// `P1` — the mechanism's non-generic control: `static Box b = new Box(1);` at the parent commit
-/// rendered as `static Box b = new P1$Box;`.
+/// rendered as `static Box b = new P1$Box;`. Its family folds too.
 const P1_B: &str = "    static Box b = new Box(1);\n";
 
-/// The projection refusal the change keeps verbatim: the field `Signature` is still refused, and
+/// The projection refusals the change keeps verbatim: the field `Signature` is still refused, and
 /// the comment still states why. The initializer text moves; the refusal does not.
 const MN_REFUSAL_F1: &str = "// jarde: field Signature projection refused for `f1LMN$Hold;`: unsupported (field_generic_body_unproved): a same-class Fieldref names this field and descriptor";
 const MN_REFUSAL_F2: &str = "// jarde: field Signature projection refused for `f2LMN$Hold;`: unsupported (field_generic_body_unproved): a same-class Fieldref names this field and descriptor";
@@ -332,6 +342,10 @@ const MN_REFUSAL_F3: &str = "// jarde: field Signature projection refused for `f
 const RG_REFUSAL_FIELD: &str = "// jarde: field Signature projection refused for `fieldLRG$Hold;`: unsupported (field_generic_body_unproved): a same-class Fieldref names this field and descriptor";
 const RG_REFUSAL_NESTED: &str = "// jarde: field Signature projection refused for `nestedLRG$Hold;`: unsupported (field_generic_body_unproved): a same-class Fieldref names this field and descriptor";
 const RG_REFUSAL_NAMES: &str = "// jarde: field Signature projection refused for `namesLjava/util/List;`: unsupported (field_generic_body_unproved): a same-class Fieldref names this field and descriptor";
+/// `RG`'s two method `Signature` refusals, untouched the same way: the generic method's body is not
+/// a direct parameter return, and the returned nested type has no unambiguous source spelling.
+const RG_REFUSAL_PICK: &str = "// jarde: generic Signature projection refused for `pick(Ljava/lang/Comparable;Ljava/lang/Comparable;)Ljava/lang/Comparable;`: unsupported (generic_source_shape_unproved): the recovered AST/SSA body is not a direct parameter return";
+const RG_REFUSAL_NEW_INNER: &str = "// jarde: generic Signature projection refused for `newInner()LRG$Hold;`: unsupported (generic_source_shape_unproved): class name has no unambiguous Java source spelling";
 
 /// Every residue the patrol's samples carried: the `Holdava` entanglement the acceptance names,
 /// and the nested form's `Hold.lang.Object` fragment.
@@ -345,20 +359,122 @@ const PINNED_DECLARATIONS: &[(&str, &[&str])] = &[
     ("P1", &[P1_B]),
 ];
 
+/// The posture a family is published in, which is what its initializer's spelling follows: the
+/// name the root's text spells the nested class as is the posture's own name.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Posture {
+    /// `PreparedStatic { projection: Projected }`: the root's text carries the nested declaration
+    /// under its source short name.
+    Folded { member: &'static str },
+    /// `Prepared { projection: Refused }`: the root keeps the member's pool-spelled binary name,
+    /// and the child is published as a class of its own.
+    PoolSpelled { child: &'static str },
+}
+
+/// The posture each fixture is in, by the class the tests read it as.
+const POSTURES: &[(&str, Posture)] = &[
+    ("MN", Posture::PoolSpelled { child: "MN$Hold" }),
+    ("RG", Posture::PoolSpelled { child: "RG$Hold" }),
+    ("SG", Posture::Folded { member: "Hold" }),
+    ("P1", Posture::Folded { member: "Box" }),
+];
+
+fn posture_of(class: &str) -> Posture {
+    POSTURES
+        .iter()
+        .find(|(name, _)| *name == class)
+        .expect("every fixture states its posture")
+        .1
+}
+
+/// The report's member family **is** the posture stated for its class, read from the report
+/// itself: the family state, its projection, and the one member or child it names. A refused
+/// family's child is also the class the same snapshot publishes on its own, so a caller may read
+/// the child's unit by name. Returns the posture once it is verified.
+fn assert_posture(
+    snapshot: &ArtifactSnapshot,
+    report: &ClassSourceReport,
+    class: &str,
+    leg: &str,
+) -> Posture {
+    let posture = posture_of(class);
+    match (posture, &report.member_family) {
+        (
+            Posture::Folded { member },
+            ClassSourceMemberFamily::PreparedStatic {
+                members,
+                projection: ClassSourceMemberProjection::Projected { .. },
+            },
+        ) => {
+            assert_eq!(
+                members.len(),
+                1,
+                "`{class}` on {leg}: the folded family names its one member"
+            );
+            assert_eq!(
+                members[0].relation.simple_name, member,
+                "`{class}` on {leg}: the folded member's source name moved"
+            );
+            // The declaration itself, `class Hold<T>` or `class Box`, with the name ending where
+            // the declaration states it (not `class Holder`).
+            let declared = report
+                .text
+                .match_indices(&format!("class {member}"))
+                .any(|(at, _)| {
+                    report.text[at + 6 + member.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|next| !(next.is_alphanumeric() || next == '_' || next == '$'))
+                });
+            assert!(
+                declared,
+                "`{class}` on {leg}: the folded root does not carry its member's declaration:\n{}",
+                report.text
+            );
+        }
+        (
+            Posture::PoolSpelled { child },
+            ClassSourceMemberFamily::Prepared {
+                relation,
+                child: family_child,
+                projection: ClassSourceMemberProjection::Refused { .. },
+                ..
+            },
+        ) => {
+            assert_eq!(
+                format!("{class}${}", relation.simple_name),
+                child,
+                "`{class}` on {leg}: the refused family's child moved"
+            );
+            let independent = presented(snapshot, child);
+            assert_eq!(
+                independent.text, family_child.text,
+                "`{child}` on {leg}: the family's child and the class published on its own differ"
+            );
+        }
+        (posture, family) => {
+            panic!("`{class}` on {leg} is published as {family:?}, not in the posture {posture:?}")
+        }
+    }
+    posture
+}
+
 // -------------------------------------------------------------------------------------------
-// The broken text is gone, and the fold's own spelling contract holds.
+// The broken text is gone, in both postures, and each posture's own spelling contract holds.
 // -------------------------------------------------------------------------------------------
 
-/// Every fixture's presentation is legal text on both legs: the pinned declarations are the ones
-/// the scan meant, no residue of the broken forms survives, and no non-comment line keeps a
-/// `$`-pool name — the fold re-spells every reference to a folded member, so a pool name left in
-/// the unit is exactly the signature the eaten text left behind.
+/// Every fixture's presentation is in the posture this file locks, on both legs; the pinned
+/// declarations are the ones the scan meant; and no residue of the broken forms survives. A folded
+/// unit keeps no `$`-pool name in any non-comment line — the fold re-spells every reference to a
+/// folded member, so a pool name left in that unit is exactly the signature the eaten text left
+/// behind. A refused root keeps the pool name by contract, so that check is the folded posture's.
 #[test]
 fn the_broken_text_is_gone_on_both_legs() {
     for leg in LEGS {
         for &class in CLASSES {
             let snapshot = open(&leg.fixture(class));
             let report = presented(&snapshot, class);
+            let posture = assert_posture(&snapshot, &report, class, leg.label);
             let (_, pinned) = PINNED_DECLARATIONS
                 .iter()
                 .find(|(name, _)| *name == class)
@@ -379,16 +495,18 @@ fn the_broken_text_is_gone_on_both_legs() {
                     report.text
                 );
             }
-            for line in report
-                .text
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("//"))
-            {
-                assert!(
-                    !line.contains('$'),
-                    "`{class}` on {} keeps a folded member's pool name in its unit: {line:?}",
-                    leg.label
-                );
+            if let Posture::Folded { .. } = posture {
+                for line in report
+                    .text
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                {
+                    assert!(
+                        !line.contains('$'),
+                        "`{class}` on {} keeps a folded member's pool name in its unit: {line:?}",
+                        leg.label
+                    );
+                }
             }
         }
     }
@@ -419,7 +537,13 @@ fn the_refusals_and_the_instance_field_control_survive() {
 
         let snapshot = open(&leg.fixture("RG"));
         let report = presented(&snapshot, "RG");
-        for refusal in [RG_REFUSAL_FIELD, RG_REFUSAL_NESTED, RG_REFUSAL_NAMES] {
+        for refusal in [
+            RG_REFUSAL_FIELD,
+            RG_REFUSAL_NESTED,
+            RG_REFUSAL_NAMES,
+            RG_REFUSAL_PICK,
+            RG_REFUSAL_NEW_INNER,
+        ] {
             assert!(
                 report.text.contains(refusal),
                 "`RG` on {} lost the refusal comment {refusal:?}:\n{}",
@@ -529,12 +653,16 @@ fn javac8() -> Option<PathBuf> {
     default.is_file().then_some(default)
 }
 
-/// Compile one replay's stripped unit: the installed javac under `--release 8`, or a real javac 8
-/// (whose default target is Java 8, and which has no `--release` flag). The unit is written under
-/// the class's own name, which is what a public class's declaration requires.
-fn compile_with(javac: &Path, release_8: bool, directory: &Path, class: &str, source: &str) {
-    let path = directory.join(format!("{class}.java"));
-    fs::write(&path, source).expect("the stripped unit is written");
+/// Compile one replay's stripped units together: the installed javac under `--release 8`, or a real
+/// javac 8 (whose default target is Java 8, and which has no `--release` flag). Each unit is
+/// written under its own class name, which is what a class declaration requires of its file.
+fn compile_with(javac: &Path, release_8: bool, directory: &Path, units: &[(&str, &str)]) {
+    let mut paths = Vec::with_capacity(units.len());
+    for (name, source) in units {
+        let path = directory.join(format!("{name}.java"));
+        fs::write(&path, source).expect("the stripped unit is written");
+        paths.push(path);
+    }
     let mut command = Command::new(javac);
     if release_8 {
         command.args(["--release", "8"]);
@@ -543,14 +671,18 @@ fn compile_with(javac: &Path, release_8: bool, directory: &Path, class: &str, so
         .arg("-Xlint:-options")
         .arg("-d")
         .arg(directory)
-        .arg(&path)
+        .args(&paths)
         .output()
         .expect("the named javac runs");
     assert!(
         output.status.success(),
         "javac rejected the presented text:\n{}\n{}",
         String::from_utf8_lossy(&output.stderr),
-        source
+        units
+            .iter()
+            .map(|(name, source)| format!("// {name}.java\n{source}"))
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 
@@ -588,29 +720,45 @@ fn compilers() -> Vec<(String, PathBuf, bool)> {
     compilers
 }
 
-/// The nested `Hold<T>`'s own erasure pair, hand-corrected for the two anchors that carry it: the
-/// field `Signature` is projected (`T v;`) while the constructor's is refused
-/// (`ordinary_generic_source_unproved`), so `this.v = arg1;` is `Object` into `T`. That pair is the
-/// projection domain's own open item — present in the class's single-class presentation too — and
-/// this change does not touch it; correcting it here is what makes the change's own text
-/// measurable end to end.
-fn with_the_projection_gap_corrected(text: &str) -> String {
-    let corrected = text.replace(
-        "        Hold(java.lang.Object arg1) {\n",
-        "        Hold(T arg1) {\n",
-    );
-    assert!(
-        corrected != text,
-        "the anchor's nested constructor carries the erasure pair this replay corrects:\n{text}"
-    );
-    corrected
+/// One presentation with every `//` comment line dropped — the strip the patrols' own stripped
+/// sources were made by.
+fn stripped(text: &str) -> String {
+    comment_lines_dropped(text).join("\n") + "\n"
 }
 
-/// Every stripped anchor answers what its own class answers, on both compiler legs this machine
-/// holds: `SG`'s and `P1`'s whole-class presentations compile as one unit and are compared with
-/// the fixture's own run, and `MN`/`RG` are compared the same way after the one out-of-scope
-/// erasure pair is hand-corrected. `MN`'s own class prints `ab5` — the values `SG` prints too, so
-/// the anchor's behavior is measured on the same string through a class that compiles whole.
+/// The units one replay compiles, chosen by the report's projection state once [`assert_posture`]
+/// has verified it. A folded root carries its member's declaration, so no child unit is added:
+/// javac reads a top-level `SG$Hold` as a second declaration of `SG.Hold` and stops on the
+/// duplicate. A refused root keeps the pool name, which is a legal top-level class name, so the
+/// child's own presentation — read from the same snapshot — is compiled beside it as that class.
+/// Nothing is edited by hand: each unit is the text the engine generated, stripped.
+fn replay_units(
+    snapshot: &ArtifactSnapshot,
+    class: &str,
+    report: &ClassSourceReport,
+    posture: Posture,
+) -> Vec<(String, String)> {
+    let mut units = vec![(class.to_owned(), stripped(&report.text))];
+    match posture {
+        Posture::Folded { .. } => {}
+        Posture::PoolSpelled { child } => {
+            let independent = presented(snapshot, child);
+            assert!(
+                independent.text.contains(&format!("class {child}<T>")),
+                "`{child}`'s own presentation does not declare it as the generic class:\n{}",
+                independent.text
+            );
+            units.push((child.to_owned(), stripped(&independent.text)));
+        }
+    }
+    units
+}
+
+/// Every stripped family answers what its own class answers, on both compiler legs this machine
+/// holds: `SG`'s and `P1`'s folded presentations compile as one unit, `MN`'s and `RG`'s refused
+/// roots compile beside their independently published `Hold` classes, and each run is compared
+/// with the fixture's own. `MN`'s own class prints `ab5` — the values `SG` prints too, so the
+/// anchor's behavior is measured on the same string through both postures.
 #[test]
 #[ignore = "needs a JDK on PATH: it strips the class-source comment lines, compiles the text with \
             the installed javac --release 8 (and with a real javac 8 when one is present) and runs \
@@ -669,25 +817,24 @@ fn every_stripped_anchor_answers_what_its_class_answers() {
         for &class in CLASSES {
             let snapshot = open(&leg.fixture(class));
             let report = presented(&snapshot, class);
-            let stripped = comment_lines_dropped(&report.text).join("\n") + "\n";
+            let posture = assert_posture(&snapshot, &report, class, leg.label);
+            let units = replay_units(&snapshot, class, &report, posture);
             assert!(
-                stripped.contains(&format!("public class {class}")),
+                units[0].1.contains(&format!("public class {class} ")),
                 "the strip lost the class declaration on {}",
                 leg.label
             );
-            let unit = match class {
-                // The two anchors whose nested constructor keeps the projection domain's erasure
-                // pair; the two controls compile as they are rendered.
-                "MN" | "RG" => with_the_projection_gap_corrected(&stripped),
-                _ => stripped,
-            };
+            let units: Vec<(&str, &str)> = units
+                .iter()
+                .map(|(name, source)| (name.as_str(), source.as_str()))
+                .collect();
             for (label, javac, release_8) in compilers() {
                 let directory = TempDir::new(&format!(
                     "{}-{class}-{}",
                     leg.label.replace(' ', "-"),
                     javac.display()
                 ));
-                compile_with(&javac, release_8, directory.path(), class, &unit);
+                compile_with(&javac, release_8, directory.path(), &units);
                 assert_eq!(
                     run(directory.path(), class),
                     answer_of(class),

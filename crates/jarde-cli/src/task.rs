@@ -42,17 +42,20 @@
 use crate::ErrorResponse;
 use clap::{ArgAction, Args, Subcommand, ValueEnum};
 use jarde::{
-    ArtifactInput, ArtifactSnapshot, BodyRef, Budget, BudgetOverride, BytecodeRange,
-    ClassNameQuery, ClassRef, ClassSourceReport, ClassSourceRequest, ClassViewReport,
-    ClassViewRequest, CompositeProjectionPolicy, CompositeQueryCursor, CompositeQueryRequest,
-    CompositeRecoveryStage, CompositeRecoveryTarget, CompositeResolutionStage, CompositeSourceMode,
-    ConsumerKind, ConsumerSchema, CountedBudgetDimension, Engine, EnvironmentPolicy,
-    EnvironmentRequest, Error, ExecutionReport, JvmBytes, LayoutMode, LoadRoot, LoaderId,
-    MethodOperationRequest, MethodRecoveryReport, MethodRef, MultiReleasePolicy, OperationOutcome,
-    PhysicalDefinitionId, PhysicalScope, PhysicalView, QueryRelation, QueryRequest, QueryTarget,
-    RecoveryEvidenceKind, RecoveryEvidenceRequest, ReferenceGrouping, ReferenceSource,
-    RuntimeProfile, SourceTarget, SourceTreePathPolicy, SourceTreeRequest, SymbolRef,
-    UsageSnapshot, resolver::DispatchScope, task_budget,
+    ArtifactInput, ArtifactKind, ArtifactSnapshot, BOOT_LOADER_ID, BodyRef, Budget, BudgetOverride,
+    BytecodeRange, ClassFilterBasis, ClassListingFilter, ClassListingPage, ClassNameQuery,
+    ClassRef, ClassSourceReport, ClassSourceRequest, ClassViewReport, ClassViewRequest,
+    CompositeProjectionPolicy, CompositeQueryCursor, CompositeQueryRequest, CompositeRecoveryStage,
+    CompositeRecoveryTarget, CompositeResolutionStage, CompositeSourceMode, ConsumerKind,
+    ConsumerSchema, CountedBudgetDimension, EmissionStyle, Engine, EnvironmentPolicy,
+    EnvironmentRequest, Error, ExecutionReport, FocusRecoveryMode, FocusSeed, FocusSession,
+    FocusSessionConfig, FocusStrategy, FocusWindow, FocusWindowBudget, JvmBytes, LayoutMode,
+    LoadRoot, LoaderId, MethodDisassemblyReport, MethodOperationRequest, MethodRecoveryReport,
+    MethodRef, MultiReleasePolicy, OperationOutcome, PhysicalDefinitionId, PhysicalScope,
+    PhysicalView, QueryRelation, QueryRequest, QueryTarget, RecoveryEvidenceKind,
+    RecoveryEvidenceRequest, ReferenceGrouping, ReferenceSource, RuntimeProfile, SourceTarget,
+    SourceTreePathPolicy, SourceTreeRequest, SymbolRef, TerminationReason, UsageSnapshot,
+    resolver::DispatchScope, task_budget, task_limits,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -61,7 +64,6 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::slice;
 
 /// The exit status of a command whose report executed completely.
 pub const EXIT_COMPLETE: u8 = 0;
@@ -120,6 +122,12 @@ pub(crate) enum Command {
     /// members came from, one `method_bodies` attempt each, and a body nobody asked for is not read
     /// at all.
     ClassView(ClassView),
+    /// Symbolically disassemble one method's bytecode with resolved symbols and jump targets.
+    ///
+    /// Library entry: `Engine::disassemble_method` — binds the class once, resolves the method
+    /// without invoking IR or Java decompilation, and prints the rendered disassembly text in
+    /// `--format text` (or the structured report in `--format json`).
+    Disassemble(Disassemble),
     /// Recover one method's Java presentation.
     ///
     /// Library entry: `Engine::recover_target` — one analysis run under the operation's own stage
@@ -153,6 +161,11 @@ pub(crate) enum Command {
     /// Library entry: `Engine::export_source_tree` — zero separate scheduler or recoverer in the
     /// CLI adapter.
     SourceTree(SourceTree),
+    /// Focus on one class or method hot region: bounded neighborhood closure, header-only boundary
+    /// frontier, method-windowed lazy recovery, and optional hot-region `.java` export.
+    ///
+    /// Library entry: `FocusSession::focus` / `FocusSession::export_hot_region`.
+    Focus(Focus),
 }
 
 /// The parameters every task command carries.
@@ -174,9 +187,9 @@ struct Common {
     scope: Option<String>,
     /// One budget override, `dimension=limit`, repeatable.
     ///
-    /// The five dimensions a task request may override are `output_bytes`, `elapsed_millis`,
-    /// `result_items`, `class_headers` and `method_bodies`; every other dimension keeps its bounded
-    /// default. An unknown dimension or a zero limit is a usage error, never a silent default.
+    /// Any of the 16 overridable dimensions (the 15 counted dimensions and `elapsed_millis`) may be
+    /// replaced; every other dimension keeps its command's bounded default. An unknown dimension or
+    /// a zero limit is a usage error, never a silent default.
     #[arg(long = "budget", value_name = "DIMENSION=LIMIT", action = ArgAction::Append)]
     budget: Vec<String>,
     /// The output format: `text` renders the report's content to standard output and its
@@ -209,6 +222,25 @@ enum Evidence {
     Candidates,
 }
 
+/// Which name source class listing filters match against.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum MatchBasisArg {
+    /// Match against each candidate's logical internal name derived from its archive path
+    /// (default; skips reading headers for filtered-out and out-of-page candidates).
+    Path,
+    /// Match against each class's declared `this_class` internal name read from its header.
+    Declared,
+}
+
+impl MatchBasisArg {
+    fn into_library(self) -> ClassFilterBasis {
+        match self {
+            Self::Path => ClassFilterBasis::CandidatePath,
+            Self::Declared => ClassFilterBasis::DeclaredName,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct ListClasses {
     #[command(flatten)]
@@ -216,6 +248,25 @@ pub(crate) struct ListClasses {
     /// The evidence level this listing reads at.
     #[arg(long, value_enum, default_value = "declarations")]
     evidence: Evidence,
+    /// Filter classes whose internal name starts with PREFIX (`.` normalized to `/`).
+    #[arg(long, value_name = "PREFIX")]
+    prefix: Option<String>,
+    /// Filter classes directly in PACKAGE (`.` normalized to `/`; empty string matches the default
+    /// package).
+    #[arg(long, value_name = "PACKAGE")]
+    package: Option<String>,
+    /// Filter classes whose internal name contains SUBSTR (case-sensitive).
+    #[arg(long, value_name = "SUBSTR")]
+    contains: Option<String>,
+    /// Name source to match filters against (`path` or `declared`).
+    #[arg(long, value_enum, default_value = "path")]
+    match_basis: MatchBasisArg,
+    /// Number of matching classes to skip before collecting this page.
+    #[arg(long, value_name = "COUNT", default_value_t = 0)]
+    offset: usize,
+    /// Maximum number of matching classes to return in this page (must be >= 1).
+    #[arg(long, value_name = "COUNT")]
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -295,6 +346,21 @@ enum SourceTreePathPolicyArg {
     RefuseCollision,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum EmissionStyleArg {
+    Ergonomic,
+    Canonical,
+}
+
+impl EmissionStyleArg {
+    fn into_library(self) -> EmissionStyle {
+        match self {
+            Self::Ergonomic => EmissionStyle::Ergonomic,
+            Self::Canonical => EmissionStyle::Canonical,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct SourceTree {
     #[command(flatten)]
@@ -315,6 +381,85 @@ pub(crate) struct SourceTree {
     path_policy: SourceTreePathPolicyArg,
     /// Optional path to write the JSON manifest file using `create_new` (in addition to normal
     /// command output).
+    #[arg(long, value_name = "FILE")]
+    manifest: Option<PathBuf>,
+    /// How many class tasks run concurrently within each nesting wave: `auto` or a positive count.
+    #[arg(long, value_name = "auto|N", default_value = "auto")]
+    jobs: String,
+    /// Java source presentation style: `ergonomic` (imports + bit-exact decimal floats) or
+    /// `canonical` (exact proof-anchored FQCNs, hex floats, and provenance banners).
+    #[arg(long, value_enum, default_value = "ergonomic")]
+    style: EmissionStyleArg,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum FocusDirectionArg {
+    /// Foreground-fast closure: hierarchy + outgoing calls (zero full-JAR scan).
+    Foreground,
+    /// Inheritance / enclosing / nest / permitted-subclass neighborhood only.
+    Hierarchy,
+    /// Outgoing constant-pool or method-windowed callee neighborhood only.
+    Outgoing,
+    /// Incoming reverse references accelerated by 256-byte `CpBloom`.
+    Incoming,
+    /// Full neighborhood: hierarchy + outgoing + incoming reverse references.
+    Both,
+    /// Hierarchy + same-package sibling classes.
+    Package,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum FocusRecoveryArg {
+    None,
+    Methods,
+    Classes,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct Focus {
+    #[command(flatten)]
+    common: Common,
+    #[command(flatten)]
+    source: SourceArgs,
+    #[command(flatten)]
+    environment: EnvironmentArgs,
+    /// Seed class name (`a/b/C` or `a.b.C`).
+    #[arg(long, value_name = "NAME")]
+    class_name: String,
+    /// Optional seed method name (activates method-windowed outgoing scan & lazy method recovery).
+    #[arg(long, value_name = "NAME")]
+    method: Option<String>,
+    /// Optional exact JVM method descriptor (requires `--method`).
+    #[arg(long, value_name = "DESCRIPTOR")]
+    descriptor: Option<String>,
+    /// Expansion direction preset.
+    #[arg(long, value_enum, default_value = "foreground")]
+    direction: FocusDirectionArg,
+    /// Opt in to same-class self-referencing method call and field reference edges.
+    #[arg(long)]
+    include_same_class: bool,
+    /// Opt in to deterministic external (out-of-snapshot) class/member symbol summaries.
+    #[arg(long)]
+    include_external: bool,
+    /// Expansion hop depth for neighborhood closure.
+    #[arg(long, default_value_t = 1)]
+    depth: u32,
+    /// Maximum core classes included in the hot region.
+    #[arg(long, default_value_t = 16)]
+    max_classes: usize,
+    /// Maximum header-only boundary classes attached to the hot region.
+    #[arg(long, default_value_t = 64)]
+    max_boundary: usize,
+    /// Lazy recovery depth inside the hot region (`none`, `methods`, `classes`).
+    #[arg(long, value_enum, default_value = "none")]
+    recover: FocusRecoveryArg,
+    /// Java source presentation style when recovering whole classes (`ergonomic` or `canonical`).
+    #[arg(long, value_enum, default_value = "ergonomic")]
+    style: EmissionStyleArg,
+    /// Optional output directory to export ONLY this hot region's recovered `.java` files.
+    #[arg(long, value_name = "DIR")]
+    output_dir: Option<PathBuf>,
+    /// Optional path to write the JSON manifest file using `create_new`.
     #[arg(long, value_name = "FILE")]
     manifest: Option<PathBuf>,
 }
@@ -425,6 +570,30 @@ pub(crate) struct ClassView {
 }
 
 #[derive(Debug, Args)]
+pub(crate) struct Disassemble {
+    #[command(flatten)]
+    common: Common,
+    /// The class to inspect: a name (`a/b/C`, a class file's internal name, or `a.b.C`,
+    /// source-style dotted), or the physical definition identity a listing printed as a JSON
+    /// document (or `@FILE`).
+    ///
+    /// The two are told apart by their first byte and nothing else: a value that starts with `{` or
+    /// `@` is the identity document, and anything else is a name. A name matching several physical
+    /// definitions is answered with every candidate and disassembles nothing (exit 3).
+    #[arg(long, value_name = "NAME|JSON")]
+    class: String,
+    /// The method's raw name, as the listing printed it (for example `main`, `<init>`, `<clinit>`).
+    #[arg(long, value_name = "NAME")]
+    method: String,
+    /// The method's raw JVM descriptor, byte for byte (for example `([Ljava/lang/String;)V`).
+    ///
+    /// Optional: a name declared with several descriptors is answered with those candidates instead
+    /// of guessing an overload (exit 3).
+    #[arg(long, value_name = "DESCRIPTOR")]
+    descriptor: Option<String>,
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct ClassSource {
     #[command(flatten)]
     source: SourceArgs,
@@ -441,6 +610,10 @@ pub(crate) struct ClassSource {
     /// definitions is answered with every candidate and presents nothing (exit 3).
     #[arg(long, value_name = "NAME|JSON")]
     class: String,
+    /// Java source presentation style (`canonical` by default; `ergonomic` enables safe imports
+    /// and readability simplifications without canonical source-map offsets).
+    #[arg(long, value_enum, default_value = "canonical")]
+    style: EmissionStyleArg,
     #[command(flatten)]
     environment: EnvironmentArgs,
 }
@@ -469,6 +642,10 @@ pub(crate) struct Recover {
     /// of an elected overload.
     #[arg(long, value_name = "DESCRIPTOR")]
     descriptor: Option<String>,
+    /// Java source presentation style (`canonical` by default; `ergonomic` enables import-free
+    /// method-local readability simplifications without canonical source-map offsets).
+    #[arg(long, value_enum, default_value = "canonical")]
+    style: EmissionStyleArg,
     #[command(flatten)]
     environment: EnvironmentArgs,
 }
@@ -476,7 +653,7 @@ pub(crate) struct Recover {
 /// Output language options belong only to source-bearing commands.
 #[derive(Debug, Args)]
 pub(crate) struct SourceArgs {
-    /// Java source syntax to emit (7 or 8); does not select runtime classes or APIs.
+    /// Java source syntax to emit (7, 8, 17, or 21); does not select runtime classes or APIs.
     #[arg(long, value_name = "RELEASE", default_value = "8")]
     source_target: u16,
 }
@@ -625,9 +802,32 @@ pub(crate) struct EnvironmentArgs {
     /// The loader that owns the request's one domain.
     #[arg(long, default_value = "app")]
     loader: String,
+    /// Explicit boot JAR/ZIP archive(s) mounted as the `ParentFirst` `"boot"` parent domain;
+    /// repeatable and ordered. Never probes `JAVA_HOME` or auto-discovers host files.
+    #[arg(
+        long = "boot-jar",
+        value_name = "PATH",
+        action = ArgAction::Append,
+        conflicts_with = "boot_jmods"
+    )]
+    boot_jars: Vec<PathBuf>,
+    /// Explicit JDK `.jmod` archive(s) mounted as the `ParentFirst` `"boot"` parent domain under
+    /// their `classes/` root; repeatable and ordered. Never probes `JAVA_HOME` or auto-discovers
+    /// host files.
+    #[arg(
+        long = "boot-jmod",
+        value_name = "PATH",
+        action = ArgAction::Append,
+        conflicts_with = "boot_jars"
+    )]
+    boot_jmods: Vec<PathBuf>,
 }
 
 impl EnvironmentArgs {
+    pub(crate) fn has_boot_archives(&self) -> bool {
+        !self.boot_jars.is_empty() || !self.boot_jmods.is_empty()
+    }
+
     /// The load positions `--policy explicit-classpath` takes, in the order they were declared.
     ///
     /// Two spellings, one declaration: repeated single documents, or one document that is an array of
@@ -820,6 +1020,11 @@ enum Plane {
     Ambiguous,
     /// The report stopped: `Partial`, `Cancelled` or `Failed`, with whatever prefix it published.
     Incomplete,
+    /// Source-tree only: the library execution already stopped on a budget.
+    ///
+    /// The exit is incomplete. A later refusal to fund the main document keeps that status.
+    /// Other commands never bind this plane, so their unfunded documents stay usage refusals.
+    BudgetStop,
 }
 
 impl Answer {
@@ -857,7 +1062,7 @@ impl Answer {
         match self.plane {
             Plane::Complete => ExitCode::from(EXIT_COMPLETE),
             Plane::Ambiguous => ExitCode::from(EXIT_AMBIGUOUS),
-            Plane::Incomplete => ExitCode::from(EXIT_INCOMPLETE),
+            Plane::Incomplete | Plane::BudgetStop => ExitCode::from(EXIT_INCOMPLETE),
         }
     }
 }
@@ -877,18 +1082,48 @@ pub(crate) struct Opened {
 }
 
 impl Opened {
-    /// Opens one artifact under the task budget the parameters declare.
-    ///
-    /// This is the one place the adapter binds content: it opens `input` and hands *that* snapshot to
-    /// the library, exactly as the legacy operations do. Nothing else about a request is derived here
-    /// — the scope is the caller's, and every target identity is the library's own.
+    /// Opens one artifact under the single-request task budget the parameters declare.
     pub(crate) fn open(
         input: &Path,
         scope: Option<&str>,
         overrides: &[String],
     ) -> Result<Self, Failure> {
         let overrides = budget_overrides(overrides)?;
-        let mut budget = task_budget(&overrides)?;
+        let budget = task_budget(&overrides)?;
+        Self::open_with_budget(input, scope, budget)
+    }
+
+    /// Opens one artifact under the single-request task budget with bounded retention attached for
+    /// explicit `--boot-jar` / `--boot-jmod` runs.
+    pub(crate) fn open_with_boot(
+        input: &Path,
+        scope: Option<&str>,
+        overrides: &[String],
+    ) -> Result<Self, Failure> {
+        let overrides = budget_overrides(overrides)?;
+        let budget = crate::export::task_cli_boot_budget(&overrides)
+            .map_err(|error| Failure::refused(error, UsageSnapshot::default()))?;
+        Self::open_with_budget(input, scope, budget)
+    }
+
+    /// Opens one artifact under the whole-artifact bulk budget (with bounded retention) and any
+    /// caller `--budget` overrides applied on top.
+    pub(crate) fn open_bulk(
+        input: &Path,
+        scope: Option<&str>,
+        overrides: &[String],
+    ) -> Result<Self, Failure> {
+        let overrides = budget_overrides(overrides)?;
+        let budget = crate::export::bulk_cli_budget(&overrides)
+            .map_err(|error| Failure::refused(error, UsageSnapshot::default()))?;
+        Self::open_with_budget(input, scope, budget)
+    }
+
+    fn open_with_budget(
+        input: &Path,
+        scope: Option<&str>,
+        mut budget: Budget,
+    ) -> Result<Self, Failure> {
         let engine = Engine::new();
         let opened = engine.open(ArtifactInput::Path(input.to_path_buf()), &mut budget);
         let snapshot = opened.map_err(|error| Failure::refused(error, budget.usage()))?;
@@ -912,6 +1147,8 @@ struct Session {
     scope: PhysicalScope,
     budget: Budget,
     common: Common,
+    /// Source-tree creates its named report with `create_new`. Other commands replace.
+    exclusive_output: bool,
 }
 
 impl Session {
@@ -924,7 +1161,48 @@ impl Session {
             scope: opened.scope,
             budget: opened.budget,
             common,
+            exclusive_output: false,
         })
+    }
+
+    /// Opens one artifact under the single-request task budget, attaching bounded retention only
+    /// when explicit `--boot-jar` / `--boot-jmod` archives are declared.
+    fn open_for_boot(common: Common, has_boot: bool) -> Result<Self, Failure> {
+        let opened = if has_boot {
+            Opened::open_with_boot(&common.input, common.scope.as_deref(), &common.budget)?
+        } else {
+            Opened::open(&common.input, common.scope.as_deref(), &common.budget)?
+        };
+        Ok(Self {
+            engine: opened.engine,
+            snapshot: opened.snapshot,
+            scope: opened.scope,
+            budget: opened.budget,
+            common,
+            exclusive_output: false,
+        })
+    }
+
+    /// Opens one artifact under the whole-artifact bulk budget (with bounded retention).
+    fn open_bulk(common: Common) -> Result<Self, Failure> {
+        let opened = Opened::open_bulk(&common.input, common.scope.as_deref(), &common.budget)?;
+        Ok(Self {
+            engine: opened.engine,
+            snapshot: opened.snapshot,
+            scope: opened.scope,
+            budget: opened.budget,
+            common,
+            exclusive_output: false,
+        })
+    }
+
+    fn bind_environment(
+        &mut self,
+        declaration: &Declaration,
+    ) -> Result<(EnvironmentRequest, Vec<ArtifactSnapshot>), Failure> {
+        declaration
+            .bind_with_boot(&self.engine, &self.snapshot, &self.scope, &mut self.budget)
+            .map_err(|error| Failure::refused(error, self.budget.usage()))
     }
 
     /// One library call, with the budget's own usage attached to a refusal.
@@ -965,9 +1243,18 @@ impl Session {
                     .charge(CountedBudgetDimension::OutputBytes, length)
             });
         if let Err(error) = funded {
-            return Err(Failure::refused(error, self.budget.usage()));
+            // `Budget::check` polls first. An exhausted `OutputBytes` count reports the remaining
+            // allowance and nothing about the library run, so the plane bound before this charge
+            // is what decides the status. Only a source-tree budget stop stays incomplete; every
+            // other unfunded document remains a usage refusal.
+            let mut failure = Failure::refused(error, self.budget.usage());
+            if matches!(answer.plane, Plane::BudgetStop) {
+                failure.status = answer.exit();
+            }
+            return Err(failure);
         }
         match &self.common.output {
+            Some(path) if self.exclusive_output => write_new_output(path, rendered)?,
             Some(path) => write_file(path, rendered)?,
             None => write_stream(&mut io::stdout().lock(), "cli_write_stdout", rendered)?,
         }
@@ -1002,31 +1289,72 @@ fn dispatch(command: Command) -> Result<Dispatched, Failure> {
         Command::ListMembers(args) => Ok(list_members(args)?.into()),
         Command::References(args) => Ok(references(args)?.into()),
         Command::ClassView(args) => Ok(class_view(args)?.into()),
+        Command::Disassemble(args) => Ok(disassemble(args)?.into()),
         Command::Recover(args) => Ok(recover(args)?.into()),
         Command::ClassSource(args) => Ok(class_source(args)?.into()),
         Command::Export(args) => crate::export::run(args).map(Dispatched::Stream),
         Command::Composite(args) => Ok(composite(args)?.into()),
         Command::SourceTree(args) => Ok(source_tree(args)?.into()),
+        Command::Focus(args) => Ok(focus(args)?.into()),
     }
 }
 
 fn list_classes(args: ListClasses) -> Result<(Answer, Session), Failure> {
-    let ListClasses { common, evidence } = args;
+    let ListClasses {
+        common,
+        evidence,
+        prefix,
+        package,
+        contains,
+        match_basis,
+        offset,
+        limit,
+    } = args;
+    let use_filtered = prefix.is_some()
+        || package.is_some()
+        || contains.is_some()
+        || limit.is_some()
+        || offset != 0
+        || match_basis == MatchBasisArg::Declared;
     let mut session = Session::open(common)?;
-    let answer = match evidence {
-        Evidence::Candidates => {
-            let scope = session.scope.clone();
-            let report = session.call(|engine, snapshot, budget| {
-                engine.list_class_candidates(snapshot, &scope, budget)
-            })?;
-            Answer::report(&report, plane_of(&report.execution))?
+    let scope = session.scope.clone();
+    let answer = if use_filtered {
+        let filter = ClassListingFilter {
+            prefix,
+            package,
+            contains,
+            match_basis: match_basis.into_library(),
+        };
+        let page = ClassListingPage { offset, limit };
+        match evidence {
+            Evidence::Candidates => {
+                let report = session.call(|engine, snapshot, budget| {
+                    engine.list_class_candidates_filtered(snapshot, &scope, &filter, &page, budget)
+                })?;
+                Answer::report(&report, plane_of(&report.execution))?
+            }
+            Evidence::Declarations => {
+                let report = session.call(|engine, snapshot, budget| {
+                    engine
+                        .list_class_declarations_filtered(snapshot, &scope, &filter, &page, budget)
+                })?;
+                Answer::report(&report, plane_of(&report.execution))?
+            }
         }
-        Evidence::Declarations => {
-            let scope = session.scope.clone();
-            let report = session.call(|engine, snapshot, budget| {
-                engine.list_class_declarations(snapshot, &scope, budget)
-            })?;
-            Answer::report(&report, plane_of(&report.execution))?
+    } else {
+        match evidence {
+            Evidence::Candidates => {
+                let report = session.call(|engine, snapshot, budget| {
+                    engine.list_class_candidates(snapshot, &scope, budget)
+                })?;
+                Answer::report(&report, plane_of(&report.execution))?
+            }
+            Evidence::Declarations => {
+                let report = session.call(|engine, snapshot, budget| {
+                    engine.list_class_declarations(snapshot, &scope, budget)
+                })?;
+                Answer::report(&report, plane_of(&report.execution))?
+            }
         }
     };
     Ok((answer, session))
@@ -1143,6 +1471,13 @@ fn composite(args: Composite) -> Result<(Answer, Session), Failure> {
         descriptor.as_deref(),
     )?;
     let needs_env = resolve || recover_mode.is_some();
+    if !needs_env && environment.has_boot_archives() {
+        return Err(Failure::refused_default(Error::invalid_input(
+            "cli_boot_without_environment",
+            "`--boot-jar` and `--boot-jmod` require `--resolve` or `--recover-mode`; Stage 1 \
+             structural queries do not construct a resolution environment",
+        )));
+    }
     let declaration = if needs_env {
         Some(environment.declaration()?)
     } else {
@@ -1174,10 +1509,17 @@ fn composite(args: Composite) -> Result<(Answer, Session), Failure> {
         }
         None => None,
     };
-    let mut session = Session::open(common)?;
-    let bound_env = declaration
+    let has_boot = declaration
         .as_ref()
-        .map(|decl| decl.bind(&session.snapshot, &session.scope));
+        .is_some_and(Declaration::has_boot_archives);
+    let mut session = Session::open_for_boot(common, has_boot)?;
+    let (bound_env, content) = match &declaration {
+        Some(decl) => {
+            let (env, content) = session.bind_environment(decl)?;
+            (Some(env), content)
+        }
+        None => (None, vec![session.snapshot.clone()]),
+    };
     let resolution = if resolve {
         Some(CompositeResolutionStage {
             dispatch: if dispatch {
@@ -1213,9 +1555,8 @@ fn composite(args: Composite) -> Result<(Answer, Session), Failure> {
         recovery,
         cursor: parsed_cursor,
     };
-    let report = session.call(|engine, snapshot, budget| {
-        engine.composite_query(slice::from_ref(snapshot), &request, budget)
-    })?;
+    let report = session
+        .call(|engine, _snapshot, budget| engine.composite_query(&content, &request, budget))?;
     let answer = Answer::report(&report, plane_of(&report.execution))?;
     Ok((answer, session))
 }
@@ -1229,11 +1570,18 @@ fn source_tree(args: SourceTree) -> Result<(Answer, Session), Failure> {
         copy_resources,
         path_policy,
         manifest: manifest_path,
+        jobs,
+        style,
     } = args;
     let source_target = source.target()?;
     let declaration = environment.declaration()?;
-    let mut session = Session::open(common)?;
-    let env_request = declaration.bind(&session.snapshot, &session.scope);
+    let workers = crate::export::jobs_requested(&jobs)?;
+    let mut session = Session::open_bulk(common)?;
+    // The named report and the auxiliary manifest are both exclusive creates. The shared
+    // `--output` sink still replaces for every other command.
+    session.exclusive_output = true;
+    let (env_request, content) = session.bind_environment(&declaration)?;
+    let class_limits = task_limits(&[])?;
     let request = SourceTreeRequest {
         source_target,
         environment: env_request,
@@ -1244,47 +1592,199 @@ fn source_tree(args: SourceTree) -> Result<(Answer, Session), Failure> {
             }
             SourceTreePathPolicyArg::RefuseCollision => SourceTreePathPolicy::RefuseCollision,
         },
+        workers,
+        class_limits: Some(class_limits),
+        style: match style {
+            EmissionStyleArg::Ergonomic => EmissionStyle::Ergonomic,
+            EmissionStyleArg::Canonical => EmissionStyle::Canonical,
+        },
     };
-    let manifest = session.call(|engine, snapshot, budget| {
-        engine.export_source_tree(slice::from_ref(snapshot), &request, &output_dir, budget)
+    // The library owns the delivery: it writes the whole tree first, so a `--manifest` path inside
+    // a directory the tree creates is a legal request. The manifest file is an auxiliary copy the
+    // CLI writes afterwards with `create_new`: an existing path is refused and left as it is; a
+    // file this run created but could not finish writing is removed. The tree is not rolled back.
+    let manifest = session.call(|engine, _snapshot, budget| {
+        engine.export_source_tree(&content, &request, &output_dir, budget)
     })?;
+    // Bind the library execution before the main document is funded. A budget stop is not the
+    // same plane as every other incomplete report: the shared delivery path must not turn it
+    // into a usage error when the document itself cannot be charged.
+    let answer = Answer::report(&manifest, source_tree_plane(&manifest.execution))?;
     if let Some(path) = manifest_path {
-        let json = serde_json::to_vec_pretty(&manifest).map_err(|err| {
-            Failure::refused(
-                Error::invalid_input(
-                    "cli_source_tree_manifest_encode",
-                    format!("serialize source-tree manifest: {err}"),
-                ),
-                session.budget.usage(),
-            )
-        })?;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|err| {
-                Failure::refused(
-                    Error::invalid_input(
-                        "cli_source_tree_manifest_create",
-                        format!("create manifest `{}`: {err}", path.display()),
-                    ),
-                    session.budget.usage(),
-                )
-            })?;
-        if let Err(err) = file.write_all(&json).and_then(|()| file.flush()) {
-            drop(file);
-            let _ = std::fs::remove_file(&path);
-            return Err(Failure::refused(
-                Error::invalid_input(
-                    "cli_source_tree_manifest_write",
-                    format!("write/flush manifest `{}`: {err}", path.display()),
-                ),
-                session.budget.usage(),
-            ));
+        let aux = aux_manifest(&path, &answer.document)
+            .map_err(|err| Failure::refused(err, session.budget.usage()));
+        if let Err(failure) = aux {
+            // The report stands on its own: deliver it as on success, then report the auxiliary
+            // failure. A failure of that delivery is the primary one and wins.
+            return Err(match session.deliver(&answer) {
+                Ok(_) => failure,
+                Err(delivery) => delivery,
+            });
         }
     }
-    let answer = Answer::report(&manifest, plane_of(&manifest.execution))?;
     Ok((answer, session))
+}
+
+fn focus(args: Focus) -> Result<(Answer, Session), Failure> {
+    let Focus {
+        common,
+        source,
+        environment,
+        class_name,
+        method,
+        descriptor,
+        direction,
+        include_same_class,
+        include_external,
+        depth,
+        max_classes,
+        max_boundary,
+        recover,
+        style,
+        output_dir,
+        manifest: manifest_path,
+    } = args;
+    if descriptor.is_some() && method.is_none() {
+        return Err(Failure::refused(
+            Error::invalid_input(
+                "cli_focus_descriptor_without_method",
+                "`--descriptor` requires `--method`",
+            ),
+            UsageSnapshot::default(),
+        ));
+    }
+    let source_target = source.target()?;
+    let declaration = environment.declaration()?;
+    let internal_name = class_name_query(&class_name).internal_name().clone();
+    let seed = match method {
+        Some(name) => FocusSeed::Method {
+            owner: internal_name,
+            name: jvm_bytes(&name),
+            descriptor: descriptor.as_deref().map(jvm_bytes),
+        },
+        None => FocusSeed::ClassName { internal_name },
+    };
+    let mut strategies = match direction {
+        FocusDirectionArg::Foreground => vec![
+            FocusStrategy::Hierarchy { depth },
+            FocusStrategy::OutgoingCalls { depth },
+        ],
+        FocusDirectionArg::Hierarchy => vec![FocusStrategy::Hierarchy { depth }],
+        FocusDirectionArg::Outgoing => vec![FocusStrategy::OutgoingCalls { depth }],
+        FocusDirectionArg::Incoming => vec![FocusStrategy::IncomingRefs { depth }],
+        FocusDirectionArg::Both => vec![
+            FocusStrategy::Hierarchy { depth },
+            FocusStrategy::OutgoingCalls { depth },
+            FocusStrategy::IncomingRefs { depth },
+        ],
+        FocusDirectionArg::Package => vec![
+            FocusStrategy::Hierarchy { depth },
+            FocusStrategy::SamePackage,
+        ],
+    };
+    if include_same_class {
+        strategies.push(FocusStrategy::SameClassRefs);
+    }
+    if include_external {
+        strategies.push(FocusStrategy::ExternalSymbols);
+    }
+    let recovery = match recover {
+        FocusRecoveryArg::None => FocusRecoveryMode::None,
+        FocusRecoveryArg::Methods => FocusRecoveryMode::CoreMethodsOnly,
+        FocusRecoveryArg::Classes => FocusRecoveryMode::CoreClasses,
+    };
+    let style = match style {
+        EmissionStyleArg::Ergonomic => EmissionStyle::Ergonomic,
+        EmissionStyleArg::Canonical => EmissionStyle::Canonical,
+    };
+    let mut session = Session::open_bulk(common)?;
+    let (env_request, content) = session.bind_environment(&declaration)?;
+    let window = FocusWindow {
+        seed,
+        strategies,
+        recovery,
+        source_target,
+        style,
+        budget: FocusWindowBudget {
+            max_core_classes: max_classes.max(1),
+            max_boundary_classes: max_boundary,
+            max_depth: depth.max(1),
+        },
+    };
+    let mut focus_session = FocusSession::new(
+        env_request,
+        FocusSessionConfig {
+            auto_warm_bloom_on_query: false,
+            ..FocusSessionConfig::default()
+        },
+    );
+    let answer = if let Some(out_dir) = output_dir {
+        let mut export_report = session.call(|engine, _snapshot, budget| {
+            focus_session.export_hot_region(engine, &content, &window, &out_dir, budget)
+        })?;
+        let default_manifest = out_dir.join("focus_manifest.json");
+        let target_manifest = manifest_path.as_ref().unwrap_or(&default_manifest);
+        export_report.manifest_path = Some(target_manifest.display().to_string());
+        let answer = Answer::report(
+            &export_report,
+            source_tree_plane(&export_report.report.execution),
+        )?;
+        let aux = aux_manifest(target_manifest, &answer.document)
+            .map_err(|err| Failure::refused(err, session.budget.usage()));
+        if let Err(failure) = aux {
+            return Err(match session.deliver(&answer) {
+                Ok(_) => failure,
+                Err(delivery) => delivery,
+            });
+        }
+        answer
+    } else {
+        let report = session.call(|engine, _snapshot, budget| {
+            focus_session.focus(engine, &content, &window, budget)
+        })?;
+        let answer = Answer::report(&report, source_tree_plane(&report.execution))?;
+        if let Some(path) = manifest_path {
+            let aux = aux_manifest(&path, &answer.document)
+                .map_err(|err| Failure::refused(err, session.budget.usage()));
+            if let Err(failure) = aux {
+                return Err(match session.deliver(&answer) {
+                    Ok(_) => failure,
+                    Err(delivery) => delivery,
+                });
+            }
+        }
+        answer
+    };
+    Ok((answer, session))
+}
+
+/// Writes the auxiliary `--manifest` copy of an already delivered source-tree report.
+///
+/// Returns the error of a refused or unfinished auxiliary write; the caller decides what the
+/// report itself does. Only a file this call created is removed again, and only when its content
+/// could not be written completely.
+fn aux_manifest(path: &Path, document: &Value) -> Result<(), Error> {
+    let json = serde_json::to_vec_pretty(document).map_err(|err| {
+        Error::invalid_input(
+            "cli_source_tree_manifest_encode",
+            format!("serialize source-tree manifest: {err}"),
+        )
+    })?;
+    let mut file = File::create_new(path).map_err(|err| {
+        Error::invalid_input(
+            "cli_source_tree_manifest_create",
+            format!("create manifest `{}`: {err}", path.display()),
+        )
+    })?;
+    if let Err(err) = file.write_all(&json).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(Error::invalid_input(
+            "cli_source_tree_manifest_write",
+            format!("write/flush manifest `{}`: {err}", path.display()),
+        ));
+    }
+    Ok(())
 }
 
 fn class_view(args: ClassView) -> Result<(Answer, Session), Failure> {
@@ -1337,6 +1837,35 @@ fn class_view(args: ClassView) -> Result<(Answer, Session), Failure> {
     Ok((answer, session))
 }
 
+const DISASSEMBLE_TEXT: &[&str] = &["text"];
+
+fn disassemble(args: Disassemble) -> Result<(Answer, Session), Failure> {
+    let Disassemble {
+        common,
+        class,
+        method,
+        descriptor,
+    } = args;
+    let class = class_argument(&class)?;
+    let method_name = jvm_bytes(&method);
+    let descriptor = descriptor.as_deref().map(jvm_bytes);
+    let mut session = Session::open(common)?;
+    let scope = session.scope.clone();
+    let outcome = session.call(|engine, snapshot, budget| {
+        engine.disassemble_method(
+            snapshot,
+            &scope,
+            &class,
+            &method_name,
+            descriptor.as_ref(),
+            budget,
+        )
+    })?;
+    let mut answer = Answer::outcome(&outcome, method_disassembly_plane)?;
+    answer.body = Some(DISASSEMBLE_TEXT);
+    Ok((answer, session))
+}
+
 fn recover(args: Recover) -> Result<(Answer, Session), Failure> {
     let Recover {
         source,
@@ -1345,6 +1874,7 @@ fn recover(args: Recover) -> Result<(Answer, Session), Failure> {
         class_name,
         method_name,
         descriptor,
+        style,
         environment,
         evidence,
     } = args;
@@ -1372,21 +1902,24 @@ fn recover(args: Recover) -> Result<(Answer, Session), Failure> {
     };
     let source_target = source.target()?;
     let declaration = environment.declaration()?;
-    let mut session = Session::open(common)?;
+    let style = style.into_library();
+    let mut session = Session::open_for_boot(common, declaration.has_boot_archives())?;
+    let (env_request, content) = session.bind_environment(&declaration)?;
     let request = MethodOperationRequest {
         method,
         // The snapshot and scope bound here are the ones this invocation opened, like every other
         // content binding this adapter makes; the policy, the profile and the loader are the caller's.
-        environment: declaration.bind(&session.snapshot, &session.scope),
+        environment: env_request,
     };
     // The selection this invocation states — `essential` unless the caller named categories — is
     // propagated verbatim: the adapter chooses no default of its own.
     let evidence = evidence.selection()?;
-    let outcome = session.call(|engine, snapshot, budget| {
-        engine.recover_target_with_evidence(
-            slice::from_ref(snapshot),
+    let outcome = session.call(|engine, _snapshot, budget| {
+        engine.recover_target_with_style(
+            &content,
             source_target,
             &request,
+            style,
             &evidence,
             budget,
         )
@@ -1407,6 +1940,7 @@ fn class_source(args: ClassSource) -> Result<(Answer, Session), Failure> {
         source,
         common,
         class,
+        style,
         environment,
         evidence,
     } = args;
@@ -1415,28 +1949,27 @@ fn class_source(args: ClassSource) -> Result<(Answer, Session), Failure> {
     let class = class_argument(&class)?;
     let source_target = source.target()?;
     let declaration = environment.declaration()?;
-    let mut session = Session::open(common)?;
+    let style = style.into_library();
+    let mut session = Session::open_for_boot(common, declaration.has_boot_archives())?;
+    let (env_request, content) = session.bind_environment(&declaration)?;
     let request = ClassSourceRequest {
         source_target,
         class,
         // The snapshot and scope bound here are the ones this invocation opened, like every other
         // content binding this adapter makes; the policy, the profile and the loader are the caller's.
-        environment: declaration.bind(&session.snapshot, &session.scope),
+        environment: env_request,
     };
-    // A default class-source query publishes provenance-backed derived ranges, so it requests the
-    // source map those ranges need. An explicit `essential` selection remains exactly essential.
+    // A default canonical class-source query publishes provenance-backed derived ranges, so it
+    // requests the source map those ranges need. An ergonomic query without explicit `--evidence`
+    // stays `essential` (never attaching `SourceMap`), while explicit `--evidence source_map`
+    // flows through to the library's conflict check.
     let default_evidence = evidence.evidence.is_empty();
     let mut selected_evidence = evidence.selection()?;
-    if default_evidence {
+    if default_evidence && style == EmissionStyle::Canonical {
         selected_evidence = selected_evidence.with_kind(RecoveryEvidenceKind::SourceMap);
     }
-    let outcome = session.call(|engine, snapshot, budget| {
-        engine.class_source_with_evidence(
-            slice::from_ref(snapshot),
-            &request,
-            &selected_evidence,
-            budget,
-        )
+    let outcome = session.call(|engine, _snapshot, budget| {
+        engine.class_source_with_style(&content, &request, style, &selected_evidence, budget)
     })?;
     let mut answer = Answer::outcome(&outcome, class_source_plane)?;
     answer.body = Some(CLASS_SOURCE_TEXT);
@@ -1609,6 +2142,13 @@ fn consumer_schema(kinds: &[String]) -> Result<ConsumerSchema, Error> {
     Ok(ConsumerSchema::new(CONSUMER_SCHEMA_VERSION, parsed))
 }
 
+#[derive(Clone, Debug)]
+enum BootArchives {
+    None,
+    Jars(Vec<PathBuf>),
+    Jmods(Vec<PathBuf>),
+}
+
 /// The environment declaration one recovery request carries, as the caller's parameters state it.
 ///
 /// Parsing the declaration and binding the opened snapshot are two steps: this one reads no
@@ -1617,27 +2157,97 @@ pub(crate) struct Declaration {
     policy: EnvironmentPolicy,
     profile: RuntimeProfile,
     loader: LoaderId,
+    boot: BootArchives,
 }
 
 impl Declaration {
-    /// This declaration bound to the physical view one invocation opened.
+    pub(crate) fn has_boot_archives(&self) -> bool {
+        !matches!(self.boot, BootArchives::None)
+    }
+
+    /// This declaration bound to the physical view one invocation opened, opening any explicitly
+    /// declared `--boot-jar` / `--boot-jmod` archives under `budget`.
     ///
-    /// The adapter reads the caller's parameters — a policy, its roots, a profile and a loader — and
-    /// binds the one thing it owns: the artifact this invocation opened and the scope it takes. Every
-    /// command that carries an environment states the binding here rather than beside each other, so
-    /// no request can declare one view to the work and another to the resolver by accident.
-    pub(crate) fn bind(
+    /// When no boot archives are declared, returns the unmodified base request and a single-
+    /// snapshot `content` vector with zero extra reads. When boot archives are declared, validates
+    /// the primary snapshot's kind against `SingleClass` / `PlainJar`, checks for reserved
+    /// `"boot"` loader collision before reading boot inputs, verifies each boot archive is a
+    /// `Zip` snapshot, and wraps the request via [`EnvironmentRequest::with_boot_domain`].
+    pub(crate) fn bind_with_boot(
         &self,
+        engine: &Engine,
         snapshot: &ArtifactSnapshot,
         scope: &PhysicalScope,
-    ) -> EnvironmentRequest {
-        EnvironmentRequest {
+        budget: &mut Budget,
+    ) -> Result<(EnvironmentRequest, Vec<ArtifactSnapshot>), Error> {
+        let base = EnvironmentRequest {
             snapshot: snapshot.id().clone(),
             scope: scope.clone(),
             policy: self.policy.clone(),
             profile: self.profile.clone(),
             loader: self.loader.clone(),
+        };
+        let (paths, is_jmod) = match &self.boot {
+            BootArchives::None => return Ok((base, vec![snapshot.clone()])),
+            BootArchives::Jars(paths) => (paths.as_slice(), false),
+            BootArchives::Jmods(paths) => (paths.as_slice(), true),
+        };
+        match &self.policy {
+            EnvironmentPolicy::SingleClass if snapshot.kind() != ArtifactKind::StandaloneClass => {
+                return Err(Error::invalid_input(
+                    "environment_policy_snapshot_kind_mismatch",
+                    format!(
+                        "the `single_class` policy is declared over snapshot `{}`, whose kind is \
+                         not a standalone class file",
+                        snapshot.id().0
+                    ),
+                ));
+            }
+            EnvironmentPolicy::PlainJar if snapshot.kind() != ArtifactKind::Zip => {
+                return Err(Error::invalid_input(
+                    "environment_policy_snapshot_kind_mismatch",
+                    format!(
+                        "the `plain_jar` policy is declared over snapshot `{}`, whose kind is \
+                         not a ZIP/JAR archive",
+                        snapshot.id().0
+                    ),
+                ));
+            }
+            _ => {}
         }
+        if self.loader.0 == BOOT_LOADER_ID {
+            return Err(Error::invalid_input(
+                "boot_domain_loader_collision",
+                format!(
+                    "request loader `{BOOT_LOADER_ID}` collides with the reserved boot parent \
+                     loader"
+                ),
+            ));
+        }
+        let mut content = Vec::with_capacity(1 + paths.len());
+        content.push(snapshot.clone());
+        let mut boot_roots = Vec::with_capacity(paths.len());
+        for path in paths {
+            let boot_snapshot = engine.open(ArtifactInput::Path(path.clone()), budget)?;
+            if boot_snapshot.kind() != ArtifactKind::Zip {
+                return Err(Error::invalid_input(
+                    "cli_boot_archive_not_zip",
+                    format!(
+                        "boot archive `{}` is not a ZIP/JAR/JMOD archive",
+                        path.display()
+                    ),
+                ));
+            }
+            let root = if is_jmod {
+                LoadRoot::jmod_classes(boot_snapshot.id().clone())
+            } else {
+                LoadRoot::jar_root(boot_snapshot.id().clone())
+            };
+            boot_roots.push(root);
+            content.push(boot_snapshot);
+        }
+        let env = base.with_boot_domain(boot_roots)?;
+        Ok((env, content))
     }
 }
 
@@ -1671,11 +2281,37 @@ impl EnvironmentArgs {
                 },
             },
         };
+        let boot = match (!self.boot_jars.is_empty(), !self.boot_jmods.is_empty()) {
+            (false, false) => BootArchives::None,
+            (true, false) => BootArchives::Jars(self.boot_jars.clone()),
+            (false, true) => BootArchives::Jmods(self.boot_jmods.clone()),
+            (true, true) => {
+                return Err(Error::invalid_input(
+                    "cli_boot_conflict",
+                    "`--boot-jar` and `--boot-jmod` cannot be combined",
+                ));
+            }
+        };
         Ok(Declaration {
             policy,
             profile,
             loader: LoaderId(self.loader.clone()),
+            boot,
         })
+    }
+}
+
+/// The plane one source-tree manifest ran under.
+///
+/// A budget stop is distinguished from every other non-complete execution. The later document
+/// charge cannot recover that fact from its own `Budget::check` error.
+fn source_tree_plane(execution: &ExecutionReport) -> Plane {
+    match execution {
+        ExecutionReport::Partial {
+            reason: TerminationReason::BudgetExceeded { .. },
+            ..
+        } => Plane::BudgetStop,
+        other => plane_of(other),
     }
 }
 
@@ -1696,6 +2332,10 @@ fn plane_of(execution: &ExecutionReport) -> Plane {
 /// derives nothing: walking `bodies` here would be a second implementation of the library's merge,
 /// and the two would be free to disagree.
 fn class_view_plane(report: &ClassViewReport) -> Plane {
+    plane_of(&report.execution)
+}
+
+fn method_disassembly_plane(report: &MethodDisassemblyReport) -> Plane {
     plane_of(&report.execution)
 }
 
@@ -1838,4 +2478,19 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
         File::create(path).map_err(|error| Failure::delivery("cli_create_output", error))?;
     file.write_all(bytes)
         .map_err(|error| Failure::delivery("cli_write_output", error))
+}
+
+/// Creates the named report only when the path does not already exist.
+///
+/// `create_new` is the whole check: an existing path or another name for it is left untouched, and
+/// a file this call created but could not finish is removed. The delivered tree is not.
+fn write_new_output(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    let mut file =
+        File::create_new(path).map_err(|error| Failure::delivery("cli_create_output", error))?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(Failure::delivery("cli_write_output", error));
+    }
+    Ok(())
 }

@@ -123,7 +123,7 @@ fn with_fresh_recovered(
         runtime_transformation: RuntimeUncertainty::None,
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {
@@ -159,17 +159,20 @@ fn with_fresh_recovered(
     let view =
         NormalFlowView::build(canonical, &mut ample()).expect("the normal-flow projection exists");
     let recovered = recover(
-        canonical,
-        &view,
-        ssa,
-        &operations,
-        ir.constant_pool(),
-        &crate::concat::Plan::empty(),
-        &crate::init::Sites::empty(),
-        code,
-        Some(false),
-        false,
-        &crate::pass::JAVA_8,
+        RegionRecoveryInput {
+            canonical,
+            view: &view,
+            ssa,
+            operations: &operations,
+            pool: ir.constant_pool(),
+            chains: &crate::concat::Plan::empty(),
+            sites: &crate::init::Sites::empty(),
+            code,
+            method_synchronized: Some(false),
+            return_is_boolean: false,
+            profile: &crate::pass::JAVA_8,
+            guarded_type_switch: None,
+        },
         &mut ample(),
     )
     .expect("the fresh shape recovers");
@@ -185,17 +188,20 @@ fn with_fresh_recovered(
 }
 
 fn test_walker<'a>(
-    canonical: &'a CanonicalCfg,
-    view: &'a NormalFlowView,
-    ssa: &'a SsaTable,
-    operations: &'a Operations,
+    ir: RegionIr<'a>,
     pool: &'a [CpEntryFacts],
-    code: &'a MethodCodeFacts,
     chains: &'a crate::concat::Plan,
     sites: &'a crate::init::Sites,
     budget: &'a mut Budget,
     return_is_boolean: bool,
 ) -> Walker<'a> {
+    let RegionIr {
+        canonical,
+        view,
+        ssa,
+        operations,
+        code,
+    } = ir;
     let excluded_edge_nodes = canonical
         .edges()
         .iter()
@@ -366,19 +372,15 @@ fn non_matrix_if_straight_pair_composes_with_real_origins_and_refuses_without_po
             let chains = crate::concat::Plan::empty();
             let sites = crate::init::Sites::empty();
             let arm_frame = Frame::default();
-            let mut walker_budget = ample();
-            let mut walker = test_walker(
+            let ir = RegionIr {
                 canonical,
                 view,
                 ssa,
                 operations,
-                pool,
                 code,
-                &chains,
-                &sites,
-                &mut walker_budget,
-                false,
-            );
+            };
+            let mut walker_budget = ample();
+            let mut walker = test_walker(ir, pool, &chains, &sites, &mut walker_budget, false);
             let then_sources = walker
                 .arm_join_sources(then_arm, branch, inner_join, &arm_frame)
                 .expect("the then arm's sources are bounded")
@@ -423,18 +425,7 @@ fn non_matrix_if_straight_pair_composes_with_real_origins_and_refuses_without_po
             // Refusal 1: the join already belongs to another region — no claim, no run change.
             let join_node = view.index_of(inner_join).expect("the join is projected");
             let mut claimed_budget = ample();
-            let mut claimed = test_walker(
-                canonical,
-                view,
-                ssa,
-                operations,
-                pool,
-                code,
-                &chains,
-                &sites,
-                &mut claimed_budget,
-                false,
-            );
+            let mut claimed = test_walker(ir, pool, &chains, &sites, &mut claimed_budget, false);
             claimed.visited.insert(join_node);
             let mut pair_run = vec![Region::If {
                 prefix: Vec::new(),
@@ -462,18 +453,7 @@ fn non_matrix_if_straight_pair_composes_with_real_origins_and_refuses_without_po
             // Refusal 2: the join sits outside the frame's scope — the trial claims the tail,
             // sees the exclusion, and puts every claim and the caller's marker back whole.
             let mut short_budget = ample();
-            let mut short = test_walker(
-                canonical,
-                view,
-                ssa,
-                operations,
-                pool,
-                code,
-                &chains,
-                &sites,
-                &mut short_budget,
-                false,
-            );
+            let mut short = test_walker(ir, pool, &chains, &sites, &mut short_budget, false);
             short.unclosed_tail_at = Some(branch.bci());
             let excluded: BTreeSet<usize> = canonical
                 .blocks()
@@ -656,19 +636,15 @@ public class BooleanArmReturn {
             };
             let chains = crate::concat::Plan::empty();
             let sites = crate::init::Sites::empty();
-            let mut accepted_budget = ample();
-            let mut walker = test_walker(
+            let ir = RegionIr {
                 canonical,
                 view,
                 ssa,
                 operations,
-                pool,
                 code,
-                &chains,
-                &sites,
-                &mut accepted_budget,
-                true,
-            );
+            };
+            let mut accepted_budget = ample();
+            let mut walker = test_walker(ir, pool, &chains, &sites, &mut accepted_budget, true);
             walker.visited = owners.clone();
             let mut run = make_run();
             assert!(
@@ -698,18 +674,7 @@ public class BooleanArmReturn {
             // The descriptor gate: a walker that does not know the method returns `boolean`
             // refuses the same shape without touching anything.
             let mut untyped_budget = ample();
-            let mut untyped = test_walker(
-                canonical,
-                view,
-                ssa,
-                operations,
-                pool,
-                code,
-                &chains,
-                &sites,
-                &mut untyped_budget,
-                false,
-            );
+            let mut untyped = test_walker(ir, pool, &chains, &sites, &mut untyped_budget, false);
             untyped.visited = owners.clone();
             let before = untyped.visited.clone();
             let mut untyped_run = make_run();
@@ -730,18 +695,7 @@ public class BooleanArmReturn {
             // The scope refusal: a return the frame excludes is a trial refusal that puts every
             // borrowed claim — and the caller's own marker — back exactly as it found them.
             let mut scoped_budget = ample();
-            let mut scoped = test_walker(
-                canonical,
-                view,
-                ssa,
-                operations,
-                pool,
-                code,
-                &chains,
-                &sites,
-                &mut scoped_budget,
-                true,
-            );
+            let mut scoped = test_walker(ir, pool, &chains, &sites, &mut scoped_budget, true);
             scoped.visited = owners.clone();
             scoped.unclosed_tail_at = Some(branch_block.bci());
             let before = (scoped.visited.clone(), scoped.unclosed_tail_at);

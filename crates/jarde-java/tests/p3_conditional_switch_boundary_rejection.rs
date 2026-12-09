@@ -157,7 +157,7 @@ fn recover_boundary(evidence: RecoveryEvidenceRequest, recovery_budget: Option<B
         descriptor: JvmBytes(DESCRIPTOR.as_bytes().to_vec()),
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {

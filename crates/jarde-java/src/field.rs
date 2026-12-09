@@ -543,7 +543,10 @@ pub(crate) fn committed_presentations(
                     pending.extend(args.iter().map(Node::Expr));
                 }
                 ExprKind::LocalAssign { value: body, .. }
-                | ExprKind::Lambda { body, .. }
+                | ExprKind::Lambda {
+                    body: crate::ast::LambdaBody::Expression(body),
+                    ..
+                }
                 | ExprKind::MethodReference {
                     qualifier: body, ..
                 }
@@ -552,6 +555,12 @@ pub(crate) fn committed_presentations(
                 | ExprKind::Cast { value: body, .. }
                 | ExprKind::Not { value: body }
                 | ExprKind::Neg { value: body } => pending.push(Node::Expr(body)),
+                // A lambda's block is a nested lexical boundary; its statements are walked as
+                // statements of the program text.
+                ExprKind::Lambda {
+                    body: crate::ast::LambdaBody::Block(stmts),
+                    ..
+                } => pending.extend(stmts.iter().map(Node::Stmt)),
                 ExprKind::Index { array, index }
                 | ExprKind::Binary {
                     left: array,
@@ -580,6 +589,30 @@ pub(crate) fn committed_presentations(
                         Node::Expr(when_true),
                         Node::Expr(when_false),
                     ]);
+                }
+                ExprKind::IntegerSwitch {
+                    selector,
+                    arms,
+                    default,
+                } => {
+                    pending.push(Node::Expr(selector));
+                    pending.extend(arms.iter().map(|arm| Node::Expr(&arm.value)));
+                    pending.push(Node::Expr(default));
+                }
+                ExprKind::TypeSwitch {
+                    selector,
+                    arms,
+                    default,
+                } => {
+                    pending.push(Node::Expr(selector));
+                    pending.extend(
+                        arms.iter()
+                            .flat_map(|arm| arm.expressions())
+                            .map(Node::Expr),
+                    );
+                    if let Some(default) = default {
+                        pending.push(Node::Expr(default));
+                    }
                 }
                 ExprKind::Concat { parts } => {
                     pending.extend(parts.iter().map(|part| Node::Expr(&part.value)))
@@ -665,18 +698,32 @@ impl Shape {
 /// Every instruction is read and decided for every selection; no owning record is built here. The
 /// verdicts stay in the [`Plan`] and [`Plan::materialize`] writes the records from them after the
 /// artifact is committed.
+/// Borrowed method and class context consumed by [`plan`].
+#[derive(Clone, Copy)]
+pub(crate) struct FieldPlanContext<'a> {
+    pub(crate) declaring: Option<&'a DeclaringClass>,
+    pub(crate) method_name: &'a [u8],
+    pub(crate) method_descriptor: &'a [u8],
+    pub(crate) class_fields: Option<&'a [MemberHeader]>,
+    pub(crate) superclass_writes: &'a [crate::report::SuperclassFieldWriteInput],
+    pub(crate) declared_types: Option<&'a crate::report::DeclaredGenericTypes>,
+}
+
 pub(crate) fn plan(
     ssa: &SsaTable,
     operations: &Operations,
     element_receiver_type: &dyn Fn(ValueId) -> Option<String>,
-    declaring: Option<&DeclaringClass>,
-    method_name: &[u8],
-    method_descriptor: &[u8],
-    class_fields: Option<&[MemberHeader]>,
-    superclass_writes: &[crate::report::SuperclassFieldWriteInput],
-    declared_types: Option<&crate::report::DeclaredGenericTypes>,
+    ctx: FieldPlanContext<'_>,
     budget: &mut Budget,
 ) -> Result<Plan, StopReason> {
+    let FieldPlanContext {
+        declaring,
+        method_name,
+        method_descriptor,
+        class_fields,
+        superclass_writes,
+        declared_types,
+    } = ctx;
     let mut plan = Plan::empty();
     for (block, instruction) in ssa.blocks().iter().flat_map(|block| {
         block
@@ -946,7 +993,7 @@ fn verify(
     // that read states its element: the caller's reading answers there, and whatever it answers is
     // held to the comparison below exactly as a frame-stated name is.
     let receiver_type = stated_type(ssa, receiver).or_else(|| {
-        element_receiver_type(receiver).map(|name| JvmBytes::from_unicode(&internal_form(&name)))
+        element_receiver_type(receiver).map(|name| JvmBytes::from_unicode(internal_form(&name)))
     });
     let owner_cast = qualified_owner
         || superclass_writes.iter().any(|proof| {

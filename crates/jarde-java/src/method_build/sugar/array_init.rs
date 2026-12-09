@@ -47,12 +47,14 @@ pub(crate) struct ArrayInitializers {
 /// A borrowed read view of array candidates available to a constructor argument proof. The
 /// current block's complete-but-not-yet-committed candidates overlay the previously committed
 /// plan; neither map is cloned or published through this view.
+pub(crate) type PendingArrayCandidates<'a> = (
+    &'a BTreeMap<u32, ArrayInitializer>,
+    &'a BTreeMap<ValueId, u32>,
+);
+
 pub(crate) struct ChildArrayFacts<'a> {
     pub(crate) committed: &'a ArrayInitializers,
-    pub(crate) candidates: Option<(
-        &'a BTreeMap<u32, ArrayInitializer>,
-        &'a BTreeMap<ValueId, u32>,
-    )>,
+    pub(crate) candidates: Option<PendingArrayCandidates<'a>>,
 }
 
 impl ArrayInitializers {
@@ -464,6 +466,15 @@ pub(crate) fn prove_array_initializer(
         return Ok(None);
     };
     let allocation_value = array_value;
+    // Every `dup` along this initializer chain aliases `allocation_value`; resolve its element type
+    // once at depth 0 instead of walking `expected_index` levels of `dup` (which hits
+    // `MAX_VALUE_DEPTH` past 24 elements on real lookup tables).
+    let Some(actual_element) = array_element(ssa, operations, allocation_value, None) else {
+        return Ok(None);
+    };
+    if actual_element != component {
+        return Ok(None);
+    }
     let Some(allocation_pos) = position_in_block(block, allocation.bci()) else {
         return Ok(None);
     };
@@ -594,12 +605,7 @@ pub(crate) fn prove_array_initializer(
         else {
             return Ok(None);
         };
-        let Some(actual_element) = array_element(ssa, operations, array_value, None) else {
-            return Ok(None);
-        };
-        if actual_element != component
-            || !array_store_opcode_matches(&actual_element, opcode_element.as_ref(), store.opcode())
-        {
+        if !array_store_opcode_matches(&actual_element, opcode_element.as_ref(), store.opcode()) {
             return Ok(None);
         }
 
@@ -728,12 +734,14 @@ pub(crate) fn prove_array_initializer(
                         fields,
                         child_facts,
                         composition,
-                        block.instructions(),
-                        head,
-                        position,
-                        ty.clone(),
-                        store.bci(),
-                        *stored_value,
+                        crate::init::ArrayStoreCandidate {
+                            block: block.instructions(),
+                            head,
+                            index: position,
+                            ty: ty.clone(),
+                            store: store.bci(),
+                            stored_value: *stored_value,
+                        },
                         budget,
                     )
                 })()
@@ -832,11 +840,13 @@ pub(crate) fn prove_array_initializer(
 
         if expected_index + 1 == i64::try_from(length).unwrap_or(i64::MAX) {
             let Some(reader) = array_initializer_reader(
-                ssa,
-                operations,
-                fields,
-                child_facts,
-                effects,
+                ArrayReaderContext {
+                    ssa,
+                    operations,
+                    fields,
+                    child_facts,
+                    effects,
+                },
                 expected_handlers,
                 block,
                 store_pos,
@@ -1103,18 +1113,30 @@ pub(crate) fn array_initializer_consumer(
 /// own, a value a later statement reads) is not this proof's business: the initializer stays
 /// unproved, exactly as it did when the instruction after the store was the only reader this walk
 /// looked at.
+#[derive(Clone, Copy)]
+pub(crate) struct ArrayReaderContext<'a> {
+    pub(crate) ssa: &'a SsaTable,
+    pub(crate) operations: &'a Operations,
+    pub(crate) fields: &'a field::Plan,
+    pub(crate) child_facts: &'a ChildArrayFacts<'a>,
+    pub(crate) effects: &'a BTreeMap<u32, &'a jarde_jvm::method_ir::CanonicalInstructionEffect>,
+}
+
 pub(crate) fn array_initializer_reader(
-    ssa: &SsaTable,
-    operations: &Operations,
-    fields: &field::Plan,
-    child_facts: &ChildArrayFacts<'_>,
-    effects: &BTreeMap<u32, &jarde_jvm::method_ir::CanonicalInstructionEffect>,
+    ctx: ArrayReaderContext<'_>,
     expected_handlers: &[u32],
     block: &jarde_jvm::method_ir::SsaBlock,
     store_pos: usize,
     retained: ValueId,
     budget: &mut Budget,
 ) -> Result<Option<usize>, StopReason> {
+    let ArrayReaderContext {
+        ssa,
+        operations,
+        fields,
+        child_facts,
+        effects,
+    } = ctx;
     let Some(next) = block.instructions().get(store_pos + 1) else {
         return Ok(None);
     };

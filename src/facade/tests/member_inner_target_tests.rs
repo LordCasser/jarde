@@ -644,33 +644,25 @@ fn generic_outer_path_and_all_member_call_shapes_remain_selected_and_emittable()
         };
         let evidence = jarde_java::RecoveryEvidenceRequest::essential()
             .with_kind(jarde_java::RecoveryEvidenceKind::RuleDetails);
+        let mut options = MethodRecoveryOptions::for_source_target(crate::SourceTarget::JAVA_8);
+        options.assembly_context = Some(&context);
+        options.include_class_source_candidates = true;
+        options.prove_generic_return = true;
         let (detailed, class_source_candidates) = recovery_from_with_class_candidates(
             std::slice::from_ref(&snapshot),
-            crate::SourceTarget::JAVA_8,
-            &request,
+            MethodRecoveryCall {
+                request: &request,
+                callee_class: CalleeClass::None,
+                evidence: &evidence,
+            },
             analyzed,
-            CalleeClass::None,
-            Some(&context),
+            options,
             None,
-            None,
-            None,
-            &evidence,
             &mut test_budget(),
-            true,
-            true,
-            false,
-            false,
-            false,
-            false,
-            &[],
-            None,
         )
         .unwrap();
         let generic_return = class_source_candidates.generic_return;
-        assert!(matches!(
-            generic_return.map(|candidate| candidate.value),
-            Some(jarde_java::report::GenericReturnValue::MemberCreation { .. })
-        ));
+        assert!(generic_return.is_some_and(|candidate| candidate.is_member_creation()));
         let report = detailed.recovery();
         let [new_record] = report.news.as_slice() else {
             panic!(

@@ -9,9 +9,11 @@
 //! This is the reader's inspection entry, not the facade's: it takes a snapshot and a budget and
 //! returns the report of one read. Nothing above the reader decides what a target is.
 
-use crate::artifact::{ArtifactKind, ArtifactSnapshot, PhysicalEntry};
+use crate::artifact::{ArtifactKind, ArtifactSnapshot, EntryReadMode, PhysicalEntry};
 use crate::budget::Budget;
-use crate::classfile::{BytecodeInspection, HeaderInspection, InspectionMode, MethodSelector};
+use crate::classfile::{
+    BytecodeInspection, HeaderInspection, InspectionMode, MethodDisassembly, MethodSelector,
+};
 use crate::error::{Error, Result};
 use crate::model::{
     ClassBytesId, Coverage, CoverageDimension, CoverageRange, CoverageState, Digest,
@@ -61,6 +63,13 @@ pub struct EngineBytecodeReport {
     pub coverage: Coverage,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EngineDisassemblyReport {
+    pub source: ClassSource,
+    pub disassembly: MethodDisassembly,
+    pub coverage: Coverage,
+}
+
 /// Materializes the target class and inspects its header under `mode`.
 pub fn inspect_header(
     snapshot: &ArtifactSnapshot,
@@ -96,6 +105,79 @@ pub fn inspect_method_bytecode(
         inspection,
         coverage,
     })
+}
+
+/// Materializes the target class under intermediate accounting and symbolically disassembles the
+/// selected method's bytecode.
+///
+/// Unlike [`inspect_method_bytecode`], the raw class bytes are consumed as intermediate analysis
+/// input (`root_bytes_for_analysis` / `read_entry_for_analysis`), so `OutputBytes` is reserved for
+/// the rendered disassembly text rather than billed against unreturned `.class` bytes.
+pub fn disassemble_method(
+    snapshot: &ArtifactSnapshot,
+    target: ClassTarget<'_>,
+    selector: MethodSelector,
+    budget: &mut Budget,
+) -> Result<EngineDisassemblyReport> {
+    let (bytes, source) = materialize_for_analysis(snapshot, target, budget)?;
+    let disassembly = crate::classfile::disassemble_method_bytecode(&bytes, selector, budget)?;
+    let coverage = crate::classfile::method_disassembly_coverage(&disassembly)?;
+    Ok(EngineDisassemblyReport {
+        source,
+        disassembly,
+        coverage,
+    })
+}
+
+fn materialize_for_analysis(
+    snapshot: &ArtifactSnapshot,
+    target: ClassTarget<'_>,
+    budget: &mut Budget,
+) -> Result<(Vec<u8>, ClassSource)> {
+    match target {
+        ClassTarget::Root => {
+            if snapshot.kind() != ArtifactKind::StandaloneClass {
+                return Err(Error::invalid_input(
+                    "class_target_root_on_zip",
+                    "root class target requires a standalone CLASS snapshot",
+                ));
+            }
+            let bytes = snapshot.root_bytes_for_analysis(budget)?;
+            let class_bytes = ClassBytesId {
+                digest: Digest(blake3::hash(&bytes).to_hex().to_string()),
+                length: u64::try_from(bytes.len()).map_err(|_| class_size_overflow())?,
+            };
+            Ok((
+                bytes,
+                ClassSource {
+                    location: PhysicalClassLocation::StandaloneRoot {
+                        snapshot: snapshot.id().clone(),
+                    },
+                    class_bytes,
+                },
+            ))
+        }
+        ClassTarget::Entry(entry) => {
+            if snapshot.kind() != ArtifactKind::Zip {
+                return Err(Error::invalid_input(
+                    "class_target_entry_on_class",
+                    "entry class target requires a ZIP snapshot",
+                ));
+            }
+            let materialized = snapshot.read_entry_for_analysis(entry, budget)?;
+            let source = ClassSource {
+                location: PhysicalClassLocation::ArchiveEntry {
+                    entry: materialized.entry,
+                },
+                class_bytes: ClassBytesId {
+                    digest: materialized.content_digest,
+                    length: u64::try_from(materialized.bytes.len())
+                        .map_err(|_| class_size_overflow())?,
+                },
+            };
+            Ok((materialized.bytes, source))
+        }
+    }
 }
 
 /// The class bytes and their identity, read under the snapshot's own bounded accounting.
@@ -237,6 +319,20 @@ pub fn materialize_definition(
     definition: &PhysicalDefinitionId,
     budget: &mut Budget,
 ) -> Result<(Vec<u8>, ClassSource, bool)> {
+    materialize_definition_with_read_mode(snapshot, definition, EntryReadMode::Direct, budget)
+}
+
+/// Reads the class one physical definition names with an explicit root-entry [`EntryReadMode`].
+///
+/// [`EntryReadMode::Direct`] matches [`materialize_definition`] identically. Under
+/// [`EntryReadMode::RetainedRoot`], a definition-read miss reads root-container entries in O(1)
+/// through retained root container facts when attached, falling back to the direct path on a miss.
+pub fn materialize_definition_with_read_mode(
+    snapshot: &ArtifactSnapshot,
+    definition: &PhysicalDefinitionId,
+    read_mode: EntryReadMode,
+    budget: &mut Budget,
+) -> Result<(Vec<u8>, ClassSource, bool)> {
     match &definition.location {
         PhysicalClassLocation::StandaloneRoot { snapshot: named } => {
             require_snapshot(snapshot, named)?;
@@ -271,7 +367,14 @@ pub fn materialize_definition(
                 match snapshot.retained_definition_read(definition, budget)? {
                     Some((bytes, class_bytes)) => ((*bytes).clone(), class_bytes, true),
                     None => {
-                        let materialized = snapshot.read_entry_for_analysis(&record, budget)?;
+                        let materialized = match read_mode {
+                            EntryReadMode::Direct => {
+                                snapshot.read_entry_for_analysis(&record, budget)?
+                            }
+                            EntryReadMode::RetainedRoot => {
+                                snapshot.read_retained_entry_for_analysis(&record, budget)?
+                            }
+                        };
                         snapshot.remember_definition_read(
                             definition,
                             &materialized.bytes,

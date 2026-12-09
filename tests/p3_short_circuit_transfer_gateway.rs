@@ -25,6 +25,30 @@ const MULTI_ENTRY: &[u8] = include_bytes!(
 const EXCEPTION_GATEWAY: &[u8] = include_bytes!(
     "fixtures/p3-conditional-values/short-circuit-transfer-gateway-controls/ChainExtraBoundaryException.class"
 );
+const ASSIGN_BCIS: [u32; 16] = [0, 1, 4, 5, 8, 11, 12, 15, 16, 19, 22, 25, 26, 29, 30, 33];
+
+fn assert_refusal_preserves_assign_origins(report: &RecoveryReport) {
+    let mut quoted = report
+        .text
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("// @bytecode "))
+        .flat_map(str::split_whitespace)
+        .map(|bci| bci.parse().expect("quoted BCI is an integer"))
+        .collect::<Vec<u32>>();
+    quoted.sort_unstable();
+    assert_eq!(
+        quoted, ASSIGN_BCIS,
+        "each decoded assign BCI is quoted exactly once: {}",
+        report.text
+    );
+    for bci in ASSIGN_BCIS {
+        assert!(
+            !report.source_map.of_bci(bci).is_empty(),
+            "decoded assign BCI {bci} is absent from the source map: {}",
+            report.text
+        );
+    }
+}
 
 struct Scratch(PathBuf);
 
@@ -178,6 +202,7 @@ fn independent_effect_in_transfer_slot_is_not_a_gateway() {
         "{}",
         report.text
     );
+    assert_refusal_preserves_assign_origins(report);
 }
 
 #[test]
@@ -222,6 +247,7 @@ fn backward_second_entry_to_gateway_is_refused() {
         "{}",
         report.text
     );
+    assert_refusal_preserves_assign_origins(report);
 }
 
 #[test]

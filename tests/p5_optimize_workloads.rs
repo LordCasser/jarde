@@ -3550,12 +3550,13 @@ fn the_zero_capacity_store_retains_nothing_and_changes_no_result() {
 /// cannot show: no reading of a published document can prove that a *later* report will not carry a
 /// timing, so this reads the sources the reports are built in. It is a source guard of the same
 /// shape as `p5_benchmark`'s: coarse, and its self-check is that its needles really appear in the
-/// file that is allowed to hold them.
+/// file that is allowed to hold them. `struct Stages {` scopes this one check to the ledger's type
+/// declaration; prose such as query-pipeline stage descriptions cannot match it.
 #[test]
 fn the_domain_reports_carry_no_phase_timing() {
     /// The names this harness's ledger uses, and that no engine source may name.
     const PHASE_NEEDLES: [&str; 9] = [
-        "Stages",
+        "struct Stages {",
         "TopStage",
         "NestedStage",
         "window_micros",

@@ -101,16 +101,15 @@ pub fn prove_family_capture(
         if let CpEntryKind::MethodHandle {
             reference_index, ..
         } = entry.kind
-        {
-            if field_reference_matches(
+            && field_reference_matches(
                 pool,
                 Some(reference_index),
                 &child.this_class.raw().0,
                 &field.name.raw().0,
                 &outer_descriptor,
-            ) {
-                return refuse("capture field has a method-handle use outside direct SSA reads");
-            }
+            )
+        {
+            return refuse("capture field has a method-handle use outside direct SSA reads");
         }
     }
     if !field_reference_matches(
@@ -268,16 +267,15 @@ pub fn prove_family_instance_capture(
         if let CpEntryKind::MethodHandle {
             reference_index, ..
         } = entry.kind
-        {
-            if field_reference_matches(
+            && field_reference_matches(
                 pool,
                 Some(reference_index),
                 &child.this_class.raw().0,
                 &field.name.raw().0,
                 &outer_descriptor,
-            ) {
-                return refuse("capture field has a method-handle use outside direct SSA reads");
-            }
+            )
+        {
+            return refuse("capture field has a method-handle use outside direct SSA reads");
         }
     }
     // The synthetic outer write: the one putfield of the capture field whose SSA reads are the

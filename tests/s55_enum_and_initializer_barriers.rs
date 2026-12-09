@@ -476,7 +476,8 @@ fn dual_compiler_enums_and_initializers_recompile_and_match_runtime() {
         toolchains.push(jdk8);
     }
 
-    let cases: &[(&str, &str, &str, &[&str], &str, &str)] = &[
+    type BarrierFixtureCase<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], &'a str, &'a str);
+    let cases: &[BarrierFixtureCase<'_>] = &[
         (
             "plain-enum",
             "p/ColorEnum.java",

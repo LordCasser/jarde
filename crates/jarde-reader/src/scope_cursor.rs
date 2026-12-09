@@ -46,8 +46,9 @@
 //!   caller's own bookkeeping.
 
 use crate::artifact::{
-    ArtifactKind, ArtifactSnapshot, ContainerFacts, ContainerFactsHandle, NestedArchiveState,
-    child_container_facts, root_origin, tree_diagnostic,
+    ArtifactKind, ArtifactSnapshot, ContainerFacts, ContainerFactsHandle, MaterializedEntry,
+    NestedArchiveState, PhysicalEntry, child_container_facts, derive_child_origin, root_origin,
+    tree_diagnostic,
 };
 use crate::budget::{Budget, BudgetDimension};
 use crate::error::{Error, Result};
@@ -102,6 +103,9 @@ pub struct ScopeCursor {
     /// Whether the scope descends into nested containers: the artifact-tree scope does, the
     /// whole-snapshot scope is the root container's own entries.
     descend: bool,
+    /// Whether container opens and nested descents may reuse already-retained container facts from
+    /// the request's retained store without consulting live held handles.
+    retained_root: bool,
     /// The stack of containers being walked, outermost first; the last one is the current one.
     stack: Vec<ContainerWalk>,
     /// The one item a standalone `CLASS` snapshot yields, until it has been yielded.
@@ -130,7 +134,11 @@ impl ScopeCursor {
     /// containers, so an artifact-tree scope on one is an input error, and an artifact-tree scope
     /// whose root container is not this snapshot's own root is one too. Opening reads nothing — the
     /// root container is opened by the first [`ScopeCursor::next_class`].
-    pub(crate) fn new(snapshot: ArtifactSnapshot, scope: &PhysicalScope) -> Result<Self> {
+    pub(crate) fn new(
+        snapshot: ArtifactSnapshot,
+        scope: &PhysicalScope,
+        retained_root: bool,
+    ) -> Result<Self> {
         let root_container = root_origin(snapshot.id()).root_container;
         let (descend, standalone_pending) = match (snapshot.kind(), scope) {
             (ArtifactKind::StandaloneClass, PhysicalScope::SnapshotAll) => (false, true),
@@ -159,6 +167,7 @@ impl ScopeCursor {
         Ok(Self {
             snapshot,
             descend,
+            retained_root,
             stack: Vec::new(),
             standalone_pending,
             started: false,
@@ -192,6 +201,28 @@ impl ScopeCursor {
         self.stack
             .last()
             .map(|walk| ContainerFactsHandle::new(Arc::clone(&walk.facts)))
+    }
+
+    /// Materializes `entry` from the container this cursor is currently inside in O(1) without
+    /// rescanning the central directory.
+    pub fn read_current_entry_for_analysis(
+        &self,
+        entry: &PhysicalEntry,
+        budget: &mut Budget,
+    ) -> Result<MaterializedEntry> {
+        if entry.id.snapshot() != self.snapshot.id() {
+            return Err(Error::invalid_input(
+                "entry_snapshot_mismatch",
+                "entry does not belong to this cursor's snapshot",
+            ));
+        }
+        let Some(top) = self.stack.last() else {
+            return Err(Error::invalid_input(
+                "entry_origin_mismatch",
+                "no container is currently open in this cursor",
+            ));
+        };
+        top.facts.read_entry_for_analysis(entry, budget)
     }
 
     /// Every failure that ended a subtree, each carrying the physical position it hangs from.
@@ -268,7 +299,14 @@ impl ScopeCursor {
             // all, and the directed access refuses an incomplete directory rather than reporting a
             // prefix as the container's contents.
             let root = root_origin(self.snapshot.id());
-            let facts = self.snapshot.container_facts(&root, budget)?;
+            let facts = if self.retained_root {
+                match self.snapshot.retained_container_facts(&root, budget)? {
+                    Some(facts) => facts,
+                    None => self.snapshot.walked_container_facts(&root, budget)?,
+                }
+            } else {
+                self.snapshot.container_facts(&root, budget)?
+            };
             self.snapshot.hold_container_facts(&facts);
             self.stack.push(ContainerWalk { facts, position: 0 });
         }
@@ -302,8 +340,36 @@ impl ScopeCursor {
                     self.stack[index].position = position + 1;
                     // The child is reached from the parent this walk already holds, so the parent's
                     // complete directory is parsed once for this request rather than once per
-                    // container that hangs from it.
-                    let child = child_container_facts(&self.stack[index].facts, position, budget);
+                    // container that hangs from it. Under `retained_root`, already-retained child
+                    // container facts are checked inside `child` (never via `?` before `match`)
+                    // so `NestedDepth` refusals follow the same non-stopping subtree path.
+                    let child = if self.retained_root {
+                        let origin = self.stack[index]
+                            .facts
+                            .entries()
+                            .get(position)
+                            .map(|entry| {
+                                derive_child_origin(self.stack[index].facts.origin(), &entry.id)
+                            });
+                        match origin {
+                            Some(origin) => {
+                                match self.snapshot.retained_container_facts(&origin, budget) {
+                                    Ok(Some(facts)) => Ok(facts),
+                                    Ok(None) => child_container_facts(
+                                        &self.stack[index].facts,
+                                        position,
+                                        budget,
+                                    ),
+                                    Err(error) => Err(error),
+                                }
+                            }
+                            None => {
+                                child_container_facts(&self.stack[index].facts, position, budget)
+                            }
+                        }
+                    } else {
+                        child_container_facts(&self.stack[index].facts, position, budget)
+                    };
                     match child {
                         Ok(facts) => {
                             // The walk keeps the child's verified facts for as long as it is inside

@@ -24,4 +24,4 @@ leg stays in the default suite (the single `result = left && rhs();` write), and
 `#[ignore]`d like `p3_execution_comparison` (`cargo test --test fixture_behavior_guards --locked -- --ignored`)
 — it runs the frozen class and recompiles the recovered text, comparing the two runs. The measured golden,
 the classification and the javap facts are recorded in
-[`openspec/changes/recover-fixture-behavior-guard-coverage/results/`](../../../../openspec/changes/recover-fixture-behavior-guard-coverage/results/README.md).
+[行为守卫归档](../../../../openspec/changes/archive/2026-12-05-recover-fixture-behavior-guard-coverage/results/README.md).

@@ -17,4 +17,4 @@ CI 守卫见 [`tests/fixture_behavior_guards.rs`](../../../fixture_behavior_guar
 行为腿按 `p3_execution_comparison` 惯例标 `#[ignore]`（`cargo test --test fixture_behavior_guards --locked -- --ignored`）。
 本 fixture 的渲染文本当前**不可编译**（未恢复的构造器留 `jarde_refused_body();`），行为腿钉的是
 "javac 非 0 + 记录诊断"这一事实，不当作行为已验证。取证、分类与 javap 事实见
-[`openspec/changes/recover-fixture-behavior-guard-coverage/results/`](../../../../openspec/changes/recover-fixture-behavior-guard-coverage/results/README.md)。
+[行为守卫归档](../../../../openspec/changes/archive/2026-12-05-recover-fixture-behavior-guard-coverage/results/README.md)。

@@ -44,7 +44,8 @@
 //! source names. Local names may take deterministic aliases; class/type identities must have a
 //! faithful spelling and cannot be repaired by inventing another class name.
 
-use jarde_reader::model::JvmBytes;
+use jarde_reader::model::{JvmBytes, decode_mutf8_cow};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 #[path = "identifier_ranges.rs"]
 mod identifier_ranges;
@@ -112,6 +113,100 @@ pub const JAVA_KEYWORDS: &[&str] = &[
     "_",
 ];
 
+/// Compile-time keyword predicate matching the exact 54 entries of [`JAVA_KEYWORDS`].
+pub(crate) fn is_java_keyword(text: &str) -> bool {
+    matches!(
+        text,
+        "abstract"
+            | "assert"
+            | "boolean"
+            | "break"
+            | "byte"
+            | "case"
+            | "catch"
+            | "char"
+            | "class"
+            | "const"
+            | "continue"
+            | "default"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "extends"
+            | "false"
+            | "final"
+            | "finally"
+            | "float"
+            | "for"
+            | "goto"
+            | "if"
+            | "implements"
+            | "import"
+            | "instanceof"
+            | "int"
+            | "interface"
+            | "long"
+            | "native"
+            | "new"
+            | "null"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "return"
+            | "short"
+            | "static"
+            | "strictfp"
+            | "super"
+            | "switch"
+            | "synchronized"
+            | "this"
+            | "throw"
+            | "throws"
+            | "transient"
+            | "true"
+            | "try"
+            | "void"
+            | "volatile"
+            | "while"
+            | "_"
+    )
+}
+
+const ASCII_IDENT_START: u8 = 1 << 0;
+const ASCII_IDENT_PART: u8 = 1 << 1;
+
+const ASCII_IDENT_TABLE: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut b = 0usize;
+    while b < 128 {
+        let byte = b as u8;
+        let is_start = byte == b'$' || byte == b'_' || byte.is_ascii_alphabetic();
+        let is_part = is_start || byte.is_ascii_digit();
+        if is_start {
+            table[b] |= ASCII_IDENT_START;
+        }
+        if is_part {
+            table[b] |= ASCII_IDENT_PART;
+        }
+        b += 1;
+    }
+    table
+};
+
+/// Peel trailing `"[]"` array dimension suffixes in a backward byte loop without building a
+/// pattern searcher.
+pub(crate) fn peel_array_brackets(s: &str) -> (&str, usize) {
+    let mut bytes = s.as_bytes();
+    let mut count = 0usize;
+    while let Some(rest) = bytes.strip_suffix(b"[]") {
+        bytes = rest;
+        count += 1;
+    }
+    (&s[..bytes.len()], count)
+}
+
 /// The text the receiver of a member's body is written as (JVMS 4.10.1.9).
 ///
 /// Local slot 0 of a member that is not `static` holds the receiver, and the receiver is written as
@@ -132,28 +227,42 @@ pub const RECEIVER: &str = "this";
 /// names. Class/type identities cannot be aliased; [`source_class_name`] admits `_` for the registered
 /// Java 7/8 source targets where it is still a legal identifier.
 pub fn is_java_identifier(text: &str) -> bool {
-    if text.is_empty() || JAVA_KEYWORDS.contains(&text) {
+    let bytes = text.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if first >= 0x80 {
+        let mut characters = text.chars();
+        let first_char = characters
+            .next()
+            .expect("non-empty text was established above");
+        return identifier_ranges::contains(identifier_ranges::START, first_char)
+            && characters
+                .all(|character| identifier_ranges::contains(identifier_ranges::PART, character));
+    }
+    if ASCII_IDENT_TABLE[usize::from(first)] & ASCII_IDENT_START == 0 {
         return false;
     }
-    if text.is_ascii() {
-        return ascii_identifier(text);
+    for (i, &byte) in bytes.iter().enumerate().skip(1) {
+        if byte >= 0x80 {
+            return text[i..]
+                .chars()
+                .all(|character| identifier_ranges::contains(identifier_ranges::PART, character));
+        }
+        if ASCII_IDENT_TABLE[usize::from(byte)] & ASCII_IDENT_PART == 0 {
+            return false;
+        }
     }
-    let mut characters = text.chars();
-    let first = characters
-        .next()
-        .expect("non-empty text was established above");
-    identifier_ranges::contains(identifier_ranges::START, first)
-        && characters
-            .all(|character| identifier_ranges::contains(identifier_ranges::PART, character))
+    !is_java_keyword(text)
 }
 
 /// One faithful identifier from raw JVM MUTF-8. This never creates an alias or changes
 /// a raw scope key. Invalid encoding, isolated surrogates and source-inexpressible names
 /// have no spelling, including identifier-ignorable names that javac would erase.
 pub fn source_identifier(raw: &[u8]) -> Option<String> {
-    JvmBytes(raw.to_vec())
-        .to_unicode()
+    decode_mutf8_cow(raw)
         .filter(|name| is_java_identifier(name))
+        .map(Cow::into_owned)
 }
 
 /// Faithful identifier positions for the registered Java 7/8 source targets.
@@ -165,9 +274,9 @@ pub(crate) fn is_source_identifier(text: &str) -> bool {
 /// A declared type parameter or its scoped reference, without an alias or scope-key change.
 /// Decode raw JVM MUTF-8 only at spelling; scope and erasure continue to use the raw bytes.
 pub fn source_type_parameter_name(raw: &[u8]) -> Option<String> {
-    JvmBytes(raw.to_vec())
-        .to_unicode()
+    decode_mutf8_cow(raw)
         .filter(|name| is_source_identifier(name))
+        .map(Cow::into_owned)
 }
 
 /// The name the text writes for one raw member name, and whether it had to be changed.
@@ -177,11 +286,9 @@ pub fn source_type_parameter_name(raw: &[u8]) -> Option<String> {
 /// which raw name that alias came from. `<init>` and `<clinit>` never reach this rule — they are
 /// spelled as the declarations they are — and a name that is already an identifier is unchanged.
 pub fn written_name(raw: &[u8]) -> (String, bool) {
-    let text = JvmBytes(raw.to_vec())
-        .to_unicode()
-        .unwrap_or_else(|| String::from_utf8_lossy(raw).into_owned());
+    let text = decode_mutf8_cow(raw).unwrap_or_else(|| String::from_utf8_lossy(raw));
     if is_java_identifier(&text) {
-        (text, false)
+        (text.into_owned(), false)
     } else {
         (alias_for(&text), true)
     }
@@ -191,19 +298,20 @@ pub fn written_name(raw: &[u8]) -> (String, bool) {
 /// Unlike local aliases, method references keep the legal lone underscore. No alias is
 /// invented for a reference whose raw identity cannot be written as a Java identifier.
 pub fn source_method_name(raw: &JvmBytes) -> Option<String> {
-    raw.to_unicode().filter(|name| is_source_identifier(name))
+    decode_mutf8_cow(&raw.0)
+        .filter(|name| is_source_identifier(name))
+        .map(Cow::into_owned)
 }
 
 /// One method declaration's faithful spelling or the existing deterministic alias.
 /// A reference may use this alias only after its declaration and all affected uses are
 /// proved and renamed together; ordinary references require [`source_method_name`].
 pub fn method_declaration_name(raw: &JvmBytes) -> (String, bool) {
-    match source_method_name(raw) {
-        Some(name) => (name, false),
+    match decode_mutf8_cow(&raw.0) {
+        Some(name) if is_source_identifier(&name) => (name.into_owned(), false),
+        Some(name) => (alias_for(&name), true),
         None => {
-            let text = raw
-                .to_unicode()
-                .unwrap_or_else(|| String::from_utf8_lossy(&raw.0).into_owned());
+            let text = String::from_utf8_lossy(&raw.0);
             (alias_for(&text), true)
         }
     }
@@ -214,10 +322,25 @@ pub fn method_declaration_name(raw: &JvmBytes) -> (String, bool) {
 /// A lone underscore is legal for the registered Java 7/8 targets, unlike this layer's more
 /// conservative local-name alias policy. All segments must survive javac without ignored bytes.
 pub fn source_class_name(raw: &JvmBytes) -> Option<String> {
-    let name = raw.to_unicode()?;
-    name.split('/')
-        .all(is_source_identifier)
-        .then(|| name.replace('/', "."))
+    source_class_name_bytes(&raw.0)
+}
+
+pub(crate) fn source_class_name_bytes(raw: &[u8]) -> Option<String> {
+    let name = decode_mutf8_cow(raw)?;
+    if !name.split('/').all(is_source_identifier) {
+        return None;
+    }
+    if !name.as_bytes().contains(&b'/') {
+        return Some(name.into_owned());
+    }
+    let mut out = String::with_capacity(name.len());
+    for (idx, segment) in name.split('/').enumerate() {
+        if idx > 0 {
+            out.push('.');
+        }
+        out.push_str(segment);
+    }
+    Some(out)
 }
 
 use jarde_reader::classfile::ResolvedInnerClass;
@@ -236,7 +359,7 @@ impl SourceClassNames<'_> {
     /// row refuses the path. Every successful edge strictly shortens the raw class name.
     pub(crate) fn stated_path(&self, raw: &[u8]) -> Option<(String, Vec<u8>)> {
         let mut current = raw;
-        let mut members = Vec::<String>::new();
+        let mut members = Vec::<Cow<'_, str>>::new();
         loop {
             let mut rows = self.inner_classes.iter().filter(|row| row.class == current);
             let row = rows.next();
@@ -245,7 +368,7 @@ impl SourceClassNames<'_> {
                 if rows.next().is_some() {
                     return None;
                 }
-                let mut path = source_class_name(&JvmBytes(current.to_vec()))?;
+                let mut path = source_class_name_bytes(current)?;
                 for member in members.iter().rev() {
                     path.push('.');
                     path.push_str(member);
@@ -258,8 +381,8 @@ impl SourceClassNames<'_> {
             }
             let outer = row.outer_class.as_deref()?;
             let inner = row.inner_name.as_ref()?;
-            let member = inner.to_unicode()?;
-            if !(member == "_" || is_java_identifier(&member))
+            let member = decode_mutf8_cow(&inner.0)?;
+            if !is_source_identifier(&member)
                 || current.len() != outer.len() + 1 + inner.0.len()
                 || !current.starts_with(outer)
                 || current.get(outer.len()) != Some(&b'$')
@@ -307,13 +430,23 @@ impl SourceClassNames<'_> {
 
 /// A non-empty raw JVM package path whose segments have faithful Java identifiers.
 pub fn legal_package_name(raw: &[u8]) -> bool {
-    let Some(package) = JvmBytes(raw.to_vec()).to_unicode() else {
+    let Some(package) = decode_mutf8_cow(raw) else {
         return false;
     };
     !package.is_empty()
         && package
             .split('/')
             .all(|segment| !segment.is_empty() && is_java_identifier(segment))
+}
+
+/// Returns the dot-separated Java module name if every segment is a valid Java identifier.
+pub fn legal_module_name(raw: &[u8]) -> Option<String> {
+    let name = decode_mutf8_cow(raw)?;
+    (!name.is_empty()
+        && name
+            .split('.')
+            .all(|segment| !segment.is_empty() && is_java_identifier(segment)))
+    .then(|| name.into_owned())
 }
 
 #[cfg(test)]
@@ -386,28 +519,13 @@ mod source_class_path_tests {
     }
 }
 
-/// The ASCII half of [`is_java_identifier`], byte-wise: `[A-Za-z_$][A-Za-z0-9_$]*`.
-///
-/// This is the whole function the earlier revisions were, and it is kept as its own reading so that
-/// the ASCII answer is visibly the table it always was rather than the `char` properties standing
-/// in for it.
-fn ascii_identifier(text: &str) -> bool {
-    let mut bytes = text.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    let start = first == b'_' || first == b'$' || first.is_ascii_alphabetic();
-    start && bytes.all(|byte| byte == b'_' || byte == b'$' || byte.is_ascii_alphanumeric())
-}
-
 /// Spell an exact row-stated binary reference through the shared raw naming context.
 /// Already projected source types and names with no matching row retain their spelling;
 /// a stated but contradictory row refuses instead of inventing a `$` boundary.
 pub fn nested_member_reference_spelling<'n>(
     name: &'n str,
     context: SourceClassNames<'_>,
-) -> Option<std::borrow::Cow<'n, str>> {
-    use std::borrow::Cow;
+) -> Option<Cow<'n, str>> {
     if !name.contains('$') || context.current_class.is_none() {
         return Some(Cow::Borrowed(name));
     }
@@ -444,7 +562,7 @@ pub fn alias_for(raw: &str) -> String {
     if alias.is_empty() {
         alias.push_str("unnamed");
     }
-    if JAVA_KEYWORDS.contains(&alias.as_str()) {
+    if is_java_keyword(&alias) {
         alias.push('_');
     }
     debug_assert!(
@@ -599,17 +717,24 @@ pub enum SlotEvidence {
 }
 
 impl SlotEvidence {
-    /// The raw name of each variable of this slot, in variable order: one `None` for a slot the
-    /// evidence does not name at all.
-    fn vars(&self) -> Vec<Option<JvmBytes>> {
-        match self {
-            Self::Unnamed => vec![None],
-            Self::Whole(name) => vec![Some(name.clone())],
-            Self::Split(names) if names.len() > 1 => names.clone(),
+    /// The raw name of each variable of this slot, in variable order, borrowed from the evidence:
+    /// one `None` for a slot the evidence does not name at all. The walk reads one variable at a
+    /// time and copies a name only once that variable's candidate has been paid for.
+    fn vars(&self) -> impl Iterator<Item = Option<&JvmBytes>> {
+        let (whole, split): (Option<&JvmBytes>, &[Option<JvmBytes>]) = match self {
+            Self::Whole(name) => (Some(name), &[]),
             // A "split" with fewer than two variables states no split at all: the slot keeps the one
             // unnamed variable rather than a name that covers only part of it.
-            Self::Split(_) => vec![None],
-        }
+            Self::Split(names) if names.len() > 1 => (None, names.as_slice()),
+            Self::Unnamed | Self::Split(_) => (None, &[]),
+        };
+        // Exactly one of the two is populated: a real split iterates its own names, and every other
+        // shape is the one variable the slot is — the whole slot's name, or none.
+        split
+            .is_empty()
+            .then_some(whole)
+            .into_iter()
+            .chain(split.iter().map(Option::as_ref))
     }
 }
 
@@ -721,6 +846,7 @@ impl NameTable {
     /// The same naming walk with names already claimed by proven simple field writes. Those names
     /// are reserved before local evidence is considered, so a local cannot shadow a field that the
     /// emitter will write without a qualifier.
+    #[cfg(test)]
     pub(crate) fn build_with_reserved(
         parameters: u16,
         slots: u16,
@@ -731,6 +857,7 @@ impl NameTable {
     }
 
     /// Receiver variant of [`Self::build_with_reserved`].
+    #[cfg(test)]
     pub(crate) fn build_with_receiver_and_reserved(
         parameters: u16,
         slots: u16,
@@ -740,7 +867,9 @@ impl NameTable {
         Self::decide(parameters, slots, evidence, true, reserved)
     }
 
-    /// The one naming walk both constructors above state their input to.
+    /// The one naming walk both constructors above state their input to, without a budget: the
+    /// callback never stops, and the borrowed reserved set is copied once, here, for the walk to
+    /// consume. A caller that owns the set and a budget states both to [`Self::decide_with`].
     fn decide(
         parameters: u16,
         slots: u16,
@@ -748,33 +877,62 @@ impl NameTable {
         receiver: bool,
         reserved: &BTreeSet<String>,
     ) -> Self {
-        let mut table = Self {
-            names: BTreeMap::new(),
-            reserved: reserved.clone(),
-            aliased: 0,
-            invented: 0,
-        };
+        Self::decide_with(
+            parameters,
+            slots,
+            evidence,
+            receiver,
+            reserved.clone(),
+            || Ok::<(), ()>(()),
+        )
+        .expect("the non-budgeted naming walk cannot fail")
+    }
+
+    /// The same naming walk with one callback at every name candidate: before a variable's first
+    /// spelling is produced and checked, and again before each `_2`, `_3`, … suffix a collision
+    /// makes the walk try. Recovery paths that own a
+    /// [`Budget`](jarde_reader::budget::Budget) use this hook so a body with many slots, or a long
+    /// collision chain, is charged and cancellable inside the walk rather than only around its
+    /// caller; a cancellation propagates as `Err` and no table comes back, never half of one.
+    ///
+    /// `reserved` is consumed, not copied: it becomes the table's reserved set exactly as the
+    /// caller collected it, and the names this walk takes are kept in their own set beside it, so
+    /// a candidate is one lookup in each and the reserved entries — already paid for where they
+    /// were collected — are neither walked nor copied again.
+    pub(crate) fn decide_with<E>(
+        parameters: u16,
+        slots: u16,
+        evidence: &[SlotEvidence],
+        receiver: bool,
+        reserved: BTreeSet<String>,
+        mut visit: impl FnMut() -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let mut names = BTreeMap::new();
+        let mut taken = BTreeSet::new();
+        let mut aliased = 0;
+        let mut invented = 0;
         let slots = slots
             .max(parameters)
             .max(u16::try_from(evidence.len()).unwrap_or(u16::MAX));
-        let mut taken = reserved.clone();
         for slot in 0..slots {
             // The receiver is the whole of slot 0: every variable the evidence states for that slot
             // is a read of the same instance, so none of them is spelled as the evidence names it.
             let receiver_slot = receiver && slot == 0;
+            let unnamed = SlotEvidence::Unnamed;
             let vars = evidence
                 .get(usize::from(slot))
-                .map_or_else(|| SlotEvidence::Unnamed.vars(), SlotEvidence::vars);
-            for (index, raw) in vars.into_iter().enumerate() {
+                .map_or_else(|| unnamed.vars(), SlotEvidence::vars);
+            for (index, raw) in vars.enumerate() {
+                visit()?;
                 let variable = LocalVariable::new(slot, u16::try_from(index).unwrap_or(u16::MAX));
-                let (text, aliased) = match (receiver_slot, &raw) {
+                let (text, reason) = match (receiver_slot, raw) {
                     (true, _) => (RECEIVER.to_string(), None),
                     (false, None) => {
-                        table.invented += 1;
+                        invented += 1;
                         (invented_name(slot, parameters), None)
                     }
-                    (false, Some(raw)) => match raw.to_unicode() {
-                        Some(text) if is_java_identifier(&text) => (text, None),
+                    (false, Some(raw)) => match decode_mutf8_cow(&raw.0) {
+                        Some(text) if is_java_identifier(&text) => (text.into_owned(), None),
                         Some(text) => (alias_for(&text), Some(AliasReason::Unspellable)),
                         None => (
                             alias_for(&crate::facts::display_jvm_bytes(raw)),
@@ -782,35 +940,41 @@ impl NameTable {
                         ),
                     },
                 };
-                let (text, aliased) = match taken.contains(&text) {
-                    false => (text, aliased),
+                let (text, reason) = match taken.contains(&text) || reserved.contains(&text) {
+                    false => (text, reason),
                     true => {
                         let mut suffix = 2u32;
                         loop {
+                            visit()?;
                             let candidate = format!("{text}_{suffix}");
-                            if !taken.contains(&candidate) {
+                            if !taken.contains(&candidate) && !reserved.contains(&candidate) {
                                 break (candidate, Some(AliasReason::Collision));
                             }
                             suffix += 1;
                         }
                     }
                 };
-                if aliased.is_some() {
-                    table.aliased += 1;
+                if reason.is_some() {
+                    aliased += 1;
                 }
                 taken.insert(text.clone());
-                table.names.insert(
+                names.insert(
                     variable,
                     RenderedName {
                         text,
-                        raw,
-                        aliased,
+                        raw: raw.cloned(),
+                        aliased: reason,
                         variable,
                     },
                 );
             }
         }
-        table
+        Ok(Self {
+            names,
+            reserved,
+            aliased,
+            invented,
+        })
     }
 
     /// The name of one variable, when the table states one.
@@ -915,6 +1079,7 @@ fn invented_name(slot: u16, parameters: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jarde_reader::budget::{Budget, Limits};
 
     fn rows() -> Vec<ResolvedInnerClass> {
         [
@@ -1333,6 +1498,149 @@ mod tests {
         );
     }
 
+    /// The budgeted walk is the same decision with one charge per candidate: each variable's first
+    /// spelling, then each `_2`, `_3`, … suffix a collision tries. Here a generated ordinal, a debug
+    /// name and a split variable's repeated name all collide — two of them with the reserved
+    /// `arg0`/`arg0_2` — so the charge count is the walk's exact work (the reserved entries are not
+    /// candidates), and a stop at any charge returns the error with no table.
+    #[test]
+    fn decide_with_charges_each_candidate_once_and_stops_before_a_table() {
+        let reserved = ["arg0", "arg0_2"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        let evidence = [
+            // A generated ordinal: `arg0` and `arg0_2` are reserved, so the slot takes `arg0_3`.
+            SlotEvidence::Unnamed,
+            // A debug name: reserved twice over, and then taken by the generated `arg0_3`.
+            SlotEvidence::Whole(JvmBytes::from_unicode("arg0")),
+            // A split slot: one named variable and one generated ordinal.
+            SlotEvidence::Split(vec![Some(JvmBytes::from_unicode("c")), None]),
+            // A repeated debug name inside one split takes the suffix by variable order.
+            SlotEvidence::Split(vec![
+                Some(JvmBytes::from_unicode("value")),
+                Some(JvmBytes::from_unicode("value")),
+            ]),
+        ];
+        // The candidates in order: `arg0`, `arg0_2`, `arg0_3` · `arg0`, `arg0_2`, `arg0_3`, `arg0_4`
+        // · `c`, `local2` · `value`, `value`, `value_2` — six variables and six suffixes.
+        let mut visits = 0;
+        let table = NameTable::decide_with(2, 4, &evidence, false, reserved.clone(), || {
+            visits += 1;
+            Ok::<(), ()>(())
+        })
+        .expect("the counting callback never stops");
+        assert_eq!(
+            visits, 12,
+            "one charge per candidate and none for the reserved entries"
+        );
+        assert_eq!(
+            table,
+            NameTable::build_with_reserved(2, 4, &evidence, &reserved),
+            "the budgeted walk decides the non-budgeted table"
+        );
+        let decided = table
+            .names()
+            .map(|name| (name.text(), name.aliased()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decided,
+            [
+                ("arg0_3", Some(AliasReason::Collision)),
+                ("arg0_4", Some(AliasReason::Collision)),
+                ("c", None),
+                ("local2", None),
+                ("value", None),
+                ("value_2", Some(AliasReason::Collision)),
+            ],
+            "slot then variable order, suffixes from 2, Collision wherever the text moved"
+        );
+        assert_eq!(
+            table
+                .name(LocalVariable::whole(1))
+                .and_then(RenderedName::raw),
+            Some(&JvmBytes::from_unicode("arg0")),
+            "the raw is the first debug name, not the suffixed text"
+        );
+        assert_eq!(
+            table
+                .name(LocalVariable::new(3, 1))
+                .and_then(RenderedName::raw),
+            Some(&JvmBytes::from_unicode("value"))
+        );
+        assert_eq!(table.invented(), 2);
+        assert_eq!(table.aliased(), 3);
+
+        // A stop at the sixth charge — slot 1's third candidate, before `arg0_3` is produced —
+        // comes back as the error itself after exactly six charges, and no table with it.
+        let mut visits = 0usize;
+        let stopped = NameTable::decide_with(2, 4, &evidence, false, reserved.clone(), || {
+            visits += 1;
+            if visits < 6 { Ok(()) } else { Err(visits) }
+        });
+        assert_eq!(stopped, Err(6));
+        assert_eq!(visits, 6, "the walk stops at the charge that refused");
+
+        // The same rejection through the production budget vocabulary is an IrItems stop with no
+        // BCI: a method's slot names have no unique instruction owner.
+        let mut budget = Budget::new(Limits {
+            ir_items: 5,
+            elapsed_millis: u64::MAX,
+            ..Limits::default()
+        });
+        let stopped = NameTable::decide_with(2, 4, &evidence, false, reserved.clone(), || {
+            crate::stop::poll(&budget, None)?;
+            crate::stop::charge(
+                &mut budget,
+                jarde_reader::budget::CountedBudgetDimension::IrItems,
+                1,
+                None,
+            )
+        });
+        assert!(matches!(
+            stopped,
+            Err(crate::stop::StopReason::Budget {
+                dimension: jarde_reader::budget::BudgetDimension::IrItems,
+                limit: 5,
+                consumed: 5,
+                requested: 1,
+                at: None,
+                ..
+            })
+        ));
+        assert_eq!(budget.usage().ir_items, 5);
+
+        // The receiver rule is the same walk's: slot 0 is `this` on one charge whatever its
+        // evidence, and every other slot keeps the decision above — with slot 1's chain one
+        // candidate shorter, since no generated name took `arg0_3`.
+        let mut visits = 0;
+        let named = NameTable::decide_with(2, 4, &evidence, true, reserved.clone(), || {
+            visits += 1;
+            Ok::<(), ()>(())
+        })
+        .expect("the counting callback never stops");
+        assert_eq!(visits, 9);
+        assert_eq!(
+            named,
+            NameTable::build_with_receiver_and_reserved(2, 4, &evidence, &reserved)
+        );
+        let decided = named
+            .names()
+            .map(|name| (name.text(), name.aliased()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decided,
+            [
+                (RECEIVER, None),
+                ("arg0_3", Some(AliasReason::Collision)),
+                ("c", None),
+                ("local2", None),
+                ("value", None),
+                ("value_2", Some(AliasReason::Collision)),
+            ]
+        );
+    }
+
     #[test]
     fn one_slot_can_hold_two_variables_and_each_takes_its_own_name() {
         // P3 3.4's `Slot reuse across ranges`: slot 1 carries `c` over one range and `d` over
@@ -1519,6 +1827,180 @@ mod raw_source_identifier_tests {
             Err("member binary name cannot be used for a Java source path")
         );
     }
+
+    #[test]
+    fn is_java_keyword_matches_java_keywords_table_exactly() {
+        assert_eq!(JAVA_KEYWORDS.len(), 54);
+        for &kw in JAVA_KEYWORDS {
+            assert!(is_java_keyword(kw), "missing keyword {kw}");
+            assert!(!is_java_identifier(kw), "keyword must not be ident: {kw}");
+        }
+        // Contextual keywords and near-misses remain legal Java 8 identifiers.
+        for non_kw in [
+            "var",
+            "yield",
+            "record",
+            "sealed",
+            "permits",
+            "when",
+            "module",
+            "open",
+            "requires",
+            "exports",
+            "opens",
+            "to",
+            "uses",
+            "provides",
+            "with",
+            "transitive",
+            "__",
+            "Class",
+            "True",
+            "False",
+            "Null",
+            "",
+        ] {
+            assert!(!is_java_keyword(non_kw), "unexpected keyword {non_kw}");
+            assert_eq!(
+                JAVA_KEYWORDS.contains(&non_kw),
+                is_java_keyword(non_kw),
+                "mismatch for {non_kw}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_java_identifier_matches_reference_across_all_ascii_1_and_2_char_and_unicode_hybrids() {
+        let reference = |text: &str| -> bool {
+            if text.is_empty() || JAVA_KEYWORDS.contains(&text) {
+                return false;
+            }
+            let mut chars = text.chars();
+            let first = chars.next().unwrap();
+            identifier_ranges::contains(identifier_ranges::START, first)
+                && chars.all(|c| identifier_ranges::contains(identifier_ranges::PART, c))
+        };
+
+        assert!(!is_java_identifier(""));
+        assert_eq!(is_java_identifier(""), reference(""));
+
+        // Exhaustive 128 ASCII 1-char strings.
+        let mut buf = [0u8; 2];
+        for b0 in 0u8..=0x7f {
+            buf[0] = b0;
+            let s = std::str::from_utf8(&buf[..1]).unwrap();
+            assert_eq!(
+                is_java_identifier(s),
+                reference(s),
+                "1-char ASCII 0x{b0:02x}"
+            );
+        }
+
+        // Exhaustive 128 x 128 ASCII 2-char strings.
+        for b0 in 0u8..=0x7f {
+            buf[0] = b0;
+            for b1 in 0u8..=0x7f {
+                buf[1] = b1;
+                let s = std::str::from_utf8(&buf[..2]).unwrap();
+                assert_eq!(
+                    is_java_identifier(s),
+                    reference(s),
+                    "2-char ASCII 0x{b0:02x} 0x{b1:02x}"
+                );
+            }
+        }
+
+        // All ASCII IdentifierIgnorable controls (0x00..=0x08, 0x0E..=0x1B, 0x7F) must be rejected.
+        for ctrl in (0x00u8..=0x08)
+            .chain(0x0eu8..=0x1b)
+            .chain(std::iter::once(0x7fu8))
+        {
+            let c = ctrl as char;
+            for candidate in [
+                format!("{c}"),
+                format!("a{c}"),
+                format!("a{c}b"),
+                format!("a{c}变量"),
+                format!("变量{c}"),
+            ] {
+                assert!(
+                    !is_java_identifier(&candidate),
+                    "ASCII control 0x{ctrl:02x} must be rejected in {candidate:?}"
+                );
+                assert_eq!(is_java_identifier(&candidate), reference(&candidate));
+            }
+        }
+
+        // Hybrid ASCII + Unicode, contextual keywords, supplementary chars, and ignorable Unicode.
+        for sample in [
+            "var",
+            "yield",
+            "record",
+            "sealed",
+            "permits",
+            "when",
+            "a\u{0301}",
+            "\u{0301}a",
+            "9变量",
+            "a-变量",
+            "while\u{0301}",
+            "class\u{0301}",
+            "_\u{0301}",
+            "变量a",
+            "变量0",
+            "变量-a",
+            "𐐀",
+            "a𐐀",
+            "_𐐀",
+            "9𐐀",
+            "a\u{200b}b",
+            "\u{feff}a",
+            "a\u{00ad}b",
+            "$",
+            "$_0",
+            "_",
+            "__",
+        ] {
+            assert_eq!(
+                is_java_identifier(sample),
+                reference(sample),
+                "sample={sample:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn peel_array_brackets_handles_suffix_edge_cases() {
+        for (input, expected_base, expected_count) in [
+            ("", "", 0),
+            ("int", "int", 0),
+            ("[]", "", 1),
+            ("[][]", "", 2),
+            ("int[]", "int", 1),
+            ("java.lang.String[][][]", "java.lang.String", 3),
+            ("[", "[", 0),
+            ("]", "]", 0),
+            ("][", "][", 0),
+            ("a[", "a[", 0),
+            ("a]", "a]", 0),
+            ("a[[]", "a[", 1),
+            ("a[]]", "a[]]", 0),
+            ("a[]b[]", "a[]b", 1),
+            ("变量[][]", "变量", 2),
+            ("𐐀[]", "𐐀", 1),
+        ] {
+            assert_eq!(
+                peel_array_brackets(input),
+                (expected_base, expected_count),
+                "input={input:?}"
+            );
+            assert_eq!(
+                peel_array_brackets(input).0,
+                input.trim_end_matches("[]"),
+                "trim_end_matches parity for {input:?}"
+            );
+        }
+    }
 }
 
 /// The simple name one internal name states: everything after its last `/`, with `$` kept.
@@ -1533,7 +2015,7 @@ pub fn class_simple_name(raw: &[u8]) -> Option<String> {
         Some(position) => &raw[position + 1..],
         None => raw,
     };
-    source_class_name(&JvmBytes(simple.to_vec()))
+    source_class_name_bytes(simple)
 }
 
 /// The package one internal name states, as a `package` statement spells it, or `None` for a name
@@ -1545,5 +2027,5 @@ pub fn class_simple_name(raw: &[u8]) -> Option<String> {
 /// statement rather than with an empty one.
 pub fn class_package_name(raw: &[u8]) -> Option<String> {
     let position = raw.iter().rposition(|byte| *byte == b'/')?;
-    source_class_name(&JvmBytes(raw[..position].to_vec()))
+    source_class_name_bytes(&raw[..position])
 }

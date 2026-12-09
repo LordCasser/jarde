@@ -270,7 +270,8 @@ fn dup2_x2_rejects_illegal_category_one_category_two_category_one_form() {
 
 #[test]
 fn other_stack_permutations_publish_their_actual_copy_sources() {
-    let cases: &[(&str, &[u8], &[u8], u8, &[usize])] = &[
+    type StackPermCase<'a> = (&'a str, &'a [u8], &'a [u8], u8, &'a [usize]);
+    let cases: &[StackPermCase<'_>] = &[
         ("dup", &[0x03], &[1], 0x59, &[0, 0]),
         ("dup_x1", &[0x03, 0x04], &[1, 1], 0x5a, &[1, 0, 1]),
         (

@@ -45,6 +45,6 @@ presentation requirement.
 
 ## 2026-09-24 后续：字段前缀 catch 修复后的完整类重放
 
-[结构变更 2.4b](../../../changes/present-proved-java-structure/tasks.md)仅修改普通 `putstatic` 后的资源头分类后，root 用保留 CLI `/tmp/jarde-instanceof-replay/jarde-cli`（SHA-256 `336fda92b93df11a33299cb015df7b925b4ade22970727a21ff09b4b32156b71`）对**同一冻结 class** 重跑。`main` 现完整呈现 `calls = 0; try { choose((String) null); ... } catch (RuntimeException ...) { ... }`，全部五个方法均无 `@bytecode`。原源码原样重编 class 与冻结输入逐字节相同；JADX 输出仅去掉自动附加的 `package defpackage;`，原/JADX/Jarde 三份完整类均以 `javac --release 8 -g:none` 编译并用 `java -Xverify:all` 执行，五行输出逐字节相同（SHA-256 `41489c44ab3e0c532afb12365f3b396f19a5e6ecf809a1233feaf01e14750a95`）。
+[结构变更 2.4b](../../../changes/archive/2026-12-06-present-proved-java-structure/tasks.md)仅修改普通 `putstatic` 后的资源头分类后，root 用保留 CLI `/tmp/jarde-instanceof-replay/jarde-cli`（SHA-256 `336fda92b93df11a33299cb015df7b925b4ade22970727a21ff09b4b32156b71`）对**同一冻结 class** 重跑。`main` 现完整呈现 `calls = 0; try { choose((String) null); ... } catch (RuntimeException ...) { ... }`，全部五个方法均无 `@bytecode`。原源码原样重编 class 与冻结输入逐字节相同；JADX 输出仅去掉自动附加的 `package defpackage;`，原/JADX/Jarde 三份完整类均以 `javac --release 8 -g:none` 编译并用 `java -Xverify:all` 执行，五行输出逐字节相同（SHA-256 `41489c44ab3e0c532afb12365f3b396f19a5e6ecf809a1233feaf01e14750a95`）。
 
 上面旧 CLI 的完整类失败记录仍保留，指向修复前的真实缺口；新结果只将此样本的**行为**闭合。Jarde 的 `choose` 仍是两级整数分派，没有输出 `switch(String)`，故不能据此勾选 `recover-string-switch` 1.2 或 2.x。

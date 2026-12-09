@@ -1,7 +1,7 @@
 # P3 fixture: a resource header with a user `catch` beside it
 
 `v8/Combo.class` is a real compiled sample: the sibling `Combo.java` compiled by **javac 23.0.1**
-(OpenJDK 23.0.1, `/usr/bin/javac`) with
+(OpenJDK 23.0.1, `/usr/bin/javac`; also at `/Users/lordcasser/Library/Java/JavaVirtualMachines/openjdk-23.0.1/Contents/Home/bin`) with
 
 ```text
 javac --release 8 -g:none -d v8 Combo.java
@@ -19,7 +19,7 @@ bytes.
 | bytes | 550 |
 | SHA-256 | `c047a6ce98b5e224419210223b08c3a373f3aaa9aaf290a7b7bfe6ff6ade459f` |
 | debug attributes | none (`-g:none`), so every slot is named by its ordinal (`arg0`, `local1`) |
-| read by | `tests/p3_twr_catch.rs` (the statement, the tail the walk cannot reach, and the acceptance the `returns` increment lands) |
+| read by | `tests/p3_twr_catch.rs` (the acceptance: the statement and its clause presented together) |
 
 ## What the member states
 
@@ -85,26 +85,88 @@ Two things, and the first is not the row union:
   at BCI 9, the source's clause row at BCI 0, and `catches()` asked for one start. So neither the
   guarded rule nor the typed `catch` read the shape either, and the member was quoted whole.
 
-## What the tree reads now, and what stands
+## What the tree reads now
 
-`close_of_level`/`normal_close` read the unchecked close on both paths; `catches()` reads the rows
-that reach a handler the claim **proved** as the compiler's own (never as a `catch (Throwable)`);
-and `twr` reads the enclosing rows as the clauses of a `try` the statement sits inside — but only
-where that is what they are: a real `try (…) {} catch {}` over a body that **returns** emits **two**
-user rows, because the clause must also cover the cleanup's rethrow, while a single row spanning
-`[start, handler_end)` is the `catch` a compiler winds around the whole construct
-(`Guarded.withCatch`, `tests/p3_guard.rs`). Since the whole-construct catch recovery that row is
-the statement's own clause, presented beside the header when its handler proves as one straight
-block (see `openspec/changes/recover-enclosing-named-catch`); this sample's four-row split and its
-unchecked close keep the member at its own refusal below.
+`Combo.read` is the acceptance of P3 2.11: the four rows above are **one** statement, presented as
 
-What stands unproven is the **tail**. With no null test there is no branch, so the whole member is
-one canonical block `[0, 3, 4, 5, 8, 9, 10, 13, 14, 15, 18, 19]`: after the close the run continues
-at the `iload_2; ireturn` *inside* the statement's own block, and a walk continues at a block.
-Claiming the block would leave the source's `return local2;` out of the artifact with nothing naming
-it — the silence P3-R7 exists to undo — so the statement is refused with that as its reason
-(`jre_guard_continuation`). Writing it needs the mechanism P3 2.6 already has for `synchronized`
-(a `returns` on the shape, appended **inside** the braces by `build.rs`); until then the member is
-refused whole, never presented as a `try` without its resource and never as a `try (…)` without its
-`catch`. `tests/p3_twr_catch.rs` states both sides: the refusal that stands today, and the
-`#[ignore]`d acceptance for the presentation.
+```java
+try (java.io.ByteArrayInputStream local1 = new java.io.ByteArrayInputStream(arg0)) {
+    int local2 = local1.read();
+    return local2;
+} catch (java.io.IOException local1) {
+    return -1;
+}
+```
+
+The two `IOException` rows are the clause javac **split** around the `iload_2; ireturn` that cannot
+raise: the guard reads them as one clause ([`split_whole_construct`], `region/guard/mod.rs`) when
+they name one class, reach one handler, the first begins no later than the resource's
+initialisation, the last ends at the cleanup's rethrow and every instruction between that may
+throw lies in one of them. The clause's rows join the statement's own before the cleanup blocks are
+audited, so the cleanup's exception edges into the user's handler are explained; and every clause
+row must come **after** the statement's own rows in the table (the JVM dispatches in table order —
+a clause row ahead of the synthetic ones would hand the body's exception past the close).
+
+## The shape family: `Shapes`, `Refused`, `Throwing`, `ShapesMain`
+
+`Shapes.java`, `Refused.java`, `Throwing.java` and `ShapesMain.java` compile with the same compiler
+and flags:
+
+```text
+javac --release 8 -g:none -d v8 Shapes.java Refused.java Throwing.java ShapesMain.java
+```
+
+| file | bytes | SHA-256 |
+| --- | --- | --- |
+| `v8/Shapes.class` | 1322 | `ff6ee1a498f630b8732cf21766d6e56acbe2725d0024c9260447e1d24b880a5d` |
+| `v8/Refused.class` | 1262 | `b8744f34c700c8413048410323607d20568ae9dca229e1bee4693b0fcdfefc69` |
+| `v8/Throwing.class` | 461 | `e816fa64a3e2de5e1542286b505da673115f1cbfee122ac34bfb67be9a992225` |
+| `v8/ShapesMain.class` | 1331 | `4879945c799b1427b93c8e911a5f9f5f804081bf3a2fb92aeba829907b9bd520` |
+
+`Throwing` is an `InputStream` whose `read` and `close` raise on demand; `ShapesMain` drives both
+classes over every path the clause's dispatch states. `Shapes` holds the presented shapes and
+`Refused` the refused ones, in a class of its own so the presented class recompiles whole: a refused
+member is an explanation, not source.
+
+| class.member | shape | recovery |
+| --- | --- | --- |
+| `Shapes.readReturning` | `return` body, split clause rows (Combo's shape, with `new`) | presented |
+| `Shapes.readSuppressed` | `return` body, resource from a parameter (no null test), clause body `return suppressed(e)` | presented |
+| `Shapes.voidBody` | `void` body, one whole-span clause row, void clause body | presented |
+| `Shapes.fallThrough` | clause body of ordinary statements that returns; code after the statement | presented |
+| `Refused.twoClauses` | two `catch` clauses (two handlers) | refused, explanation only |
+| `Refused.multiCatch` | `catch (IOException \| RuntimeException e)` | refused, explanation only |
+| `Refused.catchFinally` | a clause and a `finally` | refused, explanation only |
+| `Refused.branchedClause` | a clause body with an `if` | refused, explanation only |
+
+A resource statement that does **not** begin its block — a statement fused into the same block
+before it — keeps its refusal with or without a clause (`jre_guard_span`); that lead is not this
+slice's, and the shifted variant below ends its own block with an `if`.
+
+Under `java -Xverify:all -cp v8 ShapesMain` the original prints
+
+```text
+65
+npe
+0
+0
+1
+-1
+42
+42
+-2
+-1
+-1
+-1:-3
+-1
+-2
+```
+
+in order: the normal value; the resource's `new ByteArrayInputStream(null)` raising `NPE`, which the
+`IOException` clause does **not** catch; the body's `IOException` caught with nothing suppressed;
+the normal path's `close()` exception caught with nothing suppressed; body and `close()` both
+raising — the primary is caught and the close's exception is its one suppressed exception; the void
+body and the falling-through clause on the clean and the raising path; then the four refused shapes,
+which run all the same (it is the recovery that refuses them). `tests/p3_twr_catch.rs` recompiles
+the recovered `Shapes` and `Combo` under `javac --release 8` and requires the recovered `ShapesMain`
+to print the same lines, for the committed bytes and for renamed, re-valued and shifted variants.

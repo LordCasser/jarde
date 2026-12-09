@@ -88,7 +88,7 @@ fn analyze(class: &[u8], owner: &str, step_limit: u64) -> (Analyzed, Budget) {
         descriptor: JvmBytes(b"(I)I".to_vec()),
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {

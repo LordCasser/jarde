@@ -1,0 +1,12 @@
+positive:null:false:1
+positive:string:true:1
+positive:integer:false:1
+positive:object:false:1
+negative:null:true:1
+negative:string:false:1
+negative:integer:true:1
+negative:object:true:1
+positive:null:false:6
+positive:string:true:6
+positive:integer:false:6
+positive:object:false:6

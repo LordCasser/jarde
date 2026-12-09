@@ -3,7 +3,8 @@
 //! cannot recompile — it re-synthesizes the companion's name for the lambda expression itself.
 //! The class-source assembly therefore inlines a straight single-return companion body into the
 //! lambda that calls it (hiding the physical method), or renames the companion (`$jarde` suffix,
-//! a name javac never synthesizes) when the body is not provably straight, and keeps a companion
+//! a name javac never synthesizes) when the body is not provably straight or the load domain has
+//! no closed-jar proof, and keeps a companion
 //! that serves several lambda sites exactly as the class file states it.
 
 use jarde::*;
@@ -73,11 +74,61 @@ fn request(snapshot: &ArtifactSnapshot, class: &str) -> ClassSourceRequest {
     }
 }
 
-fn class_source(snapshot: &ArtifactSnapshot, class: &str) -> ClassSourceReport {
+/// The same single `.class` under an open load domain: the runtime states that classes may be
+/// overridden outside the declared roots, so a caller of a physical helper outside the scanned
+/// class may exist and nothing may be omitted on a class-local census.
+fn open_domain_request(snapshot: &ArtifactSnapshot, class: &str) -> ClassSourceRequest {
+    let mut request = request(snapshot, class);
+    let mut domain = request
+        .environment
+        .build(slice::from_ref(snapshot))
+        .unwrap()
+        .runtime
+        .load_domain;
+    domain.external_override = RuntimeUncertainty::Possible;
+    request.environment.policy = EnvironmentPolicy::ExplicitDomains {
+        domains: vec![domain],
+        providers: Vec::new(),
+    };
+    request
+}
+
+/// The class bytes as the only entry of a plain JAR: the one shape whose load domain is a
+/// closed jar.
+fn open_jar(dir: &std::path::Path, class_file: &str, bytes: &[u8]) -> ArtifactSnapshot {
+    fs::write(dir.join(class_file), bytes).expect("the class is written");
+    let jar = dir.join("app.jar");
+    let pack = Command::new("jar")
+        .args(["--create", "--file"])
+        .arg(&jar)
+        .arg("-C")
+        .arg(dir)
+        .arg(class_file)
+        .output()
+        .expect("JDK jar is available");
+    assert!(
+        pack.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pack.stderr)
+    );
+    open(&fs::read(&jar).expect("the jar is read"))
+}
+
+/// The request over that JAR's own root container.
+fn jar_request(snapshot: &ArtifactSnapshot, class: &str) -> ClassSourceRequest {
+    let mut request = request(snapshot, class);
+    request.environment.policy = EnvironmentPolicy::PlainJar;
+    request
+}
+
+fn class_source_with(
+    snapshot: &ArtifactSnapshot,
+    request: &ClassSourceRequest,
+) -> ClassSourceReport {
     match Engine::new()
         .class_source_with_evidence(
             slice::from_ref(snapshot),
-            &request(snapshot, class),
+            request,
             &RecoveryEvidenceRequest::all(),
             &mut budget(),
         )
@@ -89,6 +140,10 @@ fn class_source(snapshot: &ArtifactSnapshot, class: &str) -> ClassSourceReport {
         }
         OperationOutcome::Incomplete(reason) => panic!("the fixture is incomplete: {reason:?}"),
     }
+}
+
+fn class_source(snapshot: &ArtifactSnapshot, class: &str) -> ClassSourceReport {
+    class_source_with(snapshot, &request(snapshot, class))
 }
 
 fn recompile_and_run(dir: &std::path::Path, main: &str) -> String {
@@ -116,49 +171,18 @@ fn javac_wrote_warning_free(output: &std::process::Output) {
 }
 
 /// The frozen patrol anchor: four lambda sites, three kinds of companion body (concatenation,
-/// comparison, subtraction, boxing), a captured parameter — the whole class recompiles under
-/// `--release 8` and its `main` output is byte-identical to the original class file's.
+/// comparison, subtraction, boxing) and a captured parameter, as one standalone `.class`. A
+/// standalone class is an open load domain (no closed-jar proof), so every inlinable companion
+/// keeps its declaration under the `$jarde` alias and its arrow forwards to that alias; the whole
+/// class recompiles under `--release 8` and its `main` output is byte-identical to the original
+/// class file's.
 #[test]
 fn the_frozen_y1_class_recompiles_with_every_companion_projected() {
     let snapshot = open(Y1_CLASS);
     let recovered = class_source(&snapshot, "Y1");
-    // Every lambda expression carries its companion's body (the captured-parameter site keeps
-    // the site's parameter names: the companion's own would shadow the enclosing parameter).
     assert!(
-        recovered
-            .text
-            .contains("(java.lang.String p0) -> p0 + \"!\""),
-        "{}",
-        recovered.text
-    );
-    assert!(recovered.text.contains("() -> 42"), "{}", recovered.text);
-    assert!(
-        recovered
-            .text
-            .contains("(java.lang.Object arg0) -> ((java.lang.String) arg0).length() > 2"),
-        "{}",
-        recovered.text
-    );
-    assert!(
-        recovered.text.contains(
-            "(java.lang.Object arg0, java.lang.Object arg1) -> ((java.lang.String) arg0).length() - ((java.lang.String) arg1).length()"
-        ),
-        "{}",
-        recovered.text
-    );
-    assert!(
-        recovered.text.contains(
-            "(java.lang.Object arg1) -> java.lang.Integer.valueOf(((java.lang.Integer) arg1).intValue() + arg0)"
-        ),
-        "{}",
-        recovered.text
-    );
-    // The method-reference site (`String::length`, rendered as its call) is not this channel's.
-    assert!(
-        recovered
-            .text
-            .contains("(java.lang.Object p0) -> ((java.lang.String) p0).length()"),
-        "{}",
+        !recovered.text.contains("omitted physical lambda helper"),
+        "nothing is omitted for a standalone class: {}",
         recovered.text
     );
     for helper in [
@@ -168,9 +192,16 @@ fn the_frozen_y1_class_recompiles_with_every_companion_projected() {
         "lambda$viaStream$3",
         "lambda$captureLambda$4",
     ] {
-        assert!(
-            !recovered.text.contains(&format!("{helper}(")),
-            "companion call or declaration leaked: {helper}\n{}",
+        assert_eq!(
+            companion_use_sites(&recovered.text, helper),
+            0,
+            "a call or declaration keeps the physical name {helper}\n{}",
+            recovered.text
+        );
+        assert_eq!(
+            companion_use_sites(&recovered.text, &format!("{helper}$jarde")),
+            1,
+            "exactly the arrow forwards to the alias of {helper}\n{}",
             recovered.text
         );
         assert!(
@@ -203,7 +234,7 @@ fn the_frozen_y1_class_recompiles_with_every_companion_projected() {
     );
 }
 
-/// The variant matrix: a two-parameter comparator whose companion's parameter names would
+/// The variant matrix, as a closed jar: a two-parameter comparator whose companion's parameter names would
 /// shadow the enclosing ones (the site's names are kept), a captured local, two lambdas in one
 /// method, and a `long` parameter whose value occupies two slots — one class, all inlined.
 #[test]
@@ -229,8 +260,11 @@ fn companion_bodies_inline_across_the_variant_matrix() {
              }\n",
         )],
     );
-    let snapshot = open(&bytes);
-    let recovered = class_source(&snapshot, "V1");
+    // Packaged as the only entry of a plain JAR the class is a closed jar: the closed-jar
+    // branch inlines every companion.
+    let jar_dir = scratch("v1-jar");
+    let jar_snapshot = open_jar(&jar_dir, "V1.class", &bytes);
+    let recovered = class_source_with(&jar_snapshot, &jar_request(&jar_snapshot, "V1"));
     assert!(
         recovered.text.contains(
             "(java.lang.Object p0, java.lang.Object p1) -> ((java.lang.String) p0).compareTo((java.lang.String) p1)"
@@ -283,9 +317,10 @@ fn companion_bodies_inline_across_the_variant_matrix() {
     );
 }
 
-/// The conservative branch: a conditional body and a block body are not provably straight-line,
-/// so both companions keep their declarations under the `$jarde` name and the calls name them —
-/// the class recompiles either way.
+/// Two companions whose body is not a single return. A conditional body is not provably
+/// straight-line: its companion keeps its declaration under the `$jarde` name and the call names
+/// it. A block body in the proved statement subset moves into the arrow as a block, and its
+/// declaration stays beside it under the alias — the class recompiles either way.
 #[test]
 fn conditional_and_block_companions_rename_instead_of_inlining() {
     let original = scratch("v2-original");
@@ -325,8 +360,24 @@ fn conditional_and_block_companions_rename_instead_of_inlining() {
         recovered.text
     );
     assert!(
-        renamed_on_line("lambda$blocky$"),
-        "the multi-statement body's companion is renamed: {}",
+        recovered
+            .text
+            .contains("lambda companion body inlined at invokedynamic@0")
+            && recovered.text.contains("(int p0) -> {")
+            && recovered.text.contains("int local1 = p0 + 1;")
+            && recovered.text.contains("return local1 * 2;"),
+        "the multi-statement body moves into the arrow as a block: {}",
+        recovered.text
+    );
+    assert_eq!(
+        companion_use_sites(&recovered.text, "lambda$blocky$1$jarde"),
+        0,
+        "no call forwards to the retained block companion: {}",
+        recovered.text
+    );
+    assert!(
+        renamed_on_line("private static int lambda$blocky$"),
+        "the block companion's declaration stays under the alias: {}",
         recovered.text
     );
     let emitted = scratch("v2-emitted");
@@ -341,6 +392,138 @@ fn conditional_and_block_companions_rename_instead_of_inlining() {
     assert_eq!(
         recompile_and_run(&emitted, "V2"),
         "0\n9\n42\n",
+        "the renamed companions must keep the original class file's behavior"
+    );
+}
+
+/// 5.2: a straight single-expression companion has an Inline plan, but an open load domain
+/// cannot prove the class-local census omission needs. The physical helper then stays under
+/// the `$jarde` alias and the arrow forwards to that alias — one declaration, one call, the
+/// whole class recompiles and runs exactly as the original class file.
+#[test]
+fn an_inlinable_companion_in_an_open_load_domain_keeps_its_renamed_declaration() {
+    let original = scratch("open-original");
+    let bytes = compile_and_open(
+        &original,
+        "Open1.class",
+        &[(
+            "Open1.java",
+            "import java.util.function.*;\n\
+             public class Open1 {\n\
+               static int twice(int x) { IntUnaryOperator f = v -> v * 2; return f.applyAsInt(x); }\n\
+               static int shifted(int x) { IntUnaryOperator f = v -> v + x; return f.applyAsInt(4); }\n\
+               public static void main(String[] args) { System.out.println(twice(3)); System.out.println(shifted(5)); }\n\
+             }\n",
+        )],
+    );
+    let expected = recompile_and_run(&original, "Open1");
+    assert_eq!(expected, "6\n9\n");
+    let helpers: Vec<String> = constant_pool_utf8s(&bytes)
+        .into_iter()
+        .filter(|name| name.starts_with("lambda$"))
+        .collect();
+    assert_eq!(
+        helpers.len(),
+        2,
+        "the fixture declares one companion per site: {helpers:?}"
+    );
+    let snapshot = open(&bytes);
+
+    // The same class as the only entry of a plain JAR is a closed jar: both companions inline
+    // and leave the text (the existing closed-jar behavior).
+    let jar_dir = scratch("open-jar");
+    let jar_snapshot = open_jar(&jar_dir, "Open1.class", &bytes);
+    let closed = class_source_with(&jar_snapshot, &jar_request(&jar_snapshot, "Open1"));
+    assert!(
+        closed.text.contains("(int p0) -> p0 * 2;"),
+        "{}",
+        closed.text
+    );
+    assert!(
+        closed
+            .text
+            .contains("lambda companion body inlined at invokedynamic@1"),
+        "{}",
+        closed.text
+    );
+    assert!(!closed.text.contains("$jarde"), "{}", closed.text);
+    assert!(
+        closed.text.contains("omitted physical lambda helper"),
+        "{}",
+        closed.text
+    );
+
+    // The open domain cannot omit: each helper keeps a declaration under its alias, and exactly
+    // one call — the arrow — names the alias; the physical name is called nowhere.
+    let recovered = class_source_with(&snapshot, &open_domain_request(&snapshot, "Open1"));
+    for helper in &helpers {
+        let alias = format!("{helper}$jarde");
+        assert!(
+            recovered
+                .text
+                .contains(&format!("private static int {alias}(")),
+            "the companion keeps a declaration under its alias: {alias}\n{}",
+            recovered.text
+        );
+        assert_eq!(
+            companion_use_sites(&recovered.text, &alias),
+            1,
+            "exactly the arrow forwards to the alias {alias}:\n{}",
+            recovered.text
+        );
+        // The alias extends the physical name, so a call of the physical member itself would
+        // show as a qualified call that ends the moment the physical name ends.
+        assert_eq!(
+            companion_use_sites(&recovered.text, helper),
+            0,
+            "the physical name is invoked nowhere: {helper}\n{}",
+            recovered.text
+        );
+        assert!(
+            !recovered.text.contains(&format!("{helper}(int")),
+            "no declaration keeps the physical name: {helper}\n{}",
+            recovered.text
+        );
+        assert!(
+            !recovered.text.contains("$jarde$jarde"),
+            "{}",
+            recovered.text
+        );
+        assert!(
+            recovered
+                .methods
+                .iter()
+                .any(|method| method.item.name.raw().0 == helper.as_bytes()),
+            "the physical method report must remain for {helper}"
+        );
+        assert!(
+            !recovered
+                .text
+                .contains(&format!("omitted physical lambda helper {helper:?}")),
+            "nothing is omitted in an open domain:\n{}",
+            recovered.text
+        );
+    }
+    assert!(
+        !recovered
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "lambda_helper_projection_refused"),
+        "the alias is a decision, not a refusal: {:?}",
+        recovered.diagnostics
+    );
+    let emitted = scratch("open-emitted");
+    fs::write(emitted.join("Open1.java"), &recovered.text).expect("the recovered text is written");
+    let compile = Command::new("javac")
+        .args(["--release", "8", "-d"])
+        .arg(&emitted)
+        .arg(emitted.join("Open1.java"))
+        .output()
+        .expect("JDK javac is available");
+    javac_wrote_warning_free(&compile);
+    assert_eq!(
+        recompile_and_run(&emitted, "Open1"),
+        expected,
         "the renamed companions must keep the original class file's behavior"
     );
 }
@@ -390,6 +573,19 @@ fn a_multi_use_companion_keeps_its_physical_presentation() {
         !recovered.text.contains("$jarde"),
         "no rename is made for a shared companion: {}",
         recovered.text
+    );
+    // The arrow stays beside the physical `lambda$…` name: the record states the compile
+    // limitation of that refusal (5.2), under the same diagnostic code.
+    assert!(
+        recovered.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "lambda_helper_projection_refused"
+                && diagnostic.message.contains(&helper)
+                && diagnostic.message.contains(
+                    "the retained name may conflict with the compiler-generated lambda helper on recompilation"
+                )
+        }),
+        "the refusal must state the compile limitation: {:?}",
+        recovered.diagnostics
     );
 }
 

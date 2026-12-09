@@ -226,10 +226,22 @@ fn the_unlabeled_control_keeps_its_exact_text_and_l1_changes_only_the_label() {
         "the unlabeled control's text is untouched by this slice"
     );
     let labeled = class_text(L1, "L1");
-    let renamed = L1_BASELINE.replace("jarde_loop_10", "loop");
+    let renamed = L1_BASELINE
+        .replace("jarde_loop_10", "loop")
+        // Historical evidence `L1.jarde.java` was captured before the `else if` closing-brace
+        // indentation fix (`emit/mod.rs`), which aligned `else` and its closing brace to the
+        // enclosing `if` column.
+        .replace(
+            "                    break loop;\n    } else {\n",
+            "                    break loop;\n                } else {\n",
+        )
+        .replace(
+            "                    local2 = local2 + 1;\n    }\n",
+            "                    local2 = local2 + 1;\n                }\n",
+        );
     assert_eq!(
         labeled, renamed,
-        "the rename is the one intended change to L1's frozen text"
+        "the label rename and `else if` brace alignment are the only intended changes to L1's frozen text"
     );
 }
 

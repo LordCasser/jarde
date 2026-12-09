@@ -57,6 +57,25 @@ fn limits() -> Limits {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RecoveryTestOptions {
+    source_target: jarde_java::SourceTarget,
+    all_evidence: bool,
+    output_limit: Option<u64>,
+    cancel_before_recovery: bool,
+}
+
+impl Default for RecoveryTestOptions {
+    fn default() -> Self {
+        Self {
+            source_target: jarde_java::SourceTarget::JAVA_8,
+            all_evidence: true,
+            output_limit: None,
+            cancel_before_recovery: false,
+        }
+    }
+}
+
 fn recover_method(
     class: &[u8],
     name: &str,
@@ -65,26 +84,26 @@ fn recover_method(
 ) -> jarde_java::RecoveryReport {
     recover_method_with_options(
         class,
-        jarde_java::SourceTarget::JAVA_8,
         name,
         descriptor,
         parameter_count,
-        true,
-        None,
-        false,
+        RecoveryTestOptions::default(),
     )
 }
 
 fn recover_method_with_options(
     class: &[u8],
-    source_target: jarde_java::SourceTarget,
     name: &str,
     descriptor: &str,
     parameter_count: u16,
-    all_evidence: bool,
-    output_limit: Option<u64>,
-    cancel_before_recovery: bool,
+    options: RecoveryTestOptions,
 ) -> jarde_java::RecoveryReport {
+    let RecoveryTestOptions {
+        source_target,
+        all_evidence,
+        output_limit,
+        cancel_before_recovery,
+    } = options;
     let mut run_limits = limits();
     if let Some(output_limit) = output_limit {
         run_limits.output_bytes = output_limit;
@@ -320,36 +339,34 @@ fn unknown_user_array_supertypes_keep_the_complete_fallback() {
 fn default_and_all_evidence_emit_the_same_successful_body_and_stop_before_partial_output() {
     let essential = recover_method_with_options(
         CORE,
-        jarde_java::SourceTarget::JAVA_8,
         "typedStringArray",
         "([Ljava/lang/String;)Ljava/lang/String;",
         1,
-        false,
-        None,
-        false,
+        RecoveryTestOptions {
+            all_evidence: false,
+            ..RecoveryTestOptions::default()
+        },
     );
     let all = recover_method_with_options(
         CORE,
-        jarde_java::SourceTarget::JAVA_8,
         "typedStringArray",
         "([Ljava/lang/String;)Ljava/lang/String;",
         1,
-        true,
-        None,
-        false,
+        RecoveryTestOptions::default(),
     );
     assert!(essential.produced() && all.produced());
     assert_eq!(essential.text, all.text);
 
     let stopped = recover_method_with_options(
         CORE,
-        jarde_java::SourceTarget::JAVA_8,
         "typedStringArray",
         "([Ljava/lang/String;)Ljava/lang/String;",
         1,
-        false,
-        Some(8),
-        false,
+        RecoveryTestOptions {
+            all_evidence: false,
+            output_limit: Some(8),
+            ..RecoveryTestOptions::default()
+        },
     );
     assert!(!stopped.produced());
     assert!(stopped.text.is_empty());
@@ -358,13 +375,14 @@ fn default_and_all_evidence_emit_the_same_successful_body_and_stop_before_partia
 
     let cancelled = recover_method_with_options(
         CORE,
-        jarde_java::SourceTarget::JAVA_8,
         "typedStringArray",
         "([Ljava/lang/String;)Ljava/lang/String;",
         1,
-        false,
-        None,
-        true,
+        RecoveryTestOptions {
+            all_evidence: false,
+            cancel_before_recovery: true,
+            ..RecoveryTestOptions::default()
+        },
     );
     assert!(!cancelled.produced());
     assert!(cancelled.text.is_empty());
@@ -408,13 +426,14 @@ fn list_argument_keeps_the_iterable_call_once_with_both_origins() {
 
     let stopped = recover_method_with_options(
         LIST_TO_ITERABLE,
-        jarde_java::SourceTarget::JAVA_8,
         "main",
         "([Ljava/lang/String;)V",
         1,
-        false,
-        Some(8),
-        false,
+        RecoveryTestOptions {
+            all_evidence: false,
+            output_limit: Some(8),
+            ..RecoveryTestOptions::default()
+        },
     );
     assert!(!stopped.produced());
     assert!(stopped.text.is_empty());
@@ -423,13 +442,14 @@ fn list_argument_keeps_the_iterable_call_once_with_both_origins() {
 
     let cancelled = recover_method_with_options(
         LIST_TO_ITERABLE,
-        jarde_java::SourceTarget::JAVA_8,
         "main",
         "([Ljava/lang/String;)V",
         1,
-        false,
-        None,
-        true,
+        RecoveryTestOptions {
+            all_evidence: false,
+            cancel_before_recovery: true,
+            ..RecoveryTestOptions::default()
+        },
     );
     assert!(!cancelled.produced());
     assert!(cancelled.text.is_empty());
@@ -462,23 +482,20 @@ fn source7_keeps_runtime8_platform_widenings() {
     ] {
         let seven = recover_method_with_options(
             class,
-            jarde_java::SourceTarget::JAVA_7,
             name,
             descriptor,
             parameters,
-            true,
-            None,
-            false,
+            RecoveryTestOptions {
+                source_target: jarde_java::SourceTarget::JAVA_7,
+                ..RecoveryTestOptions::default()
+            },
         );
         let eight = recover_method_with_options(
             class,
-            jarde_java::SourceTarget::JAVA_8,
             name,
             descriptor,
             parameters,
-            true,
-            None,
-            false,
+            RecoveryTestOptions::default(),
         );
         assert_recovered(&seven, expected);
         assert_eq!(seven.text, eight.text);

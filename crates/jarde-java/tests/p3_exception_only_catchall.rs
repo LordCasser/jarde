@@ -131,7 +131,7 @@ fn recover_method(
         runtime_transformation: RuntimeUncertainty::None,
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {
@@ -228,11 +228,25 @@ fn verifier_valid_neighbors_never_publish_the_wrong_catch() {
             "{name}: {}",
             report.text
         );
-        assert!(
-            !report.text.contains("finally {"),
-            "{name}: {}",
-            report.text
-        );
+        if name == "wrong-rethrow" {
+            // `wrong-rethrow` throws `null` at the end of its catch-all cleanup and is now proved
+            // by `prove_abrupt_finally` as an abrupt-terminating `finally` (never a `Throwable` catch).
+            assert!(
+                report.text.contains("finally {")
+                    && report
+                        .text
+                        .contains("FinallyOnce.cleanupCount = FinallyOnce.cleanupCount + 1;")
+                    && report.text.contains("throw null;"),
+                "{name}: {}",
+                report.text
+            );
+        } else {
+            assert!(
+                !report.text.contains("finally {"),
+                "{name}: {}",
+                report.text
+            );
+        }
     }
 }
 

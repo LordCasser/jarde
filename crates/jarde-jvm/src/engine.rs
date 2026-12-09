@@ -10,7 +10,8 @@
 //! composition story — which entry runs what, and what a caller observes — is documented on
 //! `jarde::Engine`, which is the surface a consumer names.
 
-use jarde_reader::artifact::ArtifactSnapshot;
+use jarde_query::xref::ScanReadPolicy;
+use jarde_reader::artifact::{ArtifactSnapshot, EntryReadMode};
 use jarde_reader::budget::{Budget, CountedBudgetDimension};
 use jarde_reader::classfile::{
     BootstrapMethodFacts, BytecodeStop, ClassFacts, MemberHeader, MethodCodeFacts,
@@ -112,8 +113,75 @@ pub fn declaration_references(
     query: &crate::resolver::DeclarationRefQuery,
     budget: &mut Budget,
 ) -> Result<crate::resolver::DeclarationRefReport> {
+    declaration_references_with_scan_policy_and_prefilter(
+        content,
+        query,
+        ScanReadPolicy::WalkedLinear,
+        budget,
+        &mut |_| true,
+    )
+}
+
+/// Runs [`declaration_references`] with an explicit root-entry [`EntryReadMode`].
+pub fn declaration_references_with_read_mode(
+    content: &[ArtifactSnapshot],
+    query: &crate::resolver::DeclarationRefQuery,
+    read_mode: EntryReadMode,
+    budget: &mut Budget,
+) -> Result<crate::resolver::DeclarationRefReport> {
+    declaration_references_with_read_mode_and_prefilter(
+        content,
+        query,
+        read_mode,
+        budget,
+        &mut |_| true,
+    )
+}
+
+/// Runs [`declaration_references`] with both an explicit root-entry [`EntryReadMode`] and a
+/// caller-supplied zero-false-negative class pre-filter invoked before opening archive `.class`
+/// entries.
+pub fn declaration_references_with_read_mode_and_prefilter(
+    content: &[ArtifactSnapshot],
+    query: &crate::resolver::DeclarationRefQuery,
+    read_mode: EntryReadMode,
+    budget: &mut Budget,
+    should_scan_class: &mut dyn FnMut(&jarde_reader::model::PhysicalClassLocation) -> bool,
+) -> Result<crate::resolver::DeclarationRefReport> {
+    let scan_policy = match read_mode {
+        EntryReadMode::Direct => ScanReadPolicy::Direct,
+        EntryReadMode::RetainedRoot => ScanReadPolicy::RetainedRoot,
+    };
+    declaration_references_with_scan_policy_and_prefilter(
+        content,
+        query,
+        scan_policy,
+        budget,
+        should_scan_class,
+    )
+}
+
+/// Runs [`declaration_references`] with an explicit Phase-1 [`ScanReadPolicy`] and a
+/// caller-supplied zero-false-negative class pre-filter invoked before opening archive `.class`
+/// entries.
+///
+/// Phase-2 resolution uses [`ScanReadPolicy::header_read_mode`], keeping `HeaderClosure`
+/// decoupled from Phase-1 walked-linear container handles.
+pub fn declaration_references_with_scan_policy_and_prefilter(
+    content: &[ArtifactSnapshot],
+    query: &crate::resolver::DeclarationRefQuery,
+    scan_policy: ScanReadPolicy,
+    budget: &mut Budget,
+    should_scan_class: &mut dyn FnMut(&jarde_reader::model::PhysicalClassLocation) -> bool,
+) -> Result<crate::resolver::DeclarationRefReport> {
     crate::resolver::validate_declaration_reference_query(content, query)?;
-    crate::resolver::declaration_reference_report(content, query, budget)
+    crate::resolver::declaration_reference_report_with_scan_policy_and_prefilter(
+        content,
+        query,
+        scan_policy,
+        budget,
+        should_scan_class,
+    )
 }
 
 /// Bounded reflection and `ServiceLoader` pattern scan under an explicit environment (P4 2.3
@@ -169,6 +237,19 @@ pub fn analyze_method_ir(
     budget: &mut Budget,
 ) -> Result<MethodIrAnalysis> {
     Ok(analyze_request(content, request, DriverInput::Content, budget)?.into_analysis())
+}
+
+/// Runs [`analyze_method_ir`] with an explicit root-entry [`EntryReadMode`].
+pub fn analyze_method_ir_with_read_mode(
+    content: &[ArtifactSnapshot],
+    request: &MethodAnalysisRequest,
+    read_mode: EntryReadMode,
+    budget: &mut Budget,
+) -> Result<MethodIrAnalysis> {
+    Ok(
+        analyze_request_with_read_mode(content, request, DriverInput::Content, read_mode, budget)?
+            .into_analysis(),
+    )
 }
 
 /// One method-analysis run, with the class read the run performed handed over beside it
@@ -349,8 +430,19 @@ fn analyze_request(
     source: DriverInput<'_>,
     budget: &mut Budget,
 ) -> Result<Analyzed> {
+    analyze_request_with_read_mode(content, request, source, EntryReadMode::Direct, budget)
+}
+
+fn analyze_request_with_read_mode(
+    content: &[ArtifactSnapshot],
+    request: &MethodAnalysisRequest,
+    source: DriverInput<'_>,
+    read_mode: EntryReadMode,
+    budget: &mut Budget,
+) -> Result<Analyzed> {
     crate::ir::validate_request(content, request)?;
-    let mut closure = crate::providers::HeaderClosure::new(content, &request.environment);
+    let mut closure = crate::providers::HeaderClosure::new(content, &request.environment)
+        .with_read_mode(read_mode);
     let (problems, environment_identity) =
         crate::environment::validate_environment(content, &request.environment);
     run_demand(

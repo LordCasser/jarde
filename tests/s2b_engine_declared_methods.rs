@@ -1771,3 +1771,1747 @@ fn engine_inherited_generics_complete_family_matches_original_runtime() {
             .expect("generator records recovered full-class runtime evidence")
     );
 }
+
+#[test]
+fn external_invokestatic_isolation_recovers_generic_array_fill_and_refuses_counterexamples() {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn patch_utf8(class_bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+        let cp_count = u16::from_be_bytes([class_bytes[8], class_bytes[9]]);
+        let mut out = Vec::with_capacity(class_bytes.len() + to.len());
+        out.extend_from_slice(&class_bytes[..10]);
+        let mut pos = 10usize;
+        let mut index = 1u16;
+        let mut replaced = 0usize;
+        while index < cp_count {
+            let tag = class_bytes[pos];
+            out.push(tag);
+            pos += 1;
+            match tag {
+                1 => {
+                    let len = u16::from_be_bytes([class_bytes[pos], class_bytes[pos + 1]]) as usize;
+                    pos += 2;
+                    let value = &class_bytes[pos..pos + len];
+                    pos += len;
+                    if value == from {
+                        out.extend_from_slice(&(u16::try_from(to.len()).unwrap()).to_be_bytes());
+                        out.extend_from_slice(to);
+                        replaced += 1;
+                    } else {
+                        out.extend_from_slice(&(len as u16).to_be_bytes());
+                        out.extend_from_slice(value);
+                    }
+                }
+                7 | 8 | 16 | 19 | 20 => {
+                    out.extend_from_slice(&class_bytes[pos..pos + 2]);
+                    pos += 2;
+                }
+                15 => {
+                    out.extend_from_slice(&class_bytes[pos..pos + 3]);
+                    pos += 3;
+                }
+                3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => {
+                    out.extend_from_slice(&class_bytes[pos..pos + 4]);
+                    pos += 4;
+                }
+                5 | 6 => {
+                    out.extend_from_slice(&class_bytes[pos..pos + 8]);
+                    pos += 8;
+                    index += 1;
+                }
+                other => panic!("unexpected CP tag {other}"),
+            }
+            index += 1;
+        }
+        assert!(replaced > 0, "expected utf8 entry to exist");
+        out.extend_from_slice(&class_bytes[pos..]);
+        out
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "jarde-t1-invokestatic-isolation-{}-{nonce}",
+        std::process::id()
+    )));
+    let src_dir = scratch.0.join("src");
+    let cls_dir = scratch.0.join("classes");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&cls_dir).unwrap();
+
+    let sources: &[(&str, &str)] = &[
+        (
+            "FinalFill.java",
+            r#"package flow;
+import java.util.Arrays;
+public final class FinalFill {
+    private FinalFill() {}
+    public static byte[] fill(byte[] a, byte val) {
+        Arrays.fill(a, val);
+        return a;
+    }
+    public static int[] fill(int[] a, int val) {
+        Arrays.fill(a, val);
+        return a;
+    }
+    public static <T> T[] fill(T[] a, T val) {
+        Arrays.fill(a, val);
+        return a;
+    }
+}
+"#,
+        ),
+        (
+            "OpenFill.java",
+            r#"package flow;
+import java.util.Arrays;
+public class OpenFill {
+    public static int[] fill(int[] a, int val) {
+        Arrays.fill(a, val);
+        return a;
+    }
+    public static <T> T[] fill(T[] a, T val) {
+        Arrays.fill(a, val);
+        return a;
+    }
+}
+"#,
+        ),
+        (
+            "UseFill.java",
+            r#"package flow;
+public class UseFill {
+    public static void main(String[] args) {
+        String[] s1 = FinalFill.fill(new String[2], "a");
+        int[] i1 = FinalFill.fill(new int[2], 7);
+        String[] s2 = OpenFill.fill(new String[2], "b");
+        int[] i2 = OpenFill.fill(new int[2], 9);
+        System.out.println(s1[0] + s1[1] + "," + i1[0] + i1[1] + "," + s2[0] + s2[1] + "," + i2[0] + i2[1]);
+    }
+}
+"#,
+        ),
+        (
+            "Sub.java",
+            r#"package flow;
+public class Sub {
+    public static int[] fill(int[] a, int val) { return a; }
+}
+"#,
+        ),
+        (
+            "BasePrivateCtor.java",
+            r#"package flow;
+import java.util.Arrays;
+public class BasePrivateCtor {
+    private BasePrivateCtor() {}
+    public static int[] fill(int[] a, int val) {
+        return Sub.fill(a, val);
+    }
+    public static <T> T[] fill(T[] a, T val) {
+        Arrays.fill(a, val);
+        return a;
+    }
+}
+"#,
+        ),
+        (
+            "FakeHelper.java",
+            r#"package flow;
+public class FakeHelper {
+    public static int[] fill(int[] a, int val) { return a; }
+    public int[] instFill(int[] a, int val) { return a; }
+}
+"#,
+        ),
+        (
+            "NonFinalForeignCalls.java",
+            r#"package flow;
+import java.util.Arrays;
+public class NonFinalForeignCalls {
+    public static int[] fill(int[] a, int val) {
+        return FakeHelper.fill(a, val);
+    }
+    public static <T> T[] fill(T[] a, T val) {
+        Arrays.fill(a, val);
+        return a;
+    }
+}
+"#,
+        ),
+        (
+            "FinalVirtualForeign.java",
+            r#"package flow;
+import java.util.Arrays;
+public final class FinalVirtualForeign {
+    public static int[] instFill(FakeHelper h, int[] a, int val) {
+        return h.instFill(a, val);
+    }
+    public static <T> T[] instFill(T[] a, T val) {
+        Arrays.fill(a, val);
+        return a;
+    }
+}
+"#,
+        ),
+        (
+            "InterfaceFill.java",
+            r#"package flow;
+import java.util.Arrays;
+public interface InterfaceFill {
+    public static int[] fill(int[] a, int val) {
+        return FakeHelper.fill(a, val);
+    }
+    public static <T> T[] fill(T[] a, T val) {
+        Arrays.fill(a, val);
+        return a;
+    }
+}
+"#,
+        ),
+    ];
+
+    let mut paths = Vec::new();
+    for (name, content) in sources {
+        let path = src_dir.join(name);
+        fs::write(&path, content).unwrap();
+        paths.push(path);
+    }
+    let cc = Command::new("javac")
+        .args(["--release", "8", "-g", "-d"])
+        .arg(&cls_dir)
+        .args(&paths)
+        .output()
+        .expect("javac runs");
+    assert!(
+        cc.status.success(),
+        "javac failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    let orig_run = Command::new("java")
+        .args(["-Xverify:all", "-cp"])
+        .arg(&cls_dir)
+        .arg("flow.UseFill")
+        .output()
+        .expect("java runs");
+    assert!(orig_run.status.success());
+    let orig_stdout = String::from_utf8(orig_run.stdout).unwrap();
+    assert_eq!(orig_stdout.trim(), "aa,77,bb,99");
+
+    // Deliberately omit `java/util/Arrays.class`, `flow/Sub.class`, and `flow/FakeHelper.class`
+    // so every foreign `invokestatic` / `invokevirtual` target is unresolved.
+    let final_fill_bytes = fs::read(cls_dir.join("flow/FinalFill.class")).unwrap();
+    let open_fill_bytes = fs::read(cls_dir.join("flow/OpenFill.class")).unwrap();
+    let base_private_bytes = fs::read(cls_dir.join("flow/BasePrivateCtor.class")).unwrap();
+    let non_final_foreign_bytes =
+        fs::read(cls_dir.join("flow/NonFinalForeignCalls.class")).unwrap();
+    let final_virtual_bytes = fs::read(cls_dir.join("flow/FinalVirtualForeign.class")).unwrap();
+    let interface_fill_bytes = fs::read(cls_dir.join("flow/InterfaceFill.class")).unwrap();
+
+    // Synthesize `java/fake/OpenFill` (a non-final class inside `java/*` calling `java/util/Arrays.fill`)
+    // and `javax/fake/Helper` / `jdk/fake/Helper` callers from compiled bytecode.
+    let java_pkg_open_fill = patch_utf8(&open_fill_bytes, b"flow/OpenFill", b"java/fake/OpenFill");
+    let javax_caller = patch_utf8(
+        &non_final_foreign_bytes,
+        b"flow/FakeHelper",
+        b"javax/fake/Helper",
+    );
+    let jdk_caller = patch_utf8(
+        &non_final_foreign_bytes,
+        b"flow/FakeHelper",
+        b"jdk/fake/Helper",
+    );
+
+    let engine = Engine::new();
+    let mut open_budget = task_budget(&[]).unwrap();
+    let platform = engine
+        .open(
+            ArtifactInput::bytes(jar(PLATFORM_CLASSES)),
+            &mut open_budget,
+        )
+        .unwrap();
+
+    let recover = |entries: &[(&[u8], &[u8])], class_name: &str| -> String {
+        let mut b = task_budget(&[]).unwrap();
+        let app = engine
+            .open(ArtifactInput::bytes(jar(entries)), &mut b)
+            .unwrap();
+        let req = class_request(&app, &platform, class_name);
+        let OperationOutcome::Performed(report) = engine
+            .class_source(
+                &[app.clone(), platform.clone()],
+                &req,
+                &mut task_budget(&[]).unwrap(),
+            )
+            .unwrap()
+        else {
+            panic!("expected performed class_source for {class_name}");
+        };
+        assert!(
+            matches!(report.execution, ExecutionReport::Complete { .. }),
+            "{class_name}: {:?}",
+            report.execution
+        );
+        report.text
+    };
+
+    // Positives: `final` class and non-final non-`java/*` class calling unresolved `java/util/Arrays.fill`.
+    let final_fill_src = recover(
+        &[(b"flow/FinalFill.class", &final_fill_bytes)],
+        "flow/FinalFill",
+    );
+    assert!(
+        final_fill_src
+            .contains("public static <T extends java.lang.Object> T[] fill(T[] a, T val)"),
+        "final class must recover <T> T[] fill(T[], T):\n{final_fill_src}"
+    );
+    let open_fill_src = recover(
+        &[(b"flow/OpenFill.class", &open_fill_bytes)],
+        "flow/OpenFill",
+    );
+    assert!(
+        open_fill_src.contains("public static <T extends java.lang.Object> T[] fill(T[] a, T val)"),
+        "non-final class calling java/util/Arrays.fill must recover <T> T[] fill(T[], T):\n{open_fill_src}"
+    );
+    let interface_fill_src = recover(
+        &[(b"flow/InterfaceFill.class", &interface_fill_bytes)],
+        "flow/InterfaceFill",
+    );
+    assert!(
+        interface_fill_src
+            .contains("public static <T extends java.lang.Object> T[] fill(T[] a, T val)"),
+        "interface calling unresolved foreign invokestatic must recover <T> T[] fill(T[], T):\n{interface_fill_src}"
+    );
+
+    // Recompile recovered `FinalFill` + `OpenFill` alongside external caller `UseFill.java` and run!
+    let recomp_src = scratch.0.join("recomp_src/flow");
+    let recomp_cls = scratch.0.join("recomp_cls");
+    fs::create_dir_all(&recomp_src).unwrap();
+    fs::create_dir_all(&recomp_cls).unwrap();
+    fs::write(recomp_src.join("FinalFill.java"), &final_fill_src).unwrap();
+    fs::write(recomp_src.join("OpenFill.java"), &open_fill_src).unwrap();
+    fs::write(recomp_src.join("UseFill.java"), sources[2].1).unwrap();
+    let cc2 = Command::new("javac")
+        .args(["--release", "8", "-d"])
+        .arg(&recomp_cls)
+        .arg(recomp_src.join("FinalFill.java"))
+        .arg(recomp_src.join("OpenFill.java"))
+        .arg(recomp_src.join("UseFill.java"))
+        .output()
+        .expect("javac recomp");
+    assert!(
+        cc2.status.success(),
+        "external caller UseFill failed to compile against recovered FinalFill/OpenFill:\n{}\n--- FinalFill ---\n{final_fill_src}\n--- OpenFill ---\n{open_fill_src}",
+        String::from_utf8_lossy(&cc2.stderr)
+    );
+    let recomp_run = Command::new("java")
+        .args(["-Xverify:all", "-cp"])
+        .arg(&recomp_cls)
+        .arg("flow.UseFill")
+        .output()
+        .expect("java recomp");
+    assert!(recomp_run.status.success());
+    assert_eq!(String::from_utf8(recomp_run.stdout).unwrap(), orig_stdout);
+
+    // Counterexample 1: non-final class with private constructor calling unresolved `Sub.fill`.
+    let base_priv_src = recover(
+        &[(b"flow/BasePrivateCtor.class", &base_private_bytes)],
+        "flow/BasePrivateCtor",
+    );
+    assert!(
+        !base_priv_src.contains("T[] fill("),
+        "non-final private-ctor class calling unresolved Sub.fill must stay refused:\n{base_priv_src}"
+    );
+
+    // Counterexample 2: non-final `java/*` class calling unresolved `java/util/Arrays.fill`.
+    let java_pkg_src = recover(
+        &[(b"java/fake/OpenFill.class", &java_pkg_open_fill)],
+        "java/fake/OpenFill",
+    );
+    assert!(
+        !java_pkg_src.contains("T[] fill("),
+        "non-final java/* class calling unresolved java/* static method must stay refused:\n{java_pkg_src}"
+    );
+
+    // Counterexample 3: non-final class calling unresolved `javax/*` and `jdk/*`.
+    let javax_src = recover(
+        &[(b"flow/NonFinalForeignCalls.class", &javax_caller)],
+        "flow/NonFinalForeignCalls",
+    );
+    assert!(
+        !javax_src.contains("T[] fill("),
+        "non-final class calling unresolved javax/* must stay refused:\n{javax_src}"
+    );
+    let jdk_src = recover(
+        &[(b"flow/NonFinalForeignCalls.class", &jdk_caller)],
+        "flow/NonFinalForeignCalls",
+    );
+    assert!(
+        !jdk_src.contains("T[] fill("),
+        "non-final class calling unresolved jdk/* must stay refused:\n{jdk_src}"
+    );
+
+    // Counterexample 4: `final` class calling unresolved `invokevirtual` (not `invokestatic`).
+    let final_virt_src = recover(
+        &[(b"flow/FinalVirtualForeign.class", &final_virtual_bytes)],
+        "flow/FinalVirtualForeign",
+    );
+    assert!(
+        !final_virt_src.contains("T[] instFill("),
+        "final class calling unresolved invokevirtual must stay refused:\n{final_virt_src}"
+    );
+}
+
+/// Extract a self-contained boot JDK JAR from the host JDK by loading the requested seed classes
+/// and their transitive superclass/interface closure via `ClassLoader.getSystemResourceAsStream`.
+fn host_boot_jdk_jar(scratch: &std::path::Path, seed_classes: &[&str]) -> Vec<u8> {
+    use std::fs;
+    use std::process::Command;
+
+    let tool_dir = scratch.join("boot-extractor");
+    fs::create_dir_all(&tool_dir).unwrap();
+    let extractor_src = r#"import java.io.*;
+import java.util.*;
+import java.util.zip.*;
+
+public class BootExtract {
+    public static void main(String[] args) throws Exception {
+        String outJar = args[0];
+        Deque<Class<?>> queue = new ArrayDeque<>();
+        Set<String> seen = new LinkedHashSet<>();
+        for (int i = 1; i < args.length; i++) {
+            queue.add(Class.forName(args[i].replace('/', '.'), false, null));
+        }
+        while (!queue.isEmpty()) {
+            Class<?> c = queue.removeFirst();
+            if (c == null || c.isPrimitive() || c.isArray()) continue;
+            String internal = c.getName().replace('.', '/');
+            if (!seen.add(internal)) continue;
+            if (c.getSuperclass() != null) queue.add(c.getSuperclass());
+            for (Class<?> iface : c.getInterfaces()) queue.add(iface);
+            if (c.getEnclosingClass() != null) queue.add(c.getEnclosingClass());
+        }
+        try (ZipOutputStream z = new ZipOutputStream(new FileOutputStream(outJar))) {
+            z.setLevel(Deflater.NO_COMPRESSION);
+            for (String internal : seen) {
+                String entryName = internal + ".class";
+                try (InputStream in = ClassLoader.getSystemResourceAsStream(entryName)) {
+                    if (in == null) throw new RuntimeException("missing boot resource: " + entryName);
+                    ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                    byte[] tmp = new byte[8192];
+                    int n;
+                    while ((n = in.read(tmp)) > 0) buf.write(tmp, 0, n);
+                    byte[] bytes = buf.toByteArray();
+                    ZipEntry ze = new ZipEntry(entryName);
+                    z.putNextEntry(ze);
+                    z.write(bytes);
+                    z.closeEntry();
+                }
+            }
+        }
+    }
+}
+"#;
+    let src_file = tool_dir.join("BootExtract.java");
+    fs::write(&src_file, extractor_src).unwrap();
+    let cc = Command::new("javac")
+        .arg("-d")
+        .arg(&tool_dir)
+        .arg(&src_file)
+        .output()
+        .expect("javac BootExtract");
+    assert!(
+        cc.status.success(),
+        "javac BootExtract failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let out_jar = tool_dir.join("boot.jar");
+    let mut cmd = Command::new("java");
+    cmd.args(["-cp"])
+        .arg(&tool_dir)
+        .arg("BootExtract")
+        .arg(&out_jar);
+    for seed in seed_classes {
+        cmd.arg(seed);
+    }
+    let run = cmd.output().expect("java BootExtract");
+    assert!(
+        run.status.success(),
+        "java BootExtract failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    fs::read(&out_jar).unwrap()
+}
+
+#[test]
+fn generic_super_this_calls_plain_jar_rollback_throws_type_var_and_metamorphic_variants_roundtrip()
+{
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "jarde-t5-super-calls-{}-{nonce}",
+        std::process::id()
+    )));
+    let src_dir = scratch.0.join("src/demo");
+    let cls_dir = scratch.0.join("classes");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&cls_dir).unwrap();
+
+    let sources: &[(&str, &str)] = &[
+        (
+            "Range.java",
+            r#"package demo;
+import java.util.Comparator;
+public class Range<T> {
+    private final T min;
+    private final T max;
+    private final Comparator<T> cmp;
+    Range(T element1, T element2, Comparator<T> comparator) {
+        this.min = element1;
+        this.max = element2;
+        this.cmp = comparator;
+    }
+    public String describe() {
+        return min + ":" + max + ":" + (cmp == null ? "null" : "cmp");
+    }
+}
+"#,
+        ),
+        (
+            "NumberRange.java",
+            r#"package demo;
+import java.util.Comparator;
+public class NumberRange<N extends Number> extends Range<N> {
+    public NumberRange(N number1, N number2, Comparator<N> comp) {
+        super(number1, number2, comp);
+    }
+}
+"#,
+        ),
+        (
+            "DoubleRange.java",
+            r#"package demo;
+public final class DoubleRange extends NumberRange<Double> {
+    public static DoubleRange of(Double a, Double b) {
+        return new DoubleRange(a, b);
+    }
+    private DoubleRange(Double number1, Double number2) {
+        super(number1, number2, null);
+    }
+}
+"#,
+        ),
+        (
+            "ThisDelegatorRange.java",
+            r#"package demo;
+public final class ThisDelegatorRange extends NumberRange<Double> {
+    public ThisDelegatorRange(Double single) {
+        this(single, single);
+    }
+    private ThisDelegatorRange(Double number1, Double number2) {
+        super(number1, number2, null);
+    }
+}
+"#,
+        ),
+        (
+            "RawRange.java",
+            r#"package demo;
+@SuppressWarnings("rawtypes")
+public final class RawRange extends NumberRange {
+    public RawRange(Double a, Double b) {
+        super(a, b, null);
+    }
+}
+"#,
+        ),
+        // Metamorphic variant: renamed type params (`ValType`, `Elem`), swapped parameter order
+        // `(Comparator<ValType>, ValType, ValType)`, and shifted offsets (extra local statement).
+        (
+            "SwappedParent.java",
+            r#"package demo;
+import java.util.Comparator;
+public class SwappedParent<ValType extends Number> {
+    private final ValType first;
+    private final ValType second;
+    protected SwappedParent(Comparator<ValType> ord, ValType first, ValType second) {
+        this.first = first;
+        this.second = second;
+    }
+    public String tag() {
+        return first + "/" + second;
+    }
+}
+"#,
+        ),
+        (
+            "SwappedChild.java",
+            r##"package demo;
+public final class SwappedChild extends SwappedParent<Double> {
+    private final int extra;
+    public SwappedChild(Double left, Double right) {
+        super(null, left, right);
+        int shifted = 11;
+        this.extra = shifted + 1;
+    }
+    public String summary() {
+        return tag() + "#" + extra;
+    }
+}
+"##,
+        ),
+        // Counterexample: varargs superclass constructor MUST refuse parameterized super and roll back!
+        (
+            "VarParent.java",
+            r#"package demo;
+public class VarParent<T extends Number> {
+    public VarParent(T a) {}
+    @SafeVarargs
+    public VarParent(T... items) {}
+}
+"#,
+        ),
+        (
+            "VarChild.java",
+            r#"package demo;
+public final class VarChild extends VarParent<Double> {
+    public VarChild(Double a) {
+        super(a);
+    }
+}
+"#,
+        ),
+        // Overloaded null disambiguation compiled against single-ctor parent first, then recovered
+        // against 2-ctor parent so bytecode carries bare `aconst_null`.
+        (
+            "OverParent.java",
+            r#"package demo;
+import java.util.Comparator;
+public class OverParent<T extends Number> {
+    private final String kind;
+    protected OverParent(T x, Comparator<T> c) {
+        this.kind = "comp:" + x + ":" + (c == null);
+    }
+    public String kind() {
+        return kind;
+    }
+}
+"#,
+        ),
+        (
+            "OverChild.java",
+            r#"package demo;
+public final class OverChild extends OverParent<Double> {
+    public OverChild(Double x) {
+        super(x, null);
+    }
+}
+"#,
+        ),
+        // T2 end-to-end: throws TypeVariable + omitted-caret concrete throws.
+        (
+            "ThrowsApi.java",
+            r#"package demo;
+import java.io.IOException;
+import java.util.Arrays;
+public final class ThrowsApi {
+    private ThrowsApi() {}
+    public static <T, E extends Throwable> T run(T[] arr, T x) throws E {
+        Arrays.fill(arr, x);
+        return arr[0];
+    }
+    public static <E extends IOException> String checkIo(String s) throws E {
+        return s;
+    }
+    public static <T> T[] fillThrowing(T[] arr, T val) throws IOException {
+        Arrays.fill(arr, val);
+        return arr;
+    }
+}
+"#,
+        ),
+        (
+            "Driver.java",
+            r#"package demo;
+public class Driver {
+    public static void main(String[] args) throws Exception {
+        DoubleRange dr = DoubleRange.of(1.5, 2.5);
+        ThisDelegatorRange td = new ThisDelegatorRange(3.5);
+        RawRange rr = new RawRange(4.5, 5.5);
+        SwappedChild sc = new SwappedChild(6.5, 7.5);
+        OverChild oc = new OverChild(8.5);
+        String r1 = ThrowsApi.<String, RuntimeException>run(new String[1], "ok");
+        String r2 = ThrowsApi.<java.io.IOException>checkIo("io");
+        String[] r3 = ThrowsApi.fillThrowing(new String[2], "z");
+        System.out.println(dr.describe()
+            + "|" + td.describe()
+            + "|" + rr.describe()
+            + "|" + sc.summary()
+            + "|" + oc.kind()
+            + "|" + r1 + "," + r2 + "," + r3[0] + r3[1]);
+    }
+}
+"#,
+        ),
+    ];
+
+    let mut paths = Vec::new();
+    for (name, content) in sources {
+        let path = src_dir.join(name);
+        fs::write(&path, content).unwrap();
+        paths.push(path);
+    }
+    let cc = Command::new("javac")
+        .args(["--release", "8", "-g", "-d"])
+        .arg(&cls_dir)
+        .args(&paths)
+        .output()
+        .expect("javac orig");
+    assert!(
+        cc.status.success(),
+        "javac orig failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let orig_run = Command::new("java")
+        .args(["-Xverify:all", "-cp"])
+        .arg(&cls_dir)
+        .arg("demo.Driver")
+        .output()
+        .expect("java orig");
+    assert!(
+        orig_run.status.success(),
+        "java orig failed:\n{}",
+        String::from_utf8_lossy(&orig_run.stderr)
+    );
+    let orig_stdout = String::from_utf8(orig_run.stdout).unwrap();
+
+    // Compile 2-constructor OverParent for overloaded null disambiguation test.
+    let over_dir = scratch.0.join("over2");
+    fs::create_dir_all(over_dir.join("src/demo")).unwrap();
+    fs::create_dir_all(over_dir.join("cls")).unwrap();
+    let over2_src = r#"package demo;
+import java.util.Comparator;
+public class OverParent<T extends Number> {
+    private final String kind;
+    protected OverParent(T x, Comparator<T> c) {
+        this.kind = "comp:" + x + ":" + (c == null);
+    }
+    protected OverParent(T x, String s) {
+        this.kind = "str:" + x + ":" + s;
+    }
+    public String kind() {
+        return kind;
+    }
+}
+"#;
+    fs::write(over_dir.join("src/demo/OverParent.java"), over2_src).unwrap();
+    let cc_over = Command::new("javac")
+        .args(["--release", "8", "-g", "-d"])
+        .arg(over_dir.join("cls"))
+        .arg(over_dir.join("src/demo/OverParent.java"))
+        .output()
+        .expect("javac over2");
+    assert!(cc_over.status.success());
+
+    let app_class_names = [
+        "demo/Range",
+        "demo/NumberRange",
+        "demo/DoubleRange",
+        "demo/ThisDelegatorRange",
+        "demo/RawRange",
+        "demo/SwappedParent",
+        "demo/SwappedChild",
+        "demo/VarParent",
+        "demo/VarChild",
+        "demo/OverParent",
+        "demo/OverChild",
+        "demo/ThrowsApi",
+    ];
+    let app_entries_owned: Vec<(Vec<u8>, Vec<u8>)> = app_class_names
+        .iter()
+        .map(|name| {
+            let bytes = if *name == "demo/OverParent" {
+                fs::read(over_dir.join("cls/demo/OverParent.class")).unwrap()
+            } else {
+                fs::read(cls_dir.join(format!("{name}.class"))).unwrap()
+            };
+            (format!("{name}.class").into_bytes(), bytes)
+        })
+        .collect();
+    let app_entries: Vec<(&[u8], &[u8])> = app_entries_owned
+        .iter()
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect();
+    let app_jar = jar(&app_entries);
+
+    let boot_jar = host_boot_jdk_jar(
+        &scratch.0,
+        &[
+            "java/lang/Object",
+            "java/lang/Number",
+            "java/lang/Double",
+            "java/lang/String",
+            "java/util/Comparator",
+            "java/lang/Throwable",
+            "java/lang/Exception",
+            "java/io/IOException",
+        ],
+    );
+
+    let engine = Engine::new();
+    let mut b = task_budget(&[]).unwrap();
+    let app_snap = engine.open(ArtifactInput::bytes(app_jar), &mut b).unwrap();
+    let boot_snap = engine.open(ArtifactInput::bytes(boot_jar), &mut b).unwrap();
+
+    let recover_explicit = |class_name: &str| -> String {
+        let req = class_request(&app_snap, &boot_snap, class_name);
+        let OperationOutcome::Performed(report) = engine
+            .class_source(
+                &[app_snap.clone(), boot_snap.clone()],
+                &req,
+                &mut task_budget(&[]).unwrap(),
+            )
+            .unwrap()
+        else {
+            panic!("expected performed for {class_name}");
+        };
+        assert!(
+            matches!(
+                report.execution,
+                ExecutionReport::Complete { .. }
+                    | ExecutionReport::Partial {
+                        reason: TerminationReason::Unsupported { .. },
+                        ..
+                    }
+            ),
+            "{class_name}: {:?}",
+            report.execution
+        );
+        assert!(
+            !report.text.contains("@bytecode"),
+            "{class_name}:\n{}",
+            report.text
+        );
+        report.text
+    };
+
+    let recover_plain = |class_name: &str| -> String {
+        let req = ClassSourceRequest {
+            source_target: SourceTarget::JAVA_8,
+            class: ClassRef::Name {
+                class: ClassNameQuery::internal(class_name),
+            },
+            environment: EnvironmentRequest {
+                snapshot: app_snap.id().clone(),
+                scope: PhysicalScope::SnapshotAll,
+                policy: EnvironmentPolicy::PlainJar,
+                profile: RuntimeProfile {
+                    java_release: 8,
+                    multi_release: MultiReleasePolicy::Disabled,
+                    layout: LayoutMode::Generic,
+                },
+                loader: LoaderId("app".to_owned()),
+            },
+        };
+        let OperationOutcome::Performed(report) = engine
+            .class_source(
+                std::slice::from_ref(&app_snap),
+                &req,
+                &mut task_budget(&[]).unwrap(),
+            )
+            .unwrap()
+        else {
+            panic!("expected performed plain-jar for {class_name}");
+        };
+        assert!(
+            matches!(
+                report.execution,
+                ExecutionReport::Complete { .. }
+                    | ExecutionReport::Partial {
+                        reason: TerminationReason::Unsupported { .. },
+                        ..
+                    }
+            ),
+            "{class_name} plain-jar: {:?}",
+            report.execution
+        );
+        assert!(
+            !report.text.contains("@bytecode"),
+            "{class_name} plain-jar:\n{}",
+            report.text
+        );
+        report.text
+    };
+
+    // 1. ExplicitDomains (boot JDK mounted): full generic recovery!
+    let double_range_explicit = recover_explicit("demo/DoubleRange");
+    assert!(
+        double_range_explicit.contains("extends demo.NumberRange<java.lang.Double>"),
+        "DoubleRange ExplicitDomains must keep parameterized superclass:\n{double_range_explicit}"
+    );
+    assert!(
+        double_range_explicit.contains("super(number1, number2, null);"),
+        "DoubleRange ExplicitDomains must lower super(number1, number2, null) without (Number) cast:\n{double_range_explicit}"
+    );
+    assert!(
+        !double_range_explicit.contains("(java.lang.Number)"),
+        "DoubleRange ExplicitDomains must not emit erased (Number) cast:\n{double_range_explicit}"
+    );
+
+    let this_delegator_explicit = recover_explicit("demo/ThisDelegatorRange");
+    assert!(
+        this_delegator_explicit.contains("extends demo.NumberRange<java.lang.Double>"),
+        "ThisDelegatorRange must keep parameterized superclass:\n{this_delegator_explicit}"
+    );
+    assert!(
+        this_delegator_explicit.contains("this(single, single);")
+            && this_delegator_explicit.contains("super(number1, number2, null);"),
+        "ThisDelegatorRange must lower both this(...) and super(...):\n{this_delegator_explicit}"
+    );
+
+    let raw_range_explicit = recover_explicit("demo/RawRange");
+    assert!(
+        raw_range_explicit.contains("class RawRange extends demo.NumberRange {"),
+        "RawRange must remain raw:\n{raw_range_explicit}"
+    );
+
+    let swapped_child_explicit = recover_explicit("demo/SwappedChild");
+    assert!(
+        swapped_child_explicit.contains("extends demo.SwappedParent<java.lang.Double>")
+            && swapped_child_explicit.contains("super(null, left, right);"),
+        "Metamorphic SwappedChild must recover swapped super args:\n{swapped_child_explicit}"
+    );
+
+    let over_child_explicit = recover_explicit("demo/OverChild");
+    assert!(
+        over_child_explicit.contains("extends demo.OverParent<java.lang.Double>")
+            && over_child_explicit
+                .contains("super(x, (java.util.Comparator<java.lang.Double>) null);"),
+        "OverChild must emit disambiguating Comparator<Double> cast on null:\n{over_child_explicit}"
+    );
+
+    let throws_api_explicit = recover_explicit("demo/ThrowsApi");
+    assert!(
+        throws_api_explicit.contains(
+            "public static <T extends java.lang.Object, E extends java.lang.Throwable> T run(T[] arr, T x) throws E"
+        ),
+        "ThrowsApi.run must recover throws E:\n{throws_api_explicit}"
+    );
+    assert!(
+        throws_api_explicit.contains(
+            "public static <E extends java.io.IOException> java.lang.String checkIo(java.lang.String s) throws E"
+        ),
+        "ThrowsApi.checkIo must recover throws E extends IOException:\n{throws_api_explicit}"
+    );
+    assert!(
+        throws_api_explicit.contains(
+            "public static <T extends java.lang.Object> T[] fillThrowing(T[] arr, T val) throws java.io.IOException"
+        ),
+        "ThrowsApi.fillThrowing must preserve omitted-caret throws IOException:\n{throws_api_explicit}"
+    );
+
+    // Counterexample: VarChild (varargs parent constructor) must refuse parameterized super and roll back!
+    let var_child_explicit = recover_explicit("demo/VarChild");
+    assert!(
+        var_child_explicit.contains("class VarChild extends demo.VarParent {"),
+        "VarChild with varargs parent constructor must roll back to raw parent:\n{var_child_explicit}"
+    );
+
+    // 2. PlainJar (no JDK): DoubleRange NOW proves direct-superclass `super(number1, number2, null)`
+    //    and preserves `extends demo.NumberRange<java.lang.Double>`, while VarChild/OverChild roll back cleanly!
+    let double_range_plain = recover_plain("demo/DoubleRange");
+    assert!(
+        double_range_plain.contains("extends demo.NumberRange<java.lang.Double>")
+            && double_range_plain.contains("super(number1, number2, null);")
+            && !double_range_plain.contains("(java.lang.Number)"),
+        "DoubleRange under plain-jar must preserve parameterized NumberRange<Double> and super(number1, number2, null):\n{double_range_plain}"
+    );
+    let var_child_plain = recover_plain("demo/VarChild");
+    assert!(
+        var_child_plain.contains("class VarChild extends demo.VarParent {")
+            && !var_child_plain.contains("extends demo.VarParent<"),
+        "VarChild under plain-jar must roll back to raw VarParent:\n{var_child_plain}"
+    );
+    let over_child_plain = recover_plain("demo/OverChild");
+    assert!(
+        over_child_plain.contains("class OverChild extends demo.OverParent {")
+            && !over_child_plain.contains("extends demo.OverParent<"),
+        "OverChild under plain-jar (2 arity-2 ctors) must roll back to raw OverParent:\n{over_child_plain}"
+    );
+
+    // 3. Recompile ALL recovered ExplicitDomains classes + Driver against original parent classes
+    //    (with 2-ctor OverParent!) and execute under `java -Xverify:all`, verifying exact stdout match!
+    let recomp_src = scratch.0.join("recomp_explicit/src/demo");
+    let recomp_cls = scratch.0.join("recomp_explicit/cls");
+    fs::create_dir_all(&recomp_src).unwrap();
+    fs::create_dir_all(&recomp_cls).unwrap();
+    // Copy original non-recovered parent classes into recomp_cls (with 2-ctor OverParent!).
+    for parent in ["Range", "NumberRange", "SwappedParent", "VarParent"] {
+        fs::create_dir_all(recomp_cls.join("demo")).unwrap();
+        fs::copy(
+            cls_dir.join(format!("demo/{parent}.class")),
+            recomp_cls.join(format!("demo/{parent}.class")),
+        )
+        .unwrap();
+    }
+    fs::copy(
+        over_dir.join("cls/demo/OverParent.class"),
+        recomp_cls.join("demo/OverParent.class"),
+    )
+    .unwrap();
+    for (file, text) in [
+        ("DoubleRange.java", &double_range_explicit),
+        ("ThisDelegatorRange.java", &this_delegator_explicit),
+        ("RawRange.java", &raw_range_explicit),
+        ("SwappedChild.java", &swapped_child_explicit),
+        ("OverChild.java", &over_child_explicit),
+        ("VarChild.java", &var_child_explicit),
+        ("ThrowsApi.java", &throws_api_explicit),
+    ] {
+        fs::write(recomp_src.join(file), text).unwrap();
+    }
+    fs::write(recomp_src.join("Driver.java"), sources.last().unwrap().1).unwrap();
+    let cc2 = Command::new("javac")
+        .args(["--release", "8", "-cp"])
+        .arg(&recomp_cls)
+        .args(["-d"])
+        .arg(&recomp_cls)
+        .arg(recomp_src.join("DoubleRange.java"))
+        .arg(recomp_src.join("ThisDelegatorRange.java"))
+        .arg(recomp_src.join("RawRange.java"))
+        .arg(recomp_src.join("SwappedChild.java"))
+        .arg(recomp_src.join("OverChild.java"))
+        .arg(recomp_src.join("VarChild.java"))
+        .arg(recomp_src.join("ThrowsApi.java"))
+        .arg(recomp_src.join("Driver.java"))
+        .output()
+        .expect("javac recomp explicit");
+    assert!(
+        cc2.status.success(),
+        "ExplicitDomains recovered sources failed to compile:\n{}",
+        String::from_utf8_lossy(&cc2.stderr)
+    );
+    let recomp_run = Command::new("java")
+        .args(["-Xverify:all", "-cp"])
+        .arg(&recomp_cls)
+        .arg("demo.Driver")
+        .output()
+        .expect("java recomp explicit");
+    assert!(
+        recomp_run.status.success(),
+        "java recomp explicit failed:\n{}",
+        String::from_utf8_lossy(&recomp_run.stderr)
+    );
+    assert_eq!(String::from_utf8(recomp_run.stdout).unwrap(), orig_stdout);
+
+    // 4. Verify plain-jar DoubleRange compiles cleanly against original NumberRange.class and preserves getGenericSuperclass()!
+    let plain_src = scratch.0.join("recomp_plain/src/demo");
+    let plain_cls = scratch.0.join("recomp_plain/cls");
+    fs::create_dir_all(&plain_src).unwrap();
+    fs::create_dir_all(plain_cls.join("demo")).unwrap();
+    for parent in ["Range", "NumberRange"] {
+        fs::copy(
+            cls_dir.join(format!("demo/{parent}.class")),
+            plain_cls.join(format!("demo/{parent}.class")),
+        )
+        .unwrap();
+    }
+    fs::write(plain_src.join("DoubleRange.java"), &double_range_plain).unwrap();
+    fs::write(
+        plain_src.join("PlainDriver.java"),
+        "package demo;\npublic class PlainDriver {\n    public static void main(String[] args) {\n        System.out.println(DoubleRange.of(1.5, 2.5).describe() + \"|\" + DoubleRange.class.getGenericSuperclass());\n    }\n}\n",
+    )
+    .unwrap();
+    let cc_plain = Command::new("javac")
+        .args(["--release", "8", "-cp"])
+        .arg(&plain_cls)
+        .args(["-d"])
+        .arg(&plain_cls)
+        .arg(plain_src.join("DoubleRange.java"))
+        .arg(plain_src.join("PlainDriver.java"))
+        .output()
+        .expect("javac recomp plain");
+    assert!(
+        cc_plain.status.success(),
+        "plain-jar DoubleRange failed to compile:\n{}\n--- source ---\n{double_range_plain}",
+        String::from_utf8_lossy(&cc_plain.stderr)
+    );
+    let plain_run = Command::new("java")
+        .args(["-Xverify:all", "-cp"])
+        .arg(&plain_cls)
+        .arg("demo.PlainDriver")
+        .output()
+        .expect("java recomp plain");
+    assert!(plain_run.status.success());
+    assert_eq!(
+        String::from_utf8(plain_run.stdout).unwrap().trim(),
+        "1.5:2.5:null|demo.NumberRange<java.lang.Double>"
+    );
+}
+
+#[test]
+fn plain_jar_primitive_and_bare_super_calls_preserve_generic_parent_while_array_and_ref_roll_back()
+{
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "jarde-b1-plain-jar-super-{}-{nonce}",
+        std::process::id()
+    )));
+    let src_dir = scratch.0.join("src/pjar");
+    let cls_dir = scratch.0.join("orig");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&cls_dir).unwrap();
+
+    let sources: &[(&str, &str)] = &[
+        (
+            "IntBase.java",
+            r#"package pjar;
+public class IntBase<T> {
+    private final int cap;
+    public IntBase(int cap) {
+        this.cap = cap;
+    }
+    public int cap() {
+        return cap;
+    }
+}
+"#,
+        ),
+        (
+            "IntSub.java",
+            r#"package pjar;
+public final class IntSub extends IntBase<String> {
+    public IntSub(int cap) {
+        super(cap);
+    }
+}
+"#,
+        ),
+        (
+            "BareBase.java",
+            r#"package pjar;
+public class BareBase<T> {
+    public BareBase() {}
+    public int tag() {
+        return 7;
+    }
+}
+"#,
+        ),
+        (
+            "BareSub.java",
+            r#"package pjar;
+public final class BareSub extends BareBase<String> {
+    public BareSub() {
+        super();
+    }
+}
+"#,
+        ),
+        (
+            "ArrBase.java",
+            r#"package pjar;
+public class ArrBase<T> {
+    private final int len;
+    public ArrBase(int[] xs) {
+        this.len = xs.length;
+    }
+    public int len() {
+        return len;
+    }
+}
+"#,
+        ),
+        (
+            "ArrSub.java",
+            r#"package pjar;
+public final class ArrSub extends ArrBase<String> {
+    public ArrSub(int[] xs) {
+        super(xs);
+    }
+}
+"#,
+        ),
+        (
+            "RefBase.java",
+            r#"package pjar;
+import java.util.Comparator;
+public class RefBase<N extends Number> {
+    private final N first;
+    private final N second;
+    public RefBase(N a, N b, Comparator<N> c) {
+        this.first = a;
+        this.second = b;
+    }
+    public String pair() {
+        return first + ":" + second;
+    }
+}
+"#,
+        ),
+        (
+            "RefSub.java",
+            r#"package pjar;
+public final class RefSub extends RefBase<Double> {
+    public RefSub(Double a, Double b) {
+        super(a, b, null);
+    }
+}
+"#,
+        ),
+        (
+            "Driver.java",
+            r#"package pjar;
+public class Driver {
+    public static void main(String[] args) {
+        IntSub is = new IntSub(16);
+        BareSub bs = new BareSub();
+        ArrSub as = new ArrSub(new int[] {1, 2, 3});
+        RefSub rs = new RefSub(1.5, 2.5);
+        System.out.println(is.cap()
+            + "|" + IntSub.class.getGenericSuperclass()
+            + "|" + bs.tag()
+            + "|" + BareSub.class.getGenericSuperclass()
+            + "|" + as.len()
+            + "|" + rs.pair()
+            + "|" + RefSub.class.getGenericSuperclass());
+    }
+}
+"#,
+        ),
+    ];
+
+    let mut paths = Vec::new();
+    for (name, content) in sources {
+        let path = src_dir.join(name);
+        fs::write(&path, content).unwrap();
+        paths.push(path);
+    }
+    let cc = Command::new("javac")
+        .args(["--release", "8", "-g", "-d"])
+        .arg(&cls_dir)
+        .args(&paths)
+        .output()
+        .expect("javac orig");
+    assert!(
+        cc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let orig_run = Command::new("java")
+        .args(["-Xverify:all", "-cp"])
+        .arg(&cls_dir)
+        .arg("pjar.Driver")
+        .output()
+        .expect("java orig");
+    assert!(orig_run.status.success());
+    let orig_stdout = String::from_utf8(orig_run.stdout).unwrap();
+
+    let class_names = [
+        "pjar/IntBase",
+        "pjar/IntSub",
+        "pjar/BareBase",
+        "pjar/BareSub",
+        "pjar/ArrBase",
+        "pjar/ArrSub",
+        "pjar/RefBase",
+        "pjar/RefSub",
+    ];
+    let entries_owned: Vec<(Vec<u8>, Vec<u8>)> = class_names
+        .iter()
+        .map(|name| {
+            (
+                format!("{name}.class").into_bytes(),
+                fs::read(cls_dir.join(format!("{name}.class"))).unwrap(),
+            )
+        })
+        .collect();
+    let entries: Vec<(&[u8], &[u8])> = entries_owned
+        .iter()
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect();
+    let app_jar = jar(&entries);
+
+    let engine = Engine::new();
+    let mut b = task_budget(&[]).unwrap();
+    let app_snap = engine.open(ArtifactInput::bytes(app_jar), &mut b).unwrap();
+
+    let recover_plain = |class_name: &str| -> String {
+        let req = ClassSourceRequest {
+            source_target: SourceTarget::JAVA_8,
+            class: ClassRef::Name {
+                class: ClassNameQuery::internal(class_name),
+            },
+            environment: EnvironmentRequest {
+                snapshot: app_snap.id().clone(),
+                scope: PhysicalScope::SnapshotAll,
+                policy: EnvironmentPolicy::PlainJar,
+                profile: RuntimeProfile {
+                    java_release: 8,
+                    multi_release: MultiReleasePolicy::Disabled,
+                    layout: LayoutMode::Generic,
+                },
+                loader: LoaderId("app".to_owned()),
+            },
+        };
+        let OperationOutcome::Performed(report) = engine
+            .class_source(
+                std::slice::from_ref(&app_snap),
+                &req,
+                &mut task_budget(&[]).unwrap(),
+            )
+            .unwrap()
+        else {
+            panic!("expected performed plain-jar for {class_name}");
+        };
+        assert!(
+            !report.text.contains("@bytecode"),
+            "{class_name}:\n{}",
+            report.text
+        );
+        report.text
+    };
+
+    let int_sub = recover_plain("pjar/IntSub");
+    assert!(
+        int_sub.contains("extends pjar.IntBase<java.lang.String>"),
+        "IntSub super(int) must preserve parameterized parent under plain-jar:\n{int_sub}"
+    );
+    let bare_sub = recover_plain("pjar/BareSub");
+    assert!(
+        bare_sub.contains("extends pjar.BareBase<java.lang.String>"),
+        "BareSub super() must preserve parameterized parent under plain-jar:\n{bare_sub}"
+    );
+    let arr_sub = recover_plain("pjar/ArrSub");
+    assert!(
+        arr_sub.contains("class ArrSub extends pjar.ArrBase {")
+            && !arr_sub.contains("extends pjar.ArrBase<"),
+        "ArrSub super(int[]) must conservatively roll back to raw parent under plain-jar:\n{arr_sub}"
+    );
+    let ref_sub = recover_plain("pjar/RefSub");
+    assert!(
+        ref_sub.contains("extends pjar.RefBase<java.lang.Double>")
+            && ref_sub.contains("super(a, b, null);")
+            && !ref_sub.contains("(java.lang.Number)"),
+        "RefSub super(Double, Double, null) must preserve parameterized RefBase<Double> under plain-jar:\n{ref_sub}"
+    );
+
+    // Recompile ALL 4 recovered plain-jar subclasses + Driver against original parent `.class`
+    // files and verify exact stdout parity (including `getGenericSuperclass()` for IntSub/BareSub!).
+    let recomp_src = scratch.0.join("recomp/src/pjar");
+    let recomp_cls = scratch.0.join("recomp/cls");
+    fs::create_dir_all(&recomp_src).unwrap();
+    fs::create_dir_all(recomp_cls.join("pjar")).unwrap();
+    for base in ["IntBase", "BareBase", "ArrBase", "RefBase"] {
+        fs::copy(
+            cls_dir.join(format!("pjar/{base}.class")),
+            recomp_cls.join(format!("pjar/{base}.class")),
+        )
+        .unwrap();
+    }
+    for (file, text) in [
+        ("IntSub.java", &int_sub),
+        ("BareSub.java", &bare_sub),
+        ("ArrSub.java", &arr_sub),
+        ("RefSub.java", &ref_sub),
+    ] {
+        fs::write(recomp_src.join(file), text).unwrap();
+    }
+    fs::write(recomp_src.join("Driver.java"), sources.last().unwrap().1).unwrap();
+    let cc2 = Command::new("javac")
+        .args(["--release", "8", "-cp"])
+        .arg(&recomp_cls)
+        .args(["-d"])
+        .arg(&recomp_cls)
+        .arg(recomp_src.join("IntSub.java"))
+        .arg(recomp_src.join("BareSub.java"))
+        .arg(recomp_src.join("ArrSub.java"))
+        .arg(recomp_src.join("RefSub.java"))
+        .arg(recomp_src.join("Driver.java"))
+        .output()
+        .expect("javac recomp plain-jar");
+    assert!(
+        cc2.status.success(),
+        "plain-jar recovered subclasses failed to compile:\n{}",
+        String::from_utf8_lossy(&cc2.stderr)
+    );
+    let recomp_run = Command::new("java")
+        .args(["-Xverify:all", "-cp"])
+        .arg(&recomp_cls)
+        .arg("pjar.Driver")
+        .output()
+        .expect("java recomp plain-jar");
+    assert!(
+        recomp_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recomp_run.stderr)
+    );
+    assert_eq!(String::from_utf8(recomp_run.stdout).unwrap(), orig_stdout);
+}
+
+#[test]
+#[ignore = "requires local commons-lang3-3.14.0.jar"]
+fn commons_lang3_real_jar_smoke_explicit_domains_and_plain_jar_roundtrip() {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let jar_path = std::env::var_os("COMMONS_LANG3_JAR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var("HOME").expect("HOME")).join(
+                ".m2/repository/org/apache/commons/commons-lang3/3.14.0/commons-lang3-3.14.0.jar",
+            )
+        });
+    assert!(
+        jar_path.is_file(),
+        "commons-lang3-3.14.0.jar not found at {}",
+        jar_path.display()
+    );
+    let commons_bytes = fs::read(&jar_path).expect("read commons-lang3 jar");
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "jarde-commons-lang3-smoke-{}-{nonce}",
+        std::process::id()
+    )));
+    fs::create_dir_all(&scratch.0).unwrap();
+
+    let boot_jar = host_boot_jdk_jar(
+        &scratch.0,
+        &[
+            "java/io/Serializable",
+            "java/lang/Class",
+            "java/lang/Comparable",
+            "java/lang/Deprecated",
+            "java/lang/Double",
+            "java/lang/IllegalArgumentException",
+            "java/lang/Integer",
+            "java/lang/Long",
+            "java/lang/Number",
+            "java/lang/Object",
+            "java/lang/String",
+            "java/lang/StringBuilder",
+            "java/util/Arrays",
+            "java/util/Comparator",
+            "java/util/Objects",
+        ],
+    );
+
+    let engine = Engine::new();
+    let mut b = task_budget(&[]).unwrap();
+    let app_snap = engine
+        .open(ArtifactInput::bytes(commons_bytes), &mut b)
+        .unwrap();
+    let boot_snap = engine.open(ArtifactInput::bytes(boot_jar), &mut b).unwrap();
+
+    let recover_explicit = |class_name: &str| -> String {
+        let req = class_request(&app_snap, &boot_snap, class_name);
+        let OperationOutcome::Performed(report) = engine
+            .class_source(
+                &[app_snap.clone(), boot_snap.clone()],
+                &req,
+                &mut task_budget(&[]).unwrap(),
+            )
+            .unwrap()
+        else {
+            panic!("expected performed for {class_name}");
+        };
+        assert!(
+            !report.text.contains("@bytecode"),
+            "{class_name}:\n{}",
+            report.text
+        );
+        report.text
+    };
+
+    let recover_plain = |class_name: &str| -> String {
+        let req = ClassSourceRequest {
+            source_target: SourceTarget::JAVA_8,
+            class: ClassRef::Name {
+                class: ClassNameQuery::internal(class_name),
+            },
+            environment: EnvironmentRequest {
+                snapshot: app_snap.id().clone(),
+                scope: PhysicalScope::SnapshotAll,
+                policy: EnvironmentPolicy::PlainJar,
+                profile: RuntimeProfile {
+                    java_release: 8,
+                    multi_release: MultiReleasePolicy::Disabled,
+                    layout: LayoutMode::Generic,
+                },
+                loader: LoaderId("app".to_owned()),
+            },
+        };
+        let OperationOutcome::Performed(report) = engine
+            .class_source(
+                std::slice::from_ref(&app_snap),
+                &req,
+                &mut task_budget(&[]).unwrap(),
+            )
+            .unwrap()
+        else {
+            panic!("expected performed plain-jar for {class_name}");
+        };
+        assert!(
+            !report.text.contains("@bytecode"),
+            "{class_name} plain-jar:\n{}",
+            report.text
+        );
+        report.text
+    };
+
+    // 1. ExplicitDomains (real host boot JDK): full generic recovery on all 4 real commons-lang3 classes!
+    let double_range = recover_explicit("org/apache/commons/lang3/DoubleRange");
+    let integer_range = recover_explicit("org/apache/commons/lang3/IntegerRange");
+    let long_range = recover_explicit("org/apache/commons/lang3/LongRange");
+    let array_fill = recover_explicit("org/apache/commons/lang3/ArrayFill");
+
+    assert!(
+        double_range.contains("extends org.apache.commons.lang3.NumberRange<java.lang.Double>")
+            && double_range.contains("super(number1, number2, null);")
+            && !double_range.contains("(java.lang.Number)"),
+        "DoubleRange ExplicitDomains:\n{double_range}"
+    );
+    assert!(
+        integer_range.contains("extends org.apache.commons.lang3.NumberRange<java.lang.Integer>")
+            && integer_range.contains("super(number1, number2, null);")
+            && !integer_range.contains("(java.lang.Number)"),
+        "IntegerRange ExplicitDomains:\n{integer_range}"
+    );
+    assert!(
+        long_range.contains("extends org.apache.commons.lang3.NumberRange<java.lang.Long>")
+            && long_range.contains("super(number1, number2, null);")
+            && !long_range.contains("(java.lang.Number)"),
+        "LongRange ExplicitDomains:\n{long_range}"
+    );
+    assert!(
+        array_fill.contains("public static <T extends java.lang.Object> T[] fill(T[] a, T val)"),
+        "ArrayFill ExplicitDomains:\n{array_fill}"
+    );
+
+    // Recompile all 4 ExplicitDomains outputs + downstream UseFill caller against real commons-lang3 jar!
+    let use_fill_src = r#"package smoke;
+import org.apache.commons.lang3.ArrayFill;
+import org.apache.commons.lang3.DoubleRange;
+import org.apache.commons.lang3.IntegerRange;
+import org.apache.commons.lang3.LongRange;
+public class UseFill {
+    public static void main(String[] args) {
+        String[] s = ArrayFill.fill(new String[2], "a");
+        int[] iv = ArrayFill.fill(new int[2], 7);
+        DoubleRange dr = DoubleRange.of(1.5, 2.5);
+        IntegerRange ir = IntegerRange.of(3, 9);
+        LongRange lr = LongRange.of(10L, 20L);
+        System.out.println(s[0] + s[1]
+            + "|" + iv[0] + iv[1]
+            + "|" + dr.getMinimum() + ":" + dr.getMaximum()
+            + "|" + ir.getMinimum() + ":" + ir.getMaximum()
+            + "|" + lr.getMinimum() + ":" + lr.getMaximum());
+    }
+}
+"#;
+    let orig_cls = scratch.0.join("orig_smoke");
+    let orig_src = scratch.0.join("orig_src/smoke");
+    fs::create_dir_all(&orig_cls).unwrap();
+    fs::create_dir_all(&orig_src).unwrap();
+    fs::write(orig_src.join("UseFill.java"), use_fill_src).unwrap();
+    let cc_orig = Command::new("javac")
+        .args(["--release", "8", "-cp"])
+        .arg(&jar_path)
+        .args(["-d"])
+        .arg(&orig_cls)
+        .arg(orig_src.join("UseFill.java"))
+        .output()
+        .expect("javac orig UseFill");
+    assert!(
+        cc_orig.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cc_orig.stderr)
+    );
+    let orig_cp = format!("{}:{}", orig_cls.display(), jar_path.display());
+    let run_orig = Command::new("java")
+        .args(["-Xverify:all", "-cp", &orig_cp, "smoke.UseFill"])
+        .output()
+        .expect("java orig UseFill");
+    assert!(
+        run_orig.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_orig.stderr)
+    );
+    let orig_stdout = String::from_utf8(run_orig.stdout).unwrap();
+
+    let exp_src = scratch.0.join("explicit_src");
+    let exp_pkg = exp_src.join("org/apache/commons/lang3");
+    let exp_smoke = exp_src.join("smoke");
+    let exp_cls = scratch.0.join("explicit_cls");
+    fs::create_dir_all(&exp_pkg).unwrap();
+    fs::create_dir_all(&exp_smoke).unwrap();
+    fs::create_dir_all(&exp_cls).unwrap();
+    fs::write(exp_pkg.join("DoubleRange.java"), &double_range).unwrap();
+    fs::write(exp_pkg.join("IntegerRange.java"), &integer_range).unwrap();
+    fs::write(exp_pkg.join("LongRange.java"), &long_range).unwrap();
+    fs::write(exp_pkg.join("ArrayFill.java"), &array_fill).unwrap();
+    fs::write(exp_smoke.join("UseFill.java"), use_fill_src).unwrap();
+    let cc_exp = Command::new("javac")
+        .args(["--release", "8", "-cp"])
+        .arg(&jar_path)
+        .args(["-d"])
+        .arg(&exp_cls)
+        .arg(exp_pkg.join("DoubleRange.java"))
+        .arg(exp_pkg.join("IntegerRange.java"))
+        .arg(exp_pkg.join("LongRange.java"))
+        .arg(exp_pkg.join("ArrayFill.java"))
+        .arg(exp_smoke.join("UseFill.java"))
+        .output()
+        .expect("javac explicit commons-lang3");
+    assert!(
+        cc_exp.status.success(),
+        "ExplicitDomains commons-lang3 recompile failed:\n{}",
+        String::from_utf8_lossy(&cc_exp.stderr)
+    );
+    let exp_cp = format!("{}:{}", exp_cls.display(), jar_path.display());
+    let run_exp = Command::new("java")
+        .args(["-Xverify:all", "-cp", &exp_cp, "smoke.UseFill"])
+        .output()
+        .expect("java explicit commons-lang3");
+    assert!(
+        run_exp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_exp.stderr)
+    );
+    assert_eq!(String::from_utf8(run_exp.stdout).unwrap(), orig_stdout);
+
+    // 2. PlainJar (no JDK): DoubleRange / IntegerRange / LongRange NOW prove direct-superclass
+    //    `super(number1, number2, null)` and preserve `extends org.apache.commons.lang3.NumberRange<...>`!
+    let double_plain = recover_plain("org/apache/commons/lang3/DoubleRange");
+    let integer_plain = recover_plain("org/apache/commons/lang3/IntegerRange");
+    let long_plain = recover_plain("org/apache/commons/lang3/LongRange");
+    for (label, arg_type, text) in [
+        ("DoubleRange", "java.lang.Double", &double_plain),
+        ("IntegerRange", "java.lang.Integer", &integer_plain),
+        ("LongRange", "java.lang.Long", &long_plain),
+    ] {
+        assert!(
+            text.contains(&format!(
+                "extends org.apache.commons.lang3.NumberRange<{arg_type}>"
+            )) && text.contains("super(number1, number2, null);")
+                && !text.contains("(java.lang.Number)"),
+            "{label} plain-jar must preserve parameterized NumberRange<{arg_type}> and super(number1, number2, null):\n{text}"
+        );
+    }
+    let plain_src = scratch.0.join("plain_src/org/apache/commons/lang3");
+    let plain_smoke = scratch.0.join("plain_src/smoke");
+    let plain_cls = scratch.0.join("plain_cls");
+    fs::create_dir_all(&plain_src).unwrap();
+    fs::create_dir_all(&plain_smoke).unwrap();
+    fs::create_dir_all(&plain_cls).unwrap();
+    fs::write(plain_src.join("DoubleRange.java"), &double_plain).unwrap();
+    fs::write(plain_src.join("IntegerRange.java"), &integer_plain).unwrap();
+    fs::write(plain_src.join("LongRange.java"), &long_plain).unwrap();
+    fs::write(
+        plain_smoke.join("PlainSmoke.java"),
+        r#"package smoke;
+import org.apache.commons.lang3.DoubleRange;
+import org.apache.commons.lang3.IntegerRange;
+import org.apache.commons.lang3.LongRange;
+public class PlainSmoke {
+    public static void main(String[] args) {
+        DoubleRange dr = DoubleRange.of(1.5, 2.5);
+        IntegerRange ir = IntegerRange.of(3, 9);
+        LongRange lr = LongRange.of(10L, 20L);
+        System.out.println(dr.getMinimum() + ":" + dr.getMaximum()
+            + "|" + ir.getMinimum() + ":" + ir.getMaximum()
+            + "|" + lr.getMinimum() + ":" + lr.getMaximum()
+            + "|" + DoubleRange.class.getGenericSuperclass()
+            + "|" + IntegerRange.class.getGenericSuperclass()
+            + "|" + LongRange.class.getGenericSuperclass());
+    }
+}
+"#,
+    )
+    .unwrap();
+    let cc_plain = Command::new("javac")
+        .args(["--release", "8", "-cp"])
+        .arg(&jar_path)
+        .args(["-d"])
+        .arg(&plain_cls)
+        .arg(plain_src.join("DoubleRange.java"))
+        .arg(plain_src.join("IntegerRange.java"))
+        .arg(plain_src.join("LongRange.java"))
+        .arg(plain_smoke.join("PlainSmoke.java"))
+        .output()
+        .expect("javac plain commons-lang3");
+    assert!(
+        cc_plain.status.success(),
+        "PlainJar commons-lang3 recompile failed:\n{}",
+        String::from_utf8_lossy(&cc_plain.stderr)
+    );
+    let plain_cp = format!("{}:{}", plain_cls.display(), jar_path.display());
+    let run_plain = Command::new("java")
+        .args(["-Xverify:all", "-cp", &plain_cp, "smoke.PlainSmoke"])
+        .output()
+        .expect("java plain commons-lang3");
+    assert!(
+        run_plain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_plain.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(run_plain.stdout).unwrap().trim(),
+        "1.5:2.5|3:9|10:20|org.apache.commons.lang3.NumberRange<java.lang.Double>|org.apache.commons.lang3.NumberRange<java.lang.Integer>|org.apache.commons.lang3.NumberRange<java.lang.Long>"
+    );
+}

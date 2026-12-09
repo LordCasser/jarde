@@ -349,13 +349,43 @@ fn output_stop_and_cancellation_do_not_commit_a_prefix() {
     else {
         panic!("proof-stage IR stop retains class report")
     };
-    assert!(matches!(stopped.execution, ExecutionReport::Partial { .. }));
-    assert!(stopped.fields.iter().all(|field| {
-        field
-            .declaration
-            .as_ref()
-            .is_none_or(|text| !text.contains(" = "))
-    }));
+    assert!(matches!(
+        stopped.execution,
+        ExecutionReport::Partial {
+            reason: TerminationReason::BudgetExceeded {
+                dimension: BudgetDimension::IrItems
+            },
+            ..
+        }
+    ));
+    // The static group was proved before the optional class map stopped, so the whole
+    // projection stays committed exactly as in the complete run; only the map is partial.
+    assert_eq!(stopped.initializer_proof, complete.initializer_proof);
+    assert_eq!(stopped.text, complete.text);
+    assert_eq!(stopped.fields.len(), complete.fields.len());
+    assert!(
+        stopped
+            .fields
+            .iter()
+            .zip(&complete.fields)
+            .all(|(stopped, full)| stopped.declaration == full.declaration)
+    );
+    assert!(matches!(
+        stopped.class_map.state(),
+        ClassSourceMapState::Partial {
+            omitted_records: 1,
+            ..
+        }
+    ));
+    assert_eq!(
+        stopped
+            .class_map
+            .gaps()
+            .iter()
+            .filter(|gap| gap.kind == ClassSourceMapGapKind::MappingBudgetTruncated)
+            .count(),
+        1
+    );
     let token = CancellationToken::new();
     token.cancel();
     let cancelled = outcome(

@@ -266,7 +266,7 @@ fn method_record<'a>(report: &'a ClassSourceReport, name: &[u8]) -> &'a ClassSou
         .unwrap_or_else(|| {
             panic!(
                 "no method `{}` in the report",
-                String::from_utf8_lossy(&name)
+                String::from_utf8_lossy(name)
             )
         })
 }
@@ -286,12 +286,7 @@ fn field_record<'a>(report: &'a ClassSourceReport, name: &[u8]) -> &'a ClassSour
         .fields
         .iter()
         .find(|field| field.item.name.raw().0 == name)
-        .unwrap_or_else(|| {
-            panic!(
-                "no field `{}` in the report",
-                String::from_utf8_lossy(&name)
-            )
-        })
+        .unwrap_or_else(|| panic!("no field `{}` in the report", String::from_utf8_lossy(name)))
 }
 
 // ---------------------------------------------------------------------------
@@ -422,7 +417,9 @@ const DB_V8_ONE: &[u8] =
 const DB_V8_TWO: &[u8] =
     include_bytes!("fixtures/proved-java-structure/double-brace-capture/v8/DB$2.class");
 
-fn double_brace_legs() -> [(&'static str, &'static [u8], &'static [u8], &'static [u8]); 2] {
+type DoubleBraceLeg = (&'static str, &'static [u8], &'static [u8], &'static [u8]);
+
+fn double_brace_legs() -> [DoubleBraceLeg; 2] {
     [
         ("v23", DB_V23_ROOT, DB_V23_ONE, DB_V23_TWO),
         ("v8", DB_V8_ROOT, DB_V8_ONE, DB_V8_TWO),
@@ -707,7 +704,7 @@ fn morphed_assert_sugar_commits_atomically_recompiles_both_ea_modes_and_preserve
                     assert!(
                         name == b"checked" || name == b"bare",
                         "mode {index}: a guard read names its guarded method, got `{}`",
-                        String::from_utf8_lossy(&name)
+                        String::from_utf8_lossy(name)
                     );
                 }
                 XrefOperation::PutStatic => {
@@ -715,7 +712,7 @@ fn morphed_assert_sugar_commits_atomically_recompiles_both_ea_modes_and_preserve
                     assert!(
                         name == b"<clinit>",
                         "mode {index}: the field write stays in `<clinit>`, got `{}`",
-                        String::from_utf8_lossy(&name)
+                        String::from_utf8_lossy(name)
                     );
                 }
                 other => panic!(

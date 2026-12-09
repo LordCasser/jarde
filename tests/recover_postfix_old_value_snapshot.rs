@@ -526,8 +526,8 @@ fn the_healthy_shapes_stay_byte_identical_on_both_legs() {
             );
         }
         assert!(
-            quoted_bcis(&method_body(&report.text, "crossStmt()I")).is_empty()
-                && quoted_bcis(&method_body(&report.text, "prefix()I")).is_empty(),
+            quoted_bcis(method_body(&report.text, "crossStmt()I")).is_empty()
+                && quoted_bcis(method_body(&report.text, "prefix()I")).is_empty(),
             "`CM2`'s split-statement and prefix controls present every instruction on {}:\n{}",
             leg.label,
             report.text

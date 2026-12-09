@@ -195,19 +195,19 @@ fn recover_method(
         .expect("recover_method_with_evidence")
 }
 
-fn core_projection(
-    report: &RecoveryReport,
-) -> (
-    &str,
+type CoreProjection<'a> = (
+    &'a str,
     RecoveryOutcome,
     Quality,
     jarde::Representation,
     jarde::SyntaxStatus,
     RecoveryContent,
-    &[&'static str],
-    Vec<(&str, &str)>,
-    Option<&ArtifactBinding>,
-) {
+    &'a [&'static str],
+    Vec<(&'a str, &'a str)>,
+    Option<&'a ArtifactBinding>,
+);
+
+fn core_projection(report: &RecoveryReport) -> CoreProjection<'_> {
     (
         report.text.as_str(),
         report.outcome.clone(),
@@ -551,6 +551,65 @@ fn distinguishes_unobserved_proved_unproved_range_and_distinct_methods_at_same_b
 }
 
 #[test]
+fn observations_preserve_source_map_at_its_exact_ir_items_limit() {
+    let (engine, snapshot, definition) = open_single_class(&sample_class_bytes());
+    let map = RecoveryEvidenceKind::SourceMap;
+    let observations = RecoveryEvidenceKind::ProofObligations;
+    let map_only = RecoveryEvidenceRequest::essential().with_kind(map);
+    let recover = |request: &RecoveryEvidenceRequest, budget: &mut Budget| {
+        recover_method(
+            &engine,
+            &snapshot,
+            &definition,
+            "rich",
+            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+            request,
+            budget,
+        )
+    };
+    let mut ample = task_budget(&[]).unwrap();
+    let anchor = recover(&map_only, &mut ample);
+    let anchor = anchor.recovery();
+    assert_eq!(anchor.evidence.state(map), EvidenceState::Complete);
+    assert!(!anchor.source_map.is_empty());
+    let mut limits = ample.limits().clone();
+    limits.ir_items = match &anchor.execution {
+        ExecutionReport::Complete { usage } => usage.ir_items,
+        other => panic!("expected complete SourceMap anchor, got {other:?}"),
+    };
+    let baseline = recover(&map_only, &mut Budget::new(limits.clone()));
+    let baseline = baseline.recovery();
+    assert_eq!(baseline.evidence.state(map), EvidenceState::Complete);
+    assert_eq!(baseline.source_map, anchor.source_map);
+    assert!(matches!(
+        baseline.execution,
+        ExecutionReport::Complete { .. }
+    ));
+
+    let combined = recover(&map_only.with_kind(observations), &mut Budget::new(limits));
+    let combined = combined.recovery();
+    assert_eq!(combined.evidence.state(map), EvidenceState::Complete);
+    assert_eq!(combined.source_map, baseline.source_map);
+    let mut core = core_projection(combined);
+    core.7.retain(|(code, _)| *code != "jre_output_budget");
+    assert_eq!(core, core_projection(baseline));
+    assert_eq!(
+        combined.evidence.state(observations),
+        EvidenceState::NotPerformed
+    );
+    assert!(combined.proof_obligations.is_empty());
+    assert!(matches!(
+        combined.execution,
+        ExecutionReport::Partial {
+            reason: TerminationReason::BudgetExceeded {
+                dimension: BudgetDimension::IrItems
+            },
+            ..
+        }
+    ));
+}
+
+#[test]
 fn tight_budget_truncates_observations_preserving_committed_text_and_expected_artifact_attaches() {
     let bytes = sample_class_bytes();
     let (engine, snapshot, definition) = open_single_class(&bytes);
@@ -666,5 +725,196 @@ fn tight_budget_truncates_observations_preserving_committed_text_and_expected_ar
                 Ok(ref m) if matches!(m.recovery().execution, ExecutionReport::Cancelled { .. })
             ),
         "expected Cancelled stop, got {cancelled:?}"
+    );
+}
+
+const IRREDUCIBLE: &[u8] = include_bytes!(
+    "fixtures/recovered-inputs/changes/recover-proved-compound-statement-conditions/results/cycle-negative-validation-root-v1/fixtures/CompoundStatementConditionsIrreducible.class"
+);
+
+fn regions_and_obligations() -> RecoveryEvidenceRequest {
+    RecoveryEvidenceRequest::essential()
+        .with_kind(RecoveryEvidenceKind::RegionDetails)
+        .with_kind(RecoveryEvidenceKind::ProofObligations)
+}
+
+/// A walk fallback with no registered rule stays in the body, RegionDetails, and diagnostics,
+/// and does not become a `straight@1` proof obligation.
+#[test]
+fn irreducible_walk_fallback_keeps_region_details_without_an_obligation() {
+    let (engine, snapshot, definition) = open_single_class(IRREDUCIBLE);
+    let mut plain_budget = task_budget(&[]).unwrap();
+    let plain = recover_method(
+        &engine,
+        &snapshot,
+        &definition,
+        "test",
+        "(ZZZZLjava/lang/StringBuilder;)Ljava/lang/String;",
+        &RecoveryEvidenceRequest::essential(),
+        &mut plain_budget,
+    );
+    let mut budget = task_budget(&[]).unwrap();
+    let observed = recover_method(
+        &engine,
+        &snapshot,
+        &definition,
+        "test",
+        "(ZZZZLjava/lang/StringBuilder;)Ljava/lang/String;",
+        &regions_and_obligations(),
+        &mut budget,
+    );
+    let plain = plain.recovery();
+    let report = observed.recovery();
+    assert_eq!(report.text, plain.text);
+    assert_eq!(report.fallbacks, plain.fallbacks);
+    assert!(report.fallbacks.contains(&"jre_region_irreducible"));
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "jre_region_irreducible")
+    );
+    let region = report
+        .regions
+        .iter()
+        .find(|region| region.code == Some("jre_region_irreducible"))
+        .expect("RegionDetails keeps the irreducible refusal");
+    assert!(
+        region.rule.is_none(),
+        "no registered rule owns this walk fallback: {region:?}"
+    );
+    assert!(
+        report.proof_obligations.iter().all(|obligation| {
+            obligation.rule.rule() != "straight"
+                && obligation.code.as_deref() != Some("jre_region_irreducible")
+        }),
+        "an ownerless irreducible region must not be recorded as straight@1: {:?}",
+        report.proof_obligations
+    );
+}
+
+/// `javac --release 8` nests a loop-test store inside `if`. The parent region is `if@1`
+/// over blocks `[0, 9, 36]`; the registered refusal is `loop@1` at the latch `iinc` (BCI 21).
+#[test]
+fn nested_loop_refusal_uses_its_own_rule_and_not_the_parent_if_range() {
+    let source = r#"public class NestedProof {
+    static int conditional(char[] letters, char last, boolean on) {
+        int count = 0;
+        int index = 0;
+        if (on) {
+            do {
+                if (letters[index] == 'x') count++;
+                index++;
+            } while ((last = letters[index]) != 0);
+        } else { count = 17; }
+        return count;
+    }
+}
+"#;
+    let bytes = compile_java(
+        TempDir::new("nested").path(),
+        "NestedProof.java",
+        source,
+        Some("8"),
+    );
+    let (engine, snapshot, definition) = open_single_class(&bytes);
+    let recover = |request: &RecoveryEvidenceRequest| {
+        let mut budget = task_budget(&[]).unwrap();
+        recover_method(
+            &engine,
+            &snapshot,
+            &definition,
+            "conditional",
+            "([CCZ)I",
+            request,
+            &mut budget,
+        )
+    };
+    let observed = recover(&regions_and_obligations());
+    let report = observed.recovery();
+    let parent = report
+        .regions
+        .iter()
+        .find(|region| {
+            region
+                .rule
+                .as_ref()
+                .is_some_and(|rule| rule.rule() == "if" && rule.version() == "1")
+        })
+        .expect("the enclosing if is a RegionDetails record");
+    assert_eq!(parent.bci, 0);
+    assert_eq!(parent.blocks, vec![0, 9, 36]);
+    assert!(!parent.structured);
+    assert_eq!(parent.code, Some("jre_region_unmet_precondition"));
+    let message = parent
+        .message
+        .as_deref()
+        .expect("the nested refusal is stated");
+    assert!(message.contains("loop@1"), "{message}");
+    assert!(message.contains("block at BCI 21"), "{message}");
+    assert!(message.contains("instruction at BCI 21"), "{message}");
+    assert!(report.diagnostics.iter().any(|diagnostic| diagnostic.code
+        == "jre_region_unmet_precondition"
+        && diagnostic.message.contains("BCI 21")));
+    assert!(report.fallbacks.contains(&"jre_region_unmet_precondition"));
+
+    let owned: Vec<_> = report
+        .proof_obligations
+        .iter()
+        .filter(|obligation| obligation.code.as_deref() == Some("jre_region_unmet_precondition"))
+        .collect();
+    assert_eq!(owned.len(), 1, "{:?}", report.proof_obligations);
+    let obligation = owned[0];
+    assert_eq!(obligation.rule.rule(), "loop");
+    assert_eq!(obligation.rule.version(), "1");
+    assert_eq!(obligation.outcome, ProofObligationOutcome::Unproved);
+    assert_eq!(obligation.bci, Some(21));
+    assert_eq!(obligation.positions, vec![21]);
+    assert_eq!(obligation.reason, message);
+    assert!(
+        report
+            .proof_obligations
+            .iter()
+            .all(|obligation| obligation.rule.rule() != "if"
+                && obligation.rule.rule() != "straight"
+                && obligation.code.as_deref() != Some("jre_region_uncovered_blocks")),
+        "parent rule, straight default, and ownerless uncovered blocks are not obligations: {:?}",
+        report.proof_obligations
+    );
+
+    let at_range =
+        recover(&regions_and_obligations().with_driver_bci_range(BytecodeRange::new(21, 24)));
+    let at_report = at_range.recovery();
+    assert!(
+        at_report.proof_obligations.iter().any(|obligation| {
+            obligation.rule.rule() == "loop"
+                && obligation.rule.version() == "1"
+                && obligation.code.as_deref() == Some("jre_region_unmet_precondition")
+                && obligation.bci == Some(21)
+                && obligation.positions == vec![21]
+        }),
+        "[21, 24) selects the refusal instruction: {:?}",
+        at_report.proof_obligations
+    );
+
+    let parent_range =
+        recover(&regions_and_obligations().with_driver_bci_range(BytecodeRange::new(0, 1)));
+    let parent_report = parent_range.recovery();
+    assert!(
+        parent_report.regions.iter().any(|region| {
+            region.bci == 0
+                && region.blocks == vec![0, 9, 36]
+                && region.code == Some("jre_region_unmet_precondition")
+        }),
+        "RegionDetails still selects the parent region by its own blocks: {:?}",
+        parent_report.regions
+    );
+    assert!(
+        parent_report
+            .proof_obligations
+            .iter()
+            .all(|obligation| obligation.code.as_deref() != Some("jre_region_unmet_precondition")),
+        "[0, 1) is the parent anchor, not the refusal: {:?}",
+        parent_report.proof_obligations
     );
 }

@@ -7,10 +7,11 @@ use jarde_reader::artifact::budget_dimension_code;
 use jarde_reader::budget::{Budget, CountedBudgetDimension};
 use jarde_reader::classfile::{MemberTablePhase, MemberTableStop};
 use jarde_reader::error::Error as ReaderError;
-use jarde_reader::model::{
-    ExecutionReport, JvmBytes, JvmString, PhysicalDefinitionId, TerminationReason,
-};
+use jarde_reader::model::{ExecutionReport, JvmString, PhysicalDefinitionId, TerminationReason};
 
+use crate::class_unit::channels::record_unit::{
+    ProvedRecord, RecordCanonicalConstructor, RecordNesting,
+};
 use crate::class_unit::model::{
     ClassSourceEnumProjectionTexts, ClassSourceMap, FieldDeclaration, FoldedMemberUnit,
     HiddenAssertField, MethodDeclaration, NarrowMemberUnit, NestedAnnotationUnit,
@@ -465,22 +466,105 @@ pub fn write_root_class<'a>(
 /// `CountedBudgetDimension::OutputBytes` synchronously on every UTF-8 slice written through
 /// [`ClassEmitter`]. Any stop or invalid span discards the buffer completely without invoking
 /// `record` or publishing partial text or source-map entries.
-pub fn write_root_class_budgeted<'a>(
+pub fn write_root_class_budgeted<'a, 'b>(
     unit: RootClassUnit<'a>,
     header_origins: impl Iterator<Item = (MemberFamilyDerivedKind, Vec<MemberFamilyPhysicalAnchor>)>,
-    fields: impl Iterator<Item = (u64, RootFieldDisposition<'a>)>,
-    methods: impl Iterator<Item = (u64, SlotDisposition<'a>)>,
+    fields: impl Iterator<Item = (u64, RootFieldDisposition<'b>)>,
+    methods: impl Iterator<Item = (u64, SlotDisposition<'b>)>,
     budget: &mut Budget,
     record: impl FnMut(RootBodyPosition),
 ) -> Result<WrittenRoot, ClassWriteError> {
     write_root_class_inner(unit, header_origins, fields, methods, Some(budget), record)
 }
 
-fn write_root_class_inner<'a>(
-    unit: RootClassUnit<'a>,
-    header_origins: impl Iterator<Item = (MemberFamilyDerivedKind, Vec<MemberFamilyPhysicalAnchor>)>,
+/// Write one proved record as the source unit javac regenerates it from.
+///
+/// The declaration is built here from the proof: the proved simple name and the components in
+/// record order, each `{name} {type}`. The body is empty because javac derives the canonical
+/// constructor, the accessors and the three object methods from the header, so the writer never
+/// walks the physical members and never reads a record kind out of text. `header` supplies the
+/// same envelope facts as an ordinary class (presentation comments, the `package` line the
+/// internal name states, annotation uses and the `Signature` note); its physical `declaration`
+/// text is not written. Admission (target, restricted names, the proof itself) is the caller's.
+/// The write is the single-pass budgeted root write: a stop returns `Stopped` and publishes
+/// no text, map or range.
+pub fn write_proved_record(
+    header: RootClassHeader<'_>,
+    proved: &ProvedRecord,
+    execution: &ExecutionReport,
+    budget: &mut Budget,
+) -> Result<WrittenRoot, ClassWriteError> {
+    write_proved_record_with_members(
+        header,
+        proved,
+        std::iter::empty(),
+        std::iter::empty(),
+        0,
+        0,
+        execution,
+        budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn write_proved_record_with_members<'a>(
+    header: RootClassHeader<'_>,
+    proved: &ProvedRecord,
     fields: impl Iterator<Item = (u64, RootFieldDisposition<'a>)>,
     methods: impl Iterator<Item = (u64, SlotDisposition<'a>)>,
+    declared_methods: u64,
+    presented_methods: u64,
+    execution: &ExecutionReport,
+    budget: &mut Budget,
+) -> Result<WrittenRoot, ClassWriteError> {
+    let visibility = if proved.access_flags & crate::facts::ACC_PUBLIC != 0 {
+        "public "
+    } else {
+        ""
+    };
+    let mut declaration = format!("{visibility}record {}(", proved.simple_name);
+    for (position, component) in proved.components.iter().enumerate() {
+        if position > 0 {
+            declaration.push_str(", ");
+        }
+        declaration.push_str(component.ty.spell());
+        declaration.push(' ');
+        declaration.push_str(&component.name);
+    }
+    declaration.push(')');
+    if !proved.interfaces.is_empty() {
+        declaration.push_str(" implements ");
+        declaration.push_str(&proved.interfaces.join(", "));
+    }
+    write_root_class_budgeted(
+        RootClassUnit {
+            header: RootClassHeader {
+                declaration: &declaration,
+                name: &proved.simple_name,
+                ..header
+            },
+            body_markers: &[],
+            enum_projection: None,
+            member_table: None,
+            declared_methods,
+            presented_methods,
+            execution,
+            member: None,
+            nested_classes: RootNestedDeclarations::Siblings(&[]),
+        },
+        std::iter::empty(),
+        fields,
+        methods,
+        budget,
+        |_| {},
+    )
+}
+
+fn write_root_class_inner<'a, 'b>(
+    unit: RootClassUnit<'a>,
+    header_origins: impl Iterator<Item = (MemberFamilyDerivedKind, Vec<MemberFamilyPhysicalAnchor>)>,
+    fields: impl Iterator<Item = (u64, RootFieldDisposition<'b>)>,
+    methods: impl Iterator<Item = (u64, SlotDisposition<'b>)>,
     budget: Option<&mut Budget>,
     mut record: impl FnMut(RootBodyPosition),
 ) -> Result<WrittenRoot, ClassWriteError> {
@@ -763,6 +847,8 @@ fn spell_nested_enum(
         first = false;
         text.push_str(&indent(initializer, 1));
     }
+    let standalone_name = crate::names::source_class_name(header_facts.this_class.raw())
+        .map(|full| full.rsplit('.').next().unwrap_or(&full).to_owned());
     for method in unit.methods {
         let method_index = method.index;
         let identity = method.identity;
@@ -776,7 +862,17 @@ fn spell_nested_enum(
                 text.push('\n');
             }
             first = false;
-            text.push_str(&indent(&constructor.text, 1));
+            let constructor_text = if let Some(standalone) = standalone_name.as_deref()
+                && standalone != unit.simple_name
+                && let Some(tail) = constructor
+                    .text
+                    .strip_prefix(&format!("    private {standalone}("))
+            {
+                std::borrow::Cow::Owned(format!("    private {}({tail}", unit.simple_name))
+            } else {
+                std::borrow::Cow::Borrowed(constructor.text.as_str())
+            };
+            text.push_str(&indent(constructor_text.as_ref(), 1));
             continue;
         }
         if projection.implicit_method_indices.contains(&method_index)
@@ -1068,13 +1164,17 @@ pub fn render_narrow_member_unit(member: NarrowMemberUnit<'_>) -> Option<NestedC
 fn nested_static_member_header(
     simple_name: &str,
     access_flags: u16,
-    this_class: &JvmString,
-    physical_flags: u16,
-    super_class: Option<&JvmString>,
-    interfaces: &[JvmString],
+    non_sealed: bool,
+    header_facts: crate::class_unit::model::NarrowMemberHeaderFacts<'_>,
     generic_type_parameters: Option<&str>,
     fold_targets: &[(&str, &str)],
 ) -> Option<String> {
+    let crate::class_unit::model::NarrowMemberHeaderFacts {
+        this_class,
+        flags: physical_flags,
+        super_class,
+        interfaces,
+    } = header_facts;
     let rewrite = |name: &str| -> String {
         fold_targets
             .iter()
@@ -1084,16 +1184,15 @@ fn nested_static_member_header(
     let flags =
         (physical_flags & !SOURCE_NESTED_CLASS_FLAGS) | (access_flags & SOURCE_NESTED_CLASS_FLAGS);
     let superclass = match super_class {
-        Some(super_class) => Some(rewrite(&crate::names::source_class_name(&JvmBytes(
-            super_class.raw().0.to_vec(),
-        ))?)),
+        Some(super_class) => Some(rewrite(&crate::names::source_class_name(
+            super_class.raw(),
+        )?)),
         None => None,
     };
     let rewritten_interfaces = interfaces
         .iter()
         .map(|interface| {
-            crate::names::source_class_name(&JvmBytes(interface.raw().0.to_vec()))
-                .map(|name| rewrite(&name))
+            crate::names::source_class_name(interface.raw()).map(|name| rewrite(&name))
         })
         .collect::<Option<Vec<_>>>()?;
     // A child whose own run projected its type-parameter header carries it verbatim: that
@@ -1101,17 +1200,89 @@ fn nested_static_member_header(
     // part of (row flags, physical parents), so the two spellings cannot diverge. The `static`
     // the lexical row states belongs to the declaration grammar, beside the other row flags, and
     // is therefore stated to the writer rather than inserted into the spelled header.
-    crate::declaration::class_declaration_with_lexical_static(
+    crate::declaration::class_declaration_with_modifiers(
         simple_name,
         this_class,
         flags,
         access_flags & ACC_STATIC != 0,
+        non_sealed,
         super_class,
         interfaces,
         generic_type_parameters,
         superclass.as_deref(),
         Some(&rewritten_interfaces),
     )
+}
+
+fn rewrite_fold_type(ty: &str, fold_targets: &[(&str, &str)]) -> String {
+    let (element, suffix) = ty
+        .split_once("[]")
+        .map_or((ty, ""), |(element, _)| (element, &ty[element.len()..]));
+    let rewritten = fold_targets
+        .iter()
+        .find_map(|(pool, spelling)| (element == *pool).then_some(*spelling))
+        .unwrap_or(element);
+    format!("{rewritten}{suffix}")
+}
+
+/// Spell a folded nested Java 17+ `record` header (omitting redundant `static`/`final` per JLS
+/// §8.10, preserving exact visibility, and applying `fold_targets` to component & `implements`
+/// types).
+fn nested_record_header(
+    simple_name: &str,
+    access_flags: u16,
+    proved: &ProvedRecord,
+    fold_targets: &[(&str, &str)],
+) -> Option<String> {
+    const VISIBILITY_MASK: u16 = ACC_PUBLIC | ACC_PROTECTED | ACC_PRIVATE;
+    if !matches!(
+        &proved.nesting,
+        RecordNesting::StaticMember {
+            simple_name: proved_simple,
+            member_access_flags,
+            ..
+        } if proved_simple == simple_name && *member_access_flags == access_flags
+    ) {
+        return None;
+    }
+    if proved.access_flags != (access_flags & VISIBILITY_MASK) {
+        return None;
+    }
+    if crate::declaration::undeclarable_type_identifier(
+        crate::SourceTarget::JAVA_17,
+        simple_name.as_bytes(),
+    )
+    .is_some()
+    {
+        return None;
+    }
+    let visibility = match proved.access_flags {
+        ACC_PUBLIC => "public ",
+        ACC_PROTECTED => "protected ",
+        ACC_PRIVATE => "private ",
+        0 => "",
+        _ => return None,
+    };
+    let mut declaration = format!("{visibility}record {simple_name}(");
+    for (position, component) in proved.components.iter().enumerate() {
+        if position > 0 {
+            declaration.push_str(", ");
+        }
+        declaration.push_str(&rewrite_fold_type(component.ty.spell(), fold_targets));
+        declaration.push(' ');
+        declaration.push_str(&component.name);
+    }
+    declaration.push(')');
+    if !proved.interfaces.is_empty() {
+        declaration.push_str(" implements ");
+        for (position, interface) in proved.interfaces.iter().enumerate() {
+            if position > 0 {
+                declaration.push_str(", ");
+            }
+            declaration.push_str(&rewrite_fold_type(interface, fold_targets));
+        }
+    }
+    Some(declaration)
 }
 
 /// Render one folded nested member from already-proved slots and the first pass's retained text.
@@ -1126,6 +1297,7 @@ fn render_folded_member_unit(member: FoldedMemberUnit<'_>) -> Option<NestedClass
     let FoldedMemberUnit {
         simple_name,
         access_flags,
+        non_sealed,
         header_facts,
         generic_type_parameters,
         old_name,
@@ -1143,17 +1315,23 @@ fn render_folded_member_unit(member: FoldedMemberUnit<'_>) -> Option<NestedClass
         retained_markers,
         retained_member_texts,
         hidden_fields,
+        folded_record,
     } = member;
-    let class_header_declaration = nested_static_member_header(
-        simple_name,
-        access_flags,
-        header_facts.this_class,
-        header_facts.flags,
-        header_facts.super_class,
-        header_facts.interfaces,
-        generic_type_parameters,
-        fold_targets,
-    )?;
+    let class_header_declaration = if let Some(record) = folded_record {
+        if capture_field_index.is_some() || non_sealed {
+            return None;
+        }
+        nested_record_header(simple_name, access_flags, &record.proved, fold_targets)?
+    } else {
+        nested_static_member_header(
+            simple_name,
+            access_flags,
+            non_sealed,
+            header_facts,
+            generic_type_parameters,
+            fold_targets,
+        )?
+    };
     let mut text = String::new();
     let mut derived = Vec::new();
     for annotation in annotation_uses {
@@ -1190,6 +1368,11 @@ fn render_folded_member_unit(member: FoldedMemberUnit<'_>) -> Option<NestedClass
     let mut first = true;
     for field in fields {
         let field_index = field.index;
+        // Component fields of a proved nested record are regenerated by javac from the record
+        // header: omit them without recording a spurious `HiddenAssertSwitchField`.
+        if folded_record.is_some_and(|record| record.proved.field_indices.contains(&field_index)) {
+            continue;
+        }
         if capture_field_index == Some(field_index) {
             // The synthetic capture field's declaration is hidden with its constructor
             // parameter: the fold's own text never names it, and the derived record keeps
@@ -1264,6 +1447,19 @@ fn render_folded_member_unit(member: FoldedMemberUnit<'_>) -> Option<NestedClass
     for method in methods {
         let method_index = method.index;
         let method_identity = method.identity;
+        if let Some(record) = folded_record {
+            let is_generated_record_method = record.proved.accessor_indices.contains(&method_index)
+                || method_index == record.proved.object_methods.equals_index
+                || method_index == record.proved.object_methods.hash_code_index
+                || method_index == record.proved.object_methods.to_string_index
+                || matches!(
+                    record.proved.canonical_constructor,
+                    RecordCanonicalConstructor::Generated(idx) if idx == method_index
+                );
+            if is_generated_record_method {
+                continue;
+            }
+        }
         // A member the first pass's projection omitted carries no declaration here either: its
         // uses were rewritten in the retained member texts, and the physical record stays in the
         // child's own report.
@@ -1274,6 +1470,85 @@ fn render_folded_member_unit(member: FoldedMemberUnit<'_>) -> Option<NestedClass
             text.push('\n');
         }
         first = false;
+        if let Some(record) = folded_record
+            && matches!(
+                record.proved.canonical_constructor,
+                RecordCanonicalConstructor::Custom { index, .. } if index == method_index
+            )
+        {
+            let custom = record.custom_constructor.as_ref()?;
+            if custom.index != method_index {
+                return None;
+            }
+            let (mut staged_text, mut staged_derived) = match method_texts
+                .iter()
+                .find(|projected| projected.index == method_index)
+            {
+                Some(staged) => (
+                    staged.declaration.text.to_owned(),
+                    staged.declaration.derived.to_vec(),
+                ),
+                None => (custom.text.clone(), Vec::new()),
+            };
+            let local_start =
+                if let Some(at) = constructor_declaration_name_start(&staged_text, old_name) {
+                    staged_text.replace_range(at..at + old_name.len(), simple_name);
+                    shift_derived_ranges(
+                        &mut staged_derived,
+                        at + old_name.len(),
+                        simple_name.len() as isize - old_name.len() as isize,
+                    );
+                    at
+                } else {
+                    constructor_declaration_name_start(&staged_text, simple_name)?
+                };
+            if !fold_targets.is_empty() && !record.proved.components.is_empty() {
+                let list_start = local_start + simple_name.len() + "(".len();
+                let list_end = scan_parameter_list(&staged_text, list_start, false)?;
+                let mut rewritten_params = String::new();
+                for (position, component) in record.proved.components.iter().enumerate() {
+                    if position > 0 {
+                        rewritten_params.push_str(", ");
+                    }
+                    rewritten_params
+                        .push_str(&rewrite_fold_type(component.ty.spell(), fold_targets));
+                    rewritten_params.push(' ');
+                    rewritten_params.push_str(&component.name);
+                }
+                if staged_text[list_start..list_end] != rewritten_params {
+                    let delta = rewritten_params.len() as isize - (list_end - list_start) as isize;
+                    staged_text.replace_range(list_start..list_end, &rewritten_params);
+                    shift_derived_ranges(&mut staged_derived, list_end, delta);
+                }
+            }
+            staged_derived.push(MemberFamilyDerivedProjection {
+                kind: MemberFamilyDerivedKind::MemberConstructorName,
+                start: local_start,
+                end: local_start + simple_name.len(),
+                anchors: vec![
+                    MemberFamilyPhysicalAnchor::MethodPoint {
+                        method: method_identity.clone(),
+                        bci: 0,
+                    },
+                    MemberFamilyPhysicalAnchor::ClassDefinition {
+                        definition: child.clone(),
+                    },
+                ],
+            });
+            append_declaration_chunk(
+                &mut text,
+                &staged_text,
+                &staged_derived,
+                true,
+                &mut derived,
+                |entry| (entry.start, entry.end),
+                |entry, start, end| {
+                    entry.start = start;
+                    entry.end = end;
+                },
+            )?;
+            continue;
+        }
         // A member whose body the first pass projected keeps that projected text here — the
         // fold's own staged texts (method_texts) still win, because those are the ones carrying
         // the fold's re-spelled references.
@@ -1745,7 +2020,7 @@ mod tests {
     use super::*;
     use crate::source_map::MemberFamilyDerivedKind;
     use crate::source_proof::{indent, indented_offset};
-    use jarde_reader::model::PhysicalMethodId;
+    use jarde_reader::model::{JvmBytes, PhysicalMethodId};
 
     fn append_root_body<'a>(
         out: &mut String,
@@ -2545,6 +2820,7 @@ mod tests {
         FoldedMemberUnit {
             simple_name,
             access_flags: ACC_PUBLIC | ACC_STATIC,
+            non_sealed: false,
             header_facts: NarrowMemberHeaderFacts {
                 this_class,
                 flags: ACC_PUBLIC | ACC_STATIC | ACC_SUPER,
@@ -2567,6 +2843,7 @@ mod tests {
             retained_markers: &[],
             retained_member_texts: &[],
             hidden_fields: &[],
+            folded_record: None,
         }
     }
 
@@ -2609,6 +2886,7 @@ mod tests {
         let written = render_folded_member_unit(FoldedMemberUnit {
             simple_name,
             access_flags: ACC_PUBLIC | ACC_STATIC,
+            non_sealed: false,
             header_facts: crate::class_unit::model::NarrowMemberHeaderFacts {
                 this_class: &this_class,
                 flags: ACC_PUBLIC | ACC_STATIC | ACC_SUPER,
@@ -2631,6 +2909,7 @@ mod tests {
             retained_markers: &[],
             retained_member_texts: &[],
             hidden_fields: &[],
+            folded_record: None,
         })
         .expect("the static constructor folds");
         let body = written
@@ -2831,6 +3110,7 @@ mod tests {
             constants_text: String::new(),
             constructor_texts: Vec::new(),
             initializer_text: None,
+            folded_subclasses: Vec::new(),
         }
     }
 
@@ -3146,5 +3426,533 @@ mod tests {
         ));
         assert_eq!(cancelled_records, 0);
         assert_eq!(cancelled_budget.usage().output_bytes, 0);
+    }
+
+    #[test]
+    fn write_proved_record_emits_the_regenerated_header_and_stops_atomically() {
+        use crate::ast::Type;
+        use crate::class_unit::channels::record_unit::{
+            ProvedRecordComponent, RecordCanonicalConstructor, RecordNesting,
+            RecordObjectMethodSlots,
+        };
+        use jarde_reader::budget::{BudgetDimension, Limits};
+
+        let this_class = JvmString::from_unicode("p/Counter");
+        let header = || RootClassHeader {
+            this_class: &this_class,
+            name: "Counter",
+            // The physical declaration is not what a record unit writes.
+            declaration: "public final class Counter",
+            annotation_uses: &[],
+            annotation_refusals: &[],
+            generic_signature: None,
+            generic_refusal: None,
+        };
+        let proved = ProvedRecord {
+            access_flags: crate::facts::ACC_PUBLIC,
+            simple_name: "Counter".to_owned(),
+            nesting: RecordNesting::TopLevel,
+            interfaces: Vec::new(),
+            components: vec![
+                ProvedRecordComponent {
+                    name: "count".to_owned(),
+                    ty: Type::Int,
+                },
+                ProvedRecordComponent {
+                    name: "elapsed".to_owned(),
+                    ty: Type::Long,
+                },
+            ],
+            canonical_constructor: RecordCanonicalConstructor::Generated(1),
+            field_indices: vec![0, 1],
+            accessor_indices: vec![2, 3],
+            object_methods: RecordObjectMethodSlots {
+                equals_index: 4,
+                hash_code_index: 5,
+                to_string_index: 6,
+            },
+        };
+        let execution = ExecutionReport::Complete {
+            usage: UsageSnapshot::default(),
+        };
+        let limits = |output_bytes: u64| {
+            Budget::new(Limits {
+                output_bytes,
+                elapsed_millis: u64::MAX,
+                ..Limits::default()
+            })
+        };
+
+        let mut full = limits(1 << 16);
+        let written = write_proved_record(header(), &proved, &execution, &mut full).unwrap();
+        assert_eq!(
+            &written.text[written.header_range.clone()],
+            "public record Counter(int count, long elapsed) {"
+        );
+        assert!(written.text.contains("package p;\n\n"));
+        assert!(written.text.ends_with("}\n"));
+        // No physical member is walked: the body is empty and no derived record is bound.
+        assert_eq!(&written.text[written.header_range.end..], "\n}\n");
+        assert_eq!(
+            written.nested_group,
+            written.text.len() - 2..written.text.len() - 2
+        );
+        assert!(written.map.records().is_empty(), "{:?}", written.map);
+        assert_eq!(written.written_bytes, written.text.len() as u64);
+        assert_eq!(full.usage().output_bytes, written.written_bytes);
+
+        let exact_bytes = written.written_bytes;
+        let mut exact = limits(exact_bytes);
+        let again = write_proved_record(header(), &proved, &execution, &mut exact).unwrap();
+        assert_eq!(again.text, written.text);
+        assert_eq!(again.header_range, written.header_range);
+
+        let mut short = limits(exact_bytes - 1);
+        let err = write_proved_record(header(), &proved, &execution, &mut short)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            ClassWriteError::Stopped(ReaderError::BudgetExceeded {
+                dimension: BudgetDimension::OutputBytes,
+                ..
+            })
+        ));
+
+        // A default-package record writes no `package` line.
+        let plain = JvmString::from_unicode("Dot");
+        let written = write_proved_record(
+            RootClassHeader {
+                this_class: &plain,
+                name: "Dot",
+                declaration: "x",
+                annotation_uses: &[],
+                annotation_refusals: &[],
+                generic_signature: None,
+                generic_refusal: None,
+            },
+            &ProvedRecord {
+                simple_name: "Dot".to_owned(),
+                components: Vec::new(),
+                ..proved
+            },
+            &execution,
+            &mut limits(1 << 16),
+        )
+        .unwrap();
+        assert_eq!(
+            &written.text[written.header_range.clone()],
+            "public record Dot() {"
+        );
+        assert!(!written.text.contains("package "));
+    }
+
+    #[test]
+    fn render_folded_nested_record_covers_visibilities_implements_empty_and_custom_ctor() {
+        use crate::ast::Type;
+        use crate::class_unit::channels::record_unit::{
+            ProvedRecordComponent, RecordConstructorVisibility, RecordObjectMethodSlots,
+        };
+        use crate::class_unit::model::{
+            FoldedRecordCustomConstructor, FoldedRecordUnit, NarrowMemberField, NarrowMemberMethod,
+        };
+        use jarde_reader::model::{JvmBytes, MemberKey, PhysicalMemberId, PhysicalMethodId};
+
+        let root = definition("root");
+        let child = definition("child");
+        let super_class = JvmString::from_unicode("java/lang/Record");
+        const ACC_SUPER: u16 = 0x0020;
+
+        let make_field = |name: &[u8], desc: &[u8]| PhysicalMemberId {
+            owner: child.clone(),
+            member: MemberKey::Field {
+                name: JvmBytes(name.to_vec()),
+                descriptor: JvmBytes(desc.to_vec()),
+            },
+        };
+        let make_method = |name: &[u8], desc: &[u8]| PhysicalMethodId {
+            owner: child.clone(),
+            name: JvmBytes(name.to_vec()),
+            descriptor: JvmBytes(desc.to_vec()),
+        };
+
+        // 1. All 4 visibilities omit redundant `static`/`final` and apply `fold_targets` to
+        //    components (including arrays) and `implements`, while omitting generated fields and
+        //    methods WITHOUT emitting `HiddenAssertSwitchField`.
+        for (vis_flag, member_flags, class_flags, expected_prefix) in [
+            (
+                ACC_PUBLIC,
+                ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+                ACC_PUBLIC | ACC_FINAL | ACC_SUPER,
+                "public record ",
+            ),
+            (
+                ACC_PROTECTED,
+                ACC_PROTECTED | ACC_STATIC | ACC_FINAL,
+                ACC_PUBLIC | ACC_FINAL | ACC_SUPER,
+                "protected record ",
+            ),
+            (0, ACC_STATIC | ACC_FINAL, ACC_FINAL | ACC_SUPER, "record "),
+            (
+                ACC_PRIVATE,
+                ACC_PRIVATE | ACC_STATIC | ACC_FINAL,
+                ACC_FINAL | ACC_SUPER,
+                "private record ",
+            ),
+        ] {
+            let this_class = JvmString::from_unicode("p/Outer$Box");
+            let fld_p = make_field(b"p", b"Lp/Outer$Pair;");
+            let fld_arr = make_field(b"items", b"[Lp/Outer$Pair;");
+            let fld_static = make_field(b"count", b"I");
+            let fields = [
+                NarrowMemberField {
+                    index: 0,
+                    identity: &fld_p,
+                    annotations: &[],
+                    declaration: Some("private final p.Outer$Pair p"),
+                    markers: &[],
+                },
+                NarrowMemberField {
+                    index: 1,
+                    identity: &fld_arr,
+                    annotations: &[],
+                    declaration: Some("private final p.Outer$Pair[] items"),
+                    markers: &[],
+                },
+                NarrowMemberField {
+                    index: 2,
+                    identity: &fld_static,
+                    annotations: &[],
+                    declaration: Some("public static int count"),
+                    markers: &[],
+                },
+            ];
+            let m_ctor = make_method(b"<init>", b"(Lp/Outer$Pair;[Lp/Outer$Pair;)V");
+            let m_p = make_method(b"p", b"()Lp/Outer$Pair;");
+            let m_items = make_method(b"items", b"()[Lp/Outer$Pair;");
+            let m_eq = make_method(b"equals", b"(Ljava/lang/Object;)Z");
+            let m_hc = make_method(b"hashCode", b"()I");
+            let m_ts = make_method(b"toString", b"()Ljava/lang/String;");
+            let m_extra = make_method(b"tag", b"()I");
+            let methods = [
+                NarrowMemberMethod {
+                    index: 0,
+                    identity: &m_ctor,
+                    text: "    public Outer$Box(p.Outer$Pair p, p.Outer$Pair[] items) {\n        super();\n    }\n",
+                },
+                NarrowMemberMethod {
+                    index: 1,
+                    identity: &m_p,
+                    text: "    public p.Outer$Pair p() {\n        return this.p;\n    }\n",
+                },
+                NarrowMemberMethod {
+                    index: 2,
+                    identity: &m_items,
+                    text: "    public p.Outer$Pair[] items() {\n        return this.items;\n    }\n",
+                },
+                NarrowMemberMethod {
+                    index: 3,
+                    identity: &m_eq,
+                    text: "    public final boolean equals(java.lang.Object o) {\n        return false;\n    }\n",
+                },
+                NarrowMemberMethod {
+                    index: 4,
+                    identity: &m_hc,
+                    text: "    public final int hashCode() {\n        return 0;\n    }\n",
+                },
+                NarrowMemberMethod {
+                    index: 5,
+                    identity: &m_ts,
+                    text: "    public final java.lang.String toString() {\n        return \"\";\n    }\n",
+                },
+                NarrowMemberMethod {
+                    index: 6,
+                    identity: &m_extra,
+                    text: "    public int tag() {\n        return 42;\n    }\n",
+                },
+            ];
+            let record = FoldedRecordUnit {
+                proved: ProvedRecord {
+                    access_flags: vis_flag,
+                    simple_name: "Box".to_owned(),
+                    nesting: RecordNesting::StaticMember {
+                        outer_class: JvmBytes(b"p/Outer".to_vec()),
+                        simple_name: "Box".to_owned(),
+                        nest_host: JvmBytes(b"p/Outer".to_vec()),
+                        member_access_flags: member_flags,
+                    },
+                    interfaces: vec!["p.Outer$Tag".to_owned(), "java.io.Serializable".to_owned()],
+                    components: vec![
+                        ProvedRecordComponent {
+                            name: "p".to_owned(),
+                            ty: Type::Reference("p.Outer$Pair".to_owned()),
+                        },
+                        ProvedRecordComponent {
+                            name: "items".to_owned(),
+                            ty: Type::Reference("p.Outer$Pair[]".to_owned()),
+                        },
+                    ],
+                    canonical_constructor: RecordCanonicalConstructor::Generated(0),
+                    field_indices: vec![0, 1],
+                    accessor_indices: vec![1, 2],
+                    object_methods: RecordObjectMethodSlots {
+                        equals_index: 3,
+                        hash_code_index: 4,
+                        to_string_index: 5,
+                    },
+                },
+                custom_constructor: None,
+            };
+            let written = render_folded_member_unit(FoldedMemberUnit {
+                simple_name: "Box",
+                access_flags: member_flags,
+                non_sealed: false,
+                header_facts: NarrowMemberHeaderFacts {
+                    this_class: &this_class,
+                    flags: class_flags,
+                    super_class: Some(&super_class),
+                    interfaces: &[],
+                },
+                generic_type_parameters: None,
+                old_name: "Outer$Box",
+                annotation_uses: &[],
+                annotation_refusals: &[],
+                child: &child,
+                root: &root,
+                fields: &fields,
+                field_texts: &[],
+                methods: &methods,
+                method_texts: &[],
+                fold_targets: &[("p.Outer$Pair", "Pair"), ("p.Outer$Tag", "Tag")],
+                capture_field_index: None,
+                omitted_methods: &[],
+                retained_markers: &[],
+                retained_member_texts: &[],
+                hidden_fields: &[],
+                folded_record: Some(&record),
+            })
+            .expect("folded record renders");
+            let expected_header = format!(
+                "{expected_prefix}Box(Pair p, Pair[] items) implements Tag, java.io.Serializable {{"
+            );
+            assert!(
+                written
+                    .text
+                    .starts_with(&format!("    {expected_header}\n")),
+                "header mismatch:\n{}",
+                written.text
+            );
+            assert!(!written.text.contains("static record"));
+            assert!(!written.text.contains("final record"));
+            assert!(!written.text.contains("private final p.Outer$Pair"));
+            assert!(!written.text.contains("equals("));
+            assert!(!written.text.contains("hashCode("));
+            assert!(!written.text.contains("toString("));
+            assert!(written.text.contains("        public static int count;\n"));
+            assert!(written.text.contains("        public int tag() {\n"));
+            assert!(
+                !written
+                    .derived
+                    .iter()
+                    .any(|d| d.kind == MemberFamilyDerivedKind::HiddenAssertSwitchField),
+                "component fields must not pollute HiddenAssertSwitchField: {:?}",
+                written.derived
+            );
+            let decl_origin = written
+                .derived
+                .iter()
+                .find(|d| d.kind == MemberFamilyDerivedKind::MemberClassDeclaration)
+                .expect("header origin");
+            assert_eq!(
+                written.text.get(decl_origin.start..decl_origin.end),
+                Some(expected_header.as_str())
+            );
+        }
+
+        // 2. 0-component nested record.
+        let empty_class = JvmString::from_unicode("p/Outer$Empty");
+        let empty_record = FoldedRecordUnit {
+            proved: ProvedRecord {
+                access_flags: ACC_PUBLIC,
+                simple_name: "Empty".to_owned(),
+                nesting: RecordNesting::StaticMember {
+                    outer_class: JvmBytes(b"p/Outer".to_vec()),
+                    simple_name: "Empty".to_owned(),
+                    nest_host: JvmBytes(b"p/Outer".to_vec()),
+                    member_access_flags: ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+                },
+                interfaces: Vec::new(),
+                components: Vec::new(),
+                canonical_constructor: RecordCanonicalConstructor::Generated(0),
+                field_indices: Vec::new(),
+                accessor_indices: Vec::new(),
+                object_methods: RecordObjectMethodSlots {
+                    equals_index: 1,
+                    hash_code_index: 2,
+                    to_string_index: 3,
+                },
+            },
+            custom_constructor: None,
+        };
+        let empty_written = render_folded_member_unit(FoldedMemberUnit {
+            simple_name: "Empty",
+            access_flags: ACC_PUBLIC | ACC_STATIC | ACC_FINAL,
+            non_sealed: false,
+            header_facts: NarrowMemberHeaderFacts {
+                this_class: &empty_class,
+                flags: ACC_PUBLIC | ACC_FINAL | ACC_SUPER,
+                super_class: Some(&super_class),
+                interfaces: &[],
+            },
+            generic_type_parameters: None,
+            old_name: "Outer$Empty",
+            annotation_uses: &[],
+            annotation_refusals: &[],
+            child: &child,
+            root: &root,
+            fields: &[],
+            field_texts: &[],
+            methods: &[],
+            method_texts: &[],
+            fold_targets: &[],
+            capture_field_index: None,
+            omitted_methods: &[],
+            retained_markers: &[],
+            retained_member_texts: &[],
+            hidden_fields: &[],
+            folded_record: Some(&empty_record),
+        })
+        .expect("0-component nested record renders");
+        assert_eq!(empty_written.text, "    public record Empty() {\n    }\n");
+
+        // 3. Custom/compact canonical constructor: renames `Outer$Checked` -> `Checked`, rewrites
+        //    folded component parameter types, indents to 8 spaces, and anchors MemberConstructorName.
+        let checked_class = JvmString::from_unicode("p/Outer$Checked");
+        let m_ctor = make_method(b"<init>", b"(Lp/Outer$Pair;I)V");
+        let m_p = make_method(b"p", b"()Lp/Outer$Pair;");
+        let m_n = make_method(b"n", b"()I");
+        let m_eq = make_method(b"equals", b"(Ljava/lang/Object;)Z");
+        let m_hc = make_method(b"hashCode", b"()I");
+        let m_ts = make_method(b"toString", b"()Ljava/lang/String;");
+        let checked_methods = [
+            NarrowMemberMethod {
+                index: 0,
+                identity: &m_ctor,
+                text: "    public Outer$Checked(p.Outer$Pair p, int n) {\n        super();\n    }\n",
+            },
+            NarrowMemberMethod {
+                index: 1,
+                identity: &m_p,
+                text: "",
+            },
+            NarrowMemberMethod {
+                index: 2,
+                identity: &m_n,
+                text: "",
+            },
+            NarrowMemberMethod {
+                index: 3,
+                identity: &m_eq,
+                text: "",
+            },
+            NarrowMemberMethod {
+                index: 4,
+                identity: &m_hc,
+                text: "",
+            },
+            NarrowMemberMethod {
+                index: 5,
+                identity: &m_ts,
+                text: "",
+            },
+        ];
+        for custom_text in [
+            "    public Outer$Checked(p.Outer$Pair p, int n) {\n        this.p = p;\n        this.n = n;\n    }\n",
+            "    public Checked(p.Outer$Pair p, int n) {\n        this.p = p;\n        this.n = n;\n    }\n",
+        ] {
+            let checked_record = FoldedRecordUnit {
+                proved: ProvedRecord {
+                    access_flags: ACC_PRIVATE,
+                    simple_name: "Checked".to_owned(),
+                    nesting: RecordNesting::StaticMember {
+                        outer_class: JvmBytes(b"p/Outer".to_vec()),
+                        simple_name: "Checked".to_owned(),
+                        nest_host: JvmBytes(b"p/Outer".to_vec()),
+                        member_access_flags: ACC_PRIVATE | ACC_STATIC | ACC_FINAL,
+                    },
+                    interfaces: Vec::new(),
+                    components: vec![
+                        ProvedRecordComponent {
+                            name: "p".to_owned(),
+                            ty: Type::Reference("p.Outer$Pair".to_owned()),
+                        },
+                        ProvedRecordComponent {
+                            name: "n".to_owned(),
+                            ty: Type::Int,
+                        },
+                    ],
+                    canonical_constructor: RecordCanonicalConstructor::Custom {
+                        index: 0,
+                        visibility: RecordConstructorVisibility::Public,
+                    },
+                    field_indices: vec![0, 1],
+                    accessor_indices: vec![1, 2],
+                    object_methods: RecordObjectMethodSlots {
+                        equals_index: 3,
+                        hash_code_index: 4,
+                        to_string_index: 5,
+                    },
+                },
+                custom_constructor: Some(FoldedRecordCustomConstructor {
+                    index: 0,
+                    text: custom_text.to_owned(),
+                    body_start: custom_text.find("{\n").unwrap() + 2,
+                    body_end: custom_text.len() - "    }\n".len(),
+                    body_segments: Vec::new(),
+                }),
+            };
+            let rendered = render_folded_member_unit(FoldedMemberUnit {
+                simple_name: "Checked",
+                access_flags: ACC_PRIVATE | ACC_STATIC | ACC_FINAL,
+                non_sealed: false,
+                header_facts: NarrowMemberHeaderFacts {
+                    this_class: &checked_class,
+                    flags: ACC_FINAL | ACC_SUPER,
+                    super_class: Some(&super_class),
+                    interfaces: &[],
+                },
+                generic_type_parameters: None,
+                old_name: "Outer$Checked",
+                annotation_uses: &[],
+                annotation_refusals: &[],
+                child: &child,
+                root: &root,
+                fields: &[],
+                field_texts: &[],
+                methods: &checked_methods,
+                method_texts: &[],
+                fold_targets: &[("p.Outer$Pair", "Pair")],
+                capture_field_index: None,
+                omitted_methods: &[],
+                retained_markers: &[],
+                retained_member_texts: &[],
+                hidden_fields: &[],
+                folded_record: Some(&checked_record),
+            })
+            .expect("custom ctor nested record renders");
+            assert_eq!(
+                rendered.text,
+                "    private record Checked(Pair p, int n) {\n        public Checked(Pair p, int n) {\n            this.p = p;\n            this.n = n;\n        }\n    }\n"
+            );
+            let ctor_origin = rendered
+                .derived
+                .iter()
+                .find(|d| d.kind == MemberFamilyDerivedKind::MemberConstructorName)
+                .expect("MemberConstructorName derived range");
+            assert_eq!(
+                rendered.text.get(ctor_origin.start..ctor_origin.end),
+                Some("Checked")
+            );
+        }
     }
 }

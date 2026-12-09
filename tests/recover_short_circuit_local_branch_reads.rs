@@ -336,7 +336,7 @@ fn the_patrol_anchor_recovers_at_the_branch_condition_position() {
         "the registered residual beside the anchor moved:\n{main}"
     );
     assert!(
-        main.contains("the saved producer at BCI 0 has 3 consumers"),
+        main.contains("the saved producer at BCI 97 has 3 consumers"),
         "the residual's own diagnosis moved:\n{main}"
     );
 }

@@ -119,7 +119,7 @@ fn with_method<R>(
         runtime_transformation: RuntimeUncertainty::None,
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {
@@ -190,7 +190,7 @@ fn with_canonical_without_ssa<R>(
         runtime_transformation: RuntimeUncertainty::None,
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {
@@ -229,17 +229,28 @@ fn with_canonical_without_ssa<R>(
     f(canonical, code, pool, &view, &operations)
 }
 
-fn walker<'a>(
-    canonical: &'a CanonicalCfg,
-    view: &'a NormalFlowView,
-    ssa: &'a SsaTable,
-    code: &'a MethodCodeFacts,
+#[derive(Clone, Copy)]
+struct LoopArmTestEnv<'a> {
+    ir: RegionIr<'a>,
     pool: &'a [CpEntryFacts],
-    operations: &'a Operations,
     chains: &'a crate::concat::Plan,
     sites: &'a crate::init::Sites,
-    budget: &'a mut Budget,
-) -> Walker<'a> {
+}
+
+fn walker<'a>(env: LoopArmTestEnv<'a>, budget: &'a mut Budget) -> Walker<'a> {
+    let LoopArmTestEnv {
+        ir:
+            RegionIr {
+                canonical,
+                view,
+                ssa,
+                operations,
+                code,
+            },
+        pool,
+        chains,
+        sites,
+    } = env;
     Walker {
         canonical,
         edge_index: CanonicalEdgeIndex::from_canonical(canonical),
@@ -331,37 +342,45 @@ fn collect_loop_regions<'a>(region: &'a Region, out: &mut Vec<&'a Region>) {
         | Region::LoopBreak { .. }
         | Region::LoopContinue { .. }
         | Region::SwitchBreak { .. }
+        | Region::GuardedTypeSwitch { .. }
         | Region::EntrySplitLoop { .. }
         | Region::Fallback { .. } => {}
     }
 }
 
-fn real_candidate(
-    canonical: &CanonicalCfg,
-    ssa: &SsaTable,
-    code: &MethodCodeFacts,
-    pool: &[CpEntryFacts],
-    view: &NormalFlowView,
-    operations: &Operations,
-    chains: &crate::concat::Plan,
-    sites: &crate::init::Sites,
-) -> Candidate {
+fn real_candidate(env: LoopArmTestEnv<'_>) -> Candidate {
+    let LoopArmTestEnv {
+        ir:
+            RegionIr {
+                canonical,
+                view,
+                ssa,
+                operations,
+                code,
+            },
+        pool,
+        chains,
+        sites,
+    } = env;
     // Use the exact same full region recovery that the public request exercises. Calling
     // loop_region(header) with a default Frame invents an incomplete child context for these
     // nested-loop fixtures, which omitted the outer loop's return ownership.
     let mut recovery_budget = proof_budget(1 << 20);
     let recovered = recover(
-        canonical,
-        view,
-        ssa,
-        operations,
-        pool,
-        chains,
-        sites,
-        code,
-        Some(false),
-        false,
-        &crate::pass::JAVA_8,
+        RegionRecoveryInput {
+            canonical,
+            view,
+            ssa,
+            operations,
+            pool,
+            chains,
+            sites,
+            code,
+            method_synchronized: Some(false),
+            return_is_boolean: false,
+            profile: &crate::pass::JAVA_8,
+            guarded_type_switch: None,
+        },
         &mut recovery_budget,
     )
     .expect("full Reader region recovery completes for the public positive fixture");
@@ -395,17 +414,7 @@ fn real_candidate(
             continue;
         };
         let mut proof_budget = proof_budget(1 << 20);
-        let mut w = walker(
-            canonical,
-            view,
-            ssa,
-            code,
-            pool,
-            operations,
-            chains,
-            sites,
-            &mut proof_budget,
-        );
+        let mut w = walker(env, &mut proof_budget);
         let returns = w
             .loop_terminal_returns(natural.blocks(), Some(join_node), &Frame::default())
             .expect("real terminal-return census completes");
@@ -482,23 +491,14 @@ fn real_candidate(
 
 fn run_proof<'a>(
     candidate: &Candidate,
-    canonical: &'a CanonicalCfg,
-    view: &'a NormalFlowView,
-    ssa: &'a SsaTable,
-    code: &'a MethodCodeFacts,
-    pool: &'a [CpEntryFacts],
-    operations: &'a Operations,
-    chains: &'a crate::concat::Plan,
-    sites: &'a crate::init::Sites,
+    env: LoopArmTestEnv<'a>,
     budget: &'a mut Budget,
     frame: &Frame,
     arm: &Region,
     entry: &CanonicalBlockId,
     join: &CanonicalBlockId,
 ) -> Result<Option<CanonicalBlockId>, StopReason> {
-    let mut w = walker(
-        canonical, view, ssa, code, pool, operations, chains, sites, budget,
-    );
+    let mut w = walker(env, budget);
     w.visited = candidate.owners.clone();
     w.loop_arm_join_source(arm, &candidate.branch, entry, join, frame)
 }
@@ -592,9 +592,19 @@ fn reader_loop_arm_return_leaf_and_latch_are_one_exact_owner_set() {
                 let chains =
                     crate::concat::plan(ssa, operations, &crate::build::FieldCopies::default());
                 let sites = crate::init::Sites::empty();
-                let candidate = real_candidate(
-                    canonical, ssa, code, pool, view, operations, &chains, &sites,
-                );
+                let env = LoopArmTestEnv {
+                    ir: RegionIr {
+                        canonical,
+                        view,
+                        ssa,
+                        operations,
+                        code,
+                    },
+                    pool,
+                    chains: &chains,
+                    sites: &sites,
+                };
+                let candidate = real_candidate(env);
                 assert!(!candidate.return_nodes.is_empty());
                 let header = view.index_of(&candidate.header).expect("real header");
                 let natural = view.loop_entered_at(header).expect("same natural loop");
@@ -622,14 +632,7 @@ fn reader_loop_arm_return_leaf_and_latch_are_one_exact_owner_set() {
                 let mut budget = proof_budget(1 << 20);
                 let actual = run_proof(
                     &candidate,
-                    canonical,
-                    view,
-                    ssa,
-                    code,
-                    pool,
-                    operations,
-                    &chains,
-                    &sites,
+                    env,
                     &mut budget,
                     &frame,
                     &candidate.arm,
@@ -686,9 +689,19 @@ fn reader_loop_arm_return_proof_refuses_missing_leaf_scope_wrong_entry_and_latch
             let chains =
                 crate::concat::plan(ssa, operations, &crate::build::FieldCopies::default());
             let sites = crate::init::Sites::empty();
-            let candidate = real_candidate(
-                canonical, ssa, code, pool, view, operations, &chains, &sites,
-            );
+            let env = LoopArmTestEnv {
+                ir: RegionIr {
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                },
+                pool,
+                chains: &chains,
+                sites: &sites,
+            };
+            let candidate = real_candidate(env);
             let mut scope = candidate.owners.clone();
             scope.extend(candidate.return_nodes.iter().copied());
             let mut incomplete = Frame::default();
@@ -703,14 +716,7 @@ fn reader_loop_arm_return_proof_refuses_missing_leaf_scope_wrong_entry_and_latch
             assert!(
                 run_proof(
                     &candidate,
-                    canonical,
-                    view,
-                    ssa,
-                    code,
-                    pool,
-                    operations,
-                    &chains,
-                    &sites,
+                    env,
                     &mut budget,
                     &incomplete,
                     &candidate.arm,
@@ -735,14 +741,7 @@ fn reader_loop_arm_return_proof_refuses_missing_leaf_scope_wrong_entry_and_latch
             assert!(
                 run_proof(
                     &candidate,
-                    canonical,
-                    view,
-                    ssa,
-                    code,
-                    pool,
-                    operations,
-                    &chains,
-                    &sites,
+                    env,
                     &mut budget,
                     &frame,
                     &candidate.arm,
@@ -789,14 +788,7 @@ fn reader_loop_arm_return_proof_refuses_missing_leaf_scope_wrong_entry_and_latch
             assert!(
                 run_proof(
                     &candidate,
-                    canonical,
-                    view,
-                    ssa,
-                    code,
-                    pool,
-                    operations,
-                    &chains,
-                    &sites,
+                    env,
                     &mut budget,
                     &frame,
                     &duplicate_owner,
@@ -816,14 +808,7 @@ fn reader_loop_arm_return_proof_refuses_missing_leaf_scope_wrong_entry_and_latch
             assert!(
                 run_proof(
                     &candidate,
-                    canonical,
-                    view,
-                    ssa,
-                    code,
-                    pool,
-                    operations,
-                    &chains,
-                    &sites,
+                    env,
                     &mut budget,
                     &frame,
                     &wrong_target,
@@ -847,14 +832,7 @@ fn reader_loop_arm_return_proof_refuses_missing_leaf_scope_wrong_entry_and_latch
             assert!(
                 run_proof(
                     &candidate,
-                    canonical,
-                    view,
-                    ssa,
-                    code,
-                    pool,
-                    operations,
-                    &chains,
-                    &sites,
+                    env,
                     &mut budget,
                     &frame,
                     &wrong_gateway,
@@ -885,16 +863,18 @@ fn reader_branch_offset_metamorphisms_refuse_under_an_explicit_same_bci_proof_co
                 &crate::build::FieldCopies::default(),
             );
             let sites = crate::init::Sites::empty();
-            let candidate = real_candidate(
-                original,
-                original_ssa,
-                original_code,
-                original_pool,
-                original_view,
-                original_ops,
-                &original_chains,
-                &sites,
-            );
+            let candidate = real_candidate(LoopArmTestEnv {
+                ir: RegionIr {
+                    canonical: original,
+                    view: original_view,
+                    ssa: original_ssa,
+                    operations: original_ops,
+                    code: original_code,
+                },
+                pool: original_pool,
+                chains: &original_chains,
+                sites: &sites,
+            });
             assert!(!candidate.return_nodes.is_empty());
             for (from_bci, target_bci) in [(6, 29), (11, 21), (26, 37)] {
                 let variant = branch_target_variant(from_bci, target_bci);
@@ -972,14 +952,18 @@ fn reader_branch_offset_metamorphisms_refuse_under_an_explicit_same_bci_proof_co
                         let chains = crate::concat::Plan::empty();
                         let mut budget = proof_budget(1 << 20);
                         let mut w = walker(
-                            canonical,
-                            view,
-                            original_ssa,
-                            code,
-                            pool,
-                            operations,
-                            &chains,
-                            &sites,
+                            LoopArmTestEnv {
+                                ir: RegionIr {
+                                    canonical,
+                                    view,
+                                    ssa: original_ssa,
+                                    operations,
+                                    code,
+                                },
+                                pool,
+                                chains: &chains,
+                                sites: &sites,
+                            },
                             &mut budget,
                         );
                         w.visited = owner_nodes;
@@ -1012,9 +996,18 @@ fn real_jsr_clone_as_foreign_branch_context_is_refused_by_the_loop_consumer() {
             let chains =
                 crate::concat::plan(ssa, operations, &crate::build::FieldCopies::default());
             let sites = crate::init::Sites::empty();
-            real_candidate(
-                canonical, ssa, code, pool, view, operations, &chains, &sites,
-            )
+            real_candidate(LoopArmTestEnv {
+                ir: RegionIr {
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                },
+                pool,
+                chains: &chains,
+                sites: &sites,
+            })
         },
     );
     let cloned_branch = with_method(
@@ -1065,14 +1058,18 @@ fn real_jsr_clone_as_foreign_branch_context_is_refused_by_the_loop_consumer() {
             };
             let mut budget = proof_budget(1 << 20);
             let mut w = walker(
-                canonical,
-                view,
-                ssa,
-                code,
-                pool,
-                operations,
-                &chains,
-                &sites,
+                LoopArmTestEnv {
+                    ir: RegionIr {
+                        canonical,
+                        view,
+                        ssa,
+                        operations,
+                        code,
+                    },
+                    pool,
+                    chains: &chains,
+                    sites: &sites,
+                },
                 &mut budget,
             );
             w.visited = owner_nodes;
@@ -1103,9 +1100,18 @@ fn reader_compound_tail_requires_return_certificate_but_legacy_if_still_works() 
             let chains =
                 crate::concat::plan(ssa, operations, &crate::build::FieldCopies::default());
             let sites = crate::init::Sites::empty();
-            let candidate = real_candidate(
-                canonical, ssa, code, pool, view, operations, &chains, &sites,
-            );
+            let candidate = real_candidate(LoopArmTestEnv {
+                ir: RegionIr {
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                },
+                pool,
+                chains: &chains,
+                sites: &sites,
+            });
             let header_node = view.index_of(&candidate.header).expect("real child header");
             let Region::Loop {
                 body,
@@ -1129,14 +1135,18 @@ fn reader_compound_tail_requires_return_certificate_but_legacy_if_still_works() 
             if matches!(tail, Region::If { .. }) {
                 let mut budget = proof_budget(1 << 20);
                 let mut w = walker(
-                    canonical,
-                    view,
-                    ssa,
-                    code,
-                    pool,
-                    operations,
-                    &chains,
-                    &sites,
+                    LoopArmTestEnv {
+                        ir: RegionIr {
+                            canonical,
+                            view,
+                            ssa,
+                            operations,
+                            code,
+                        },
+                        pool,
+                        chains: &chains,
+                        sites: &sites,
+                    },
                     &mut budget,
                 );
                 assert_eq!(
@@ -1186,14 +1196,18 @@ fn reader_compound_tail_requires_return_certificate_but_legacy_if_still_works() 
             mutated_body.extend(compound_body);
             let mut budget = proof_budget(1 << 20);
             let mut w = walker(
-                canonical,
-                view,
-                ssa,
-                code,
-                pool,
-                operations,
-                &chains,
-                &sites,
+                LoopArmTestEnv {
+                    ir: RegionIr {
+                        canonical,
+                        view,
+                        ssa,
+                        operations,
+                        code,
+                    },
+                    pool,
+                    chains: &chains,
+                    sites: &sites,
+                },
                 &mut budget,
             );
             assert_eq!(
@@ -1305,14 +1319,18 @@ fn real_exception_edge_incident_to_a_loop_refuses_the_arm_proof() {
             };
             let mut budget = proof_budget(1 << 20);
             let mut w = walker(
-                canonical,
-                view,
-                ssa,
-                code,
-                pool,
-                operations,
-                &chains,
-                &sites,
+                LoopArmTestEnv {
+                    ir: RegionIr {
+                        canonical,
+                        view,
+                        ssa,
+                        operations,
+                        code,
+                    },
+                    pool,
+                    chains: &chains,
+                    sites: &sites,
+                },
                 &mut budget,
             );
             w.visited = owner_nodes.clone();
@@ -1341,9 +1359,18 @@ fn reader_loop_arm_return_proof_publishes_no_partial_claim_on_budget_or_stop() {
             let chains =
                 crate::concat::plan(ssa, operations, &crate::build::FieldCopies::default());
             let sites = crate::init::Sites::empty();
-            let candidate = real_candidate(
-                canonical, ssa, code, pool, view, operations, &chains, &sites,
-            );
+            let candidate = real_candidate(LoopArmTestEnv {
+                ir: RegionIr {
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                },
+                pool,
+                chains: &chains,
+                sites: &sites,
+            });
             let frame = Frame {
                 scope: Some(
                     candidate
@@ -1358,14 +1385,18 @@ fn reader_loop_arm_return_proof_publishes_no_partial_claim_on_budget_or_stop() {
             for limit in 0..512 {
                 let mut budget = proof_budget(limit);
                 let mut w = walker(
-                    canonical,
-                    view,
-                    ssa,
-                    code,
-                    pool,
-                    operations,
-                    &chains,
-                    &sites,
+                    LoopArmTestEnv {
+                        ir: RegionIr {
+                            canonical,
+                            view,
+                            ssa,
+                            operations,
+                            code,
+                        },
+                        pool,
+                        chains: &chains,
+                        sites: &sites,
+                    },
                     &mut budget,
                 );
                 w.visited = candidate.owners.clone();
@@ -1415,14 +1446,18 @@ fn reader_loop_arm_return_proof_publishes_no_partial_claim_on_budget_or_stop() {
             );
             token.cancel();
             let mut w = walker(
-                canonical,
-                view,
-                ssa,
-                code,
-                pool,
-                operations,
-                &chains,
-                &sites,
+                LoopArmTestEnv {
+                    ir: RegionIr {
+                        canonical,
+                        view,
+                        ssa,
+                        operations,
+                        code,
+                    },
+                    pool,
+                    chains: &chains,
+                    sites: &sites,
+                },
                 &mut budget,
             );
             w.visited = candidate.owners.clone();
@@ -1445,14 +1480,18 @@ fn reader_loop_arm_return_proof_publishes_no_partial_claim_on_budget_or_stop() {
             });
             std::thread::sleep(std::time::Duration::from_millis(3));
             let mut w = walker(
-                canonical,
-                view,
-                ssa,
-                code,
-                pool,
-                operations,
-                &chains,
-                &sites,
+                LoopArmTestEnv {
+                    ir: RegionIr {
+                        canonical,
+                        view,
+                        ssa,
+                        operations,
+                        code,
+                    },
+                    pool,
+                    chains: &chains,
+                    sites: &sites,
+                },
                 &mut budget,
             );
             w.visited = candidate.owners.clone();

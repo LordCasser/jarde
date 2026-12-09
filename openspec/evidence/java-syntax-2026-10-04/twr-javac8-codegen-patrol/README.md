@@ -121,18 +121,18 @@ root 读码核实：证明函数 `fn twr`（`guard.rs:14128`）先由**异常表
 
 **共同根因**：整个 `tests/fixtures` 与 `openspec/evidence` 语料由 **javac 9+（含 `--release 8` 交叉编译）**产出，无真 javac 8 产物。故凡"编译器版本耦合的 codegen 惯用法"，其真 javac 8 形**对既有验收结构性不可见**——CI 全绿不代表真 Java 8 产物被覆盖。root 全仓普查佐证：`requireNonNull` null-check 形 8 类 / `getClass` 形 **0** 类；含 `access$` 的真实 class **0** 个；CF-17 的**两族** fixture 均为 javac 9+ 指纹（`cf17-twrcatch-patrol/T2.class` = 107 instrs / 0 `aconst_null`；`try-with-resources/original.class` 即 `TwrAudit` = 138 / 1，皆与 javac 23 重编逐值一致）。
 
-**这不要求为每个构造新增机制**（Goal 的核心问题）：DT-03 与写访问器是"判据认事实而非认某一版本的拼写"，在既有架构内扩展即可（DT-03 已派发 [recover-javac8-getclass-null-check-idiom](../../../changes/recover-javac8-getclass-null-check-idiom/)，其 design 决策 1 的"单一所有者谓词 + 两处投影"就是该原则的落地）；TWR 则须先取证其 region 证明的可扩展性，可能是真实的机制工作。
+**这不要求为每个构造新增机制**（Goal 的核心问题）：DT-03 与写访问器是"判据认事实而非认某一版本的拼写"，在既有架构内扩展即可（DT-03 已派发 [recover-javac8-getclass-null-check-idiom](../../../changes/archive/2026-12-05-recover-javac8-getclass-null-check-idiom/)，其 design 决策 1 的"单一所有者谓词 + 两处投影"就是该原则的落地）；TWR 则须先取证其 region 证明的可扩展性，可能是真实的机制工作。
 
 **但三者共同要求一个横切的验收方法学修正**（比任何单点修复更重要）：**涉及 javac 合成 codegen 的能力，验收必须含真 javac 8 腿**，否则版本耦合盲区不可见。这已固化进 [handoff.md](../../../../handoff.md) 的"字节码惯用法普查必须按指令序列匹配"纪律（含双 javac 腿要求）。是否对整个 fixture 语料做一次"真 javac 8 双腿补强"是独立的大颗粒项，须单独评估（见下处置）。
 
 ## 六、处置
 
-- **DT-03**：已派发 [recover-javac8-getclass-null-check-idiom](../../../changes/recover-javac8-getclass-null-check-idiom/)（窄片，单一谓词 + 两处投影，禁用版本门）。
+- **DT-03**：已派发 [recover-javac8-getclass-null-check-idiom](../../../changes/archive/2026-12-05-recover-javac8-getclass-null-check-idiom/)（窄片，单一谓词 + 两处投影，禁用版本门）。
 - **写访问器**：已登记为 EM-15 下的独立债务（[summary.md](../../jadx-feature-inventory-2026-09-27/summary.md) EM 剔除条目段 + [取证 README](../value-returning-write-accessor-patrol/README.md)），待独立取证（须先读已合入的 `d09f5dea` private-setter-helper 通路）后立项。
 - **TWR（本巡查）**：**不立即立 spec**——须先独立取证真 javac 8 的 TWR region 能否在既有 region/guard 架构内恢复（`aconst_null` 资源副本 + `ifnull` 守卫关闭序列），判定是窄扩展还是机制工作。登记为 **CF-17 的已证差距**（真 javac 8 形），排入取证队列。
 - **横切（语料双腿补强）**：登记为独立大颗粒项，须评估成本（真 javac 8 重编全部 fixture 会改变 SHA、fingerprint、以及所有以字节 SHA 断言的测试），不在本巡查范围。
 
-> **后续（2026-10-06，[recover-twr-javac8-close-sequence](../../../changes/recover-twr-javac8-close-sequence/instrumentation.md)）**：本巡查的 TWR 缺口已按"方向 A"（扩展既有 `Shape::Resources` 的**新读法**，既有判据逐字不动）实现并验收：真 javac 8 腿 `TR.one()` 恢复为 `try (TR local1 = new TR(arg0)) { … }`（0 引注）、整类剥离后可编译且 `one()` 路径行为逐行一致，javac 23 腿呈现逐字节不变。插桩定夺（Q-i 第一道门在 guard 层 `fn resources` 的候选循环；方向 A vs B 的逐机制对照）与两腿转录见该 change 的 `instrumentation.md`，post-fix 转录/渲染与单资源锚的双腿往返证据在本目录 `results/`（`twr-trace-post-fix-*.txt`、`*-after-fix.txt`、`roundtrip-single-resource/`）。
+> 后续已恢复冻结真 javac 8 的 `TR.one()`，并用同源单资源完整类复验双 JDK 重编和 JVM 行为。冻结混合类的真 javac 8 `two()` 仍保守拒绝。语料差分与异常覆盖正反例见 [归档验收](../../../changes/archive/2026-12-03-recover-twr-javac8-close-sequence/verification-root-current.md)。
 
 原 class 为行为基准（真 javac 8 与 javac 23 产物**行为相同**，root 以 `java -Xverify:all` 实测，逐行如下——注意 `closed:` 先于 `used:` 出现，因为资源在 `return` 求值后、`println` 收到返回值前就已关闭）：
 

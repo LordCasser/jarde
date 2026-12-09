@@ -18,10 +18,11 @@ use crate::ir::{AnalysisStage, MemberIrDemand};
 use crate::method_ir::{MethodIr, MethodIrAnalysis};
 use crate::providers::{HeaderClosure, HeaderLookup, HeaderLookupState};
 use crate::resolver::{
-    HeaderRead, RESOLUTION_NOT_IMPLEMENTED, ReadReason, ReferenceUse, ResolutionReport, demand_for,
-    read_reason, resolution_report_in_closure, symbol_kind, terminal,
+    ClosureResolutionEnv, ClosureResolutionQuery, HeaderRead, RESOLUTION_NOT_IMPLEMENTED,
+    ReadReason, ReferenceUse, ResolutionReport, demand_for, read_reason,
+    resolution_report_in_closure, symbol_kind, terminal,
 };
-use jarde_reader::artifact::ArtifactSnapshot;
+use jarde_reader::artifact::{ArtifactSnapshot, EntryReadMode};
 use jarde_reader::budget::{Budget, BudgetDimension};
 use jarde_reader::classfile::ClassFacts;
 use jarde_reader::error::{Error, Result};
@@ -127,6 +128,17 @@ impl<'a> HeaderDemandScope<'a> {
         environment: &'a ResolutionEnvironment,
         enclosing: Option<&'a PhysicalMethodId>,
     ) -> Result<Self> {
+        Self::open_with_read_mode(content, environment, enclosing, EntryReadMode::Direct)
+    }
+
+    /// Opens a request-scoped class-header demand closure with an explicit root-entry
+    /// [`EntryReadMode`].
+    pub fn open_with_read_mode(
+        content: &'a [ArtifactSnapshot],
+        environment: &'a ResolutionEnvironment,
+        enclosing: Option<&'a PhysicalMethodId>,
+        read_mode: EntryReadMode,
+    ) -> Result<Self> {
         require_content_snapshot(content, &environment.runtime.physical.snapshot)?;
         if let Some(enclosing) = enclosing {
             require_content_snapshot(content, enclosing.owner.snapshot())?;
@@ -136,7 +148,9 @@ impl<'a> HeaderDemandScope<'a> {
             content,
             environment,
             enclosing,
-            closure: HeaderClosure::new(content, environment).for_header_scope(),
+            closure: HeaderClosure::new(content, environment)
+                .with_read_mode(read_mode)
+                .for_header_scope(),
             identity: Arc::new(identity),
             problems: Arc::from(problems),
             reads: Vec::new(),
@@ -269,14 +283,18 @@ impl<'a> HeaderDemandScope<'a> {
         };
         self.closure.begin_support();
         let report = resolution_report_in_closure(
-            self.content,
-            self.environment,
-            symbol,
-            use_kind,
-            &caller,
-            None,
-            &self.problems,
-            &self.identity,
+            ClosureResolutionEnv {
+                content: self.content,
+                environment: self.environment,
+                problems: &self.problems,
+                environment_identity: &self.identity,
+            },
+            ClosureResolutionQuery {
+                target: symbol,
+                use_kind,
+                caller: &caller,
+                dispatch: None,
+            },
             &mut self.closure,
             budget,
         );

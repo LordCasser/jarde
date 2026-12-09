@@ -2131,6 +2131,16 @@ pub(crate) struct LongAssignmentResult {
     pub(crate) anchors: [u32; 3],
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct LongAssignmentMethodInfo<'a> {
+    pub(crate) class_fields: Option<&'a [jarde_reader::classfile::MemberHeader]>,
+    pub(crate) declaring_class: Option<&'a str>,
+    pub(crate) has_receiver: bool,
+    pub(crate) parameters: u16,
+    pub(crate) parameter_types: &'a BTreeMap<u16, Type>,
+    pub(crate) return_type: Option<&'a Type>,
+}
+
 impl LongAssignmentResult {
     pub(crate) fn prove(
         canonical: &CanonicalCfg,
@@ -2138,14 +2148,17 @@ impl LongAssignmentResult {
         operations: &Operations,
         code: &MethodCodeFacts,
         fields: &field::Plan,
-        class_fields: Option<&[jarde_reader::classfile::MemberHeader]>,
-        declaring_class: Option<&str>,
-        has_receiver: bool,
-        parameters: u16,
-        parameter_types: &BTreeMap<u16, Type>,
-        return_type: Option<&Type>,
+        method: LongAssignmentMethodInfo<'_>,
         budget: &mut Budget,
     ) -> Result<Option<Self>, StopReason> {
+        let LongAssignmentMethodInfo {
+            class_fields,
+            declaring_class,
+            has_receiver,
+            parameters,
+            parameter_types,
+            return_type,
+        } = method;
         const LOAD_THIS: u32 = 0;
         const LOAD_PARAMETER: u32 = 1;
         const DUPLICATE: u32 = 2;
@@ -2675,7 +2688,6 @@ pub(crate) fn only_use_at(ssa: &SsaTable, value: ValueId, bci: u32) -> bool {
 #[derive(Clone)]
 pub(crate) enum PostfixTarget {
     Field { receiver: ValueId, name: String },
-    Array { array: ValueId, index: ValueId },
 }
 
 impl PostfixUpdates {
@@ -2730,11 +2742,15 @@ impl PostfixUpdates {
         ssa: &SsaTable,
         operations: &Operations,
         fields: &field::Plan,
-        class_fields: Option<&[jarde_reader::classfile::MemberHeader]>,
-        declaring_class: Option<&str>,
-        legacy_returns: &BTreeSet<u32>,
+        compounds: &CompoundAssignments,
+        scope: PostfixProveScope<'_>,
         budget: &mut Budget,
     ) -> Result<Self, StopReason> {
+        let PostfixProveScope {
+            class_fields,
+            declaring_class,
+            legacy_returns,
+        } = scope;
         let mut plan = Self::default();
         let mut effects = None;
         for block in ssa.blocks() {
@@ -2752,7 +2768,7 @@ impl PostfixUpdates {
                 poll(budget, Some(at))?;
                 charge(budget, CountedBudgetDimension::AnalysisSteps, 1, Some(at))?;
                 let window = &block.instructions()[position - 6..=position];
-                let proved = match prove_postfix_field(
+                let proved = prove_postfix_field(
                     ssa,
                     operations,
                     fields,
@@ -2761,10 +2777,7 @@ impl PostfixUpdates {
                     block,
                     window,
                     budget,
-                )? {
-                    Some(update) => Some(update),
-                    None => prove_postfix_array(ssa, operations, fields, block, window, budget)?,
-                };
+                )?;
                 if let Some(update) = proved {
                     if effects.is_none() {
                         effects = Some(index_postfix_effects(ssa, budget)?);
@@ -2791,7 +2804,9 @@ impl PostfixUpdates {
                 // An unproved old-value chain is refused as one physical interval. Earlier
                 // independent effects stay at their original statement positions; its operand
                 // producers are quoted for provenance but are not silently claimed as Java text.
-                if let Some(start) = postfix_refusal_candidate(block, position, budget)? {
+                if let Some(start) =
+                    postfix_refusal_candidate(ssa, compounds, block, position, budget)?
+                {
                     let mut sources = BTreeSet::new();
                     let context = ExpressionBciContext {
                         ssa,
@@ -2834,6 +2849,13 @@ impl PostfixUpdates {
         }
         Ok(plan)
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PostfixProveScope<'a> {
+    pub(crate) class_fields: Option<&'a [jarde_reader::classfile::MemberHeader]>,
+    pub(crate) declaring_class: Option<&'a str>,
+    pub(crate) legacy_returns: &'a BTreeSet<u32>,
 }
 
 /// The consumer of one proved snapshot: where the old value is read, in the block that holds it.
@@ -2921,26 +2943,53 @@ pub(crate) fn iterator_variable_accesses_closed(
     Ok(store_count == 1 && load_count == 2 && accesses == expected)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct IteratorDeclEnv<'a> {
+    pub(crate) declarations: &'a Declarations,
+    pub(crate) declared: &'a BTreeSet<LocalVariable>,
+    pub(crate) names: &'a NameTable,
+    pub(crate) reuse: &'a reuse::Plan,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct IteratorLoopCandidate<'a> {
+    pub(crate) statements: &'a [Stmt],
+    pub(crate) path: &'a [u32],
+    pub(crate) iterator_name: &'a str,
+    pub(crate) slot: u16,
+    pub(crate) named_catch_slot: bool,
+    pub(crate) init_index: usize,
+    pub(crate) init_call_bci: u32,
+    pub(crate) access_bcis: [u32; 3],
+    pub(crate) init_store_bci: u32,
+}
+
 /// Finds a removable current-list declaration, or verifies the complete visible owner for an
 /// already emitted ancestor declaration. `None` means the facts are incomplete; the inner index
 /// names a separate blank row. The boolean marks a declaration absent from this list, whose
 /// proved ancestor owner requires the stricter empty-declaration gap rule.
 pub(crate) fn iterator_declaration_for_loop(
-    declarations: &Declarations,
-    declared: &BTreeSet<LocalVariable>,
-    names: &NameTable,
-    reuse: &reuse::Plan,
-    statements: &[Stmt],
-    path: &[u32],
-    iterator_name: &str,
-    slot: u16,
-    named_catch_slot: bool,
-    init_index: usize,
-    init_call_bci: u32,
-    access_bcis: [u32; 3],
-    init_store_bci: u32,
+    env: IteratorDeclEnv<'_>,
+    candidate: IteratorLoopCandidate<'_>,
     budget: &mut Budget,
 ) -> Result<Option<(Option<usize>, bool)>, StopReason> {
+    let IteratorDeclEnv {
+        declarations,
+        declared,
+        names,
+        reuse,
+    } = env;
+    let IteratorLoopCandidate {
+        statements,
+        path,
+        iterator_name,
+        slot,
+        named_catch_slot,
+        init_index,
+        init_call_bci,
+        access_bcis,
+        init_store_bci,
+    } = candidate;
     let first_at = access_bcis[0];
     poll(budget, Some(first_at))?;
     charge(
@@ -3263,10 +3312,11 @@ pub(crate) fn iterator_phi_use_ownership_with_terminal_phi(
             for input in phi.inputs() {
                 poll(budget, Some(at))?;
                 charge(budget, CountedBudgetDimension::AnalysisSteps, 1, Some(at))?;
-                if !terminal_mixed_phi && let PhiInput::Value(value) = input {
-                    if !resolves_to(ssa, *value, iterator_value, budget, at)? {
-                        return Ok(false);
-                    }
+                if !terminal_mixed_phi
+                    && let PhiInput::Value(value) = input
+                    && !resolves_to(ssa, *value, iterator_value, budget, at)?
+                {
+                    return Ok(false);
                 }
             }
         }
@@ -3306,15 +3356,17 @@ impl UnitFieldUpdates {
                             effects = Some(index_postfix_effects(ssa, budget)?);
                         }
                         update = prove_unit_instance_update(
-                            ssa,
-                            operations,
-                            fields,
-                            class_fields,
-                            declaring_class,
+                            UnitFieldUpdateContext {
+                                ssa,
+                                operations,
+                                fields,
+                                class_fields,
+                                declaring_class,
+                                effects: effects.as_ref().expect("candidate initializes effects"),
+                            },
                             has_receiver,
                             block,
                             window,
-                            effects.as_ref().expect("candidate initializes effects"),
                             budget,
                         )?;
                     }
@@ -3326,14 +3378,16 @@ impl UnitFieldUpdates {
                             effects = Some(index_postfix_effects(ssa, budget)?);
                         }
                         update = prove_unit_static_update(
-                            ssa,
-                            operations,
-                            fields,
-                            class_fields,
-                            declaring_class,
+                            UnitFieldUpdateContext {
+                                ssa,
+                                operations,
+                                fields,
+                                class_fields,
+                                declaring_class,
+                                effects: effects.as_ref().expect("candidate initializes effects"),
+                            },
                             block,
                             window,
-                            effects.as_ref().expect("candidate initializes effects"),
                             budget,
                         )?;
                     }
@@ -3439,18 +3493,32 @@ pub(crate) fn unit_handlers_are_empty(
     })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct UnitFieldUpdateContext<'a> {
+    pub(crate) ssa: &'a SsaTable,
+    pub(crate) operations: &'a Operations,
+    pub(crate) fields: &'a field::Plan,
+    pub(crate) class_fields: Option<&'a [jarde_reader::classfile::MemberHeader]>,
+    pub(crate) declaring_class: Option<&'a str>,
+    pub(crate) effects:
+        &'a BTreeMap<(CanonicalBlockId, u32), &'a jarde_jvm::method_ir::CanonicalInstructionEffect>,
+}
+
 pub(crate) fn prove_unit_instance_update(
-    ssa: &SsaTable,
-    operations: &Operations,
-    fields: &field::Plan,
-    class_fields: Option<&[jarde_reader::classfile::MemberHeader]>,
-    declaring_class: Option<&str>,
+    ctx: UnitFieldUpdateContext<'_>,
     has_receiver: bool,
     block: &jarde_jvm::method_ir::SsaBlock,
     window: &[SsaInstruction],
-    effects: &BTreeMap<(CanonicalBlockId, u32), &jarde_jvm::method_ir::CanonicalInstructionEffect>,
     budget: &mut Budget,
 ) -> Result<Option<UnitFieldUpdate>, StopReason> {
+    let UnitFieldUpdateContext {
+        ssa,
+        operations,
+        fields,
+        class_fields,
+        declaring_class,
+        effects,
+    } = ctx;
     let [load, dup, read, one, add, store, returns] = window else {
         return Ok(None);
     };
@@ -3567,16 +3635,19 @@ pub(crate) fn prove_unit_instance_update(
 }
 
 pub(crate) fn prove_unit_static_update(
-    ssa: &SsaTable,
-    operations: &Operations,
-    fields: &field::Plan,
-    class_fields: Option<&[jarde_reader::classfile::MemberHeader]>,
-    declaring_class: Option<&str>,
+    ctx: UnitFieldUpdateContext<'_>,
     block: &jarde_jvm::method_ir::SsaBlock,
     window: &[SsaInstruction],
-    effects: &BTreeMap<(CanonicalBlockId, u32), &jarde_jvm::method_ir::CanonicalInstructionEffect>,
     budget: &mut Budget,
 ) -> Result<Option<UnitFieldUpdate>, StopReason> {
+    let UnitFieldUpdateContext {
+        ssa,
+        operations,
+        fields,
+        class_fields,
+        declaring_class,
+        effects,
+    } = ctx;
     let [read, one, sub, store, returns] = window else {
         return Ok(None);
     };
@@ -3687,11 +3758,14 @@ pub(crate) fn index_postfix_effects<'a>(
 }
 
 pub(crate) fn postfix_refusal_candidate(
+    ssa: &SsaTable,
+    compounds: &CompoundAssignments,
     block: &jarde_jvm::method_ir::SsaBlock,
     return_pos: usize,
     budget: &mut Budget,
 ) -> Result<Option<usize>, StopReason> {
     let instructions = block.instructions();
+    let returned_value = single_stack_read(&instructions[return_pos]).map(|(_, value)| value);
     for read_pos in 1..return_pos.saturating_sub(3) {
         let read = &instructions[read_pos];
         poll(budget, Some(read.bci()))?;
@@ -3710,9 +3784,32 @@ pub(crate) fn postfix_refusal_candidate(
         {
             continue;
         }
+        if array && compounds.owns_expr_instruction(read.bci()) {
+            continue;
+        }
         let duplicate = &instructions[read_pos - 1];
         if duplicate.opcode() != if field { OPCODE_DUP } else { 0x5c } {
             continue;
+        }
+        if array {
+            // Only flag an unproved return-position array postfix when `ireturn` actually returns
+            // the `dup_x2` bottom copy (or a direct `dup` of it); earlier expression-position
+            // updates (e.g. `int x = a[i]++; return x;` or `return a[i]++ + (i = 5);`) are not
+            // failed return-position postfix shapes.
+            let Some(saved) = stack_outputs(copy).first().map(|(_, value)| *value) else {
+                continue;
+            };
+            let returns_saved = returned_value.is_some_and(|ret| {
+                ret == saved
+                    || definition_in_block(ssa, ret, block.block())
+                        .and_then(|bci| instruction_in_block(block, bci))
+                        .is_some_and(|def| {
+                            def.opcode() == OPCODE_DUP && copy_source(def, ret) == Some(saved)
+                        })
+            });
+            if !returns_saved {
+                continue;
+            }
         }
         for instruction in &instructions[read_pos + 4..return_pos] {
             poll(budget, Some(instruction.bci()))?;

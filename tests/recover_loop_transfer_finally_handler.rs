@@ -426,7 +426,7 @@ fn covered_throw_and_reachable_handler_keep_the_fallback() {
     let covered_report = source_named(&covered, "CoveredLoad");
     let (_, covered_body) = body_or_fallback(&covered_report, "keepGoing");
     assert!(
-        !dead_handler_removed(&covered_body),
+        !dead_handler_removed(covered_body),
         "a throwable instruction inside the protected range is not a dead handler:\n{}",
         covered_body.text
     );
@@ -439,7 +439,7 @@ fn covered_throw_and_reachable_handler_keep_the_fallback() {
     let widened_report = source_named(&widened, "ShiftedCleanup");
     let (_, widened_body) = body_or_fallback(&widened_report, "keepGoing");
     assert!(
-        !dead_handler_removed(&widened_body),
+        !dead_handler_removed(widened_body),
         "widening the catch-all onto a throwable instruction must stay quoted:\n{}",
         widened_body.text
     );
@@ -447,7 +447,7 @@ fn covered_throw_and_reachable_handler_keep_the_fallback() {
     let reached_report = source_named(&reached, "ShiftedCleanup");
     let (_, reached_body) = body_or_fallback(&reached_report, "keepGoing");
     assert!(
-        !dead_handler_removed(&reached_body),
+        !dead_handler_removed(reached_body),
         "a normal edge into the handler must stay quoted:\n{}",
         reached_body.text
     );

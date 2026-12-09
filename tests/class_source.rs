@@ -1019,7 +1019,9 @@ fn enum_switch_projection_follows_proved_mapping_and_refuses_aliased_enum_fields
         aliased.enum_switch_proofs[0]
             .refusal
             .as_deref()
-            .is_some_and(|reason| reason.contains("enum <clinit> contains instructions outside")),
+            .is_some_and(|reason| {
+                reason.contains("the enum <clinit> constant initialization does not start with a fresh allocation")
+            }),
         "{:?}",
         aliased.enum_switch_proofs[0]
     );
@@ -2206,14 +2208,19 @@ fn patch_method_flags(bytes: &[u8], name: &[u8], descriptor: &[u8], flags: u16) 
     patched
 }
 
-fn add_deprecated_method_attribute(bytes: &[u8], name: &[u8], descriptor: &[u8]) -> Vec<u8> {
+fn add_empty_method_attribute(
+    bytes: &[u8],
+    name: &[u8],
+    descriptor: &[u8],
+    attribute_name: &[u8],
+) -> Vec<u8> {
     let (pool_end, _) = test_pool(bytes);
     let old_pool_count = test_u16(bytes, 8);
     let mut patched = bytes.to_vec();
     test_put_u16(&mut patched, 8, old_pool_count + 1);
     let mut utf8 = vec![1];
-    u16b(&mut utf8, 10);
-    utf8.extend_from_slice(b"Deprecated");
+    u16b(&mut utf8, u16::try_from(attribute_name.len()).unwrap());
+    utf8.extend_from_slice(attribute_name);
     patched.splice(pool_end..pool_end, utf8);
     let method = test_method_headers(&patched)
         .into_iter()
@@ -2224,6 +2231,54 @@ fn add_deprecated_method_attribute(bytes: &[u8], name: &[u8], descriptor: &[u8])
     let mut attribute = Vec::new();
     u16b(&mut attribute, u16::try_from(old_pool_count).unwrap());
     u32b(&mut attribute, 0);
+    patched.splice(method.end..method.end, attribute);
+    patched
+}
+
+fn add_deprecated_method_attribute(bytes: &[u8], name: &[u8], descriptor: &[u8]) -> Vec<u8> {
+    add_empty_method_attribute(bytes, name, descriptor, b"Deprecated")
+}
+
+fn add_exceptions_method_attribute(
+    bytes: &[u8],
+    name: &[u8],
+    descriptor: &[u8],
+    exception_internal_name: &[u8],
+) -> Vec<u8> {
+    let (pool_end, _) = test_pool(bytes);
+    let old_pool_count = test_u16(bytes, 8);
+    let exceptions_utf8_index = old_pool_count;
+    let ex_name_utf8_index = old_pool_count + 1;
+    let ex_class_index = old_pool_count + 2;
+    let mut patched = bytes.to_vec();
+    test_put_u16(&mut patched, 8, old_pool_count + 3);
+    let mut inserted = Vec::new();
+    inserted.push(1);
+    u16b(&mut inserted, u16::try_from(b"Exceptions".len()).unwrap());
+    inserted.extend_from_slice(b"Exceptions");
+    inserted.push(1);
+    u16b(
+        &mut inserted,
+        u16::try_from(exception_internal_name.len()).unwrap(),
+    );
+    inserted.extend_from_slice(exception_internal_name);
+    inserted.push(7);
+    u16b(&mut inserted, u16::try_from(ex_name_utf8_index).unwrap());
+    patched.splice(pool_end..pool_end, inserted);
+    let method = test_method_headers(&patched)
+        .into_iter()
+        .find(|method| method.name.as_slice() == name && method.descriptor.as_slice() == descriptor)
+        .expect("the patch method exists");
+    let count = test_u16(&patched, method.attribute_count_offset);
+    test_put_u16(&mut patched, method.attribute_count_offset, count + 1);
+    let mut attribute = Vec::new();
+    u16b(
+        &mut attribute,
+        u16::try_from(exceptions_utf8_index).unwrap(),
+    );
+    u32b(&mut attribute, 4); // u16 number_of_exceptions + u16 exception_index
+    u16b(&mut attribute, 1);
+    u16b(&mut attribute, u16::try_from(ex_class_index).unwrap());
     patched.splice(method.end..method.end, attribute);
     patched
 }
@@ -6924,10 +6979,13 @@ fn class_with_unused_missing_type(class_bytes: &[u8]) -> Vec<u8> {
     patched
 }
 
-/// A closed jar whose `BridgeProbe.class` only gains an unused missing class still states
-/// `Object get()`. The missing class blocks projection after the bridge is already admitted.
+/// Per-bridge local type closure (Task 1.2): an unused missing class in `BridgeProbe`'s constant
+/// pool does not block projection of the self-contained covariant bridge, whereas a missing class
+/// referenced by the bridge itself (here in `Exceptions`, inherited from `BridgeApi`) still blocks
+/// projection after admission.
 #[test]
-fn an_unused_missing_class_keeps_the_covariant_bridge() {
+fn unused_missing_class_allows_self_contained_bridge_while_bridge_referenced_missing_class_blocks_projection()
+ {
     let probe = class_with_unused_missing_type(BRIDGE_PROBE);
     let jar = open(zip_of(&[
         (b"BridgeApi.class", BRIDGE_API),
@@ -6940,8 +6998,8 @@ fn an_unused_missing_class_keeps_the_covariant_bridge() {
         &RecoveryEvidenceRequest::all(),
     );
     assert!(
-        report.text.contains("Object get()"),
-        "the covariant bridge was replaced by a projection comment:\n{}",
+        !report.text.contains("Object get()"),
+        "unrelated unused missing class must not block self-contained covariant bridge projection:\n{}",
         report.text
     );
     let proof = report
@@ -6950,11 +7008,51 @@ fn an_unused_missing_class_keeps_the_covariant_bridge() {
         .find(|proof| proof.member.descriptor.0.as_slice() == b"()Ljava/lang/Object;")
         .unwrap_or_else(|| panic!("no Object bridge proof: {:?}", report.bridge_proofs));
     assert!(
-        proof.admitted,
-        "the missing class refused admission instead of blocking projection: {:?}",
-        proof.refusal
+        proof.admitted && proof.projected,
+        "self-contained bridge must admit and project despite unrelated pool entry: {proof:?}"
     );
-    assert!(!proof.projected, "{proof:?}");
+
+    // Discriminating control: add a missing exception class `com/missing/Type` to both
+    // `BridgeApi.get()Object` and `BridgeProbe.get()Object` so the bridge is admitted under the
+    // inherited contract yet fails per-bridge closure at projection.
+    let api_with_ex = add_exceptions_method_attribute(
+        BRIDGE_API,
+        b"get",
+        b"()Ljava/lang/Object;",
+        b"com/missing/Type",
+    );
+    let probe_with_ex = add_exceptions_method_attribute(
+        BRIDGE_PROBE,
+        b"get",
+        b"()Ljava/lang/Object;",
+        b"com/missing/Type",
+    );
+    let blocked_jar = open(zip_of(&[
+        (b"BridgeApi.class", &api_with_ex),
+        (b"BridgeProbe.class", &probe_with_ex),
+    ]));
+    let blocked = bridge_class_source(
+        &blocked_jar,
+        "BridgeProbe",
+        EnvironmentPolicy::PlainJar,
+        &RecoveryEvidenceRequest::all(),
+    );
+    assert!(
+        blocked.text.contains("Object get()"),
+        "a missing class referenced by the bridge's own Exceptions must keep the bridge declared:\n{}",
+        blocked.text
+    );
+    let blocked_proof = blocked
+        .bridge_proofs
+        .iter()
+        .find(|proof| proof.member.descriptor.0.as_slice() == b"()Ljava/lang/Object;")
+        .unwrap_or_else(|| panic!("no Object bridge proof: {:?}", blocked.bridge_proofs));
+    assert!(
+        blocked_proof.admitted,
+        "inherited-contract exception should still admit before per-bridge closure: {:?}",
+        blocked_proof.refusal
+    );
+    assert!(!blocked_proof.projected, "{blocked_proof:?}");
 }
 
 /// Build a minimal valid Java 8 class with one static method invoking `owner.get()Ljava/lang/Object;`.
@@ -7102,11 +7200,15 @@ fn bridge_admission_rejects_handlers_metadata_unwritable_targets_and_ambiguous_p
         } if code == "ir_frame_inconsistent"
     ));
 
-    // Deprecated is a legal zero-length method attribute. It stands for observable metadata whose
-    // bridge-copying behavior this proof does not establish; debug tables nested under Code remain
-    // allowed because they are not method-level attributes.
-    let attributed_class =
-        add_deprecated_method_attribute(BRIDGE_PROBE, b"get", b"()Ljava/lang/String;");
+    // An unknown custom method attribute on the target is observable metadata whose
+    // bridge-copying behavior cannot be reconstructed from Java source; standard target metadata
+    // such as `Deprecated` is reconstructible, while bridge-only `Deprecated` remains refused.
+    let attributed_class = add_empty_method_attribute(
+        BRIDGE_PROBE,
+        b"get",
+        b"()Ljava/lang/String;",
+        b"UnknownBridgeProbeMetadata",
+    );
     let attributed_jar = open(zip_of(&[
         (b"BridgeApi.class", BRIDGE_API),
         (b"BridgeProbe.class", &attributed_class),
@@ -7125,6 +7227,47 @@ fn bridge_admission_rejects_handlers_metadata_unwritable_targets_and_ambiguous_p
             .as_deref()
             .unwrap()
             .contains("metadata")
+    );
+
+    let bridge_only_deprecated =
+        add_deprecated_method_attribute(BRIDGE_PROBE, b"get", b"()Ljava/lang/Object;");
+    let bridge_only_deprecated_jar = open(zip_of(&[
+        (b"BridgeApi.class", BRIDGE_API),
+        (b"BridgeProbe.class", &bridge_only_deprecated),
+    ]));
+    let bridge_only_deprecated_report = bridge_class_source(
+        &bridge_only_deprecated_jar,
+        "BridgeProbe",
+        EnvironmentPolicy::PlainJar,
+        &RecoveryEvidenceRequest::essential(),
+    );
+    assert_eq!(bridge_only_deprecated_report.bridge_proofs.len(), 1);
+    assert!(!bridge_only_deprecated_report.bridge_proofs[0].admitted);
+    assert!(
+        bridge_only_deprecated_report.bridge_proofs[0]
+            .refusal
+            .as_deref()
+            .unwrap()
+            .contains("metadata")
+    );
+
+    let target_deprecated =
+        add_deprecated_method_attribute(BRIDGE_PROBE, b"get", b"()Ljava/lang/String;");
+    let target_deprecated_jar = open(zip_of(&[
+        (b"BridgeApi.class", BRIDGE_API),
+        (b"BridgeProbe.class", &target_deprecated),
+    ]));
+    let target_deprecated_report = bridge_class_source(
+        &target_deprecated_jar,
+        "BridgeProbe",
+        EnvironmentPolicy::PlainJar,
+        &RecoveryEvidenceRequest::essential(),
+    );
+    assert_eq!(target_deprecated_report.bridge_proofs.len(), 1);
+    assert!(
+        target_deprecated_report.bridge_proofs[0].admitted,
+        "target-only Deprecated must be admitted: {:?}",
+        target_deprecated_report.bridge_proofs[0].refusal
     );
 
     // These target modifiers remain on the source-level declaration and javac 23.0.1 --release 8

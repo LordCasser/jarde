@@ -119,7 +119,7 @@ fn analyze_target(
         descriptor: JvmBytes(descriptor.as_bytes().to_vec()),
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {

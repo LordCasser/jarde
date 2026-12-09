@@ -108,8 +108,7 @@ pub struct ClassSourceBridgeProof {
 
 /// Prepare the whole class-source bridge projection before its owner charges output and commits.
 /// The supplier exposes physical member facts only; Java owns the joins and the source explanation.
-#[doc(hidden)]
-pub fn stage_class_source_projections<M>(
+pub(crate) fn stage_class_source_projections<M>(
     proofs: &[ClassSourceBridgeProof],
     methods: &[M],
     method_facts: impl Fn(
@@ -133,26 +132,42 @@ pub fn stage_class_source_projections<M>(
         let [(bridge_index, bridge)] = bridge_matches.as_slice() else {
             return None;
         };
-        let target_matches: Vec<_> = methods
-            .iter()
-            .filter(|method| method_facts(method).1 == target)
-            .collect();
-        let [target_method] = target_matches.as_slice() else {
-            return None;
-        };
         let (bridge_record, _, bridge_name, bridge_descriptor) = method_facts(bridge);
-        let (target_record, _, target_name, target_descriptor) = method_facts(target_method);
-        staged.push((
-            *bridge_index,
-            format!(
-                "// jarde: projected bridge `{}` at physical method record {}: bridge@1 proved a pure call at BCI {} to source declaration `{}` at method record {}; the resolved erased contract lets javac regenerate the bridge",
-                crate::source_proof::member_label(bridge_name, bridge_descriptor),
-                bridge_record,
-                call_bci,
-                crate::source_proof::member_label(target_name, target_descriptor),
-                target_record,
-            ),
-        ));
+        if target.owner == proof.member.owner {
+            let target_matches: Vec<_> = methods
+                .iter()
+                .filter(|method| method_facts(method).1 == target)
+                .collect();
+            let [target_method] = target_matches.as_slice() else {
+                return None;
+            };
+            let (target_record, _, target_name, target_descriptor) = method_facts(target_method);
+            staged.push((
+                *bridge_index,
+                format!(
+                    "// jarde: projected bridge `{}` at physical method record {}: bridge@1 proved a pure call at BCI {} to source declaration `{}` at method record {}; the resolved erased contract lets javac regenerate the bridge",
+                    crate::source_proof::member_label(bridge_name, bridge_descriptor),
+                    bridge_record,
+                    call_bci,
+                    crate::source_proof::member_label(target_name, target_descriptor),
+                    target_record,
+                ),
+            ));
+        } else {
+            let target_name = jarde_reader::model::JvmString::from_mutf8(target.name.0.clone())?;
+            let target_descriptor =
+                jarde_reader::model::JvmString::from_mutf8(target.descriptor.0.clone())?;
+            staged.push((
+                *bridge_index,
+                format!(
+                    "// jarde: projected bridge `{}` at physical method record {}: bridge@1 proved a pure invokespecial visibility forward at BCI {} to inherited public declaration `{}`; the package-private superclass lets javac regenerate the bridge",
+                    crate::source_proof::member_label(bridge_name, bridge_descriptor),
+                    bridge_record,
+                    call_bci,
+                    crate::source_proof::member_label(&target_name, &target_descriptor),
+                ),
+            ));
+        }
     }
     Some(staged)
 }
@@ -554,16 +569,16 @@ fn forward_shape(
                 ),
             ));
         };
-        if let Some(previous) = parameter_casts.last() {
-            if parameter as u16 <= previous.0 {
-                return Err(Refusal::shape(
-                    "jre_bridge_cast_not_erasure",
-                    format!(
-                        "the cast at BCI {} casts parameter {parameter} out of the parameter order the erased signature declares, so it is not the narrowing a bridge writes before it forwards",
-                        next.bci()
-                    ),
-                ));
-            }
+        if let Some(previous) = parameter_casts.last()
+            && parameter as u16 <= previous.0
+        {
+            return Err(Refusal::shape(
+                "jre_bridge_cast_not_erasure",
+                format!(
+                    "the cast at BCI {} casts parameter {parameter} out of the parameter order the erased signature declares, so it is not the narrowing a bridge writes before it forwards",
+                    next.bci()
+                ),
+            ));
         }
         let Some(written) = next
             .writes()
@@ -833,37 +848,7 @@ pub struct BridgeRecord {
     pub refusal: Option<BridgeRefusal>,
 }
 
-/// One bounded, same-run bridge verdict for the class-source assembler.
-///
-/// This is an adapter handoff, not serialized recovery evidence. Its method identity and flags come
-/// from the same request that supplied the bridge plan; its target and verdict come from that plan.
-#[doc(hidden)]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClassSourceBridgeCandidate {
-    /// The physical method this same-run bridge conclusion belongs to, when the entry stated it.
-    pub member: Option<jarde_reader::model::PhysicalMethodId>,
-    /// The original declaration flags supplied to the bridge rule.
-    pub access_flags: Option<u16>,
-    /// Whether the same decoded `Code` facts declare exception handlers. Missing code is unknown,
-    /// so it conservatively refuses class-source admission.
-    pub has_exception_handlers: bool,
-    /// The symbolic invocation target proven by the bridge rule, when the shape has one.
-    pub target: Option<CallTarget>,
-    /// The call instruction's BCI in the bridge body, when the shape has one.
-    pub call_bci: Option<u32>,
-    /// The redundant return cast's BCI when `bridge@1` owns that cast.
-    pub cast_bci: Option<u32>,
-    /// The canonical parameter casts, in parameter order, when the shape narrows parameters.
-    pub parameter_casts: Vec<BridgeParameterCast>,
-    /// Whether the complete body satisfies the pure-forward shape.
-    pub pure_forward: bool,
-    /// Whether `bridge@1` presented the method as a forward under the supplied flags.
-    pub presented: bool,
-    /// The `bridge@1` refusal, when the shape or declaration precondition was not met.
-    pub refusal: Option<BridgeRefusal>,
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) observation: crate::observation::Token,
-}
+pub(crate) use crate::class_unit::sidecars::ClassSourceBridgeCandidate;
 
 impl BridgeRecord {
     /// Whether this body was presented as the forward its declaration states.

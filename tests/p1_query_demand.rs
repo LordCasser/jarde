@@ -832,9 +832,9 @@ fn a_small_resource_page_stops_before_the_containers_behind_it() {
     }
     let manifest_len = dense_manifest().len() as u64;
     assert_eq!(
-        usage.archive_entries, 5,
-        "the root container's four records are the directory this request validated, plus the \
-         one-record locator of the manifest's own read"
+        usage.archive_entries, 4,
+        "the root container's four records are the directory this request validated, and reading \
+         the manifest reuses that active container handle without rescanning"
     );
     assert_eq!(
         (usage.read_bytes, usage.entry_bytes),

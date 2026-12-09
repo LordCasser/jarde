@@ -436,12 +436,12 @@ fn assert_no_partial_body(outcome: OperationOutcome<ClassSourceReport>) {
         }
         OperationOutcome::Performed(report) => {
             for method in &report.methods {
-                if let ClassSourceOutcome::Recovered { report: body, .. } = &method.outcome {
-                    if !body.produced() {
-                        assert!(body.text.is_empty(), "stopped body has no text");
-                        assert!(body.source_map.is_empty(), "stopped body has no map");
-                        assert_eq!(body.content, RecoveryContent::NotProduced);
-                    }
+                if let ClassSourceOutcome::Recovered { report: body, .. } = &method.outcome
+                    && !body.produced()
+                {
+                    assert!(body.text.is_empty(), "stopped body has no text");
+                    assert!(body.source_map.is_empty(), "stopped body has no map");
+                    assert_eq!(body.content, RecoveryContent::NotProduced);
                 }
             }
             if matches!(&report.execution, ExecutionReport::Cancelled { .. }) {

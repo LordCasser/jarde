@@ -74,7 +74,8 @@
 //! [`Budget`]'s own [`Budget::usage`] stays what it always was — the usage of *that* budget's work.
 
 use crate::budget::{
-    Budget, BudgetDimension, CancellationToken, CountedBudgetDimension, Limits, UsageSnapshot,
+    Budget, BudgetDimension, CancellationToken, CountedBudgetDimension, Deadline, Limits,
+    UsageSnapshot,
 };
 use crate::error::{Error, Result};
 use crate::model::TerminationReason;
@@ -375,6 +376,8 @@ struct LedgerShared {
     /// The instant the operation's clock started: the entry budget's own start, so the deadline
     /// covers discovery, waiting and delivery alike.
     started_at: Instant,
+    /// Precomputed three-state deadline derived once from `started_at` and `limits.elapsed_millis`.
+    deadline: Deadline,
     /// The entry budget's cancellation token, so a caller that cancels the request stops every
     /// worker of the operation through the handle it already holds.
     cancellation: CancellationToken,
@@ -513,16 +516,46 @@ impl OperationLedger {
     /// therefore starts from **that ledger's whole total**, not from the entry budget's own usage:
     /// otherwise a second operation on one request would be handed the same quota twice.
     pub fn new(entry: &Budget) -> Self {
+        Self::build(entry, false)
+    }
+
+    /// Builds a ledger starting from `entry`'s baseline usage and clock, but with its own internal
+    /// stop token instead of mutating `entry`'s caller-owned [`CancellationToken`] on budget stops.
+    ///
+    /// Workers still observe caller cancellation through their own `Budget::with_cancellation_token`
+    /// while budget stops inside this parallel operation cannot cancel subsequent caller-level
+    /// delivery charges on `entry`.
+    pub fn new_isolated(entry: &Budget) -> Self {
+        Self::build(entry, true)
+    }
+
+    fn build(entry: &Budget, isolated_stop: bool) -> Self {
         let (baseline, started_at, cancellation) = match entry.ledger() {
             Some(previous) => (
                 previous.shared.snapshot(),
                 previous.shared.started_at,
-                previous.shared.cancellation.clone(),
+                if isolated_stop {
+                    let token = CancellationToken::new();
+                    if previous.shared.cancellation.is_cancelled() {
+                        token.cancel();
+                    }
+                    token
+                } else {
+                    previous.shared.cancellation.clone()
+                },
             ),
             None => (
                 entry.usage(),
                 entry.started_at(),
-                entry.cancellation_token(),
+                if isolated_stop {
+                    let token = CancellationToken::new();
+                    if entry.cancellation_token().is_cancelled() {
+                        token.cancel();
+                    }
+                    token
+                } else {
+                    entry.cancellation_token()
+                },
             ),
         };
         // `elapsed_millis` is a reading of the operation's clock, and the operation's clock is what
@@ -533,10 +566,13 @@ impl OperationLedger {
         for dimension in CountedBudgetDimension::ALL {
             totals[dimension_index(dimension)] = Counter::holding(start.counted_usage(dimension));
         }
+        let limits = entry.limits().clone();
+        let deadline = Deadline::from_start(started_at, limits.elapsed_millis);
         Self {
             shared: Arc::new(LedgerShared {
-                limits: entry.limits().clone(),
+                limits,
                 started_at,
+                deadline,
                 cancellation,
                 // The depth marks the operation starts from are the entry budget's own: a container
                 // nesting the entry accepted is part of the total this operation reports, exactly as
@@ -565,6 +601,44 @@ impl OperationLedger {
         self
     }
 
+    /// Whether the operation has already observed a stop or cancellation token.
+    ///
+    /// Lock-free and read-only: [`LedgerShared::record`] always cancels `shared.cancellation`
+    /// atomically alongside recording any [`BulkStop`], so this covers every recorded stop as well
+    /// as direct caller cancellation without mutating shared state.
+    pub fn is_stopped(&self) -> bool {
+        self.shared.cancellation.is_cancelled()
+    }
+
+    pub(crate) fn has_observer(&self) -> bool {
+        self.observer.is_some()
+    }
+
+    pub(crate) fn deadline(&self) -> Deadline {
+        self.shared.deadline
+    }
+
+    pub(crate) fn record_cancelled_and_err(&self) -> Error {
+        self.shared.record(BulkStop {
+            owner: None,
+            kind: BulkStopKind::Cancelled,
+            dimension: None,
+        });
+        cancelled()
+    }
+
+    pub(crate) fn check_elapsed_at(&self, now: Instant) -> Result<()> {
+        if let Err(err) = self.shared.deadline.check_at(self.shared.started_at, now) {
+            self.shared.record(BulkStop {
+                owner: None,
+                kind: BulkStopKind::Budget,
+                dimension: Some(BudgetDimension::ElapsedMillis),
+            });
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// The operation-level checks every entry runs before it does anything: cancellation, then the
     /// deadline. Both belong to the operation, and both are what a worker has to observe.
     ///
@@ -574,44 +648,26 @@ impl OperationLedger {
     /// needs the operation's single record to be written once.
     fn checkpoint(&self) -> Result<()> {
         if self.shared.cancellation.is_cancelled() {
-            self.shared.record(BulkStop {
-                owner: None,
-                kind: BulkStopKind::Cancelled,
-                dimension: None,
-            });
-            return Err(cancelled());
+            return Err(self.record_cancelled_and_err());
         }
-        let elapsed = elapsed_millis(self.shared.started_at);
-        if elapsed >= self.shared.limits.elapsed_millis {
-            self.shared.record(BulkStop {
-                owner: None,
-                kind: BulkStopKind::Budget,
-                dimension: Some(BudgetDimension::ElapsedMillis),
-            });
-            return Err(Error::BudgetExceeded {
-                dimension: BudgetDimension::ElapsedMillis,
-                limit: self.shared.limits.elapsed_millis,
-                consumed: elapsed,
-                requested: 0,
-            });
+        if matches!(self.shared.deadline, Deadline::Unlimited) {
+            return Ok(());
         }
-        Ok(())
+        self.check_elapsed_at(Instant::now())
     }
 
-    /// One charge: the total's own admission of `dimension`, then the owner's share of it.
+    /// Unobserved admission + owner-share booking immediately after [`Budget::poll`] has already
+    /// checked cancellation and both deadlines.
     ///
-    /// The admission is one atomic exchange on that dimension's counter, so two workers charging it
-    /// at the same instant cannot both see room for the same unit. The owner's share is booked after
-    /// it and cannot wrap: an owner's share is never above the total's — every charge does both in
-    /// this order and nothing else moves either counter — and the total was just bounded by the
-    /// limit, which is a `u64`.
-    fn charge_entry(
+    /// Only invoked by [`Budget::charge`] when `!self.has_observer()`, eliminating the redundant
+    /// checkpoint clock read while keeping the exact same atomic admission, stop recording and
+    /// owner-share booking as [`Self::charge_entry`].
+    pub(crate) fn charge_after_poll(
         &self,
         owner: UsageOwner,
         dimension: CountedBudgetDimension,
         requested: u64,
     ) -> Result<()> {
-        self.checkpoint()?;
         let limit = self.shared.limits.counted_limit(dimension);
         let (admitted, consumed) =
             self.shared.totals[dimension_index(dimension)].admit(requested, limit);
@@ -635,12 +691,40 @@ impl OperationLedger {
         Ok(())
     }
 
-    /// One depth observation.
+    /// One charge: the total's own admission of `dimension`, then the owner's share of it.
     ///
-    /// A refusal here records nothing: a container deeper than the operation allows fails *that
-    /// container's* traversal, so recording it would publish a stop the operation did not take.
-    fn depth_entry(&self, owner: UsageOwner, depth: u64, high_water: HighWater) -> Result<()> {
+    /// The admission is one atomic exchange on that dimension's counter, so two workers charging it
+    /// at the same instant cannot both see room for the same unit. The owner's share is booked after
+    /// it and cannot wrap: an owner's share is never above the total's — every charge does both in
+    /// this order and nothing else moves either counter — and the total was just bounded by the
+    /// limit, which is a `u64`.
+    fn charge_entry(
+        &self,
+        owner: UsageOwner,
+        dimension: CountedBudgetDimension,
+        requested: u64,
+    ) -> Result<()> {
         self.checkpoint()?;
+        self.charge_after_poll(owner, dimension, requested)
+    }
+
+    pub(crate) fn check_nested_depth_after_poll(
+        &self,
+        owner: UsageOwner,
+        depth: u64,
+    ) -> Result<()> {
+        self.depth_after_poll(owner, depth, HighWater::Nested)
+    }
+
+    pub(crate) fn observe_dependency_depth_after_poll(
+        &self,
+        owner: UsageOwner,
+        depth: u64,
+    ) -> Result<()> {
+        self.depth_after_poll(owner, depth, HighWater::Dependency)
+    }
+
+    fn depth_after_poll(&self, owner: UsageOwner, depth: u64, high_water: HighWater) -> Result<()> {
         let (limit, dimension) = match high_water {
             HighWater::Nested => (
                 self.shared.limits.nested_depth,
@@ -674,22 +758,21 @@ impl OperationLedger {
         Ok(())
     }
 
-    /// One "would this fit" probe: the same arithmetic a charge runs, read-only.
+    /// One depth observation.
     ///
-    /// A probe refuses no work, so it records no stop and changes nothing.
-    fn probe_entry(&self, dimension: CountedBudgetDimension, requested: u64) -> Result<()> {
-        if self.shared.cancellation.is_cancelled() {
-            return Err(cancelled());
-        }
-        let elapsed = elapsed_millis(self.shared.started_at);
-        if elapsed >= self.shared.limits.elapsed_millis {
-            return Err(Error::BudgetExceeded {
-                dimension: BudgetDimension::ElapsedMillis,
-                limit: self.shared.limits.elapsed_millis,
-                consumed: elapsed,
-                requested: 0,
-            });
-        }
+    /// A refusal here records nothing: a container deeper than the operation allows fails *that
+    /// container's* traversal, so recording it would publish a stop the operation did not take.
+    fn depth_entry(&self, owner: UsageOwner, depth: u64, high_water: HighWater) -> Result<()> {
+        self.checkpoint()?;
+        self.depth_after_poll(owner, depth, high_water)
+    }
+
+    /// Unobserved read-only headroom probe immediately after [`Budget::poll`].
+    pub(crate) fn probe_after_poll(
+        &self,
+        dimension: CountedBudgetDimension,
+        requested: u64,
+    ) -> Result<()> {
         let limit = self.shared.limits.counted_limit(dimension);
         let consumed = self.shared.total(dimension);
         match consumed.checked_add(requested) {
@@ -701,6 +784,21 @@ impl OperationLedger {
                 requested,
             }),
         }
+    }
+
+    /// One "would this fit" probe: the same arithmetic a charge runs, read-only.
+    ///
+    /// A probe refuses no work, so it records no stop and changes nothing.
+    fn probe_entry(&self, dimension: CountedBudgetDimension, requested: u64) -> Result<()> {
+        if self.shared.cancellation.is_cancelled() {
+            return Err(cancelled());
+        }
+        if !matches!(self.shared.deadline, Deadline::Unlimited) {
+            self.shared
+                .deadline
+                .check_at(self.shared.started_at, Instant::now())?;
+        }
+        self.probe_after_poll(dimension, requested)
     }
 
     /// Runs one entry into the total, reporting it to the observer this ledger was given.

@@ -258,10 +258,10 @@ pub(super) fn place_finally_copy(
         let block = facts
             .block_of(cursor)
             .ok_or(TwrFailure::Proof((Unproven::FinallyCopy, cursor)))?;
-        match facts.view.successor_ids(&block).as_slice() {
+        match facts.view.successor_ids(block).as_slice() {
             [only] => only.bci(),
             [] => facts
-                .in_block(&block)
+                .in_block(block)
                 .iter()
                 .map(|instruction| instruction.bci())
                 .find(|bci| *bci >= transfer_end)
@@ -847,10 +847,12 @@ fn paid_phi(
     Ok(Some((value, inputs)))
 }
 
+type InstructionEffectFlags = BTreeMap<u32, (bool, bool)>;
+
 fn effect_index(
     facts: &mut Facts<'_>,
     at: u32,
-) -> Result<Option<BTreeMap<u32, (bool, bool)>>, StopReason> {
+) -> Result<Option<InstructionEffectFlags>, StopReason> {
     let count = facts.ssa.effects().instructions().len();
     for _ in 0..count {
         facts.charge(at)?;
@@ -1024,23 +1026,16 @@ fn local_increment_loop_paid(
         shape.exit_return,
         shape.cleanup,
         carry_value,
-    )? || !saved_return_chain(
-        facts,
-        shape.save,
-        shape.saved_load,
-        shape.returns,
-        shape.saved,
-        &shape.return_block,
-        shape.start,
-        shape.end,
-    )? || !caught_rethrow(
-        facts,
-        shape.store,
-        shape.reload,
-        shape.throw_bci,
-        shape.caught,
-        &shape.handler,
-    )? {
+    )? || !saved_return_chain(facts, shape)?
+        || !caught_rethrow(
+            facts,
+            shape.store,
+            shape.reload,
+            shape.throw_bci,
+            shape.caught,
+            &shape.handler,
+        )?
+    {
         return Ok(None);
     }
     let edges: Vec<(CanonicalBlockId, CanonicalBlockId, CanonicalEdgeKind)> = facts
@@ -1260,14 +1255,15 @@ fn exit_returns_phi(
 
 fn saved_return_chain(
     facts: &mut Facts<'_>,
-    save: u32,
-    load: u32,
-    returns: u32,
-    slot: u16,
-    return_block: &CanonicalBlockId,
-    start: u32,
-    end: u32,
+    shape: &LocalIncrementLoopGeometry,
 ) -> Result<bool, StopReason> {
+    let save = shape.save;
+    let load = shape.saved_load;
+    let returns = shape.returns;
+    let slot = shape.saved;
+    let return_block = &shape.return_block;
+    let start = shape.start;
+    let end = shape.end;
     facts.charge(save)?;
     let Some(written) = local_write(facts, save, slot) else {
         return Ok(false);
@@ -2980,10 +2976,10 @@ pub(super) fn prove_nested_return_finally(
         join: None,
         enclosing: None,
         finally_fallthrough: None,
-        nested_finally: Some(NestedFinallyCleanup {
+        nested_finally: Some(NestedFinallyCleanup::InnerTry(NestedInnerFinally {
             inner_body: (inner.start_bci, inner.end_bci),
             normal_cleanup,
-        }),
+        })),
         facts: facts_read,
     }))
 }
@@ -6487,8 +6483,8 @@ struct FlagCleanupGuard {
     field: (JvmBytes, JvmBytes, JvmBytes),
     /// The class the tail allocates.
     class: jarde_reader::model::JvmBytes,
-    /// The message constant the tail passes the constructor.
-    message: String,
+    /// The message constant the tail passes the constructor, with exact JVM UTF-16 units.
+    message: jarde_reader::model::JvmString,
 }
 
 fn flag_cleanup_copy(
@@ -8216,114 +8212,6 @@ fn shared_cleanup_copies(
     Ok(true)
 }
 
-/// Preserve the older boolean-field certificate as its own narrow copy proof.
-fn boolean_join_cleanup(
-    facts: &mut Facts<'_>,
-    first: u32,
-    second: u32,
-    third: u32,
-) -> Result<Option<[(u32, u32); 3]>, StopReason> {
-    let mut copies = [(0, 0); 3];
-    for (index, at) in [first, second, third].into_iter().enumerate() {
-        let (Some(push), Some(write)) = (
-            facts.next_bci(at),
-            facts.next_bci(at).and_then(|bci| facts.next_bci(bci)),
-        ) else {
-            return Ok(None);
-        };
-        copies[index] = (at, write);
-        if facts
-            .step(at)
-            .is_none_or(|step| step.instruction.opcode() != 0x2a)
-            || facts
-                .step(push)
-                .is_none_or(|step| step.instruction.opcode() != 0x04)
-            || facts
-                .step(write)
-                .is_none_or(|step| step.instruction.opcode() != 0xb5)
-        {
-            return Ok(None);
-        }
-    }
-    let Some(Operation::Field {
-        access: crate::facts::FieldAccess::Write,
-        is_static: false,
-        descriptor,
-        ..
-    }) = facts.op(copies[0].1)
-    else {
-        return Ok(None);
-    };
-    if descriptor.0.as_slice() != b"Z"
-        || !copies
-            .iter()
-            .all(|&(_, write)| facts.op(write) == facts.op(copies[0].1))
-    {
-        return Ok(None);
-    }
-    for &(load, write) in &copies {
-        let push = facts.next_bci(load).unwrap();
-        let (Some(receiver), Some(constant), Some(store)) =
-            (facts.step(load), facts.step(push), facts.step(write))
-        else {
-            return Ok(None);
-        };
-        let reads = receiver.instruction.reads();
-        let receiver_outputs: Vec<_> = receiver
-            .instruction
-            .writes()
-            .iter()
-            .filter(|(slot, _)| matches!(slot, Slot::Stack(_)))
-            .collect();
-        let constant_outputs: Vec<_> = constant
-            .instruction
-            .writes()
-            .iter()
-            .filter(|(slot, _)| matches!(slot, Slot::Stack(_)))
-            .collect();
-        let operands = stack_operands(store.instruction);
-        if facts.op(load) != Some(&Operation::Load { slot: 0 })
-            || facts.op(push) != Some(&Operation::Push(crate::facts::ConstantValue::Int(1)))
-            || reads.len() != 1
-            || reads[0].0 != Slot::Local(0)
-            || !matches!(
-                facts.ssa.value(facts.resolve(reads[0].1)).def(),
-                Definition::Entry {
-                    slot: Slot::Local(0),
-                    ..
-                }
-            )
-            || receiver_outputs.len() != 1
-            || constant_outputs.len() != 1
-            || operands.len() != 2
-            || !operands
-                .iter()
-                .any(|(_, value)| facts.same(*value, receiver_outputs[0].1))
-            || !operands
-                .iter()
-                .any(|(_, value)| facts.same(*value, constant_outputs[0].1))
-        {
-            return Ok(None);
-        }
-        for output in [receiver_outputs[0].1, constant_outputs[0].1] {
-            let mut uses = 0;
-            for bci in facts.order.clone() {
-                facts.charge(bci)?;
-                if let Some(step) = facts.step(bci) {
-                    uses += stack_operands(step.instruction)
-                        .iter()
-                        .filter(|(_, value)| facts.same(*value, output))
-                        .count();
-                }
-            }
-            if uses != 1 {
-                return Ok(None);
-            }
-        }
-    }
-    Ok(Some(copies))
-}
-
 /// The exact Java 8 empty-catch lowering has two *same-range* rows. Its catch store is only
 /// the parameter binding; all three cleanup calls are outside both rows. Prove the entire
 /// method shape so no edge can enter a hidden copy or skip the one shared return.
@@ -9876,69 +9764,6 @@ pub(super) fn prove_nested_join_finally(
     }))
 }
 
-/// The fixed Test3 copies each load the same method-entry ClassNode and invoke its void unload.
-/// Verify the receiver of every call through SSA, rather than equating only the call symbols.
-fn entry_unload_cleanup(
-    facts: &mut Facts<'_>,
-    first: u32,
-    second: u32,
-    third: u32,
-) -> Result<Option<[(u32, u32); 3]>, StopReason> {
-    let mut copies = [(0, 0); 3];
-    for (index, load) in [first, second, third].into_iter().enumerate() {
-        let Some(invoke) = facts.next_bci(load) else {
-            return Ok(None);
-        };
-        facts.charge(load)?;
-        facts.charge(invoke)?;
-        let (Some(receiver), Some(call)) = (facts.step(load), facts.step(invoke)) else {
-            return Ok(None);
-        };
-        let [(Slot::Local(0), entry)] = receiver.instruction.reads() else {
-            return Ok(None);
-        };
-        let [(Slot::Stack(_), produced)] = receiver.instruction.writes() else {
-            return Ok(None);
-        };
-        let operands = stack_operands(call.instruction);
-        let mut consumers = 0;
-        for index in 0..facts.order.len() {
-            let bci = facts.order[index];
-            facts.charge(bci)?;
-            if facts.step(bci).is_some_and(|step| {
-                stack_operands(step.instruction)
-                    .iter()
-                    .any(|(_, value)| facts.same(*value, *produced))
-            }) {
-                consumers += 1;
-            }
-        }
-        if facts.op(load) != Some(&Operation::Load { slot: 0 })
-            || receiver.instruction.opcode() != 0x2a
-            || !matches!(
-                facts.ssa.value(facts.resolve(*entry)).def(),
-                Definition::Entry {
-                    slot: Slot::Local(0),
-                    ..
-                }
-            )
-            || !matches!(facts.op(invoke), Some(Operation::Invoke(target))
-                if target.kind() == InvokeKind::Virtual
-                    && target.owner() == "jadx/core/dex/nodes/ClassNode"
-                    && target.name() == "unload"
-                    && target.descriptor() == "()V")
-            || !call.instruction.writes().is_empty()
-            || operands.len() != 1
-            || !facts.same(*produced, operands[0].1)
-            || consumers != 1
-        {
-            return Ok(None);
-        }
-        copies[index] = (load, invoke);
-    }
-    Ok(Some(copies))
-}
-
 /// The Test7 cleanup is one instance-int increment through the method-entry receiver: each of the
 /// three copies loads slot 0, dups it, reads the same instance `int` field, pushes one
 /// `Int(n)` — any constant the decode normalized, not just `1` — adds it with `iadd` and writes
@@ -10333,35 +10158,1381 @@ fn shared_joined_boolean_value(
     Ok(Some([first_save, second_save]))
 }
 
+/// Bounded straight-line cleanup isomorphism proof for `SharedFinally`.
+///
+/// Extracts the three straight-line cleanup instruction runs inside `normal_block`, `catch_block`,
+/// and `handler_block` (ending immediately before the two normal transfers and the handler's
+/// `load primary; athrow`), and proves that all three runs execute the exact same sequence of
+/// straight-line operations over isomorphic stack dataflow with net stack delta 0 and SSA-invariant
+/// pre-try local reads (or intra-copy temporary locals). Never admits reads or writes of the catch
+/// parameter or the catch-all handler's primary exception slot.
+fn straight_line_isomorphic_cleanup(
+    facts: &mut Facts<'_>,
+    starts: [u32; 3],
+    try_start: u32,
+    catch_parameter: u16,
+    handler_bci: u32,
+    primary_slot: u16,
+) -> Result<Option<[(u32, u32); 3]>, StopReason> {
+    const MAX_CLEANUP_STEPS: usize = 64;
+
+    let [first, second, third] = starts;
+    let (Some(normal_block), Some(catch_block), Some(handler_block)) = (
+        facts.block_of(first).cloned(),
+        facts.block_of(second).cloned(),
+        facts.block_at(handler_bci),
+    ) else {
+        return Ok(None);
+    };
+
+    let normal_tail: Vec<u32> = facts
+        .in_block(&normal_block)
+        .iter()
+        .map(|step| step.bci())
+        .filter(|bci| *bci >= first)
+        .collect();
+    let catch_tail: Vec<u32> = facts
+        .in_block(&catch_block)
+        .iter()
+        .map(|step| step.bci())
+        .filter(|bci| *bci >= second)
+        .collect();
+    let handler_tail: Vec<u32> = facts
+        .in_block(&handler_block)
+        .iter()
+        .map(|step| step.bci())
+        .filter(|bci| *bci >= third)
+        .collect();
+
+    // Normal/catch tails must end in `Transfer`; handler tail must end in `Load primary; Throw`.
+    let (Some(&first_transfer), Some(&second_transfer)) = (normal_tail.last(), catch_tail.last())
+    else {
+        return Ok(None);
+    };
+    if normal_tail.len() < 2
+        || catch_tail.len() < 2
+        || handler_tail.len() < 3
+        || facts.op(first_transfer) != Some(&Operation::Transfer)
+        || facts.op(second_transfer) != Some(&Operation::Transfer)
+    {
+        return Ok(None);
+    }
+    let primary_load = handler_tail[handler_tail.len() - 2];
+    let rethrow = handler_tail[handler_tail.len() - 1];
+    if facts.op(primary_load) != Some(&Operation::Load { slot: primary_slot })
+        || facts.op(rethrow) != Some(&Operation::Throw)
+    {
+        return Ok(None);
+    }
+
+    let seqs = [
+        &normal_tail[..normal_tail.len() - 1],
+        &catch_tail[..catch_tail.len() - 1],
+        &handler_tail[..handler_tail.len() - 2],
+    ];
+    let len = seqs[0].len();
+    if len == 0 || len > MAX_CLEANUP_STEPS || seqs[1].len() != len || seqs[2].len() != len {
+        return Ok(None);
+    }
+
+    let is_pre_try_def = |def: &Definition| -> bool {
+        match def {
+            Definition::Entry { .. } => true,
+            Definition::Instruction { bci, .. } => *bci < try_start,
+            Definition::Phi { block, .. } => block.bci() < try_start,
+            Definition::Caught { .. } => false,
+        }
+    };
+
+    let mut stack_producers: [BTreeMap<ValueId, (usize, usize)>; 3] = Default::default();
+    let mut live_stack: [BTreeMap<u32, (usize, usize)>; 3] = Default::default();
+    let mut local_writers: [BTreeMap<u16, (usize, ValueId)>; 3] = Default::default();
+
+    let [seq0, seq1, seq2] = &seqs;
+    for (step_idx, ((&bci0, &bci1), &bci2)) in seq0
+        .iter()
+        .zip(seq1.iter())
+        .zip(seq2.iter())
+        .enumerate()
+        .take(len)
+    {
+        let bcis = [bci0, bci1, bci2];
+        for bci in bcis {
+            facts.charge(bci)?;
+        }
+        let (Some(op0), Some(op1), Some(op2)) =
+            (facts.op(bcis[0]), facts.op(bcis[1]), facts.op(bcis[2]))
+        else {
+            return Ok(None);
+        };
+        if op0 != op1 || op1 != op2 {
+            return Ok(None);
+        }
+        let (Some(s0), Some(s1), Some(s2)) = (
+            facts.step(bcis[0]),
+            facts.step(bcis[1]),
+            facts.step(bcis[2]),
+        ) else {
+            return Ok(None);
+        };
+        let steps = [s0.instruction, s1.instruction, s2.instruction];
+        match op0 {
+            Operation::Comparison { .. }
+            | Operation::Switch { .. }
+            | Operation::Transfer
+            | Operation::Monitor { .. }
+            | Operation::Throw
+            | Operation::Return => return Ok(None),
+            Operation::Other => {
+                let opcode = steps[0].opcode();
+                if !matches!(opcode, 0x57 | 0x58)
+                    || steps[1].opcode() != opcode
+                    || steps[2].opcode() != opcode
+                {
+                    return Ok(None);
+                }
+            }
+            _ => {}
+        }
+
+        // Verify local reads across all three copies: either written by the same intra-copy step,
+        // or resolved to the exact same pre-try SSA value (never catch_parameter / primary_slot).
+        let local_reads: [Vec<(u16, ValueId)>; 3] = std::array::from_fn(|c| {
+            let mut reads: Vec<(u16, ValueId)> = steps[c]
+                .reads()
+                .iter()
+                .filter_map(|(slot, value)| match slot {
+                    Slot::Local(slot) => Some((*slot, *value)),
+                    Slot::Stack(_) => None,
+                })
+                .collect();
+            reads.sort_by_key(|(slot, _)| *slot);
+            reads
+        });
+        if local_reads[0].len() != local_reads[1].len()
+            || local_reads[1].len() != local_reads[2].len()
+        {
+            return Ok(None);
+        }
+        for ((&(slot0, val0), &(slot1, val1)), &(slot2, val2)) in local_reads[0]
+            .iter()
+            .zip(local_reads[1].iter())
+            .zip(local_reads[2].iter())
+        {
+            if slot0 != slot1 || slot1 != slot2 || slot0 == catch_parameter || slot0 == primary_slot
+            {
+                return Ok(None);
+            }
+            match (
+                local_writers[0].get(&slot0),
+                local_writers[1].get(&slot0),
+                local_writers[2].get(&slot0),
+            ) {
+                (Some(&(w0, wv0)), Some(&(w1, wv1)), Some(&(w2, wv2))) => {
+                    if w0 != w1
+                        || w1 != w2
+                        || !facts.same(val0, wv0)
+                        || !facts.same(val1, wv1)
+                        || !facts.same(val2, wv2)
+                    {
+                        return Ok(None);
+                    }
+                }
+                (None, None, None) => {
+                    if !facts.same(val0, val1) || !facts.same(val1, val2) {
+                        return Ok(None);
+                    }
+                    let def = facts.ssa.value(facts.resolve(val0)).def();
+                    if !is_pre_try_def(def) {
+                        return Ok(None);
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        // Verify stack operands are isomorphic and originate strictly within each copy.
+        let s_reads: [Vec<(Slot, ValueId)>; 3] = std::array::from_fn(|c| stack_operands(steps[c]));
+        if s_reads[0].len() != s_reads[1].len() || s_reads[1].len() != s_reads[2].len() {
+            return Ok(None);
+        }
+        for ((&(slot0, val0), &(slot1, val1)), &(slot2, val2)) in s_reads[0]
+            .iter()
+            .zip(s_reads[1].iter())
+            .zip(s_reads[2].iter())
+        {
+            let Slot::Stack(depth) = slot0 else {
+                return Ok(None);
+            };
+            if slot1 != Slot::Stack(depth) || slot2 != Slot::Stack(depth) {
+                return Ok(None);
+            }
+            let origins = [
+                stack_producers[0].get(&facts.resolve(val0)).copied(),
+                stack_producers[1].get(&facts.resolve(val1)).copied(),
+                stack_producers[2].get(&facts.resolve(val2)).copied(),
+            ];
+            let live_origins = [
+                live_stack[0].remove(&depth),
+                live_stack[1].remove(&depth),
+                live_stack[2].remove(&depth),
+            ];
+            let [Some(o0), Some(o1), Some(o2)] = origins else {
+                return Ok(None);
+            };
+            if o0 != o1
+                || o1 != o2
+                || live_origins[0] != Some(o0)
+                || live_origins[1] != Some(o1)
+                || live_origins[2] != Some(o2)
+            {
+                return Ok(None);
+            }
+        }
+
+        // Record stack writes and local writes across all three copies.
+        let is_ctor_init = matches!(
+            op0,
+            Operation::Invoke(target)
+                if target.kind() == InvokeKind::Special && target.name() == "<init>"
+        );
+        let s_writes: [Vec<(u32, ValueId)>; 3] = std::array::from_fn(|c| {
+            let mut writes: Vec<(u32, ValueId)> = steps[c]
+                .writes()
+                .iter()
+                .filter_map(|(slot, value)| match slot {
+                    Slot::Stack(depth) => Some((*depth, *value)),
+                    Slot::Local(_) => None,
+                })
+                .collect();
+            writes.sort_by_key(|(depth, _)| *depth);
+            writes
+        });
+        if s_writes[0].len() != s_writes[1].len() || s_writes[1].len() != s_writes[2].len() {
+            return Ok(None);
+        }
+        for (ord, ((&(depth0, wv0), &(depth1, wv1)), &(depth2, wv2))) in s_writes[0]
+            .iter()
+            .zip(s_writes[1].iter())
+            .zip(s_writes[2].iter())
+            .enumerate()
+        {
+            if depth1 != depth0 || depth2 != depth0 {
+                return Ok(None);
+            }
+            for (c, wv) in [wv0, wv1, wv2].into_iter().enumerate() {
+                let resolved = facts.resolve(wv);
+                stack_producers[c].insert(resolved, (step_idx, ord));
+                if live_stack[c].insert(depth0, (step_idx, ord)).is_some() && !is_ctor_init {
+                    return Ok(None);
+                }
+            }
+        }
+
+        let local_writes: [Vec<(u16, ValueId)>; 3] = std::array::from_fn(|c| {
+            let mut writes: Vec<(u16, ValueId)> = steps[c]
+                .writes()
+                .iter()
+                .filter_map(|(slot, value)| match slot {
+                    Slot::Local(slot) => Some((*slot, *value)),
+                    Slot::Stack(_) => None,
+                })
+                .collect();
+            writes.sort_by_key(|(slot, _)| *slot);
+            writes
+        });
+        if local_writes[0].len() != local_writes[1].len()
+            || local_writes[1].len() != local_writes[2].len()
+        {
+            return Ok(None);
+        }
+        for ((&(slot0, wv0), &(slot1, wv1)), &(slot2, wv2)) in local_writes[0]
+            .iter()
+            .zip(local_writes[1].iter())
+            .zip(local_writes[2].iter())
+        {
+            if slot1 != slot0 || slot2 != slot0 || slot0 == catch_parameter || slot0 == primary_slot
+            {
+                return Ok(None);
+            }
+            for (c, wv) in [wv0, wv1, wv2].into_iter().enumerate() {
+                local_writers[c].insert(slot0, (step_idx, wv));
+            }
+        }
+    }
+
+    if live_stack.iter().any(|stack| !stack.is_empty()) {
+        return Ok(None);
+    }
+
+    Ok(Some([
+        (first, *seqs[0].last().unwrap()),
+        (second, *seqs[1].last().unwrap()),
+        (third, *seqs[2].last().unwrap()),
+    ]))
+}
+
+/// Pairwise straight-line cleanup isomorphism proof between one exit copy (`copy_bcis`) and the
+/// exceptional `finally` handler cleanup (`handler_bcis`).
+///
+/// Proves that both runs execute the exact same sequence of straight-line operations over
+/// isomorphic intra-copy stack dataflow with net stack delta 0. Local reads must either consume an
+/// earlier write from the same intra-copy step, read an identical SSA value defined before
+/// `try_start`, or (for an outer local mutated inside the `try`/`catch`) read a local slot that is
+/// already defined before `try_start` and never holds a caught exception. Never admits reads or
+/// writes of `catch_parameter`, `primary_slot`, or any saved-return temporary slot.
+#[allow(clippy::too_many_arguments)]
+fn cleanup_copy_matches_handler(
+    facts: &mut Facts<'_>,
+    copy_bcis: &[u32],
+    handler_bcis: &[u32],
+    try_start: u32,
+    catch_parameter: u16,
+    primary_slot: u16,
+    forbidden_slot: Option<u16>,
+    pre_try_defined: &BTreeSet<u16>,
+    mutated_in_construct: &BTreeSet<u16>,
+) -> Result<bool, StopReason> {
+    const MAX_CLEANUP_STEPS: usize = 64;
+
+    let len = handler_bcis.len();
+    if len == 0 || len > MAX_CLEANUP_STEPS || copy_bcis.len() != len {
+        return Ok(false);
+    }
+    let is_pre_try_def = |def: &Definition| -> bool {
+        match def {
+            Definition::Entry { .. } => true,
+            Definition::Instruction { bci, .. } => *bci < try_start,
+            Definition::Phi { block, .. } => block.bci() < try_start,
+            Definition::Caught { .. } => false,
+        }
+    };
+    let is_forbidden = |slot: u16| -> bool {
+        slot == catch_parameter || slot == primary_slot || forbidden_slot == Some(slot)
+    };
+
+    let mut stack_producers: [BTreeMap<ValueId, (usize, usize)>; 2] = Default::default();
+    let mut live_stack: [BTreeMap<u32, (usize, usize)>; 2] = Default::default();
+    let mut local_writers: [BTreeMap<u16, (usize, ValueId)>; 2] = Default::default();
+
+    for (step_idx, (&bci0, &bci1)) in copy_bcis.iter().zip(handler_bcis.iter()).enumerate() {
+        facts.charge(bci0)?;
+        facts.charge(bci1)?;
+        let (Some(op0), Some(op1)) = (facts.op(bci0), facts.op(bci1)) else {
+            return Ok(false);
+        };
+        if op0 != op1 {
+            return Ok(false);
+        }
+        let (Some(s0), Some(s1)) = (facts.step(bci0), facts.step(bci1)) else {
+            return Ok(false);
+        };
+        let steps = [s0.instruction, s1.instruction];
+        match op0 {
+            Operation::Comparison { .. }
+            | Operation::Switch { .. }
+            | Operation::Transfer
+            | Operation::Monitor { .. }
+            | Operation::Throw
+            | Operation::Return => return Ok(false),
+            Operation::Other => {
+                let opcode = steps[0].opcode();
+                if !matches!(opcode, 0x57 | 0x58) || steps[1].opcode() != opcode {
+                    return Ok(false);
+                }
+            }
+            _ => {}
+        }
+
+        // Local reads: identical slot; either written by the same intra-copy step, or an invariant
+        // pre-try value, or an outer local defined before `try_start` and mutated inside `try`/`catch`.
+        let local_reads: [Vec<(u16, ValueId)>; 2] = std::array::from_fn(|c| {
+            let mut reads: Vec<(u16, ValueId)> = steps[c]
+                .reads()
+                .iter()
+                .filter_map(|(slot, value)| match slot {
+                    Slot::Local(slot) => Some((*slot, *value)),
+                    Slot::Stack(_) => None,
+                })
+                .collect();
+            reads.sort_by_key(|(slot, _)| *slot);
+            reads
+        });
+        if local_reads[0].len() != local_reads[1].len() {
+            return Ok(false);
+        }
+        for (&(slot0, val0), &(slot1, val1)) in local_reads[0].iter().zip(local_reads[1].iter()) {
+            if slot0 != slot1
+                || is_forbidden(slot0)
+                || facts.ssa.value(val0).ty() != facts.ssa.value(val1).ty()
+            {
+                return Ok(false);
+            }
+            match (local_writers[0].get(&slot0), local_writers[1].get(&slot0)) {
+                (Some(&(w0, wv0)), Some(&(w1, wv1))) => {
+                    if w0 != w1 || !facts.same(val0, wv0) || !facts.same(val1, wv1) {
+                        return Ok(false);
+                    }
+                }
+                (None, None) => {
+                    let def0 = facts.ssa.value(facts.resolve(val0)).def();
+                    let def1 = facts.ssa.value(facts.resolve(val1)).def();
+                    if matches!(def0, Definition::Caught { .. })
+                        || matches!(def1, Definition::Caught { .. })
+                    {
+                        return Ok(false);
+                    }
+                    if mutated_in_construct.contains(&slot0) {
+                        if !pre_try_defined.contains(&slot0) {
+                            return Ok(false);
+                        }
+                    } else if !facts.same(val0, val1) || !is_pre_try_def(def1) {
+                        return Ok(false);
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+
+        // Stack operands: exact depth and intra-copy producer isomorphism.
+        let s_reads: [Vec<(Slot, ValueId)>; 2] = std::array::from_fn(|c| stack_operands(steps[c]));
+        if s_reads[0].len() != s_reads[1].len() {
+            return Ok(false);
+        }
+        for (&(slot0, val0), &(slot1, val1)) in s_reads[0].iter().zip(s_reads[1].iter()) {
+            let Slot::Stack(depth) = slot0 else {
+                return Ok(false);
+            };
+            if slot1 != Slot::Stack(depth)
+                || facts.ssa.value(val0).ty() != facts.ssa.value(val1).ty()
+            {
+                return Ok(false);
+            }
+            let origins = [
+                stack_producers[0].get(&facts.resolve(val0)).copied(),
+                stack_producers[1].get(&facts.resolve(val1)).copied(),
+            ];
+            let live_origins = [live_stack[0].remove(&depth), live_stack[1].remove(&depth)];
+            let [Some(o0), Some(o1)] = origins else {
+                return Ok(false);
+            };
+            if o0 != o1 || live_origins[0] != Some(o0) || live_origins[1] != Some(o1) {
+                return Ok(false);
+            }
+        }
+
+        let is_ctor_init = matches!(
+            op0,
+            Operation::Invoke(target)
+                if target.kind() == InvokeKind::Special && target.name() == "<init>"
+        );
+        let s_writes: [Vec<(u32, ValueId)>; 2] = std::array::from_fn(|c| {
+            let mut writes: Vec<(u32, ValueId)> = steps[c]
+                .writes()
+                .iter()
+                .filter_map(|(slot, value)| match slot {
+                    Slot::Stack(depth) => Some((*depth, *value)),
+                    Slot::Local(_) => None,
+                })
+                .collect();
+            writes.sort_by_key(|(depth, _)| *depth);
+            writes
+        });
+        if s_writes[0].len() != s_writes[1].len() {
+            return Ok(false);
+        }
+        for (ord, (&(depth0, wv0), &(depth1, wv1))) in
+            s_writes[0].iter().zip(s_writes[1].iter()).enumerate()
+        {
+            if depth1 != depth0 || facts.ssa.value(wv0).ty() != facts.ssa.value(wv1).ty() {
+                return Ok(false);
+            }
+            for (c, wv) in [wv0, wv1].into_iter().enumerate() {
+                let resolved = facts.resolve(wv);
+                stack_producers[c].insert(resolved, (step_idx, ord));
+                if live_stack[c].insert(depth0, (step_idx, ord)).is_some() && !is_ctor_init {
+                    return Ok(false);
+                }
+            }
+        }
+
+        let local_writes: [Vec<(u16, ValueId)>; 2] = std::array::from_fn(|c| {
+            let mut writes: Vec<(u16, ValueId)> = steps[c]
+                .writes()
+                .iter()
+                .filter_map(|(slot, value)| match slot {
+                    Slot::Local(slot) => Some((*slot, *value)),
+                    Slot::Stack(_) => None,
+                })
+                .collect();
+            writes.sort_by_key(|(slot, _)| *slot);
+            writes
+        });
+        if local_writes[0].len() != local_writes[1].len() {
+            return Ok(false);
+        }
+        for (&(slot0, wv0), &(slot1, wv1)) in local_writes[0].iter().zip(local_writes[1].iter()) {
+            if slot1 != slot0
+                || is_forbidden(slot0)
+                || facts.ssa.value(wv0).ty() != facts.ssa.value(wv1).ty()
+            {
+                return Ok(false);
+            }
+            for (c, wv) in [wv0, wv1].into_iter().enumerate() {
+                local_writers[c].insert(slot0, (step_idx, wv));
+            }
+        }
+    }
+
+    Ok(live_stack.iter().all(|stack| stack.is_empty()))
+}
+
+/// Prove a fragmented `try/catch/finally` (`m >= 1` disjoint protected `try` segments and `p >= 1`
+/// disjoint protected `catch` segments) whose every normal exit leaving `try` or `catch` executes
+/// an unprotected, strictly isomorphic copy of the `finally` cleanup before transferring to the
+/// construct's normal join, an enclosing loop's `continue`/`break` target, or a proved return.
+pub(super) fn prove_fragmented_shared_finally(
+    facts: &mut Facts<'_>,
+    current: &CanonicalBlockId,
+) -> Result<Option<Plan>, StopReason> {
+    if facts.handlers.len() < 3
+        || facts
+            .handlers
+            .windows(2)
+            .any(|pair| pair[0].ordinal + 1 != pair[1].ordinal)
+    {
+        return Ok(None);
+    }
+    let start = current.bci();
+    let current_bcis: Vec<u32> = facts.in_block(current).iter().map(|s| s.bci()).collect();
+    let Some(first_named) = facts
+        .handlers
+        .iter()
+        .find(|row| row.catch_type_index.is_some() && current_bcis.contains(&row.start_bci))
+    else {
+        return Ok(None);
+    };
+    let try_start = first_named.start_bci;
+    let catch_handler_bci = first_named.handler_bci;
+    if !(start <= try_start
+        && try_start < first_named.end_bci
+        && first_named.end_bci <= catch_handler_bci)
+    {
+        return Ok(None);
+    }
+    let Some(first_try_any) = facts.handlers.iter().find(|row| {
+        row.catch_type_index.is_none()
+            && (row.start_bci, row.end_bci) == (first_named.start_bci, first_named.end_bci)
+            && row.ordinal > first_named.ordinal
+            && row.handler_bci > catch_handler_bci
+    }) else {
+        return Ok(None);
+    };
+    let finally_handler_bci = first_try_any.handler_bci;
+
+    let (Some(named_block), Some(handler_block)) = (
+        facts.block_at(catch_handler_bci),
+        facts.block_at(finally_handler_bci),
+    ) else {
+        return Ok(None);
+    };
+    let (
+        Some(Operation::Store {
+            slot: catch_parameter,
+        }),
+        Some(Operation::Store { slot: primary_slot }),
+    ) = (facts.op(catch_handler_bci), facts.op(finally_handler_bci))
+    else {
+        return Ok(None);
+    };
+    let catch_parameter = *catch_parameter;
+    let primary_slot = *primary_slot;
+    if !handler_binding(facts, catch_handler_bci) || !handler_binding(facts, finally_handler_bci) {
+        return Ok(None);
+    }
+
+    // Validate the exceptional `finally` handler block:
+    // `astore primary_slot; <cleanup>; aload primary_slot; athrow`.
+    let handler_tail: Vec<u32> = facts
+        .in_block(&handler_block)
+        .iter()
+        .map(|step| step.bci())
+        .collect();
+    if handler_tail.len() < 4
+        || handler_tail[0] != finally_handler_bci
+        || !facts.view.successor_ids(&handler_block).is_empty()
+    {
+        return Ok(None);
+    }
+    let primary_load = handler_tail[handler_tail.len() - 2];
+    let rethrow = handler_tail[handler_tail.len() - 1];
+    if facts.op(primary_load) != Some(&Operation::Load { slot: primary_slot })
+        || facts.op(rethrow) != Some(&Operation::Throw)
+    {
+        return Ok(None);
+    }
+    let handler_end = facts.span_end(rethrow);
+    let handler_cleanup_bcis = &handler_tail[1..handler_tail.len() - 2];
+    let (Some(store_step), Some(load_step), Some(throw_step)) = (
+        facts.step(finally_handler_bci),
+        facts.step(primary_load),
+        facts.step(rethrow),
+    ) else {
+        return Ok(None);
+    };
+    if !store_step.instruction.writes().iter().any(|(_, written)| {
+        load_step
+            .instruction
+            .reads()
+            .iter()
+            .any(|(_, read)| facts.same(*written, *read))
+    }) || !load_step
+        .instruction
+        .writes()
+        .iter()
+        .any(|(slot, written)| {
+            matches!(slot, Slot::Stack(_))
+                && stack_operands(throw_step.instruction)
+                    .iter()
+                    .any(|(_, read)| facts.same(*written, *read))
+        })
+        || stack_operands(throw_step.instruction).len() != 1
+    {
+        return Ok(None);
+    }
+
+    // Partition exception-table rows touching `[start, handler_end)` or targeting our two handlers.
+    let mut named_by_segment: BTreeMap<(u32, u32), Vec<&ExceptionHandlerFact>> = BTreeMap::new();
+    let mut try_any_by_segment: BTreeMap<(u32, u32), &ExceptionHandlerFact> = BTreeMap::new();
+    let mut catch_any_by_segment: BTreeMap<(u32, u32), &ExceptionHandlerFact> = BTreeMap::new();
+    let mut binding_row: Option<&ExceptionHandlerFact> = None;
+
+    for row in facts.handlers {
+        facts.charge(row.start_bci)?;
+        let overlaps_span = row.start_bci < handler_end && row.end_bci > start;
+        let targets_ours =
+            row.handler_bci == catch_handler_bci || row.handler_bci == finally_handler_bci;
+        let handler_inside = start <= row.handler_bci && row.handler_bci < handler_end;
+        if !overlaps_span && !targets_ours && !handler_inside {
+            continue;
+        }
+        if row.start_bci >= row.end_bci {
+            return Ok(None);
+        }
+        if let Some(_ty) = row.catch_type_index {
+            if row.handler_bci != catch_handler_bci
+                || row.start_bci < try_start
+                || row.end_bci > catch_handler_bci
+                || facts.row_handler(row).as_ref() != Some(&named_block)
+            {
+                return Ok(None);
+            }
+            named_by_segment
+                .entry((row.start_bci, row.end_bci))
+                .or_default()
+                .push(row);
+        } else {
+            if row.handler_bci != finally_handler_bci
+                || facts.row_handler(row).as_ref() != Some(&handler_block)
+            {
+                return Ok(None);
+            }
+            if row.start_bci == finally_handler_bci {
+                if binding_row.is_some()
+                    || facts.next_bci(row.start_bci) != Some(row.end_bci)
+                    || !matches!(facts.op(row.start_bci), Some(Operation::Store { .. }))
+                {
+                    return Ok(None);
+                }
+                binding_row = Some(row);
+            } else if row.start_bci >= catch_handler_bci && row.end_bci <= finally_handler_bci {
+                if catch_any_by_segment
+                    .insert((row.start_bci, row.end_bci), row)
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+            } else if row.start_bci >= try_start && row.end_bci <= catch_handler_bci {
+                if try_any_by_segment
+                    .insert((row.start_bci, row.end_bci), row)
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+            } else {
+                return Ok(None);
+            }
+        }
+    }
+
+    // Validate try segments S_1..S_m and exact matching named-catch tuple + try_any row per segment.
+    if named_by_segment.is_empty()
+        || named_by_segment.len() != try_any_by_segment.len()
+        || catch_any_by_segment.is_empty()
+    {
+        return Ok(None);
+    }
+    let try_segments: Vec<(u32, u32)> = named_by_segment.keys().copied().collect();
+    if try_segments[0].0 != try_start
+        || try_segments.windows(2).any(|pair| pair[0].1 >= pair[1].0)
+        || try_segments.last().unwrap().1 > catch_handler_bci
+    {
+        return Ok(None);
+    }
+    let catch_segments: Vec<(u32, u32)> = catch_any_by_segment.keys().copied().collect();
+    if catch_segments[0].0 != catch_handler_bci
+        || catch_segments.windows(2).any(|pair| pair[0].1 >= pair[1].0)
+        || catch_segments.last().unwrap().1 > finally_handler_bci
+    {
+        return Ok(None);
+    }
+
+    let mut catch_types: Vec<u16> = Vec::new();
+    let mut try_rows: Vec<(u32, (u32, u32))> = Vec::new();
+    let mut all_named_ordinals: Vec<u32> = Vec::new();
+    let mut expected_try_by_seg: Vec<((u32, u32), Vec<u32>)> =
+        Vec::with_capacity(try_segments.len());
+
+    for (seg_idx, &seg) in try_segments.iter().enumerate() {
+        let Some(try_any) = try_any_by_segment.get(&seg).copied() else {
+            return Ok(None);
+        };
+        let named = &named_by_segment[&seg];
+        if named.is_empty() {
+            return Ok(None);
+        }
+        let mut seg_types = Vec::with_capacity(named.len());
+        let mut seg_ordinals = Vec::with_capacity(named.len() + 1);
+        for row in named {
+            let Some(ty) = row.catch_type_index else {
+                return Ok(None);
+            };
+            if seg_types.contains(&ty) || row.ordinal >= try_any.ordinal {
+                return Ok(None);
+            }
+            seg_types.push(ty);
+            seg_ordinals.push(row.ordinal);
+            try_rows.push((row.ordinal, seg));
+            all_named_ordinals.push(row.ordinal);
+        }
+        if seg_idx == 0 {
+            catch_types = seg_types;
+        } else if seg_types != catch_types {
+            return Ok(None);
+        }
+        seg_ordinals.push(try_any.ordinal);
+        try_rows.push((try_any.ordinal, seg));
+        expected_try_by_seg.push((seg, seg_ordinals));
+    }
+
+    let catch_rows: Vec<(u32, (u32, u32))> = catch_segments
+        .iter()
+        .map(|&seg| (catch_any_by_segment[&seg].ordinal, seg))
+        .collect();
+
+    if let Some(binding) = binding_row {
+        let has_self_edge = facts.canonical.edges().iter().any(|edge| {
+            edge.from() == &handler_block
+                && edge.to() == &handler_block
+                && matches!(
+                    edge.kind(),
+                    CanonicalEdgeKind::Exception { handler_ordinal }
+                        if handler_ordinal == binding.ordinal
+                )
+        });
+        if !has_self_edge {
+            return Ok(None);
+        }
+    }
+
+    // Collect pre-try defined locals and locals mutated anywhere inside `[try_start, handler_end)`.
+    let mut pre_try_defined: BTreeSet<u16> = BTreeSet::new();
+    if let Some(entry_block) = facts.ssa.block(current) {
+        for (slot, _) in entry_block.entry() {
+            if let Slot::Local(local) = slot {
+                pre_try_defined.insert(*local);
+            }
+        }
+        for step in entry_block.instructions() {
+            if step.bci() < try_start {
+                for (slot, _) in step.writes() {
+                    if let Slot::Local(local) = slot {
+                        pre_try_defined.insert(*local);
+                    }
+                }
+            }
+        }
+    }
+    let mut mutated_in_construct: BTreeSet<u16> = BTreeSet::new();
+    let all_bcis = facts.bcis((start, handler_end));
+    for &bci in &all_bcis {
+        facts.charge(bci)?;
+        if bci >= try_start
+            && let Some(step) = facts.step(bci)
+        {
+            for (slot, _) in step.instruction.writes() {
+                if let Slot::Local(local) = slot {
+                    mutated_in_construct.insert(*local);
+                }
+            }
+        }
+        let expected: &[u32] = if let Some((_, ordinals)) = expected_try_by_seg
+            .iter()
+            .find(|((s, e), _)| *s <= bci && bci < *e)
+        {
+            ordinals.as_slice()
+        } else if let Some((_, row)) = catch_any_by_segment
+            .iter()
+            .find(|((s, e), _)| *s <= bci && bci < *e)
+        {
+            std::slice::from_ref(&row.ordinal)
+        } else if let Some(row) = binding_row.filter(|_| bci == finally_handler_bci) {
+            std::slice::from_ref(&row.ordinal)
+        } else {
+            &[]
+        };
+        if facts
+            .covering(bci)
+            .iter()
+            .map(|row| row.ordinal)
+            .collect::<Vec<_>>()
+            != expected
+            || (!expected.is_empty() && matches!(facts.op(bci), Some(Operation::Return)))
+        {
+            return Ok(None);
+        }
+    }
+
+    // Parse and verify EVERY unprotected gap and tail inside `try` and `catch` into strict
+    // isomorphic `finally` cleanup exit stubs.
+    let mut parse_unprotected_spans = |segments: &[(u32, u32)],
+                                       region_end: u32,
+                                       out: &mut Vec<SharedFinallyExitStub>|
+     -> Result<bool, StopReason> {
+        let mut spans: Vec<(u32, u32, (u32, u32))> = Vec::new();
+        for pair in segments.windows(2) {
+            spans.push((pair[0].1, pair[1].0, pair[0]));
+        }
+        if let Some(&last_seg) = segments.last()
+            && last_seg.1 < region_end
+        {
+            spans.push((last_seg.1, region_end, last_seg));
+        }
+        for (u_start, u_end, prev_seg) in spans {
+            let mut cursor = u_start;
+            while cursor < u_end {
+                facts.charge(cursor)?;
+                let Some(stub_block) = facts.block_of(cursor).cloned() else {
+                    return Ok(false);
+                };
+                let block_end = facts.end_of(&stub_block);
+                if block_end <= cursor || block_end > u_end {
+                    return Ok(false);
+                }
+                let standalone = stub_block.bci() == cursor;
+                if !standalone && (cursor != u_start || stub_block.bci() < prev_seg.0) {
+                    return Ok(false);
+                }
+                let block_bcis: Vec<u32> = facts
+                    .in_block(&stub_block)
+                    .iter()
+                    .map(|step| step.bci())
+                    .collect();
+                let tail_bcis: Vec<u32> = block_bcis
+                    .iter()
+                    .copied()
+                    .filter(|bci| *bci >= cursor)
+                    .collect();
+                if tail_bcis.is_empty() {
+                    return Ok(false);
+                }
+                let succs = facts.view.successor_ids(&stub_block);
+                let cleanup_len = handler_cleanup_bcis.len();
+                if tail_bcis.len() == cleanup_len + 1
+                    && facts.op(*tail_bcis.last().unwrap()) == Some(&Operation::Transfer)
+                    && facts
+                        .step(*tail_bcis.last().unwrap())
+                        .is_some_and(|step| matches!(step.instruction.opcode(), 0xa7 | 0xc8))
+                    && succs.len() == 1
+                {
+                    let transfer_bci = *tail_bcis.last().unwrap();
+                    let cleanup_bcis = &tail_bcis[..cleanup_len];
+                    if !cleanup_copy_matches_handler(
+                        facts,
+                        cleanup_bcis,
+                        handler_cleanup_bcis,
+                        try_start,
+                        catch_parameter,
+                        primary_slot,
+                        None,
+                        &pre_try_defined,
+                        &mutated_in_construct,
+                    )? {
+                        return Ok(false);
+                    }
+                    out.push(SharedFinallyExitStub {
+                        block: stub_block,
+                        cleanup_span: (cursor, facts.span_end(*cleanup_bcis.last().unwrap())),
+                        transfer_bci,
+                        target: Some(succs[0].clone()),
+                        standalone,
+                        saved_return: None,
+                    });
+                } else if tail_bcis.len() == cleanup_len + 1
+                    && succs.is_empty()
+                    && facts.op(*tail_bcis.last().unwrap()) == Some(&Operation::Return)
+                    && facts
+                        .step(*tail_bcis.last().unwrap())
+                        .is_some_and(|step| step.instruction.opcode() == 0xb1)
+                {
+                    let return_bci = *tail_bcis.last().unwrap();
+                    let cleanup_bcis = &tail_bcis[..cleanup_len];
+                    if !cleanup_copy_matches_handler(
+                        facts,
+                        cleanup_bcis,
+                        handler_cleanup_bcis,
+                        try_start,
+                        catch_parameter,
+                        primary_slot,
+                        None,
+                        &pre_try_defined,
+                        &mutated_in_construct,
+                    )? {
+                        return Ok(false);
+                    }
+                    out.push(SharedFinallyExitStub {
+                        block: stub_block,
+                        cleanup_span: (cursor, facts.span_end(*cleanup_bcis.last().unwrap())),
+                        transfer_bci: return_bci,
+                        target: None,
+                        standalone,
+                        saved_return: None,
+                    });
+                } else if tail_bcis.len() == cleanup_len + 2
+                    && succs.is_empty()
+                    && !standalone
+                    && let Some(Operation::Load { slot: save_slot }) =
+                        facts.op(tail_bcis[cleanup_len])
+                    && facts.op(tail_bcis[cleanup_len + 1]) == Some(&Operation::Return)
+                {
+                    let save_slot = *save_slot;
+                    let load_bci = tail_bcis[cleanup_len];
+                    let return_bci = tail_bcis[cleanup_len + 1];
+                    if save_slot == catch_parameter || save_slot == primary_slot {
+                        return Ok(false);
+                    }
+                    let Some(&save_bci) = block_bcis.iter().rev().find(|bci| **bci < cursor) else {
+                        return Ok(false);
+                    };
+                    if facts.op(save_bci) != Some(&Operation::Store { slot: save_slot }) {
+                        return Ok(false);
+                    }
+                    let (Some(save_step), Some(load_step), Some(ret_step)) = (
+                        facts.step(save_bci),
+                        facts.step(load_bci),
+                        facts.step(return_bci),
+                    ) else {
+                        return Ok(false);
+                    };
+                    let save_flows_to_load =
+                        save_step
+                            .instruction
+                            .writes()
+                            .iter()
+                            .any(|(slot, written)| {
+                                *slot == Slot::Local(save_slot)
+                                    && load_step.instruction.reads().iter().any(|(rslot, read)| {
+                                        *rslot == Slot::Local(save_slot)
+                                            && facts.same(*written, *read)
+                                    })
+                            });
+                    let load_flows_to_ret = stack_operands(ret_step.instruction).len() == 1
+                        && load_step
+                            .instruction
+                            .writes()
+                            .iter()
+                            .any(|(slot, written)| {
+                                matches!(slot, Slot::Stack(_))
+                                    && stack_operands(ret_step.instruction)
+                                        .iter()
+                                        .any(|(_, read)| facts.same(*written, *read))
+                            });
+                    if !save_flows_to_load || !load_flows_to_ret {
+                        return Ok(false);
+                    }
+                    let cleanup_bcis = &tail_bcis[..cleanup_len];
+                    if !cleanup_copy_matches_handler(
+                        facts,
+                        cleanup_bcis,
+                        handler_cleanup_bcis,
+                        try_start,
+                        catch_parameter,
+                        primary_slot,
+                        Some(save_slot),
+                        &pre_try_defined,
+                        &mutated_in_construct,
+                    )? {
+                        return Ok(false);
+                    }
+                    out.push(SharedFinallyExitStub {
+                        block: stub_block,
+                        cleanup_span: (cursor, facts.span_end(*cleanup_bcis.last().unwrap())),
+                        transfer_bci: return_bci,
+                        target: None,
+                        standalone: false,
+                        saved_return: Some((save_bci, return_bci)),
+                    });
+                } else {
+                    return Ok(false);
+                }
+                cursor = block_end;
+            }
+            if cursor != u_end {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+
+    let mut try_stubs: Vec<SharedFinallyExitStub> = Vec::new();
+    let mut catch_stubs: Vec<SharedFinallyExitStub> = Vec::new();
+    if !parse_unprotected_spans(&try_segments, catch_handler_bci, &mut try_stubs)?
+        || !parse_unprotected_spans(&catch_segments, finally_handler_bci, &mut catch_stubs)?
+    {
+        return Ok(None);
+    }
+    if try_stubs.is_empty() && catch_stubs.is_empty() {
+        return Ok(None);
+    }
+
+    let owned = facts.blocks_in((start, handler_end));
+    let owned_set: BTreeSet<CanonicalBlockId> = owned.iter().cloned().collect();
+    let Some(current_node) = facts.view.index_of(current) else {
+        return Ok(None);
+    };
+    let enclosing_loops: Vec<usize> = (0..facts.view.len())
+        .filter(|&header| {
+            facts
+                .view
+                .loop_entered_at(header)
+                .is_some_and(|natural| natural.blocks().contains(&current_node))
+        })
+        .collect();
+    let after_handler = facts.block_at(handler_end);
+    let plan_join = after_handler.as_ref().and_then(|after| {
+        let after_node = facts.view.index_of(after)?;
+        let inside_enclosing_loops = enclosing_loops.iter().all(|&header| {
+            facts
+                .view
+                .loop_entered_at(header)
+                .is_some_and(|natural| natural.blocks().contains(&after_node))
+        });
+        (inside_enclosing_loops
+            && try_stubs
+                .iter()
+                .chain(catch_stubs.iter())
+                .any(|stub| stub.target.as_ref() == Some(after)))
+        .then(|| after.clone())
+    });
+
+    // Every transfer stub target must lie strictly outside `owned`, and must be either the
+    // construct's normal join (`after_handler`) or an enclosing loop's header/latch/exit.
+    for stub in try_stubs.iter().chain(catch_stubs.iter()) {
+        if let Some(target) = stub.target.as_ref() {
+            if owned_set.contains(target) {
+                return Ok(None);
+            }
+            let is_join = plan_join.as_ref() == Some(target);
+            if !is_join {
+                let Some(target_node) = facts.view.index_of(target) else {
+                    return Ok(None);
+                };
+                let valid_loop_dest = enclosing_loops.iter().any(|&header| {
+                    facts.view.loop_entered_at(header).is_some_and(|natural| {
+                        target_node == header
+                            || natural.latches().contains(&target_node)
+                            || !natural.blocks().contains(&target_node)
+                    })
+                });
+                if !valid_loop_dest {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    // Build exact block partitions and verify canonical edge closure (zero bypasses, zero jumps
+    // into protected interiors, zero unaccounted exception edges).
+    let try_protected: BTreeSet<CanonicalBlockId> = try_segments
+        .iter()
+        .flat_map(|&seg| facts.blocks_in(seg))
+        .collect();
+    let catch_protected: BTreeSet<CanonicalBlockId> = catch_segments
+        .iter()
+        .flat_map(|&seg| facts.blocks_in(seg))
+        .collect();
+    let try_standalone: BTreeSet<CanonicalBlockId> = try_stubs
+        .iter()
+        .filter(|stub| stub.standalone)
+        .map(|stub| stub.block.clone())
+        .collect();
+    let catch_standalone: BTreeSet<CanonicalBlockId> = catch_stubs
+        .iter()
+        .filter(|stub| stub.standalone)
+        .map(|stub| stub.block.clone())
+        .collect();
+    if !try_protected.contains(current)
+        || !catch_protected.contains(&named_block)
+        || !try_protected.is_disjoint(&catch_protected)
+        || try_protected.contains(&handler_block)
+        || catch_protected.contains(&handler_block)
+        || try_standalone.contains(&handler_block)
+        || catch_standalone.contains(&handler_block)
+        || !try_standalone.is_disjoint(&try_protected)
+        || !catch_standalone.is_disjoint(&catch_protected)
+    {
+        return Ok(None);
+    }
+    for block in &owned {
+        if !try_protected.contains(block)
+            && !try_standalone.contains(block)
+            && !catch_protected.contains(block)
+            && !catch_standalone.contains(block)
+            && block != &handler_block
+        {
+            return Ok(None);
+        }
+    }
+    let (Some(named_node), Some(handler_node)) = (
+        facts.view.index_of(&named_block),
+        facts.view.index_of(&handler_block),
+    ) else {
+        return Ok(None);
+    };
+    if !facts.view.predecessors(named_node).is_empty()
+        || !facts.view.predecessors(handler_node).is_empty()
+    {
+        return Ok(None);
+    }
+
+    let mut stub_by_block: BTreeMap<&CanonicalBlockId, &SharedFinallyExitStub> = BTreeMap::new();
+    for stub in try_stubs.iter().chain(catch_stubs.iter()) {
+        if stub_by_block.insert(&stub.block, stub).is_some() {
+            return Ok(None);
+        }
+    }
+
+    for edge in facts.canonical.edges() {
+        facts.charge(edge.from().bci())?;
+        let from_try = try_protected.contains(edge.from());
+        let from_catch = catch_protected.contains(edge.from());
+        let valid = match edge.kind() {
+            CanonicalEdgeKind::Exception { handler_ordinal } if from_try => {
+                let matching_seg = try_rows.iter().any(|&(ordinal, seg)| {
+                    ordinal == handler_ordinal
+                        && facts
+                            .in_block(edge.from())
+                            .iter()
+                            .any(|step| seg.0 <= step.bci() && step.bci() < seg.1)
+                });
+                matching_seg
+                    && ((all_named_ordinals.contains(&handler_ordinal)
+                        && edge.to() == &named_block)
+                        || (try_any_by_segment
+                            .values()
+                            .any(|row| row.ordinal == handler_ordinal)
+                            && edge.to() == &handler_block))
+            }
+            CanonicalEdgeKind::Exception { handler_ordinal } if from_catch => {
+                let matching_seg = catch_rows.iter().any(|&(ordinal, seg)| {
+                    ordinal == handler_ordinal
+                        && facts
+                            .in_block(edge.from())
+                            .iter()
+                            .any(|step| seg.0 <= step.bci() && step.bci() < seg.1)
+                });
+                matching_seg && edge.to() == &handler_block
+            }
+            CanonicalEdgeKind::Exception { handler_ordinal } if edge.from() == &handler_block => {
+                binding_row.is_some_and(|row| row.ordinal == handler_ordinal)
+                    && edge.to() == &handler_block
+            }
+            CanonicalEdgeKind::Exception { .. } => {
+                !owned_set.contains(edge.from())
+                    && edge.to() != &named_block
+                    && edge.to() != &handler_block
+            }
+            CanonicalEdgeKind::Normal => {
+                if let Some(stub) = stub_by_block.get(edge.from()) {
+                    stub.target.as_ref() == Some(edge.to())
+                } else if from_try {
+                    try_protected.contains(edge.to()) || try_standalone.contains(edge.to())
+                } else if from_catch {
+                    catch_protected.contains(edge.to()) || catch_standalone.contains(edge.to())
+                } else if edge.from() == &handler_block {
+                    false
+                } else {
+                    !owned_set.contains(edge.to()) || edge.to() == current
+                }
+            }
+            CanonicalEdgeKind::Call { .. } => false,
+            CanonicalEdgeKind::Return { .. } => !owned_set.contains(edge.from()),
+        };
+        if !valid {
+            return Ok(None);
+        }
+    }
+
+    // Choose the canonical `normal_cleanup` rendered once inside `finally { ... }`.
+    let canonical_stub = try_stubs
+        .iter()
+        .find(|stub| plan_join.is_some() && stub.target == plan_join)
+        .or_else(|| {
+            catch_stubs
+                .iter()
+                .find(|stub| plan_join.is_some() && stub.target == plan_join)
+        })
+        .or_else(|| try_stubs.first())
+        .or_else(|| catch_stubs.first())
+        .expect("at least one verified exit stub");
+    let normal_cleanup = canonical_stub.cleanup_span;
+    let catch_stub_ref = catch_stubs
+        .iter()
+        .find(|stub| plan_join.is_some() && stub.target == plan_join)
+        .or_else(|| catch_stubs.first())
+        .unwrap_or(canonical_stub);
+    let catch_cleanup = catch_stub_ref.cleanup_span;
+    let transfers = [canonical_stub.transfer_bci, catch_stub_ref.transfer_bci];
+
+    let mut elided_set: BTreeSet<u32> = BTreeSet::new();
+    let mut skipped_body_set: BTreeSet<u32> = BTreeSet::new();
+    // Elide the entire exceptional `finally` handler block (`astore primary; cleanup; aload; athrow`).
+    for &bci in &handler_tail {
+        elided_set.insert(bci);
+    }
+    // Elide all non-rendered exit copies, transfers, and saved-return save/load instructions;
+    // skip every exit stub's cleanup+transfer when lowering `try` and `catch`.
+    for stub in try_stubs.iter().chain(catch_stubs.iter()) {
+        let is_canonical = stub.cleanup_span == normal_cleanup;
+        let stub_end = facts.span_end(stub.transfer_bci);
+        for bci in facts.bcis((stub.cleanup_span.0, stub_end)) {
+            let is_void_return =
+                stub.target.is_none() && stub.saved_return.is_none() && bci == stub.transfer_bci;
+            if !is_void_return {
+                skipped_body_set.insert(bci);
+            }
+            let in_canonical_cleanup =
+                is_canonical && normal_cleanup.0 <= bci && bci < normal_cleanup.1;
+            if !in_canonical_cleanup && !is_void_return {
+                elided_set.insert(bci);
+            }
+        }
+        if let Some((save_bci, _)) = stub.saved_return {
+            elided_set.insert(save_bci);
+        }
+    }
+
+    let first_try_any_ord = try_any_by_segment[&try_segments[0]].ordinal;
+    let first_catch_any_ord = catch_any_by_segment[&catch_segments[0]].ordinal;
+    let try_span = (try_start, try_segments.last().unwrap().1);
+    let catch_span = (catch_handler_bci, catch_segments.last().unwrap().1);
+    let elided_bcis: Vec<u32> = elided_set.into_iter().collect();
+    let skipped_body_bcis: Vec<u32> = skipped_body_set.into_iter().collect();
+
+    Ok(Some(Plan {
+        shape: Shape::SharedFinally {
+            named_rows: all_named_ordinals,
+            any_rows: [first_try_any_ord, first_catch_any_ord],
+            binding_row: binding_row.map(|row| row.ordinal),
+            catch_body: catch_span,
+            catch_handler: named_block,
+            catch_types,
+            catch_parameter,
+            normal_cleanup,
+            catch_cleanup,
+            completion: SharedFinallyCompletion::Joined { transfers },
+        },
+        lead: (start, try_start),
+        body: try_span,
+        owned,
+        join: plan_join,
+        enclosing: None,
+        finally_fallthrough: None,
+        nested_finally: Some(NestedFinallyCleanup::FragmentedShared(
+            FragmentedSharedFinally {
+                try_rows,
+                catch_rows,
+                try_segments,
+                catch_segments,
+                try_stubs,
+                catch_stubs,
+                elided_bcis,
+                skipped_body_bcis,
+            },
+        )),
+        facts: all_bcis,
+    }))
+}
+
 /// A deliberately separate completion contract: the two normal copies end in transfers to one
 /// continuation, not in saved values. The old saved-return certificate is left unchanged.
 pub(super) fn prove_shared_join_finally(
     facts: &mut Facts<'_>,
     current: &CanonicalBlockId,
 ) -> Result<Option<Plan>, StopReason> {
-    let (named, try_any, catch_any, binding_row) = match facts.handlers {
-        [named, try_any, catch_any] => (named, try_any, catch_any, None),
-        [named, try_any, catch_any, binding] => (named, try_any, catch_any, Some(binding)),
+    if facts.handlers.len() < 3 {
+        return Ok(None);
+    }
+    let named_count = facts
+        .handlers
+        .iter()
+        .take_while(|row| row.catch_type_index.is_some())
+        .count();
+    if named_count == 0 {
+        return Ok(None);
+    }
+    let named_rows = &facts.handlers[..named_count];
+    let (try_any, catch_any, binding_row) = match &facts.handlers[named_count..] {
+        [try_any, catch_any] => (try_any, catch_any, None),
+        [try_any, catch_any, binding] => (try_any, catch_any, Some(binding)),
         _ => return Ok(None),
     };
+    if facts
+        .handlers
+        .windows(2)
+        .any(|pair| pair[0].ordinal + 1 != pair[1].ordinal)
+    {
+        return Ok(None);
+    }
+    let first_named = &named_rows[0];
+    let mut catch_types = Vec::with_capacity(named_rows.len());
+    for row in named_rows {
+        let Some(ty) = row.catch_type_index else {
+            return Ok(None);
+        };
+        if (row.start_bci, row.end_bci) != (first_named.start_bci, first_named.end_bci)
+            || row.handler_bci != first_named.handler_bci
+            || catch_types.contains(&ty)
+        {
+            return Ok(None);
+        }
+        catch_types.push(ty);
+    }
     let start = current.bci();
-    if named.ordinal + 1 != try_any.ordinal
-        || try_any.ordinal + 1 != catch_any.ordinal
-        || named.catch_type_index.is_none()
-        || try_any.catch_type_index.is_some()
+    if try_any.catch_type_index.is_some()
         || catch_any.catch_type_index.is_some()
-        || (named.start_bci, named.end_bci) != (try_any.start_bci, try_any.end_bci)
-        || named.handler_bci != catch_any.start_bci
+        || (first_named.start_bci, first_named.end_bci) != (try_any.start_bci, try_any.end_bci)
+        || first_named.handler_bci != catch_any.start_bci
         || try_any.handler_bci != catch_any.handler_bci
-        || !(start <= named.start_bci
-            && named.start_bci < named.end_bci
-            && named.end_bci < named.handler_bci
-            && named.handler_bci < catch_any.end_bci
+        || !(start <= first_named.start_bci
+            && first_named.start_bci < first_named.end_bci
+            && first_named.end_bci < first_named.handler_bci
+            && first_named.handler_bci < catch_any.end_bci
             && catch_any.end_bci < try_any.handler_bci)
         || !facts
             .in_block(current)
             .iter()
-            .any(|instruction| instruction.bci() == named.start_bci)
+            .any(|instruction| instruction.bci() == first_named.start_bci)
         || binding_row.is_some_and(|row| {
             row.ordinal != catch_any.ordinal + 1
                 || row.catch_type_index.is_some()
@@ -10373,51 +11544,45 @@ pub(super) fn prove_shared_join_finally(
     {
         return Ok(None);
     }
-    let first = named.end_bci;
+    let first = first_named.end_bci;
     let second = catch_any.end_bci;
     let handler = try_any.handler_bci;
     let Some(third) = facts.next_bci(handler) else {
         return Ok(None);
     };
-    let mut copies = [(0, 0); 3];
-    let appended = matches!(
-        facts.next_bci(first).and_then(|bci| facts.op(bci)),
-        Some(Operation::Field {
-            access: crate::facts::FieldAccess::Read,
-            ..
-        })
-    );
+    let (
+        Some(Operation::Store {
+            slot: catch_parameter,
+        }),
+        Some(Operation::Store { slot: primary_slot }),
+    ) = (facts.op(first_named.handler_bci), facts.op(handler))
+    else {
+        return Ok(None);
+    };
+    let catch_parameter = *catch_parameter;
+    let primary_slot = *primary_slot;
     let field_value = binding_row.is_some()
+        && named_rows.len() == 1
         && facts.next_bci(first).and_then(|bci| facts.op(bci)) == Some(&Operation::Duplicate);
-    if field_value {
+    let copies = if field_value {
         let Some(verified) = entry_field_increment_cleanup(facts, [first, second, third])? else {
             return Ok(None);
         };
-        copies = verified;
-    } else if binding_row.is_some() {
-        let Some(verified) = entry_unload_cleanup(facts, first, second, third)? else {
-            return Ok(None);
-        };
-        copies = verified;
-    } else if appended {
-        let mut member_pair = None;
-        for (index, at) in [first, second, third].into_iter().enumerate() {
-            let Some((pop, field, constant, invoke)) = append_cleanup(facts, at)? else {
-                return Ok(None);
-            };
-            let current = (field, constant, invoke);
-            if member_pair.as_ref().is_some_and(|pair| pair != &current) {
-                return Ok(None);
-            }
-            member_pair = Some(current);
-            copies[index] = (at, pop);
-        }
+        verified
     } else {
-        let Some(verified) = boolean_join_cleanup(facts, first, second, third)? else {
+        let Some(verified) = straight_line_isomorphic_cleanup(
+            facts,
+            [first, second, third],
+            first_named.start_bci,
+            catch_parameter,
+            handler,
+            primary_slot,
+        )?
+        else {
             return Ok(None);
         };
-        copies = verified;
-    }
+        verified
+    };
     let (Some(first_transfer), Some(second_transfer), Some(primary_load)) = (
         facts.next_bci(copies[0].1),
         facts.next_bci(copies[1].1),
@@ -10432,12 +11597,15 @@ pub(super) fn prove_shared_join_finally(
     if facts.op(first_transfer) != Some(&Operation::Transfer)
         || facts.op(second_transfer) != Some(&Operation::Transfer)
         || facts.op(rethrow) != Some(&Operation::Throw)
-        || facts.next_bci(first_transfer) != Some(named.handler_bci)
+        || facts.next_bci(first_transfer) != Some(first_named.handler_bci)
         || facts.next_bci(second_transfer) != Some(handler)
-        || !matches!(facts.op(named.handler_bci), Some(Operation::Store { .. }))
+        || !matches!(
+            facts.op(first_named.handler_bci),
+            Some(Operation::Store { .. })
+        )
         || !matches!(facts.op(handler), Some(Operation::Store { .. }))
         || !matches!(facts.op(primary_load), Some(Operation::Load { .. }))
-        || !handler_binding(facts, named.handler_bci)
+        || !handler_binding(facts, first_named.handler_bci)
         || !handler_binding(facts, handler)
     {
         return Ok(None);
@@ -10473,101 +11641,32 @@ pub(super) fn prove_shared_join_finally(
     else {
         return Ok(None);
     };
+    let (Some(normal_node), Some(catch_node), Some(join_node)) = (
+        facts.view.index_of(&normal_block),
+        facts.view.index_of(&catch_block),
+        facts.view.index_of(join),
+    ) else {
+        return Ok(None);
+    };
+    let join_preds = facts.view.predecessors(join_node);
     if join != second_join
+        || normal_node == catch_node
         || join.bci() != handler_end
         || facts.block_at(handler_end).as_ref() != Some(join)
-        || facts
-            .view
-            .predecessors(facts.view.index_of(join).unwrap())
-            .len()
-            != 2
+        || join_preds.len() != 2
+        || !join_preds.contains(&normal_node)
+        || !join_preds.contains(&catch_node)
     {
         return Ok(None);
     }
-    let join_instructions = facts.in_block(join);
     let value_saves = if field_value {
-        let Some(saves) = shared_joined_boolean_value(facts, named, catch_any, join)? else {
+        let Some(saves) = shared_joined_boolean_value(facts, first_named, catch_any, join)? else {
             return Ok(None);
         };
         Some(saves)
     } else {
         None
     };
-    if !field_value && (appended || binding_row.is_some()) {
-        if join_instructions.len() != 1
-            || facts.op(join_instructions[0].bci()) != Some(&Operation::Return)
-            || !join_instructions[0].reads().is_empty()
-        {
-            return Ok(None);
-        }
-    } else if !field_value {
-        let same_join_field = match (
-            facts.op(copies[0].1),
-            join_instructions
-                .get(1)
-                .and_then(|step| facts.op(step.bci())),
-        ) {
-            (
-                Some(Operation::Field {
-                    owner: write_owner,
-                    name: write_name,
-                    descriptor: write_descriptor,
-                    ..
-                }),
-                Some(Operation::Field {
-                    access: crate::facts::FieldAccess::Read,
-                    is_static: false,
-                    owner: read_owner,
-                    name: read_name,
-                    descriptor: read_descriptor,
-                }),
-            ) => {
-                (write_owner, write_name, write_descriptor)
-                    == (read_owner, read_name, read_descriptor)
-            }
-            _ => false,
-        };
-        if join_instructions.len() != 3
-            || join_instructions[0].opcode() != 0x2a
-            || !same_join_field
-            || facts.op(join_instructions[2].bci()) != Some(&Operation::Return)
-        {
-            return Ok(None);
-        }
-        let (receiver, field_read, returned) = (
-            &join_instructions[0],
-            &join_instructions[1],
-            &join_instructions[2],
-        );
-        let receiver_outputs: Vec<_> = receiver
-            .writes()
-            .iter()
-            .filter(|(slot, _)| matches!(slot, Slot::Stack(_)))
-            .collect();
-        let field_outputs: Vec<_> = field_read
-            .writes()
-            .iter()
-            .filter(|(slot, _)| matches!(slot, Slot::Stack(_)))
-            .collect();
-        if facts.op(receiver.bci()) != Some(&Operation::Load { slot: 0 })
-            || receiver.reads().len() != 1
-            || !matches!(
-                facts.ssa.value(facts.resolve(receiver.reads()[0].1)).def(),
-                Definition::Entry {
-                    slot: Slot::Local(0),
-                    ..
-                }
-            )
-            || receiver_outputs.len() != 1
-            || field_outputs.len() != 1
-            || stack_operands(field_read).len() != 1
-            || !facts.same(stack_operands(field_read)[0].1, receiver_outputs[0].1)
-            || stack_operands(returned).len() != 1
-            || !facts.same(stack_operands(returned)[0].1, field_outputs[0].1)
-        {
-            return Ok(None);
-        }
-    }
     let (Some(store), Some(load), Some(throw)) = (
         facts.step(handler),
         facts.step(primary_load),
@@ -10595,6 +11694,9 @@ pub(super) fn prove_shared_join_finally(
         Some(Operation::Store { slot }) => *slot,
         _ => unreachable!(),
     });
+    let named_ordinals: Vec<u32> = named_rows.iter().map(|row| row.ordinal).collect();
+    let mut expected_try_ordinals = named_ordinals.clone();
+    expected_try_ordinals.push(try_any.ordinal);
     let mut joined_stores = 0;
     for bci in facts.bcis((start, handler_end)) {
         facts.charge(bci)?;
@@ -10603,14 +11705,14 @@ pub(super) fn prove_shared_join_finally(
         }) {
             joined_stores += 1;
         }
-        let expected = if named.start_bci <= bci && bci < named.end_bci {
-            &[named.ordinal, try_any.ordinal][..]
+        let expected: &[u32] = if first_named.start_bci <= bci && bci < first_named.end_bci {
+            expected_try_ordinals.as_slice()
         } else if catch_any.start_bci <= bci && bci < catch_any.end_bci {
-            &[catch_any.ordinal][..]
+            std::slice::from_ref(&catch_any.ordinal)
         } else if let Some(row) = binding_row.filter(|_| bci == handler) {
-            &[row.ordinal][..]
+            std::slice::from_ref(&row.ordinal)
         } else {
-            &[][..]
+            &[]
         };
         if facts
             .covering(bci)
@@ -10618,10 +11720,7 @@ pub(super) fn prove_shared_join_finally(
             .map(|row| row.ordinal)
             .collect::<Vec<_>>()
             != expected
-            || (!expected.is_empty()
-                && (matches!(facts.op(bci), Some(Operation::Return))
-                    || (matches!(facts.op(bci), Some(Operation::Transfer))
-                        && !(binding_row.is_some() && bci < named.end_bci))))
+            || (!expected.is_empty() && matches!(facts.op(bci), Some(Operation::Return)))
         {
             return Ok(None);
         }
@@ -10629,12 +11728,21 @@ pub(super) fn prove_shared_join_finally(
     if joined_slot.is_some() && joined_stores != 2 {
         return Ok(None);
     }
-    let protected = facts.blocks_in((named.start_bci, named.end_bci));
+    let protected = facts.blocks_in((first_named.start_bci, first_named.end_bci));
     let catch = facts.blocks_in((catch_any.start_bci, catch_any.end_bci));
-    let Some(named_block) = facts.row_handler(named) else {
+    let Some(named_block) = facts.row_handler(first_named) else {
         return Ok(None);
     };
-    if named_block.bci() != named.handler_bci
+    let Some(named_node) = facts.view.index_of(&named_block) else {
+        return Ok(None);
+    };
+    if !facts.view.predecessors(named_node).is_empty() {
+        return Ok(None);
+    }
+    if named_block.bci() != first_named.handler_bci
+        || named_rows
+            .iter()
+            .any(|row| facts.row_handler(row).as_ref() != Some(&named_block))
         || facts.row_handler(try_any).as_ref() != Some(&handler_block)
         || facts.row_handler(catch_any).as_ref() != Some(&handler_block)
         || binding_row.is_some_and(|row| facts.row_handler(row).as_ref() != Some(&handler_block))
@@ -10655,7 +11763,7 @@ pub(super) fn prove_shared_join_finally(
         let from_catch = catch.contains(edge.from());
         let valid = match edge.kind() {
             CanonicalEdgeKind::Exception { handler_ordinal } if from_try => {
-                (handler_ordinal == named.ordinal && edge.to() == &named_block)
+                (named_ordinals.contains(&handler_ordinal) && edge.to() == &named_block)
                     || (handler_ordinal == try_any.ordinal && edge.to() == &handler_block)
             }
             CanonicalEdgeKind::Exception { handler_ordinal } if from_catch => {
@@ -10686,8 +11794,8 @@ pub(super) fn prove_shared_join_finally(
                 edge.to() != &normal_block
                     && edge.to() != &catch_block
                     && edge.to() != &handler_block
-                    && (binding_row.is_none()
-                        || (!protected.contains(edge.to()) && !catch.contains(edge.to())))
+                    && (!protected.contains(edge.to()) || edge.to() == current)
+                    && !catch.contains(edge.to())
             }
             CanonicalEdgeKind::Call { .. } => false,
             CanonicalEdgeKind::Return { .. } => {
@@ -10702,15 +11810,13 @@ pub(super) fn prove_shared_join_finally(
     let origins = facts.bcis((start, handler_end));
     Ok(Some(Plan {
         shape: Shape::SharedFinally {
-            rows: [named.ordinal, try_any.ordinal, catch_any.ordinal],
+            named_rows: named_ordinals,
+            any_rows: [try_any.ordinal, catch_any.ordinal],
             binding_row: binding_row.map(|row| row.ordinal),
             catch_body: (catch_any.start_bci, catch_any.end_bci),
             catch_handler: named_block,
-            catch_type: named.catch_type_index.unwrap(),
-            catch_parameter: match facts.op(named.handler_bci) {
-                Some(Operation::Store { slot }) => *slot,
-                _ => unreachable!(),
-            },
+            catch_types,
+            catch_parameter,
             normal_cleanup: (first, facts.span_end(copies[0].1)),
             catch_cleanup: (second, facts.span_end(copies[1].1)),
             completion: if let Some(saves) = value_saves {
@@ -10724,8 +11830,8 @@ pub(super) fn prove_shared_join_finally(
                 }
             },
         },
-        lead: (start, named.start_bci),
-        body: (named.start_bci, named.end_bci),
+        lead: (start, first_named.start_bci),
+        body: (first_named.start_bci, first_named.end_bci),
         owned,
         join: Some(join.clone()),
         enclosing: None,
@@ -10735,7 +11841,7 @@ pub(super) fn prove_shared_join_finally(
     }))
 }
 
-/// Prove the Java 8 shared-cleanup layout as one unit. The three rows and all three copies are
+/// Prove the Java 8 shared-cleanup layout as one unit. The rows and all three copies are
 /// inseparable: accepting just the try row would put the catch's normal completion outside the
 /// source `finally`, while accepting just the two normal copies would lose exceptional cleanup.
 pub(super) fn prove_shared_finally(
@@ -10743,15 +11849,45 @@ pub(super) fn prove_shared_finally(
     current: &CanonicalBlockId,
     chains: Option<&crate::concat::Plan>,
 ) -> Result<Option<Plan>, StopReason> {
-    let [named, try_any, catch_any] = facts.handlers else {
+    if facts.handlers.len() < 3 {
+        return Ok(None);
+    }
+    let named_count = facts
+        .handlers
+        .iter()
+        .take_while(|row| row.catch_type_index.is_some())
+        .count();
+    if named_count == 0 {
+        return Ok(None);
+    }
+    let named_rows = &facts.handlers[..named_count];
+    let [try_any, catch_any] = &facts.handlers[named_count..] else {
         return Ok(None);
     };
+    if facts
+        .handlers
+        .windows(2)
+        .any(|pair| pair[0].ordinal + 1 != pair[1].ordinal)
+    {
+        return Ok(None);
+    }
+    let named = &named_rows[0];
+    let mut catch_types = Vec::with_capacity(named_rows.len());
+    for row in named_rows {
+        let Some(ty) = row.catch_type_index else {
+            return Ok(None);
+        };
+        if (row.start_bci, row.end_bci) != (named.start_bci, named.end_bci)
+            || row.handler_bci != named.handler_bci
+            || catch_types.contains(&ty)
+        {
+            return Ok(None);
+        }
+        catch_types.push(ty);
+    }
     let start = current.bci();
     let protected = (named.start_bci, named.end_bci);
-    if named.ordinal + 1 != try_any.ordinal
-        || try_any.ordinal + 1 != catch_any.ordinal
-        || named.catch_type_index.is_none()
-        || try_any.catch_type_index.is_some()
+    if try_any.catch_type_index.is_some()
         || catch_any.catch_type_index.is_some()
         || named.start_bci != try_any.start_bci
         || named.end_bci != try_any.end_bci
@@ -10811,7 +11947,9 @@ pub(super) fn prove_shared_finally(
         || first_save < protected.0
         || second_save < catch_any.start_bci
         || third_handler <= second_start
-        || facts.row_handler(named).as_ref().map(CanonicalBlockId::bci) != Some(named.handler_bci)
+        || named_rows.iter().any(|row| {
+            facts.row_handler(row).as_ref().map(CanonicalBlockId::bci) != Some(named.handler_bci)
+        })
         || facts
             .row_handler(try_any)
             .as_ref()
@@ -10825,14 +11963,17 @@ pub(super) fn prove_shared_finally(
     {
         return Ok(None);
     }
+    let named_ordinals: Vec<u32> = named_rows.iter().map(|row| row.ordinal).collect();
+    let mut expected_try_ordinals = named_ordinals.clone();
+    expected_try_ordinals.push(try_any.ordinal);
     for bci in facts.bcis((start, handler_end)) {
         facts.charge(bci)?;
-        let expected = if protected.0 <= bci && bci < protected.1 {
-            &[named.ordinal, try_any.ordinal][..]
+        let expected: &[u32] = if protected.0 <= bci && bci < protected.1 {
+            expected_try_ordinals.as_slice()
         } else if catch_any.start_bci <= bci && bci < catch_any.end_bci {
-            &[catch_any.ordinal][..]
+            std::slice::from_ref(&catch_any.ordinal)
         } else {
-            &[][..]
+            &[]
         };
         if facts
             .covering(bci)
@@ -11022,7 +12163,7 @@ pub(super) fn prove_shared_finally(
             let from_catch = catch_blocks.contains(block.id());
             let valid = match edge.kind() {
                 CanonicalEdgeKind::Exception { handler_ordinal } if from_try => {
-                    (handler_ordinal == named.ordinal && edge.to() == &named_handler)
+                    (named_ordinals.contains(&handler_ordinal) && edge.to() == &named_handler)
                         || (handler_ordinal == try_any.ordinal && edge.to() == &handler_block)
                 }
                 CanonicalEdgeKind::Exception { handler_ordinal } if from_catch => {
@@ -11058,11 +12199,12 @@ pub(super) fn prove_shared_finally(
     let origins = facts.bcis((start, handler_end));
     Ok(Some(Plan {
         shape: Shape::SharedFinally {
-            rows: [named.ordinal, try_any.ordinal, catch_any.ordinal],
+            named_rows: named_ordinals,
+            any_rows: [try_any.ordinal, catch_any.ordinal],
             binding_row: None,
             catch_body: (catch_any.start_bci, catch_any.end_bci),
-            catch_handler: facts.row_handler(named).unwrap(),
-            catch_type: named.catch_type_index.unwrap(),
+            catch_handler: named_handler,
+            catch_types,
             catch_parameter: *catch_parameter,
             normal_cleanup: (first_start, facts.span_end(first_cleanup.1)),
             catch_cleanup: (second_start, facts.span_end(second_cleanup.1)),
@@ -13012,7 +14154,7 @@ pub(crate) fn shared_finally_candidate(
     current: &CanonicalBlockId,
     budget: &mut Budget,
 ) -> Result<Option<Plan>, StopReason> {
-    if !FINALLY.admits(profile) || !matches!(handlers.len(), 1..=5) {
+    if !FINALLY.admits(profile) || handlers.is_empty() {
         return Ok(None);
     }
     if handlers.len() == 1 {
@@ -13056,7 +14198,7 @@ pub(crate) fn shared_finally_candidate(
         }
     }
     let sites = Sites::empty();
-    let mut facts = Facts::new(canonical, view, ssa, ops, handlers, &sites, budget);
+    let mut facts = Facts::new(canonical, view, ssa, ops, pool, handlers, &sites, budget);
     facts.charge(current.bci())?;
     if handlers.len() == 1
         && let Some(plan) = prove_lock_guard_finally(&mut facts, current)?
@@ -13091,8 +14233,10 @@ pub(crate) fn shared_finally_candidate(
     if handlers.len() == 1 {
         return prove_conditional_finally(&mut facts, current);
     }
-    if handlers.len() == 5 {
-        return prove_segmented_finally(&mut facts, current);
+    if handlers.len() == 5
+        && let Some(plan) = prove_segmented_finally(&mut facts, current)?
+    {
+        return Ok(Some(plan));
     }
     if handlers.len() == 4 {
         if let Some(plan) = prove_nested_cleanup_finally(&mut facts, current, pool)? {
@@ -13101,7 +14245,6 @@ pub(crate) fn shared_finally_candidate(
         if let Some(plan) = prove_two_catch_return_finally(&mut facts, current)? {
             return Ok(Some(plan));
         }
-        return prove_shared_join_finally(&mut facts, current);
     }
     if handlers.len() == 2 {
         if let Some(plan) = prove_empty_catch_call_finally(&mut facts, current)? {
@@ -13127,7 +14270,10 @@ pub(crate) fn shared_finally_candidate(
     if let Some(plan) = prove_shared_join_finally(&mut facts, current)? {
         return Ok(Some(plan));
     }
-    prove_shared_finally(&mut facts, current, Some(chains))
+    if let Some(plan) = prove_shared_finally(&mut facts, current, Some(chains))? {
+        return Ok(Some(plan));
+    }
+    prove_fragmented_shared_finally(&mut facts, current)
 }
 
 /// The Java 8 empty-finally lowering used by the fixed CF-16 class.  The second row is
@@ -13330,6 +14476,7 @@ pub(super) fn transparent_empty_finally(
             range: (named.start_bci, named.end_bci),
             normal_exits: [normal_exit, named_exit],
         }),
+        segmented: false,
     }))
 }
 
@@ -13903,6 +15050,1491 @@ pub(super) fn prove_exception_only_finally(
     }))
 }
 
+const MAX_ABRUPT_FINALLY_BLOCKS: usize = 32;
+
+fn handler_pop_binding(facts: &Facts<'_>, bci: u32) -> bool {
+    let Some(step) = facts.step(bci) else {
+        return false;
+    };
+    step.instruction.opcode() == 0x57
+        && stack_operands(step.instruction).len() == 1
+        && step.instruction.writes().is_empty()
+        && handler_binding(facts, bci)
+}
+
+fn local_store_written_value(facts: &Facts<'_>, store_bci: u32) -> Option<(u16, ValueId)> {
+    let Some(Operation::Store { slot }) = facts.op(store_bci) else {
+        return None;
+    };
+    let step = facts.step(store_bci)?;
+    let mut written = step
+        .instruction
+        .writes()
+        .iter()
+        .filter(|(written_slot, _)| *written_slot == Slot::Local(*slot))
+        .map(|(_, value)| *value);
+    let value = written.next()?;
+    written.next().is_none().then_some((*slot, value))
+}
+
+fn saved_value_returned(facts: &Facts<'_>, save_bci: u32, load_bci: u32, return_bci: u32) -> bool {
+    let Some((saved_slot, saved_value)) = local_store_written_value(facts, save_bci) else {
+        return false;
+    };
+    let Some(Operation::Load { slot: loaded_slot }) = facts.op(load_bci) else {
+        return false;
+    };
+    if *loaded_slot != saved_slot || facts.op(return_bci) != Some(&Operation::Return) {
+        return false;
+    }
+    let (Some(load_step), Some(ret_step)) = (facts.step(load_bci), facts.step(return_bci)) else {
+        return false;
+    };
+    let loaded_reads: Vec<ValueId> = load_step
+        .instruction
+        .reads()
+        .iter()
+        .filter(|(slot, _)| *slot == Slot::Local(saved_slot))
+        .map(|(_, value)| *value)
+        .collect();
+    let loaded_writes: Vec<ValueId> = load_step
+        .instruction
+        .writes()
+        .iter()
+        .filter(|(slot, _)| matches!(slot, Slot::Stack(_)))
+        .map(|(_, value)| *value)
+        .collect();
+    let ret_operands = stack_operands(ret_step.instruction);
+    let ([loaded], [produced], [(_, returned)]) = (
+        loaded_reads.as_slice(),
+        loaded_writes.as_slice(),
+        ret_operands.as_slice(),
+    ) else {
+        return false;
+    };
+    if !facts.same(saved_value, *loaded) || !facts.same(*produced, *returned) {
+        return false;
+    }
+    let uses = facts.ssa.value(facts.resolve(*produced)).uses();
+    uses.len() == 1 && uses[0].bci() == Some(return_bci)
+}
+
+fn abrupt_finally_op_supported(facts: &Facts<'_>, bci: u32) -> bool {
+    match facts.op(bci) {
+        Some(Operation::Monitor { .. } | Operation::Switch { .. }) | None => false,
+        Some(Operation::Other) => facts.discarded_call_pop(bci),
+        Some(_) => true,
+    }
+}
+
+fn block_bcis_from(facts: &Facts<'_>, block: &CanonicalBlockId, start_bci: u32) -> Vec<u32> {
+    facts
+        .in_block(block)
+        .iter()
+        .map(SsaInstruction::bci)
+        .filter(|bci| *bci >= start_bci)
+        .collect()
+}
+
+fn comparison_successors(
+    facts: &Facts<'_>,
+    block: &CanonicalBlockId,
+    term_bci: u32,
+) -> Option<(CompareOp, CanonicalBlockId, CanonicalBlockId)> {
+    let Some(Operation::Comparison { op, target }) = facts.op(term_bci) else {
+        return None;
+    };
+    let succs = facts.view.successor_ids(block);
+    let [first, second] = succs.as_slice() else {
+        return None;
+    };
+    if first.bci() == *target {
+        Some((*op, first.clone(), second.clone()))
+    } else if second.bci() == *target {
+        Some((*op, second.clone(), first.clone()))
+    } else {
+        None
+    }
+}
+
+fn covering_ordinals(facts: &Facts<'_>, bci: u32) -> Vec<u32> {
+    facts
+        .covering(bci)
+        .into_iter()
+        .map(|row| row.ordinal)
+        .collect()
+}
+
+fn store_matches_return_opcode(store_opcode: u8, return_opcode: u8) -> bool {
+    match return_opcode {
+        0xac => store_opcode == 0x36 || (0x3b..=0x3e).contains(&store_opcode),
+        0xad => store_opcode == 0x37 || (0x3f..=0x42).contains(&store_opcode),
+        0xae => store_opcode == 0x38 || (0x43..=0x46).contains(&store_opcode),
+        0xaf => store_opcode == 0x39 || (0x47..=0x4a).contains(&store_opcode),
+        0xb0 => store_opcode == 0x3a || (0x4b..=0x4e).contains(&store_opcode),
+        _ => false,
+    }
+}
+
+fn is_dead_return_save(facts: &Facts<'_>, save_bci: u32, abrupt_return_opcodes: &[u8]) -> bool {
+    let Some((_, written_val)) = local_store_written_value(facts, save_bci) else {
+        return false;
+    };
+    if !facts
+        .ssa
+        .value(facts.resolve(written_val))
+        .uses()
+        .is_empty()
+    {
+        return false;
+    }
+    let Some(step) = facts.step(save_bci) else {
+        return false;
+    };
+    let operands = stack_operands(step.instruction);
+    let [(_, input)] = operands.as_slice() else {
+        return false;
+    };
+    let resolved_input = facts.resolve(*input);
+    let invoke_producer = matches!(
+        facts.ssa.value(resolved_input).def(),
+        Definition::Instruction { bci, .. } if matches!(facts.op(*bci), Some(Operation::Invoke(_)))
+    ) && facts.ssa.value(resolved_input).uses().len() == 1;
+    invoke_producer
+        || abrupt_return_opcodes
+            .iter()
+            .any(|ret_op| store_matches_return_opcode(step.instruction.opcode(), *ret_op))
+}
+
+#[derive(Default)]
+struct DualCopyMatcher {
+    norm_to_exc: BTreeMap<CanonicalBlockId, CanonicalBlockId>,
+    exc_to_norm: BTreeMap<CanonicalBlockId, CanonicalBlockId>,
+    norm_blocks: Vec<CanonicalBlockId>,
+    exc_blocks: Vec<CanonicalBlockId>,
+    norm_bci_to_exc_bci: BTreeMap<u32, u32>,
+    local_map: BTreeMap<u16, u16>,
+    rev_local_map: BTreeMap<u16, u16>,
+    abrupt_exit_count: usize,
+    abrupt_return_opcodes: Vec<u8>,
+    /// `(normal_return_load_bci, normal_return_bci)` for SavedReturn normal-completion leaves.
+    saved_return_leaves: Vec<(u32, u32)>,
+    /// Shared post-finally join block for Void/Joined normal-completion leaves.
+    join_target: Option<CanonicalBlockId>,
+    /// Separate pure normal-completion blocks in the normal copy (e.g. `19: iload_1; ireturn`).
+    normal_exit_boundaries: Vec<CanonicalBlockId>,
+    /// Owned pure normal-completion blocks in the normal copy (e.g. `19: iload_1; ireturn` or `goto join`).
+    owned_normal_exit_blocks: Vec<CanonicalBlockId>,
+    /// Tail BCIs inside `norm_blocks` skipped when lowering `finally_body` (e.g. trailing `iload saved; ireturn`).
+    skipped_finally_bcis: Vec<u32>,
+    /// Proved `aload primary` load BCIs at exceptional normal-completion leaves.
+    primary_rethrow_loads: BTreeSet<u32>,
+}
+
+struct DualCopyContext<'a> {
+    handler: &'a CanonicalBlockId,
+    handler_first: u32,
+    primary: Option<(u16, ValueId)>,
+    drops_caught_with_pop: bool,
+    candidate_save: Option<(u32, u16, ValueId)>,
+    protected_blocks: &'a BTreeSet<CanonicalBlockId>,
+    enclosing_rows: &'a [u32],
+}
+
+fn instructions_isomorphic(
+    facts: &Facts<'_>,
+    ctx: &DualCopyContext<'_>,
+    matcher: &mut DualCopyMatcher,
+    n_insns: &[u32],
+    e_insns: &[u32],
+) -> bool {
+    if n_insns.len() != e_insns.len() {
+        return false;
+    }
+    for (&n_bci, &e_bci) in n_insns.iter().zip(e_insns.iter()) {
+        if !abrupt_finally_op_supported(facts, n_bci) || !abrupt_finally_op_supported(facts, e_bci)
+        {
+            return false;
+        }
+        if covering_ordinals(facts, n_bci).as_slice() != ctx.enclosing_rows
+            || covering_ordinals(facts, e_bci).as_slice() != ctx.enclosing_rows
+        {
+            return false;
+        }
+        let (Some(n_step), Some(e_step)) = (facts.step(n_bci), facts.step(e_bci)) else {
+            return false;
+        };
+        let (Some(n_op), Some(e_op)) = (facts.op(n_bci), facts.op(e_bci)) else {
+            return false;
+        };
+        match (n_op, e_op) {
+            (Operation::Load { slot: s1 }, Operation::Load { slot: s2 }) => {
+                let n_read = n_step
+                    .instruction
+                    .reads()
+                    .iter()
+                    .find(|(slot, _)| *slot == Slot::Local(*s1))
+                    .map(|(_, value)| *value);
+                let e_read = e_step
+                    .instruction
+                    .reads()
+                    .iter()
+                    .find(|(slot, _)| *slot == Slot::Local(*s2))
+                    .map(|(_, value)| *value);
+                let (Some(v1), Some(v2)) = (n_read, e_read) else {
+                    return false;
+                };
+                if let Some((_, primary_val)) = ctx.primary
+                    && facts.same(v2, primary_val)
+                {
+                    return false;
+                }
+                let r1 = facts.resolve(v1);
+                let r2 = facts.resolve(v2);
+                let paired_internal = match (facts.ssa.value(r1).def(), facts.ssa.value(r2).def()) {
+                    (
+                        Definition::Instruction { bci: b1, .. },
+                        Definition::Instruction { bci: b2, .. },
+                    ) => {
+                        matcher.norm_bci_to_exc_bci.get(b1) == Some(b2)
+                            && (*s1 == *s2 || matcher.local_map.get(s1) == Some(s2))
+                    }
+                    (
+                        Definition::Phi {
+                            block: blk1,
+                            slot: Slot::Local(ps1),
+                        },
+                        Definition::Phi {
+                            block: blk2,
+                            slot: Slot::Local(ps2),
+                        },
+                    ) if matcher.norm_to_exc.get(blk1) == Some(blk2) && ps1 == s1 && ps2 == s2 => {
+                        *s1 == *s2 || matcher.local_map.get(s1) == Some(s2)
+                    }
+                    _ => false,
+                };
+                if !paired_internal {
+                    if s1 != s2
+                        || matcher.local_map.get(s1).is_some_and(|mapped| mapped != s2)
+                        || matcher
+                            .rev_local_map
+                            .get(s2)
+                            .is_some_and(|mapped| mapped != s1)
+                    {
+                        return false;
+                    }
+                    let defined_inside_norm = matches!(
+                        facts.ssa.value(r1).def(),
+                        Definition::Instruction { bci, .. } if matcher.norm_bci_to_exc_bci.contains_key(bci)
+                    ) || matches!(
+                        facts.ssa.value(r1).def(),
+                        Definition::Phi { block, .. } if matcher.norm_to_exc.contains_key(block)
+                    );
+                    let defined_inside_exc = matches!(
+                        facts.ssa.value(r2).def(),
+                        Definition::Instruction { bci, .. } if matcher.norm_bci_to_exc_bci.values().any(|eb| eb == bci)
+                    ) || matches!(
+                        facts.ssa.value(r2).def(),
+                        Definition::Phi { block, .. } if block != ctx.handler && matcher.exc_to_norm.contains_key(block)
+                    );
+                    if defined_inside_norm || defined_inside_exc {
+                        return false;
+                    }
+                }
+            }
+            (Operation::Store { slot: s1 }, Operation::Store { slot: s2 }) => {
+                if let Some((primary_slot, _)) = ctx.primary
+                    && *s2 == primary_slot
+                {
+                    return false;
+                }
+                if s1 != s2 {
+                    if let Some(&mapped) = matcher.local_map.get(s1) {
+                        if mapped != *s2 {
+                            return false;
+                        }
+                    } else if matcher.rev_local_map.contains_key(s2) {
+                        return false;
+                    } else {
+                        matcher.local_map.insert(*s1, *s2);
+                        matcher.rev_local_map.insert(*s2, *s1);
+                    }
+                } else if matcher.local_map.get(s1).is_some_and(|mapped| mapped != s2)
+                    || matcher
+                        .rev_local_map
+                        .get(s2)
+                        .is_some_and(|mapped| mapped != s1)
+                {
+                    return false;
+                }
+            }
+            (
+                Operation::Increment {
+                    slot: s1,
+                    amount: a1,
+                },
+                Operation::Increment {
+                    slot: s2,
+                    amount: a2,
+                },
+            ) => {
+                if a1 != a2 {
+                    return false;
+                }
+                if let Some((primary_slot, _)) = ctx.primary
+                    && *s2 == primary_slot
+                {
+                    return false;
+                }
+                if s1 != s2 {
+                    if matcher.local_map.get(s1) != Some(s2) {
+                        return false;
+                    }
+                } else if matcher.local_map.get(s1).is_some_and(|mapped| mapped != s2)
+                    || matcher
+                        .rev_local_map
+                        .get(s2)
+                        .is_some_and(|mapped| mapped != s1)
+                {
+                    return false;
+                }
+            }
+            (Operation::Comparison { op: o1, .. }, Operation::Comparison { op: o2, .. }) => {
+                if o1 != o2 {
+                    return false;
+                }
+            }
+            (Operation::Other, Operation::Other) => {
+                if n_step.instruction.opcode() != e_step.instruction.opcode() {
+                    return false;
+                }
+            }
+            (Operation::Return, Operation::Return) => {
+                if n_step.instruction.opcode() != e_step.instruction.opcode() {
+                    return false;
+                }
+            }
+            _ => {
+                if n_op != e_op {
+                    return false;
+                }
+            }
+        }
+        // Verify stack operands are produced by paired instructions inside the copy.
+        let n_operands = stack_operands(n_step.instruction);
+        let e_operands = stack_operands(e_step.instruction);
+        if n_operands.len() != e_operands.len() {
+            return false;
+        }
+        for ((_, nv), (_, ev)) in n_operands.iter().zip(e_operands.iter()) {
+            let nr = facts.resolve(*nv);
+            let er = facts.resolve(*ev);
+            match (facts.ssa.value(nr).def(), facts.ssa.value(er).def()) {
+                (
+                    Definition::Instruction { bci: nb, .. },
+                    Definition::Instruction { bci: eb, .. },
+                ) => {
+                    if matcher.norm_bci_to_exc_bci.get(nb) != Some(eb) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        matcher.norm_bci_to_exc_bci.insert(n_bci, e_bci);
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_dual_copy_dag(
+    facts: &mut Facts<'_>,
+    ctx: &DualCopyContext<'_>,
+    matcher: &mut DualCopyMatcher,
+    active_norm: &mut BTreeSet<CanonicalBlockId>,
+    n_blk: &CanonicalBlockId,
+    n_start: u32,
+    e_blk: &CanonicalBlockId,
+    e_start: u32,
+    is_root: bool,
+) -> Result<bool, StopReason> {
+    facts.charge(n_blk.bci())?;
+    facts.charge(e_blk.bci())?;
+    if matcher.norm_blocks.len() >= MAX_ABRUPT_FINALLY_BLOCKS
+        || matcher.exc_blocks.len() >= MAX_ABRUPT_FINALLY_BLOCKS
+    {
+        return Ok(false);
+    }
+    // Disjointness: normal copy and exceptional copy MUST never collide on the same block.
+    // This guarantees a catch-all falling through/jumping into a shared post-try `join` is refused.
+    if n_blk == e_blk || ctx.protected_blocks.contains(e_blk) {
+        return Ok(false);
+    }
+    if active_norm.contains(n_blk) {
+        return Ok(false);
+    }
+
+    let e_insns = block_bcis_from(facts, e_blk, e_start);
+    let e_succs = facts.view.successor_ids(e_blk);
+
+    // Check whether `e_blk` is a normal-completion leaf ending in `[aload primary, athrow]`.
+    let exc_is_normal_leaf = !ctx.drops_caught_with_pop
+        && e_succs.is_empty()
+        && e_insns.len() >= 2
+        && caught_value_rethrown(
+            facts,
+            ctx.handler_first,
+            e_insns[e_insns.len() - 2],
+            e_insns[e_insns.len() - 1],
+        );
+
+    if exc_is_normal_leaf {
+        let e_load = e_insns[e_insns.len() - 2];
+        let e_throw = e_insns[e_insns.len() - 1];
+        if covering_ordinals(facts, e_load).as_slice() != ctx.enclosing_rows
+            || covering_ordinals(facts, e_throw).as_slice() != ctx.enclosing_rows
+        {
+            return Ok(false);
+        }
+        let e_prefix = &e_insns[..e_insns.len() - 2];
+
+        // If `e_blk` was already matched before (diamond converging on the same rethrow block),
+        // verify it maps back to the same `n_blk`!
+        if let Some(prev_n) = matcher.exc_to_norm.get(e_blk) {
+            return Ok(prev_n == n_blk
+                && !is_root
+                && e_start == e_blk.bci()
+                && n_start == n_blk.bci());
+        }
+        if let Some(prev_e) = matcher.norm_to_exc.get(n_blk) {
+            return Ok(prev_e == e_blk
+                && !is_root
+                && e_start == e_blk.bci()
+                && n_start == n_blk.bci());
+        }
+
+        let n_insns = block_bcis_from(facts, n_blk, n_start);
+        let n_succs = facts.view.successor_ids(n_blk);
+
+        // Case 1: SavedReturn normal-completion leaf (`[prefix..., load saved, return]`).
+        if let Some((save_bci, _, _)) = ctx.candidate_save
+            && n_succs.is_empty()
+            && n_insns.len() == e_prefix.len() + 2
+            && saved_value_returned(
+                facts,
+                save_bci,
+                n_insns[n_insns.len() - 2],
+                n_insns[n_insns.len() - 1],
+            )
+            && matcher.join_target.is_none()
+        {
+            let n_load = n_insns[n_insns.len() - 2];
+            let n_ret = n_insns[n_insns.len() - 1];
+            if covering_ordinals(facts, n_load).as_slice() != ctx.enclosing_rows
+                || covering_ordinals(facts, n_ret).as_slice() != ctx.enclosing_rows
+            {
+                return Ok(false);
+            }
+            let n_prefix = &n_insns[..n_insns.len() - 2];
+            if !instructions_isomorphic(facts, ctx, matcher, n_prefix, e_prefix) {
+                return Ok(false);
+            }
+            matcher.norm_to_exc.insert(n_blk.clone(), e_blk.clone());
+            matcher.exc_to_norm.insert(e_blk.clone(), n_blk.clone());
+            matcher.exc_blocks.push(e_blk.clone());
+            matcher.primary_rethrow_loads.insert(e_load);
+            matcher.saved_return_leaves.push((n_load, n_ret));
+            if e_prefix.is_empty() && !is_root {
+                matcher.normal_exit_boundaries.push(n_blk.clone());
+                matcher.owned_normal_exit_blocks.push(n_blk.clone());
+            } else {
+                matcher.norm_blocks.push(n_blk.clone());
+                matcher.skipped_finally_bcis.push(n_load);
+                matcher.skipped_finally_bcis.push(n_ret);
+            }
+            return Ok(true);
+        }
+
+        // Case 2: Void / Joined normal-completion leaf (no SavedReturn).
+        if !matcher.saved_return_leaves.is_empty() {
+            return Ok(false);
+        }
+        // Subcase 2a: pure `[aload primary, athrow]` paired with direct branch target `join` block
+        // (not owned by `finally` — `n_blk` IS the post-finally continuation `join`!).
+        if e_prefix.is_empty() && !is_root && !ctx.protected_blocks.contains(n_blk) {
+            // Check whether `n_blk` is a pure `goto join` block or is itself `join`.
+            if n_insns.len() == 1
+                && facts.op(n_insns[0]) == Some(&Operation::Transfer)
+                && n_succs.len() == 1
+                && covering_ordinals(facts, n_insns[0]).as_slice() == ctx.enclosing_rows
+            {
+                let target = n_succs[0].clone();
+                if target == *e_blk || ctx.protected_blocks.contains(&target) {
+                    return Ok(false);
+                }
+                if let Some(existing) = &matcher.join_target
+                    && existing != &target
+                {
+                    return Ok(false);
+                }
+                matcher.join_target = Some(target);
+                matcher.norm_to_exc.insert(n_blk.clone(), e_blk.clone());
+                matcher.exc_to_norm.insert(e_blk.clone(), n_blk.clone());
+                matcher.exc_blocks.push(e_blk.clone());
+                matcher.primary_rethrow_loads.insert(e_load);
+                matcher.normal_exit_boundaries.push(n_blk.clone());
+                matcher.owned_normal_exit_blocks.push(n_blk.clone());
+                return Ok(true);
+            } else {
+                if let Some(existing) = &matcher.join_target
+                    && existing != n_blk
+                {
+                    return Ok(false);
+                }
+                matcher.join_target = Some(n_blk.clone());
+                matcher.norm_to_exc.insert(n_blk.clone(), e_blk.clone());
+                matcher.exc_to_norm.insert(e_blk.clone(), n_blk.clone());
+                matcher.exc_blocks.push(e_blk.clone());
+                matcher.primary_rethrow_loads.insert(e_load);
+                matcher.normal_exit_boundaries.push(n_blk.clone());
+                return Ok(true);
+            }
+        }
+        // Subcase 2b: non-empty prefix followed by `goto join` or fallthrough to `join`.
+        if n_succs.len() == 1 {
+            let target = n_succs[0].clone();
+            if target == *e_blk || ctx.protected_blocks.contains(&target) {
+                return Ok(false);
+            }
+            let has_goto = n_insns
+                .last()
+                .is_some_and(|bci| facts.op(*bci) == Some(&Operation::Transfer));
+            let n_prefix = if has_goto {
+                &n_insns[..n_insns.len() - 1]
+            } else {
+                n_insns.as_slice()
+            };
+            if has_goto
+                && covering_ordinals(facts, *n_insns.last().unwrap()).as_slice()
+                    != ctx.enclosing_rows
+            {
+                return Ok(false);
+            }
+            if !instructions_isomorphic(facts, ctx, matcher, n_prefix, e_prefix) {
+                return Ok(false);
+            }
+            if let Some(existing) = &matcher.join_target
+                && existing != &target
+            {
+                return Ok(false);
+            }
+            matcher.join_target = Some(target.clone());
+            matcher.norm_to_exc.insert(n_blk.clone(), e_blk.clone());
+            matcher.exc_to_norm.insert(e_blk.clone(), n_blk.clone());
+            matcher.norm_blocks.push(n_blk.clone());
+            matcher.exc_blocks.push(e_blk.clone());
+            matcher.primary_rethrow_loads.insert(e_load);
+            matcher.normal_exit_boundaries.push(target);
+            if has_goto {
+                matcher.skipped_finally_bcis.push(*n_insns.last().unwrap());
+            }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    // Non-normal-completion block (either already paired diamond merge, abrupt exit leaf, or internal).
+    if let Some(prev_e) = matcher.norm_to_exc.get(n_blk) {
+        return Ok(prev_e == e_blk && !is_root && n_start == n_blk.bci() && e_start == e_blk.bci());
+    }
+    if matcher.exc_to_norm.contains_key(e_blk) {
+        return Ok(false);
+    }
+    if !is_root && ctx.protected_blocks.contains(n_blk) {
+        return Ok(false);
+    }
+
+    let n_insns = block_bcis_from(facts, n_blk, n_start);
+    let n_succs = facts.view.successor_ids(n_blk);
+    if n_insns.is_empty() || e_insns.is_empty() || n_succs.len() != e_succs.len() {
+        return Ok(false);
+    }
+    if !instructions_isomorphic(facts, ctx, matcher, &n_insns, &e_insns) {
+        return Ok(false);
+    }
+
+    matcher.norm_to_exc.insert(n_blk.clone(), e_blk.clone());
+    matcher.exc_to_norm.insert(e_blk.clone(), n_blk.clone());
+    matcher.norm_blocks.push(n_blk.clone());
+    matcher.exc_blocks.push(e_blk.clone());
+
+    match n_succs.len() {
+        0 => {
+            let n_last = *n_insns.last().unwrap();
+            let e_last = *e_insns.last().unwrap();
+            match (facts.op(n_last), facts.op(e_last)) {
+                (Some(Operation::Return), Some(Operation::Return)) => {
+                    if let Some(step) = facts.step(n_last) {
+                        matcher
+                            .abrupt_return_opcodes
+                            .push(step.instruction.opcode());
+                    }
+                    matcher.abrupt_exit_count += 1;
+                    Ok(true)
+                }
+                (Some(Operation::Throw), Some(Operation::Throw)) => {
+                    matcher.abrupt_exit_count += 1;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        }
+        1 => {
+            active_norm.insert(n_blk.clone());
+            let ok = match_dual_copy_dag(
+                facts,
+                ctx,
+                matcher,
+                active_norm,
+                &n_succs[0],
+                n_succs[0].bci(),
+                &e_succs[0],
+                e_succs[0].bci(),
+                false,
+            )?;
+            active_norm.remove(n_blk);
+            Ok(ok)
+        }
+        2 => {
+            let n_term = *n_insns.last().unwrap();
+            let e_term = *e_insns.last().unwrap();
+            let (Some((n_op, n_taken, n_fall)), Some((e_op, e_taken, e_fall))) = (
+                comparison_successors(facts, n_blk, n_term),
+                comparison_successors(facts, e_blk, e_term),
+            ) else {
+                return Ok(false);
+            };
+            if n_op != e_op {
+                return Ok(false);
+            }
+            active_norm.insert(n_blk.clone());
+            let ok = match_dual_copy_dag(
+                facts,
+                ctx,
+                matcher,
+                active_norm,
+                &n_taken,
+                n_taken.bci(),
+                &e_taken,
+                e_taken.bci(),
+                false,
+            )? && match_dual_copy_dag(
+                facts,
+                ctx,
+                matcher,
+                active_norm,
+                &n_fall,
+                n_fall.bci(),
+                &e_fall,
+                e_fall.bci(),
+                false,
+            )?;
+            active_norm.remove(n_blk);
+            Ok(ok)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Proves conditional and unconditional abrupt `finally` blocks (both dual-copy and exception-only
+/// `try`, including nested inside outer `try/catch` and `pop`-dropping catch-all handlers).
+///
+/// Only claims shapes where `finally` has at least one explicit abrupt exit (`return`/`throw`),
+/// leaving ordinary non-abrupt `finally` certificates completely untouched.
+pub(super) fn prove_abrupt_finally(
+    facts: &mut Facts<'_>,
+    current: &CanonicalBlockId,
+) -> Result<Option<Plan>, StopReason> {
+    let start = current.bci();
+    let end = facts.end_of(current);
+    // Pick the innermost catch-all row starting inside `current`.
+    let Some(row) = facts
+        .handlers
+        .iter()
+        .filter(|row| {
+            row.catch_type_index.is_none()
+                && start <= row.start_bci
+                && row.start_bci < end
+                && row.start_bci < row.end_bci
+        })
+        .min_by_key(|row| row.ordinal)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let Some(handler) = facts.row_handler(&row) else {
+        return Ok(None);
+    };
+    let Some(handler_node) = facts.view.index_of(&handler) else {
+        return Ok(None);
+    };
+    // Handler must have zero normal predecessors.
+    if !facts.view.predecessors(handler_node).is_empty() || handler == *current {
+        return Ok(None);
+    }
+    let handler_first = handler.bci();
+    let (primary, drops_caught_with_pop) = if handler_binding(facts, handler_first)
+        && let Some((slot, val)) = local_store_written_value(facts, handler_first)
+    {
+        (Some((slot, val)), false)
+    } else if handler_pop_binding(facts, handler_first) {
+        (None, true)
+    } else {
+        return Ok(None);
+    };
+    let exc_start_bci = facts.span_end(handler_first);
+    if exc_start_bci >= facts.end_of(&handler) {
+        return Ok(None);
+    }
+
+    // Optional separate self-covering catch-all row protecting only `handler_first`.
+    let binding_row = facts
+        .handlers
+        .iter()
+        .find(|other| {
+            other.ordinal > row.ordinal
+                && other.catch_type_index.is_none()
+                && other.handler_bci == row.handler_bci
+                && other.start_bci == handler_first
+                && other.end_bci == exc_start_bci
+        })
+        .cloned();
+    let inner_max_ordinal = binding_row
+        .as_ref()
+        .map_or(row.ordinal, |other| other.ordinal);
+    let self_covered_by_row = row.end_bci == exc_start_bci;
+
+    // Enclosing outer rows covering the entire inner construct (e.g. outer `try/catch`).
+    let enclosing_rows: Vec<u32> = facts
+        .handlers
+        .iter()
+        .filter(|other| {
+            other.ordinal > inner_max_ordinal
+                && other.start_bci <= row.start_bci
+                && other.end_bci >= row.end_bci
+        })
+        .map(|other| other.ordinal)
+        .collect();
+    let mut expected_try_rows = Vec::with_capacity(enclosing_rows.len() + 1);
+    expected_try_rows.push(row.ordinal);
+    expected_try_rows.extend_from_slice(&enclosing_rows);
+
+    let expected_binding_rows: Vec<u32> = if self_covered_by_row {
+        expected_try_rows.clone()
+    } else if let Some(b_row) = &binding_row {
+        let mut rows = Vec::with_capacity(enclosing_rows.len() + 1);
+        rows.push(b_row.ordinal);
+        rows.extend_from_slice(&enclosing_rows);
+        rows
+    } else {
+        enclosing_rows.clone()
+    };
+    if covering_ordinals(facts, handler_first) != expected_binding_rows {
+        return Ok(None);
+    }
+
+    // Validate optional lead instructions in `current` before `row.start_bci`.
+    let lead = (start, row.start_bci);
+    if lead.0 < lead.1 {
+        if !facts.statement_free_with_discarded_calls(lead) {
+            return Ok(None);
+        }
+        for bci in facts.bcis(lead) {
+            facts.charge(bci)?;
+            if facts.block_of(bci) != Some(current)
+                || covering_ordinals(facts, bci) != enclosing_rows
+            {
+                return Ok(None);
+            }
+        }
+    }
+
+    let is_exception_only = row.end_bci == handler_first || self_covered_by_row;
+    let protected_range = if self_covered_by_row {
+        (row.start_bci, handler_first)
+    } else {
+        (row.start_bci, row.end_bci)
+    };
+    if protected_range.0 >= protected_range.1 {
+        return Ok(None);
+    }
+    let protected_blocks_vec = facts.blocks_in(protected_range);
+    if protected_blocks_vec.is_empty() || protected_blocks_vec.len() > MAX_ABRUPT_FINALLY_BLOCKS {
+        return Ok(None);
+    }
+    let protected_blocks: BTreeSet<CanonicalBlockId> =
+        protected_blocks_vec.iter().cloned().collect();
+    if !protected_blocks.contains(current) {
+        return Ok(None);
+    }
+    // Check single-entry and exact row coverage of every instruction in `protected_range`.
+    for block in &protected_blocks {
+        facts.charge(block.bci())?;
+        if block != current {
+            let Some(node) = facts.view.index_of(block) else {
+                return Ok(None);
+            };
+            if facts.view.predecessors(node).iter().any(|pred| {
+                facts
+                    .view
+                    .id_of(*pred)
+                    .is_none_or(|id| !protected_blocks.contains(id))
+            }) {
+                return Ok(None);
+            }
+        }
+        for instruction in facts.in_block(block) {
+            let bci = instruction.bci();
+            if bci < protected_range.0 || bci >= protected_range.1 {
+                continue;
+            }
+            facts.charge(bci)?;
+            if facts.op(bci) == Some(&Operation::Return) {
+                return Ok(None);
+            }
+            if covering_ordinals(facts, bci) != expected_try_rows {
+                return Ok(None);
+            }
+        }
+    }
+
+    if is_exception_only {
+        // Exception-only `try`: every path inside `protected_blocks` must stay inside
+        // `protected_blocks` and terminate in `athrow`.
+        let mut last_body_throw = None;
+        for block in &protected_blocks {
+            let succs = facts.view.successor_ids(block);
+            if succs.is_empty() {
+                let last_bci = facts
+                    .in_block(block)
+                    .iter()
+                    .map(SsaInstruction::bci)
+                    .rfind(|bci| *bci >= protected_range.0 && *bci < protected_range.1);
+                if !last_bci.is_some_and(|bci| facts.op(bci) == Some(&Operation::Throw)) {
+                    return Ok(None);
+                }
+                last_body_throw = last_bci;
+            } else if succs.iter().any(|succ| !protected_blocks.contains(succ)) {
+                return Ok(None);
+            }
+        }
+        let Some(body_throw) = last_body_throw else {
+            return Ok(None);
+        };
+
+        // Walk the acyclic exceptional `finally` DAG rooted at `(handler, exc_start_bci)`.
+        let mut visited_exc: BTreeSet<CanonicalBlockId> = BTreeSet::new();
+        let mut active_exc: BTreeSet<CanonicalBlockId> = BTreeSet::new();
+        let mut finally_blocks: Vec<CanonicalBlockId> = Vec::new();
+        let mut normal_exit_boundaries: Vec<CanonicalBlockId> = Vec::new();
+        let mut skipped_finally_bcis: Vec<u32> = Vec::new();
+        let mut primary_rethrow_loads: BTreeSet<u32> = BTreeSet::new();
+        let mut rethrow_tail_bcis: Vec<u32> = Vec::new();
+        let mut abrupt_exit_count = 0usize;
+
+        #[allow(clippy::too_many_arguments)]
+        fn walk_exc_only_dag(
+            facts: &mut Facts<'_>,
+            handler_first: u32,
+            drops_caught_with_pop: bool,
+            enclosing_rows: &[u32],
+            protected_blocks: &BTreeSet<CanonicalBlockId>,
+            blk: &CanonicalBlockId,
+            start_bci: u32,
+            is_root: bool,
+            visited: &mut BTreeSet<CanonicalBlockId>,
+            active: &mut BTreeSet<CanonicalBlockId>,
+            finally_blocks: &mut Vec<CanonicalBlockId>,
+            normal_exit_boundaries: &mut Vec<CanonicalBlockId>,
+            skipped_finally_bcis: &mut Vec<u32>,
+            primary_rethrow_loads: &mut BTreeSet<u32>,
+            rethrow_tail_bcis: &mut Vec<u32>,
+            abrupt_exit_count: &mut usize,
+        ) -> Result<bool, StopReason> {
+            facts.charge(blk.bci())?;
+            if visited.len() >= MAX_ABRUPT_FINALLY_BLOCKS
+                || protected_blocks.contains(blk)
+                || active.contains(blk)
+            {
+                return Ok(false);
+            }
+            if visited.contains(blk) {
+                return Ok(!is_root && start_bci == blk.bci());
+            }
+            let insns = block_bcis_from(facts, blk, start_bci);
+            if insns.is_empty() {
+                return Ok(false);
+            }
+            for &bci in &insns {
+                if !abrupt_finally_op_supported(facts, bci)
+                    || covering_ordinals(facts, bci).as_slice() != enclosing_rows
+                {
+                    return Ok(false);
+                }
+            }
+            visited.insert(blk.clone());
+            let succs = facts.view.successor_ids(blk);
+            if succs.is_empty() {
+                if !drops_caught_with_pop
+                    && insns.len() >= 2
+                    && caught_value_rethrown(
+                        facts,
+                        handler_first,
+                        insns[insns.len() - 2],
+                        insns[insns.len() - 1],
+                    )
+                {
+                    let load = insns[insns.len() - 2];
+                    let throw = insns[insns.len() - 1];
+                    primary_rethrow_loads.insert(load);
+                    rethrow_tail_bcis.push(load);
+                    rethrow_tail_bcis.push(throw);
+                    if insns.len() == 2 && !is_root {
+                        normal_exit_boundaries.push(blk.clone());
+                    } else if insns.len() > 2 {
+                        finally_blocks.push(blk.clone());
+                        skipped_finally_bcis.push(load);
+                        skipped_finally_bcis.push(throw);
+                    } else {
+                        // Pure empty finally (`astore; aload; athrow`) is not abrupt.
+                        return Ok(false);
+                    }
+                    return Ok(true);
+                }
+                let last = *insns.last().unwrap();
+                if matches!(facts.op(last), Some(Operation::Return | Operation::Throw)) {
+                    *abrupt_exit_count += 1;
+                    finally_blocks.push(blk.clone());
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            finally_blocks.push(blk.clone());
+            active.insert(blk.clone());
+            let mut ok = true;
+            match succs.len() {
+                1 => {
+                    ok = walk_exc_only_dag(
+                        facts,
+                        handler_first,
+                        drops_caught_with_pop,
+                        enclosing_rows,
+                        protected_blocks,
+                        &succs[0],
+                        succs[0].bci(),
+                        false,
+                        visited,
+                        active,
+                        finally_blocks,
+                        normal_exit_boundaries,
+                        skipped_finally_bcis,
+                        primary_rethrow_loads,
+                        rethrow_tail_bcis,
+                        abrupt_exit_count,
+                    )?;
+                }
+                2 => {
+                    let term = *insns.last().unwrap();
+                    if comparison_successors(facts, blk, term).is_none() {
+                        ok = false;
+                    } else {
+                        for succ in &succs {
+                            if !walk_exc_only_dag(
+                                facts,
+                                handler_first,
+                                drops_caught_with_pop,
+                                enclosing_rows,
+                                protected_blocks,
+                                succ,
+                                succ.bci(),
+                                false,
+                                visited,
+                                active,
+                                finally_blocks,
+                                normal_exit_boundaries,
+                                skipped_finally_bcis,
+                                primary_rethrow_loads,
+                                rethrow_tail_bcis,
+                                abrupt_exit_count,
+                            )? {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => ok = false,
+            }
+            active.remove(blk);
+            Ok(ok)
+        }
+
+        if !walk_exc_only_dag(
+            facts,
+            handler_first,
+            drops_caught_with_pop,
+            &enclosing_rows,
+            &protected_blocks,
+            &handler,
+            exc_start_bci,
+            true,
+            &mut visited_exc,
+            &mut active_exc,
+            &mut finally_blocks,
+            &mut normal_exit_boundaries,
+            &mut skipped_finally_bcis,
+            &mut primary_rethrow_loads,
+            &mut rethrow_tail_bcis,
+            &mut abrupt_exit_count,
+        )? {
+            return Ok(None);
+        }
+        if abrupt_exit_count == 0 || finally_blocks.is_empty() {
+            return Ok(None);
+        }
+        // Single-entry predecessor closure for every block in `visited_exc` (other than `handler`).
+        for blk in &visited_exc {
+            if blk == &handler {
+                continue;
+            }
+            let Some(node) = facts.view.index_of(blk) else {
+                return Ok(None);
+            };
+            if facts.view.predecessors(node).iter().any(|pred| {
+                facts
+                    .view
+                    .id_of(*pred)
+                    .is_none_or(|id| !visited_exc.contains(id))
+            }) {
+                return Ok(None);
+            }
+        }
+        // Global primary non-leakage proof: `primary` is ONLY read at proved rethrow leaves!
+        if let Some((_, primary_val)) = primary {
+            let uses = facts.ssa.value(facts.resolve(primary_val)).uses();
+            let used_bcis: BTreeSet<u32> = uses.iter().filter_map(|u| u.bci()).collect();
+            if uses.len() != primary_rethrow_loads.len() || used_bcis != primary_rethrow_loads {
+                return Ok(None);
+            }
+        } else if !primary_rethrow_loads.is_empty() {
+            return Ok(None);
+        }
+
+        let mut owned: Vec<CanonicalBlockId> = protected_blocks
+            .iter()
+            .chain(visited_exc.iter())
+            .cloned()
+            .collect();
+        owned.sort_by_key(CanonicalBlockId::bci);
+        owned.dedup();
+
+        // No foreign exception-table row or foreign exception edge may target any block in `owned`.
+        let own_binding = binding_row.as_ref().map(|b| b.ordinal);
+        let owned_set: BTreeSet<&CanonicalBlockId> = owned.iter().collect();
+        facts.charge(start)?;
+        if facts.handlers.iter().any(|other| {
+            other.ordinal != row.ordinal
+                && Some(other.ordinal) != own_binding
+                && owned.iter().any(|b| {
+                    b.bci() == other.handler_bci
+                        || (b.bci() <= other.handler_bci && other.handler_bci < facts.end_of(b))
+                })
+        }) || facts.canonical.edges().iter().any(|edge| {
+            matches!(
+                edge.kind(),
+                CanonicalEdgeKind::Exception { handler_ordinal }
+                    if handler_ordinal != row.ordinal && Some(handler_ordinal) != own_binding
+            ) && owned_set.contains(edge.to())
+        }) {
+            return Ok(None);
+        }
+
+        let mut elided_bcis = vec![handler_first];
+        elided_bcis.extend(rethrow_tail_bcis);
+        elided_bcis.sort_unstable();
+        elided_bcis.dedup();
+        skipped_finally_bcis.sort_unstable();
+        skipped_finally_bcis.dedup();
+        normal_exit_boundaries.sort_by_key(CanonicalBlockId::bci);
+        normal_exit_boundaries.dedup();
+        finally_blocks.sort_by_key(CanonicalBlockId::bci);
+        finally_blocks.dedup();
+
+        let cleanup_end = finally_blocks
+            .iter()
+            .map(|b| facts.end_of(b))
+            .max()
+            .unwrap_or(exc_start_bci);
+        let mut plan_facts: Vec<u32> = owned
+            .iter()
+            .flat_map(|b| facts.in_block(b).iter().map(SsaInstruction::bci))
+            .collect();
+        plan_facts.sort_unstable();
+        plan_facts.dedup();
+
+        let completion = if primary_rethrow_loads.is_empty() {
+            FinallyCompletion::AbruptTerminal {
+                dead_save: None,
+                drops_caught_with_pop,
+            }
+        } else {
+            FinallyCompletion::Throws {
+                throw_bci: body_throw,
+            }
+        };
+
+        return Ok(Some(Plan {
+            shape: Shape::Finally {
+                cleanup: (exc_start_bci, cleanup_end),
+                completion,
+                row_ordinal: row.ordinal,
+                structured: true,
+            },
+            lead,
+            body: protected_range,
+            owned,
+            join: None,
+            enclosing: None,
+            finally_fallthrough: None,
+            nested_finally: Some(NestedFinallyCleanup::Structured(StructuredFinally {
+                entry: handler,
+                blocks: finally_blocks,
+                normal_exit_boundaries,
+                elided_bcis,
+                skipped_finally_bcis,
+                binding_row: binding_row.map(|b| b.ordinal),
+            })),
+            facts: plan_facts,
+        }));
+    }
+
+    // Dual-copy `try` (normal copy rooted at `row.end_bci`, exceptional copy rooted after `handler_first`).
+    let Some(norm_root) = facts.block_of(row.end_bci).cloned() else {
+        return Ok(None);
+    };
+    if norm_root == handler {
+        return Ok(None);
+    }
+    // Check normal exits of `protected_blocks`: every normal exit must reach `norm_root` (at `row.end_bci`),
+    // and blocks with 0 successors must end in `athrow`.
+    for block in &protected_blocks {
+        if *block == norm_root && block.bci() < row.end_bci && row.end_bci < facts.end_of(block) {
+            // Fused across `row.end_bci`: falls directly into `row.end_bci`.
+            continue;
+        }
+        let succs = facts.view.successor_ids(block);
+        if succs.is_empty() {
+            let last_bci = facts
+                .in_block(block)
+                .iter()
+                .map(SsaInstruction::bci)
+                .rfind(|bci| *bci >= protected_range.0 && *bci < protected_range.1);
+            if !last_bci.is_some_and(|bci| facts.op(bci) == Some(&Operation::Throw)) {
+                return Ok(None);
+            }
+        } else {
+            for succ in succs {
+                if !protected_blocks.contains(&succ) && succ != norm_root {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    // If `norm_root` is a separate block (`norm_root.bci() == row.end_bci`), every normal
+    // predecessor of `norm_root` must lie inside `protected_blocks`.
+    if norm_root.bci() == row.end_bci {
+        let Some(norm_node) = facts.view.index_of(&norm_root) else {
+            return Ok(None);
+        };
+        let preds = facts.view.predecessors(norm_node);
+        if preds.is_empty()
+            || preds.iter().any(|pred| {
+                facts
+                    .view
+                    .id_of(*pred)
+                    .is_none_or(|id| !protected_blocks.contains(id))
+            })
+        {
+            return Ok(None);
+        }
+    }
+
+    // Check optional save store right before `row.end_bci` (either SavedReturn or AbruptTerminal dead_save).
+    let candidate_save = facts
+        .previous_bci(row.end_bci)
+        .filter(|&prev| {
+            protected_range.0 <= prev
+                && prev < protected_range.1
+                && facts.block_of(prev) == Some(&norm_root)
+        })
+        .and_then(|prev| {
+            local_store_written_value(facts, prev).map(|(slot, val)| (prev, slot, val))
+        });
+
+    let ctx = DualCopyContext {
+        handler: &handler,
+        handler_first,
+        primary,
+        drops_caught_with_pop,
+        candidate_save,
+        protected_blocks: &protected_blocks,
+        enclosing_rows: &enclosing_rows,
+    };
+    let mut matcher = DualCopyMatcher::default();
+    let mut active_norm = BTreeSet::new();
+    if !match_dual_copy_dag(
+        facts,
+        &ctx,
+        &mut matcher,
+        &mut active_norm,
+        &norm_root,
+        row.end_bci,
+        &handler,
+        exc_start_bci,
+        true,
+    )? {
+        return Ok(None);
+    }
+    if matcher.abrupt_exit_count == 0 || matcher.norm_blocks.is_empty() {
+        return Ok(None);
+    }
+
+    // Check internal predecessor closure for normal copy blocks (excluding `norm_root` and external `join`)
+    // and exceptional copy blocks (excluding `handler`).
+    let norm_owned_set: BTreeSet<CanonicalBlockId> = matcher
+        .norm_blocks
+        .iter()
+        .chain(matcher.owned_normal_exit_blocks.iter())
+        .cloned()
+        .collect();
+    for blk in &norm_owned_set {
+        if blk == &norm_root {
+            continue;
+        }
+        let Some(node) = facts.view.index_of(blk) else {
+            return Ok(None);
+        };
+        if facts.view.predecessors(node).iter().any(|pred| {
+            facts
+                .view
+                .id_of(*pred)
+                .is_none_or(|id| !norm_owned_set.contains(id))
+        }) {
+            return Ok(None);
+        }
+    }
+    let exc_set: BTreeSet<CanonicalBlockId> = matcher.exc_blocks.iter().cloned().collect();
+    for blk in &exc_set {
+        if blk == &handler {
+            continue;
+        }
+        let Some(node) = facts.view.index_of(blk) else {
+            return Ok(None);
+        };
+        if facts.view.predecessors(node).iter().any(|pred| {
+            facts
+                .view
+                .id_of(*pred)
+                .is_none_or(|id| !exc_set.contains(id))
+        }) {
+            return Ok(None);
+        }
+    }
+
+    // Global primary non-leakage proof across the entire method!
+    if let Some((_, primary_val)) = primary {
+        let uses = facts.ssa.value(facts.resolve(primary_val)).uses();
+        let used_bcis: BTreeSet<u32> = uses.iter().filter_map(|u| u.bci()).collect();
+        if uses.len() != matcher.primary_rethrow_loads.len()
+            || used_bcis != matcher.primary_rethrow_loads
+        {
+            return Ok(None);
+        }
+    } else if !matcher.primary_rethrow_loads.is_empty() {
+        return Ok(None);
+    }
+
+    // Verify any remapped copy-local temp slots do not escape either copy.
+    let norm_bci_set: BTreeSet<u32> = matcher.norm_bci_to_exc_bci.keys().copied().collect();
+    let exc_bci_set: BTreeSet<u32> = matcher.norm_bci_to_exc_bci.values().copied().collect();
+    for (&s1, &s2) in &matcher.local_map {
+        for &bci in &norm_bci_set {
+            if let Some((slot, val)) = local_store_written_value(facts, bci)
+                && slot == s1
+                && facts
+                    .ssa
+                    .value(facts.resolve(val))
+                    .uses()
+                    .iter()
+                    .any(|u| u.bci().is_none_or(|ub| !norm_bci_set.contains(&ub)))
+            {
+                return Ok(None);
+            }
+        }
+        for &bci in &exc_bci_set {
+            if let Some((slot, val)) = local_store_written_value(facts, bci)
+                && slot == s2
+                && facts
+                    .ssa
+                    .value(facts.resolve(val))
+                    .uses()
+                    .iter()
+                    .any(|u| u.bci().is_none_or(|ub| !exc_bci_set.contains(&ub)))
+            {
+                return Ok(None);
+            }
+        }
+    }
+
+    let mut elided_bcis: Vec<u32> = matcher
+        .exc_blocks
+        .iter()
+        .flat_map(|b| facts.in_block(b).iter().map(SsaInstruction::bci))
+        .collect();
+
+    let (completion, plan_join) = if !matcher.saved_return_leaves.is_empty() {
+        let Some((save_bci, _, saved_val)) = candidate_save else {
+            return Ok(None);
+        };
+        let load_bcis: BTreeSet<u32> = matcher
+            .saved_return_leaves
+            .iter()
+            .map(|(load, _)| *load)
+            .collect();
+        let saved_uses = facts.ssa.value(facts.resolve(saved_val)).uses();
+        let saved_used_bcis: BTreeSet<u32> = saved_uses.iter().filter_map(|u| u.bci()).collect();
+        if saved_uses.len() != load_bcis.len() || saved_used_bcis != load_bcis {
+            return Ok(None);
+        }
+        elided_bcis.push(save_bci);
+        elided_bcis.extend(load_bcis);
+        let (_, returns_bci) = matcher.saved_return_leaves[0];
+        (
+            FinallyCompletion::SavedReturn {
+                save: save_bci,
+                returns: returns_bci,
+            },
+            None,
+        )
+    } else if let Some(join_blk) = matcher.join_target.clone() {
+        (
+            FinallyCompletion::Void {
+                binding_row: binding_row.as_ref().map_or(row.ordinal, |b| b.ordinal),
+                final_return: join_blk.bci(),
+            },
+            Some(join_blk),
+        )
+    } else {
+        // Unconditional abrupt `finally`: ZERO normal-completion leaves -> `plan.join == None`!
+        let dead_save = candidate_save.and_then(|(save_bci, _, _)| {
+            is_dead_return_save(facts, save_bci, &matcher.abrupt_return_opcodes).then_some(save_bci)
+        });
+        if let Some(save_bci) = dead_save {
+            elided_bcis.push(save_bci);
+        }
+        (
+            FinallyCompletion::AbruptTerminal {
+                dead_save,
+                drops_caught_with_pop,
+            },
+            None,
+        )
+    };
+
+    let mut owned: Vec<CanonicalBlockId> = protected_blocks
+        .iter()
+        .chain(norm_owned_set.iter())
+        .chain(exc_set.iter())
+        .cloned()
+        .collect();
+    owned.sort_by_key(CanonicalBlockId::bci);
+    owned.dedup();
+    if let Some(join_blk) = &plan_join
+        && owned.contains(join_blk)
+    {
+        return Ok(None);
+    }
+
+    // No foreign exception-table row or foreign exception edge may target any block in `owned`.
+    let own_binding = binding_row.as_ref().map(|b| b.ordinal);
+    let owned_set: BTreeSet<&CanonicalBlockId> = owned.iter().collect();
+    facts.charge(start)?;
+    if facts.handlers.iter().any(|other| {
+        other.ordinal != row.ordinal
+            && Some(other.ordinal) != own_binding
+            && owned.iter().any(|b| {
+                b.bci() == other.handler_bci
+                    || (b.bci() <= other.handler_bci && other.handler_bci < facts.end_of(b))
+            })
+    }) || facts.canonical.edges().iter().any(|edge| {
+        matches!(
+            edge.kind(),
+            CanonicalEdgeKind::Exception { handler_ordinal }
+                if handler_ordinal != row.ordinal && Some(handler_ordinal) != own_binding
+        ) && owned_set.contains(edge.to())
+    }) {
+        return Ok(None);
+    }
+
+    elided_bcis.sort_unstable();
+    elided_bcis.dedup();
+    matcher.skipped_finally_bcis.sort_unstable();
+    matcher.skipped_finally_bcis.dedup();
+    matcher
+        .normal_exit_boundaries
+        .sort_by_key(CanonicalBlockId::bci);
+    matcher.normal_exit_boundaries.dedup();
+    matcher.norm_blocks.sort_by_key(CanonicalBlockId::bci);
+    matcher.norm_blocks.dedup();
+
+    let cleanup_end = matcher
+        .norm_blocks
+        .iter()
+        .map(|b| facts.end_of(b))
+        .max()
+        .unwrap_or(row.end_bci);
+    let mut plan_facts: Vec<u32> = owned
+        .iter()
+        .flat_map(|b| facts.in_block(b).iter().map(SsaInstruction::bci))
+        .collect();
+    plan_facts.sort_unstable();
+    plan_facts.dedup();
+
+    Ok(Some(Plan {
+        shape: Shape::Finally {
+            cleanup: (row.end_bci, cleanup_end),
+            completion,
+            row_ordinal: row.ordinal,
+            structured: true,
+        },
+        lead,
+        body: protected_range,
+        owned,
+        join: plan_join,
+        enclosing: None,
+        finally_fallthrough: None,
+        nested_finally: Some(NestedFinallyCleanup::Structured(StructuredFinally {
+            entry: norm_root,
+            blocks: matcher.norm_blocks,
+            normal_exit_boundaries: matcher.normal_exit_boundaries,
+            elided_bcis,
+            skipped_finally_bcis: matcher.skipped_finally_bcis,
+            binding_row: binding_row.map(|b| b.ordinal),
+        })),
+        facts: plan_facts,
+    }))
+}
+
 #[cfg(test)]
 mod finally_copy_tests {
     use super::*;
@@ -14353,17 +16985,20 @@ mod finally_copy_tests {
         if name == "finContinue" || name == "finBreak" {
             let mut region_budget = Budget::new(limits());
             let recovered = crate::region::recover(
-                canonical,
-                &view,
-                ssa,
-                &ops,
-                ir.constant_pool(),
-                &crate::concat::Plan::empty(),
-                &Sites::empty(),
-                code,
-                Some(false),
-                false,
-                &crate::pass::JAVA_8,
+                crate::region::RegionRecoveryInput {
+                    canonical,
+                    view: &view,
+                    ssa,
+                    operations: &ops,
+                    pool: ir.constant_pool(),
+                    chains: &crate::concat::Plan::empty(),
+                    sites: &Sites::empty(),
+                    code,
+                    method_synchronized: Some(false),
+                    return_is_boolean: false,
+                    profile: &crate::pass::JAVA_8,
+                    guarded_type_switch: None,
+                },
                 &mut region_budget,
             )
             .unwrap();
@@ -14393,6 +17028,7 @@ mod finally_copy_tests {
             &view,
             ssa,
             &ops,
+            ir.constant_pool(),
             &rows,
             &sites,
             &mut proof_budget,
@@ -16025,6 +18661,7 @@ mod finally_copy_tests {
             &view,
             ssa,
             &ops,
+            ir.constant_pool(),
             &rows,
             &sites,
             &crate::pass::JAVA_8,
@@ -17010,7 +19647,8 @@ mod finally_copy_tests {
         .unwrap()
         .expect("all three append copies are proved");
         let Shape::SharedFinally {
-            rows,
+            named_rows,
+            any_rows,
             normal_cleanup,
             catch_cleanup,
             completion,
@@ -17019,7 +19657,8 @@ mod finally_copy_tests {
         else {
             panic!("shared finally shape");
         };
-        assert_eq!(*rows, [0, 1, 2]);
+        assert_eq!(named_rows.as_slice(), &[0]);
+        assert_eq!(*any_rows, [1, 2]);
         assert_eq!((*normal_cleanup, *catch_cleanup), ((5, 15), (29, 39)));
         assert_eq!(
             *completion,
@@ -17061,7 +19700,8 @@ mod finally_copy_tests {
             .unwrap()
             .expect("shared join certificate");
         let Shape::SharedFinally {
-            rows,
+            named_rows,
+            any_rows,
             catch_body,
             normal_cleanup,
             catch_cleanup,
@@ -17071,7 +19711,8 @@ mod finally_copy_tests {
         else {
             panic!("shared finally shape");
         };
-        assert_eq!(*rows, [0, 1, 2]);
+        assert_eq!(named_rows.as_slice(), &[0]);
+        assert_eq!(*any_rows, [1, 2]);
         assert_eq!(plan.lead(), (0, 5));
         assert_eq!(plan.body(), (5, 10));
         assert_eq!(*catch_body, (18, 23));
@@ -17128,7 +19769,8 @@ mod finally_copy_tests {
             .unwrap()
             .expect("one complete certificate");
         let Shape::SharedFinally {
-            rows,
+            named_rows,
+            any_rows,
             catch_body,
             completion,
             normal_cleanup,
@@ -17138,7 +19780,8 @@ mod finally_copy_tests {
         else {
             panic!("the shared call shape is distinct from the single-return proof");
         };
-        assert_eq!(*rows, [0, 1, 2]);
+        assert_eq!(named_rows.as_slice(), &[0]);
+        assert_eq!(*any_rows, [1, 2]);
         assert_eq!(plan.body(), (4, 21));
         assert_eq!(*catch_body, (26, 30));
         assert_eq!(
@@ -17156,7 +19799,8 @@ mod finally_copy_tests {
             .unwrap()
             .expect("the protected concat is one saved-return value");
         let Shape::SharedFinally {
-            rows,
+            named_rows,
+            any_rows,
             catch_body,
             completion,
             normal_cleanup,
@@ -17166,7 +19810,8 @@ mod finally_copy_tests {
         else {
             panic!("the three-row saved-return shape");
         };
-        assert_eq!(*rows, [0, 1, 2]);
+        assert_eq!(named_rows.as_slice(), &[0]);
+        assert_eq!(*any_rows, [1, 2]);
         assert_eq!(*catch_body, (31, 55));
         assert_eq!(
             *completion,
@@ -17295,7 +19940,8 @@ mod finally_copy_tests {
             .unwrap()
             .expect("field certificate");
         let Shape::SharedFinally {
-            rows,
+            named_rows,
+            any_rows,
             catch_body,
             completion,
             normal_cleanup,
@@ -17305,7 +19951,8 @@ mod finally_copy_tests {
         else {
             panic!("shared finally shape");
         };
-        assert_eq!(*rows, [0, 1, 2]);
+        assert_eq!(named_rows.as_slice(), &[0]);
+        assert_eq!(*any_rows, [1, 2]);
         assert_eq!(plan.body(), (4, 21));
         assert_eq!(*catch_body, (31, 35));
         assert_eq!(
@@ -17396,7 +20043,16 @@ mod finally_copy_tests {
             .ok_or_else(|| "entry block missing".to_string())?;
         let rows = code.exception_handlers.clone();
         let sites = crate::init::Sites::empty();
-        let mut facts = Facts::new(canonical, &view, ssa, &ops, &rows, &sites, &mut budget);
+        let mut facts = Facts::new(
+            canonical,
+            &view,
+            ssa,
+            &ops,
+            ir.constant_pool(),
+            &rows,
+            &sites,
+            &mut budget,
+        );
         let row = rows
             .first()
             .ok_or_else(|| "resource row missing".to_string())?;
@@ -17477,20 +20133,30 @@ mod finally_copy_tests {
             let fields = crate::field::Plan::empty();
             let arrays = crate::build::ArrayInitializers::default();
             let sites = crate::init::sites(
-                ssa,
-                &ops,
-                &chains,
-                &reserved,
-                &fields,
+                crate::init::SitesContext {
+                    ssa,
+                    operations: &ops,
+                    chains: &chains,
+                    reserved: &reserved,
+                    fields: &fields,
+                    member_targets: &[],
+                    method: &crate::facts::MethodFacts::new("run", "()V", 0),
+                    code,
+                },
                 &arrays,
-                &[],
-                &crate::facts::MethodFacts::new("run", "()V", 0),
-                code,
             );
             for (index, (store, floor, end)) in [(9, 0, 10), (19, 10, 20)].into_iter().enumerate() {
                 let mut case_budget = Budget::new(limits());
-                let facts =
-                    Facts::new(canonical, &view, ssa, &ops, &rows, &sites, &mut case_budget);
+                let facts = Facts::new(
+                    canonical,
+                    &view,
+                    ssa,
+                    &ops,
+                    ir.constant_pool(),
+                    &rows,
+                    &sites,
+                    &mut case_budget,
+                );
                 let expected = expected[index]
                     .map(Ok)
                     .unwrap_or(Err((Unproven::ResourceInit, store)));
@@ -17509,6 +20175,7 @@ mod finally_copy_tests {
             &view,
             ssa,
             &ops,
+            ir.constant_pool(),
             &rows,
             &empty_sites,
             &mut case_budget,
@@ -17524,18 +20191,29 @@ mod finally_copy_tests {
 
         let arrays = crate::build::ArrayInitializers::default();
         let sites = crate::init::sites(
-            ssa,
-            &ops,
-            &chains,
-            &BTreeSet::new(),
-            &crate::field::Plan::empty(),
+            crate::init::SitesContext {
+                ssa,
+                operations: &ops,
+                chains: &chains,
+                reserved: &BTreeSet::new(),
+                fields: &crate::field::Plan::empty(),
+                member_targets: &[],
+                method: &crate::facts::MethodFacts::new("run", "()V", 0),
+                code,
+            },
             &arrays,
-            &[],
-            &crate::facts::MethodFacts::new("run", "()V", 0),
-            code,
         );
         let mut case_budget = Budget::new(limits());
-        let facts = Facts::new(canonical, &view, ssa, &ops, &rows, &sites, &mut case_budget);
+        let facts = Facts::new(
+            canonical,
+            &view,
+            ssa,
+            &ops,
+            ir.constant_pool(),
+            &rows,
+            &sites,
+            &mut case_budget,
+        );
         assert_eq!(
             super::twr::constructed_initialisation(&facts, 19, 10, 19),
             Err(19)
@@ -18052,6 +20730,34 @@ mod finally_copy_tests {
                         matches!(prove_exception_only_finally(facts, &entry), Ok(None)),
                         "{label}: complete but semantically different lowering must refuse"
                     );
+                    if matches!(
+                        label,
+                        "explicit return from finally" | "wrong rethrow value"
+                    ) {
+                        // Both forms explicitly terminate `finally` (`return 0;` / `throw null;`)
+                        // without reading `primary`, so `prove_abrupt_finally` claims them strictly
+                        // as `AbruptTerminal` (never as normal-completing `Throws`).
+                        let plan = prove_abrupt_finally(facts, &entry)
+                            .expect("abrupt finally proof completes")
+                            .expect("explicit abrupt finally is proved as AbruptTerminal");
+                        assert!(matches!(
+                            plan.shape(),
+                            Shape::Finally {
+                                completion: FinallyCompletion::AbruptTerminal {
+                                    dead_save: None,
+                                    drops_caught_with_pop: false,
+                                },
+                                structured: true,
+                                ..
+                            }
+                        ));
+                        assert!(plan.join().is_none());
+                    } else {
+                        assert!(
+                            matches!(prove_abrupt_finally(facts, &entry), Ok(None)),
+                            "{label}: negative control must also be refused by prove_abrupt_finally"
+                        );
+                    }
                 },
             )
             .unwrap_or_else(|stop| {

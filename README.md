@@ -272,7 +272,7 @@ jarde 交付的单位是**方法体 + 它的四个平面**（content/quality/rep
 
 ## 规格与验证
 
-当前主线重构 [restructure-demand-driven-recovery](openspec/changes/restructure-demand-driven-recovery/proposal.md) 已完成 `S0`、`S1`、`S2a`、`S2b-3.8`、`S3a`、`S3b`、`S4`（见 [S4 阶段验收](openspec/changes/restructure-demand-driven-recovery/verification-s4.md)）与 `S5-6.1`（进度 **45/65**）；下一步按 [design.md D14](openspec/changes/restructure-demand-driven-recovery/design.md#d14-逐级分层抽象按职责目录拆分与结构化单遍发射契约) 与 [handoff.md](handoff.md) 收口在途 `S5-6.2`、跨包 `HeaderDemandScope`/`RecoveryFactPort` 供给底座、`S2b` 继承泛型传播、结构化 `ClassUnit` 单遍发射器与 `S6` 按需查询管线。公开 Java 恢复入口仅返回未认证预览，Engine 以私有同次读取提交产物绑定，可选 `evidence` 不改变正文或恢复准入；具体语法扩展按 `D13` 留待主线架构收口后复核。
+主线重构 [restructure-demand-driven-recovery](openspec/changes/archive/2026-11-30-restructure-demand-driven-recovery/proposal.md) 已完成全部 65/65 任务并归档（`S0`–`S6`、`A`–`F`，含 [S4 阶段验收](openspec/changes/archive/2026-11-30-restructure-demand-driven-recovery/verification-s4.md)、[S6 总验收索引](openspec/changes/archive/2026-11-30-restructure-demand-driven-recovery/verification-s6.md) 与 [设计契约 D14](openspec/changes/archive/2026-11-30-restructure-demand-driven-recovery/design.md#d14-逐级分层抽象按职责目录拆分与结构化单遍发射契约)）；当前交付状态、现代 Java 子集与后续增量统一见 [handoff.md](handoff.md)。公开 Java 恢复入口仅返回未认证预览，Engine 以私有同次读取提交产物绑定，可选 `evidence` 不改变正文或恢复准入。
 
 | 内容 | 入口 |
 | --- | --- |

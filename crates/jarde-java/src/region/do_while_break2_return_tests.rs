@@ -9,15 +9,18 @@ const DO2_NO_DEBUG: &[u8] = include_bytes!(
 );
 
 fn do2_test_walker<'a>(
-    canonical: &'a CanonicalCfg,
-    view: &'a NormalFlowView,
-    ssa: &'a SsaTable,
-    operations: &'a Operations,
-    code: &'a MethodCodeFacts,
+    ir: RegionIr<'a>,
     chains: &'a crate::concat::Plan,
     sites: &'a crate::init::Sites,
     budget: &'a mut Budget,
 ) -> Walker<'a> {
+    let RegionIr {
+        canonical,
+        view,
+        ssa,
+        operations,
+        code,
+    } = ir;
     Walker {
         canonical,
         edge_index: CanonicalEdgeIndex::from_canonical(canonical),
@@ -253,11 +256,13 @@ fn do_while_break2_terminal_return_gate_keeps_scope_and_goto_proofs_narrow() {
             let sites = crate::init::Sites::empty();
             let mut budget = Budget::new(do2_test_limits(1 << 20));
             let mut walker = do2_test_walker(
-                canonical,
-                view,
-                ssa,
-                operations,
-                code,
+                RegionIr {
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                },
                 &chains,
                 &sites,
                 &mut budget,
@@ -294,20 +299,24 @@ fn do_while_break2_terminal_return_gate_keeps_scope_and_goto_proofs_narrow() {
                 .expect("parent scope check completes");
             assert!(out_of_scope.is_empty());
             assert!(!walker.loop_terminal_return_edge_candidate(
-                header_node,
-                return_node,
-                exit_node,
-                header_node,
-                latch_node,
+                PostTestExitEdge {
+                    source: header_node,
+                    prefix: return_node,
+                    exit: exit_node,
+                    header: header_node,
+                    latch: latch_node,
+                },
                 &blocks,
                 &parent_scope,
             ));
             assert!(!walker.loop_terminal_return_edge_candidate(
-                header_node,
-                exit_node,
-                exit_node,
-                header_node,
-                latch_node,
+                PostTestExitEdge {
+                    source: header_node,
+                    prefix: exit_node,
+                    exit: exit_node,
+                    header: header_node,
+                    latch: latch_node,
+                },
                 &blocks,
                 &Frame::default(),
             ));
@@ -319,23 +328,25 @@ fn do_while_break2_terminal_return_gate_keeps_scope_and_goto_proofs_narrow() {
                         view.id_of(latch_node).unwrap().clone()
                     ),
                 ],
-                &[header.clone()],
+                std::slice::from_ref(header),
             ));
             assert!(!exact_normal_predecessors(
                 &[(
                     CanonicalEdgeKind::Exception { handler_ordinal: 0 },
                     header.clone(),
                 )],
-                &[header.clone()],
+                std::slice::from_ref(header),
             ));
             assert!(
                 !walker
                     .post_test_break_prefix_proved(
-                        header_node,
-                        return_node,
-                        exit_node,
-                        header_node,
-                        latch_node,
+                        PostTestExitEdge {
+                            source: header_node,
+                            prefix: return_node,
+                            exit: exit_node,
+                            header: header_node,
+                            latch: latch_node,
+                        },
                         &blocks,
                         &Frame::default(),
                     )
@@ -425,11 +436,13 @@ fn do_while_break2_real_extra_normal_entry_refuses_terminal_return_leaf() {
             let sites = crate::init::Sites::empty();
             let mut budget = Budget::new(do2_test_limits(1 << 20));
             let mut walker = do2_test_walker(
-                canonical,
-                view,
-                ssa,
-                operations,
-                code,
+                RegionIr {
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                },
                 &chains,
                 &sites,
                 &mut budget,
@@ -463,17 +476,15 @@ fn do_while_break2_late_budget_stop_restores_new_return_candidate_state() {
             let header_node = view.index_of(&header).expect("header node");
             let chains = crate::concat::Plan::empty();
             let sites = crate::init::Sites::empty();
-            let mut full_budget = Budget::new(do2_test_limits(1 << 20));
-            let mut full = do2_test_walker(
+            let ir = RegionIr {
                 canonical,
                 view,
                 ssa,
                 operations,
                 code,
-                &chains,
-                &sites,
-                &mut full_budget,
-            );
+            };
+            let mut full_budget = Budget::new(do2_test_limits(1 << 20));
+            let mut full = do2_test_walker(ir, &chains, &sites, &mut full_budget);
             let full_exit_node = view
                 .index_of(
                     canonical
@@ -505,16 +516,7 @@ fn do_while_break2_late_budget_stop_restores_new_return_candidate_state() {
             drop(full);
 
             let mut proof_budget = Budget::new(do2_test_limits(1 << 20));
-            let mut proof = do2_test_walker(
-                canonical,
-                view,
-                ssa,
-                operations,
-                code,
-                &chains,
-                &sites,
-                &mut proof_budget,
-            );
+            let mut proof = do2_test_walker(ir, &chains, &sites, &mut proof_budget);
             let header_node_proof = view.index_of(&header).expect("header node");
             let natural = view
                 .loop_entered_at(header_node_proof)
@@ -547,16 +549,7 @@ fn do_while_break2_late_budget_stop_restores_new_return_candidate_state() {
             token.cancel();
             let mut cancelled_budget =
                 Budget::with_cancellation_token(do2_test_limits(1 << 20), token);
-            let mut cancelled = do2_test_walker(
-                canonical,
-                view,
-                ssa,
-                operations,
-                code,
-                &chains,
-                &sites,
-                &mut cancelled_budget,
-            );
+            let mut cancelled = do2_test_walker(ir, &chains, &sites, &mut cancelled_budget);
             let cancel_stop = cancelled
                 .loop_region(&header, header_node, &Frame::default())
                 .expect_err("pre-cancelled return candidate stops before publication");
@@ -572,16 +565,7 @@ fn do_while_break2_late_budget_stop_restores_new_return_candidate_state() {
             drop(cancelled);
 
             let mut limited_budget = Budget::new(do2_test_limits(limit));
-            let mut limited = do2_test_walker(
-                canonical,
-                view,
-                ssa,
-                operations,
-                code,
-                &chains,
-                &sites,
-                &mut limited_budget,
-            );
+            let mut limited = do2_test_walker(ir, &chains, &sites, &mut limited_budget);
             let exit_node = view
                 .index_of(
                     canonical

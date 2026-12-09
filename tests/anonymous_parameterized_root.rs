@@ -296,7 +296,8 @@ fn the_parameterized_root_refusals_keep_their_physical_text() {
     // boundary probe: `recover-anonymous-supertype-return` proved the shape (one-layer
     // supertype return, spellable names) and re-classified it as its contrast positive, so it
     // is asserted there now, not here.
-    let cases: [(&str, &str, &[(&[u8], &[u8])]); 4] = [
+    type RefusedRootCase<'a> = (&'a str, &'a str, &'a [(&'a [u8], &'a [u8])]);
+    let cases: [RefusedRootCase<'_>; 4] = [
         (
             "ParameterizedMultiParams",
             "anonymous_super_return_type_unproved",

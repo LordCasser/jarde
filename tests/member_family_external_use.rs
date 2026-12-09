@@ -295,8 +295,9 @@ fn family_projects_when_no_external_consumer_is_present() {
 #[test]
 fn stopped_external_census_keeps_physical_family_and_refuses_projection() {
     let mut limits = task_limits(&[]).unwrap();
-    // Physical family preparation uses 116 entries; the two declaration scans need 50 more.
-    limits.archive_entries = 150;
+    // Physical family preparation uses 116 entries; the two WalkedLinear declaration scans need
+    // 22 more (4 + 7 each), so 126 stops mid-way through the external-use closure.
+    limits.archive_entries = 126;
     let stopped = report_with_limits(FIXTURE.to_vec(), limits);
     let ClassSourceMemberFamily::Prepared {
         child,

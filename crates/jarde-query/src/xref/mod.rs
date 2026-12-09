@@ -65,9 +65,10 @@ use crate::query::{
 };
 use code::CodeOutcome;
 use jarde_reader::artifact::{
-    ArtifactKind, ArtifactSnapshot, PhysicalEntry, budget_dimension_code,
+    ArtifactKind, ArtifactSnapshot, ContainerFactsHandle, PhysicalEntry, budget_dimension_code,
 };
 use jarde_reader::budget::{Budget, CountedBudgetDimension, UsageSnapshot};
+use jarde_reader::classfile::{ClassFacts, class_facts_shared};
 use jarde_reader::entry_cursor::EntryCursor;
 use jarde_reader::error::{Error, Result};
 use jarde_reader::model::{
@@ -79,6 +80,7 @@ use jarde_reader::model::{
 };
 use jarde_reader::scope_cursor::ScopeCursor;
 use jarde_reader::view::{PhysicalScope, PhysicalView};
+use std::sync::Arc;
 
 /// Relations whose definition/dispatch resolution P1 does not perform but whose raw
 /// constant-pool candidates are still answerable facts.
@@ -154,6 +156,21 @@ pub enum CandidateFilter {
     /// defined for exactly one owner, so a site on any other owner does not answer this shape
     /// at all.
     SignaturePolymorphic { owner: JvmBytes, name: JvmBytes },
+}
+
+impl CandidateFilter {
+    /// Zero-false-negative constant-pool Bloom filter pre-check for candidate filtering.
+    pub fn may_match_bloom(&self, bloom: &jarde_reader::cp_bloom::CpBloom) -> bool {
+        match self {
+            Self::Owner { owner } => bloom.may_contain_class(&owner.0),
+            Self::MemberShape { name, descriptor } => {
+                bloom.may_contain_member_shape(&name.0, &descriptor.0)
+            }
+            Self::SignaturePolymorphic { owner, name } => {
+                bloom.may_contain_owner_member(&owner.0, &name.0)
+            }
+        }
+    }
 }
 
 impl From<CandidateFilter> for CandidateRule {
@@ -277,6 +294,46 @@ fn method_owner_and_name(symbol: &SymbolRef) -> Option<(&JvmBytes, &JvmBytes)> {
     }
 }
 
+pub use jarde_reader::artifact::EntryReadMode;
+
+/// Controls how a scope-walking XRef scan opens containers and materializes candidate entries.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScanReadPolicy {
+    /// Always open containers directly and locate entries via standalone central-directory scan,
+    /// with independent per-consumer reads and no active container handle reuse.
+    Direct,
+    /// Open containers directly (verifying each reached container's directory under this request
+    /// without skipping via `FactsCache`) and reuse the active cursor's already-verified container
+    /// handle for O(1) entry reads, without cross-phase `UnitMaterialization` sharing.
+    #[default]
+    WalkedLinear,
+    /// Reuse retained container facts from `FactsCache` when available (and the active cursor's
+    /// container handle on a cache miss) plus per-unit `UnitMaterialization` sharing across
+    /// `Code`, `Metadata`, and `Bootstrap`.
+    RetainedRoot,
+}
+
+impl ScanReadPolicy {
+    /// Maps an explicit caller-supplied [`EntryReadMode`] onto its matching [`ScanReadPolicy`].
+    ///
+    /// Explicit `EntryReadMode::Direct` stays [`ScanReadPolicy::Direct`] to preserve standalone
+    /// accounting contracts on `*_with_read_mode` entry points.
+    pub(crate) const fn from_explicit_read_mode(mode: EntryReadMode) -> Self {
+        match mode {
+            EntryReadMode::Direct => Self::Direct,
+            EntryReadMode::RetainedRoot => Self::RetainedRoot,
+        }
+    }
+
+    /// The [`EntryReadMode`] governing downstream header reads and per-unit materialization.
+    pub const fn header_read_mode(self) -> EntryReadMode {
+        match self {
+            Self::Direct | Self::WalkedLinear => EntryReadMode::Direct,
+            Self::RetainedRoot => EntryReadMode::RetainedRoot,
+        }
+    }
+}
+
 /// Candidate scan output: the items one filter found, and what the scan really did.
 ///
 /// This is a query scan without the page view: the caller states its own item limit and
@@ -293,11 +350,14 @@ pub struct CandidateScan {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// Runs the XRef scan for one validated request.
-pub(crate) fn scan(
+/// Runs the XRef scan for one validated request with an explicit [`ScanReadPolicy`] and an
+/// optional zero-false-negative class pre-filter invoked before opening archive `.class` entries.
+pub(crate) fn scan_with_options(
     snapshot: &ArtifactSnapshot,
     request: &QueryRequest,
+    scan_policy: ScanReadPolicy,
     budget: &mut Budget,
+    should_scan_class: &mut dyn FnMut(&PhysicalClassLocation) -> bool,
 ) -> Result<ScanResult> {
     // A request that names no consumer category asks for no scan at all: nothing is
     // enumerated, read or billed, and coverage stays `not_requested`.
@@ -323,7 +383,7 @@ pub(crate) fn scan(
         });
     }
 
-    let mut stream = UnitStream::open(snapshot, request, budget)?;
+    let mut stream = UnitStream::open(snapshot, request, scan_policy, budget)?;
     let unsupported = unsupported_categories(&request.consumers);
     // The sub-scans see the evidence probe; this `scan` reports everything under the
     // caller's request.
@@ -332,6 +392,7 @@ pub(crate) fn scan(
         snapshot,
         &probe,
         CandidateRule::Exact(request.target.clone()),
+        scan_policy,
         budget,
     );
     let pass = run_pass(
@@ -342,6 +403,7 @@ pub(crate) fn scan(
             .cursor
             .as_ref()
             .map(|cursor| cursor.boundary.clone()),
+        should_scan_class,
     )?;
 
     // A boundary that no unit of a walk which reached the end of the scope matched cannot
@@ -436,6 +498,125 @@ pub fn scan_candidates(
     max_items: u64,
     budget: &mut Budget,
 ) -> Result<CandidateScan> {
+    scan_candidates_inner(
+        snapshot,
+        scope,
+        consumers,
+        filter,
+        max_items,
+        ScanReadPolicy::WalkedLinear,
+        budget,
+        &mut |_| true,
+    )
+}
+
+/// Runs [`scan_candidates`] with an explicit root-entry [`EntryReadMode`].
+pub fn scan_candidates_with_read_mode(
+    snapshot: &ArtifactSnapshot,
+    scope: &PhysicalScope,
+    consumers: &ConsumerSchema,
+    filter: CandidateFilter,
+    max_items: u64,
+    read_mode: EntryReadMode,
+    budget: &mut Budget,
+) -> Result<CandidateScan> {
+    scan_candidates_inner(
+        snapshot,
+        scope,
+        consumers,
+        filter,
+        max_items,
+        ScanReadPolicy::from_explicit_read_mode(read_mode),
+        budget,
+        &mut |_| true,
+    )
+}
+
+/// Runs [`scan_candidates`] with a caller-supplied zero-false-negative class pre-filter invoked
+/// before opening archive `.class` entries.
+pub fn scan_candidates_with_prefilter(
+    snapshot: &ArtifactSnapshot,
+    scope: &PhysicalScope,
+    consumers: &ConsumerSchema,
+    filter: CandidateFilter,
+    max_items: u64,
+    budget: &mut Budget,
+    should_scan_class: &mut dyn FnMut(&PhysicalClassLocation) -> bool,
+) -> Result<CandidateScan> {
+    scan_candidates_inner(
+        snapshot,
+        scope,
+        consumers,
+        filter,
+        max_items,
+        ScanReadPolicy::WalkedLinear,
+        budget,
+        should_scan_class,
+    )
+}
+
+/// Runs [`scan_candidates`] with both an explicit root-entry [`EntryReadMode`] and a
+/// caller-supplied zero-false-negative class pre-filter invoked before opening archive `.class`
+/// entries.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_candidates_with_read_mode_and_prefilter(
+    snapshot: &ArtifactSnapshot,
+    scope: &PhysicalScope,
+    consumers: &ConsumerSchema,
+    filter: CandidateFilter,
+    max_items: u64,
+    read_mode: EntryReadMode,
+    budget: &mut Budget,
+    should_scan_class: &mut dyn FnMut(&PhysicalClassLocation) -> bool,
+) -> Result<CandidateScan> {
+    scan_candidates_inner(
+        snapshot,
+        scope,
+        consumers,
+        filter,
+        max_items,
+        ScanReadPolicy::from_explicit_read_mode(read_mode),
+        budget,
+        should_scan_class,
+    )
+}
+
+/// Runs [`scan_candidates`] with an explicit [`ScanReadPolicy`] and a caller-supplied
+/// zero-false-negative class pre-filter invoked before opening archive `.class` entries.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_candidates_with_policy_and_prefilter(
+    snapshot: &ArtifactSnapshot,
+    scope: &PhysicalScope,
+    consumers: &ConsumerSchema,
+    filter: CandidateFilter,
+    max_items: u64,
+    scan_policy: ScanReadPolicy,
+    budget: &mut Budget,
+    should_scan_class: &mut dyn FnMut(&PhysicalClassLocation) -> bool,
+) -> Result<CandidateScan> {
+    scan_candidates_inner(
+        snapshot,
+        scope,
+        consumers,
+        filter,
+        max_items,
+        scan_policy,
+        budget,
+        should_scan_class,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_candidates_inner(
+    snapshot: &ArtifactSnapshot,
+    scope: &PhysicalScope,
+    consumers: &ConsumerSchema,
+    filter: CandidateFilter,
+    max_items: u64,
+    scan_policy: ScanReadPolicy,
+    budget: &mut Budget,
+    should_scan_class: &mut dyn FnMut(&PhysicalClassLocation) -> bool,
+) -> Result<CandidateScan> {
     let filter = CandidateRule::from(filter);
     let request = QueryRequest {
         relation: QueryRelation::MentionsSymbol,
@@ -466,10 +647,10 @@ pub fn scan_candidates(
             diagnostics: Vec::new(),
         });
     }
-    let mut stream = UnitStream::open(snapshot, &request, budget)?;
+    let mut stream = UnitStream::open(snapshot, &request, scan_policy, budget)?;
     let unsupported = unsupported_categories(&request.consumers);
-    let mut ctx = ScanContext::new(snapshot, &request, filter, budget);
-    let pass = run_pass(&mut ctx, &mut stream, &request, None)?;
+    let mut ctx = ScanContext::new(snapshot, &request, filter, scan_policy, budget);
+    let pass = run_pass(&mut ctx, &mut stream, &request, None, should_scan_class)?;
     let (scanned_ranges, skipped_ranges) =
         stream.coverage_parts(&pass.examined, pass.standalone_examined);
     let complete = pass.issue.is_none()
@@ -562,6 +743,7 @@ fn run_pass(
     stream: &mut UnitStream<'_>,
     request: &QueryRequest,
     resume: Option<QueryBoundary>,
+    should_scan_class: &mut dyn FnMut(&PhysicalClassLocation) -> bool,
 ) -> Result<UnitPass> {
     let mut pass = UnitPass {
         items: Vec::new(),
@@ -616,17 +798,47 @@ fn run_pass(
             pass.diagnostics.push(terminal_diagnostic(&error, None));
             break 'units;
         }
+        let resumed_here = pending.is_some();
         let (position, skip) = match pending.take() {
             Some(boundary) => (boundary.position, boundary.item_index),
             None => (QueryPosition::Resource, 0),
         };
-        let mut scan = UnitScan::open(position, skip);
-        ctx.begin_unit();
         record_examined(&mut pass.examined, &unit);
+        // Zero-false-negative class pre-filter: skip archive `.class` entries proved incapable of
+        // matching the request target without decompressing or decoding any bytecode. Entries that
+        // are `ConsumerKind::Resource` candidates (e.g. `META-INF/MANIFEST.MF` or
+        // `META-INF/services/Foo.class`) are never skipped when `Resource` scanning is enabled.
+        if !resumed_here
+            && !(request.consumers.kinds.contains(&ConsumerKind::Resource)
+                && unit
+                    .entry()
+                    .is_some_and(|e| resource::is_resource_candidate(&e.id.raw_name.0)))
+            && let Some(location) = unit.archive_class_location()
+            && !should_scan_class(&location)
+        {
+            pass.boundary = Some(boundary_of(&unit, QueryPosition::UnitComplete, 0));
+            continue;
+        }
+        let unit_cells = UnitMaterialization::new();
+        let mut scan = UnitScan::open(position, skip);
+        if ctx.uses_active_container() {
+            match &unit.kind {
+                UnitKind::StandaloneRoot => ctx.clear_active_container(),
+                UnitKind::Entry(_) => {
+                    if !ctx.has_active_container_for(unit.origin()) {
+                        // Release the previous container handle before acquiring the next so
+                        // `container_handles_live` peak stays <= 1.
+                        ctx.clear_active_container();
+                        ctx.set_active_container(stream.current_container_facts());
+                    }
+                }
+            }
+        }
+        ctx.begin_unit();
         let mut end: Option<UnitEnd> = None;
         loop {
             let mut items = Vec::new();
-            let step = scan.step(ctx, &unit, &mut items);
+            let step = scan.step(ctx, &unit, &unit_cells, &mut items);
             for item in items {
                 if scan.skip_pending() {
                     // Replayed prefix of a continued step: an earlier page already
@@ -734,6 +946,7 @@ fn run_pass(
             break 'units;
         }
     }
+    ctx.clear_active_container();
 
     pass.examined = merge_examined(pass.examined, stream.examined());
     // A subtree the walk could not read bounds the report without ending the scan: the entries
@@ -753,7 +966,7 @@ fn run_pass(
 /// [`Producer::Metadata`], then [`Producer::Bootstrap`] — so a position names the same step
 /// in every page of one request. A step never starts after the page filled, and the items a
 /// started step produced beyond the page are dropped instead of published.
-struct UnitScan {
+struct UnitScan<'a> {
     /// The producer whose step is running.
     producer: Producer,
     /// The producer the step after it belongs to.
@@ -763,7 +976,7 @@ struct UnitScan {
     /// The step that follows it.
     next_position: QueryPosition,
     /// The code producer's own state: opened by its step, kept across the steps after it.
-    code: code::CodeWalk,
+    code: code::CodeWalk<'a>,
     /// Items of the running step this page published.
     published: u64,
     /// Items of the running step an earlier page published: skipped, never published twice.
@@ -789,7 +1002,7 @@ enum StepOutcome {
     Finished,
 }
 
-impl UnitScan {
+impl<'a> UnitScan<'a> {
     /// Opens one unit's scan at the position a fresh page or a continuation starts from.
     fn open(position: QueryPosition, skip: u64) -> Self {
         let producer = producer_of(&position);
@@ -843,6 +1056,7 @@ impl UnitScan {
         &mut self,
         ctx: &mut ScanContext<'_>,
         unit: &ScanUnit,
+        unit_cells: &'a UnitMaterialization,
         out: &mut Vec<XrefItem>,
     ) -> Result<StepOutcome> {
         match self.producer {
@@ -852,26 +1066,31 @@ impl UnitScan {
                 self.next_position = QueryPosition::Code;
                 outcome.map(|()| StepOutcome::Stepped)
             }
-            Producer::Code => match self.code.step(ctx, unit, self.position.clone(), out)? {
-                CodeOutcome::Stepped(position) => {
-                    self.next = Producer::Code;
-                    self.next_position = position;
-                    Ok(StepOutcome::Stepped)
+            Producer::Code => {
+                match self
+                    .code
+                    .step(ctx, unit, unit_cells, self.position.clone(), out)?
+                {
+                    CodeOutcome::Stepped(position) => {
+                        self.next = Producer::Code;
+                        self.next_position = position;
+                        Ok(StepOutcome::Stepped)
+                    }
+                    CodeOutcome::Finished => {
+                        self.next = Producer::Metadata;
+                        self.next_position = QueryPosition::Metadata;
+                        Ok(StepOutcome::Stepped)
+                    }
                 }
-                CodeOutcome::Finished => {
-                    self.next = Producer::Metadata;
-                    self.next_position = QueryPosition::Metadata;
-                    Ok(StepOutcome::Stepped)
-                }
-            },
+            }
             Producer::Metadata => {
-                let outcome = metadata::scan(ctx, unit, out);
+                let outcome = metadata::scan(ctx, unit, unit_cells, out);
                 self.next = Producer::Bootstrap;
                 self.next_position = QueryPosition::Bootstrap;
                 outcome.map(|()| StepOutcome::Stepped)
             }
             Producer::Bootstrap => {
-                let outcome = bootstrap::scan(ctx, unit, out);
+                let outcome = bootstrap::scan(ctx, unit, unit_cells, out);
                 self.next = Producer::Done;
                 self.next_position = QueryPosition::UnitComplete;
                 outcome.map(|()| StepOutcome::Stepped)
@@ -956,6 +1175,17 @@ impl ScanUnit {
         }
     }
 
+    pub(super) fn archive_class_location(&self) -> Option<PhysicalClassLocation> {
+        match &self.kind {
+            UnitKind::Entry(entry) if entry.id.raw_name.0.ends_with(b".class") => {
+                Some(PhysicalClassLocation::ArchiveEntry {
+                    entry: entry.id.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Physical definition identity of this unit's class bytes.
     ///
     /// The variant is a syntactic physical label of the container-relative raw
@@ -1001,6 +1231,67 @@ pub(super) struct UnitContent {
     pub(super) bytes: Vec<u8>,
     /// Content digest of `bytes`; a classfile sub-scan turns it into a `ClassBytesId`.
     pub(super) digest: Digest,
+}
+
+/// Per-unit stack-frame cells used to share class bytes and parsed class headers across `Code`,
+/// `Metadata`, and `Bootstrap` in `EntryReadMode::RetainedRoot`.
+///
+/// Under `EntryReadMode::Direct`, `content` only anchors `CodeWalk`'s borrowed reader across
+/// method steps while `Metadata` and `Bootstrap` continue to perform independent reads.
+pub(super) struct UnitMaterialization {
+    pub(super) content: std::cell::OnceCell<UnitContent>,
+    pub(super) facts: std::cell::OnceCell<Arc<ClassFacts>>,
+}
+
+impl UnitMaterialization {
+    fn new() -> Self {
+        Self {
+            content: std::cell::OnceCell::new(),
+            facts: std::cell::OnceCell::new(),
+        }
+    }
+}
+
+/// Returns a unit's materialized class bytes and parsed `ClassFacts` for
+/// `EntryReadMode::RetainedRoot`, reusing per-unit stack cells across `Code`, `Metadata`, and
+/// `Bootstrap` while polling the budget on every cell hit so mid-unit cancellation/timeout
+/// stops at the same boundaries as `EntryReadMode::Direct`.
+pub(super) fn retained_class_unit<'a>(
+    ctx: &mut ScanContext<'_>,
+    unit: &ScanUnit,
+    cells: &'a UnitMaterialization,
+) -> Result<Option<(&'a UnitContent, Arc<ClassFacts>)>> {
+    let content = match cells.content.get() {
+        Some(content) => {
+            ctx.budget().poll()?;
+            content
+        }
+        None => {
+            let Some(content) = class_content(ctx, unit)? else {
+                return Ok(None);
+            };
+            assert!(
+                cells.content.set(content).is_ok(),
+                "unit content cell initialized at most once"
+            );
+            cells.content.get().expect("unit content initialized")
+        }
+    };
+    let facts = match cells.facts.get() {
+        Some(facts) => {
+            ctx.budget().poll()?;
+            Arc::clone(facts)
+        }
+        None => {
+            let facts = class_facts_shared(&content.bytes, ctx.budget())?;
+            cells
+                .facts
+                .set(Arc::clone(&facts))
+                .expect("unit facts cell initialized at most once");
+            facts
+        }
+    };
+    Ok(Some((content, facts)))
 }
 
 /// Magic every JVM class file starts with (JVMS 4.1).
@@ -1111,6 +1402,8 @@ pub(super) struct ScanContext<'a> {
     /// How a candidate answers this scan; every sub-scan asks this context instead of
     /// comparing targets itself.
     filter: CandidateRule,
+    scan_policy: ScanReadPolicy,
+    active_container: Option<ContainerFactsHandle>,
     budget: &'a mut Budget,
     diagnostics: Vec<Diagnostic>,
     materialized: Vec<MaterializedUnit>,
@@ -1121,12 +1414,15 @@ impl<'a> ScanContext<'a> {
         snapshot: &'a ArtifactSnapshot,
         request: &'a QueryRequest,
         filter: CandidateRule,
+        scan_policy: ScanReadPolicy,
         budget: &'a mut Budget,
     ) -> Self {
         Self {
             snapshot,
             request,
             filter,
+            scan_policy,
+            active_container: None,
             budget,
             diagnostics: Vec::new(),
             materialized: Vec::new(),
@@ -1135,6 +1431,31 @@ impl<'a> ScanContext<'a> {
 
     pub(super) fn request(&self) -> &QueryRequest {
         self.request
+    }
+
+    pub(super) fn entry_read_mode(&self) -> EntryReadMode {
+        self.scan_policy.header_read_mode()
+    }
+
+    fn uses_active_container(&self) -> bool {
+        matches!(
+            self.scan_policy,
+            ScanReadPolicy::WalkedLinear | ScanReadPolicy::RetainedRoot
+        )
+    }
+
+    fn has_active_container_for(&self, origin: &ContainerOrigin) -> bool {
+        self.active_container
+            .as_ref()
+            .is_some_and(|handle| handle.origin() == origin)
+    }
+
+    fn set_active_container(&mut self, handle: Option<ContainerFactsHandle>) {
+        self.active_container = handle;
+    }
+
+    fn clear_active_container(&mut self) {
+        self.active_container = None;
     }
 
     /// Whether one candidate a sub-scan found answers the active filter.
@@ -1229,7 +1550,25 @@ impl<'a> ScanContext<'a> {
     pub(super) fn read_unit(&mut self, unit: &ScanUnit) -> Result<UnitContent> {
         let content = match &unit.kind {
             UnitKind::Entry(entry) => {
-                let materialized = self.snapshot.read_entry_for_analysis(entry, self.budget)?;
+                let materialized = match self.scan_policy {
+                    ScanReadPolicy::Direct => {
+                        self.snapshot.read_entry_for_analysis(entry, self.budget)?
+                    }
+                    ScanReadPolicy::WalkedLinear => match self.active_container.as_ref() {
+                        Some(handle) if handle.origin() == &entry.id.origin => {
+                            handle.read_entry_for_analysis(entry, self.budget)?
+                        }
+                        _ => self.snapshot.read_entry_for_analysis(entry, self.budget)?,
+                    },
+                    ScanReadPolicy::RetainedRoot => match self.active_container.as_ref() {
+                        Some(handle) if handle.origin() == &entry.id.origin => {
+                            handle.read_entry_for_analysis(entry, self.budget)?
+                        }
+                        _ => self
+                            .snapshot
+                            .read_retained_entry_for_analysis(entry, self.budget)?,
+                    },
+                };
                 UnitContent {
                     bytes: materialized.bytes,
                     digest: materialized.content_digest,
@@ -1357,6 +1696,7 @@ impl<'a> UnitStream<'a> {
     fn open(
         snapshot: &'a ArtifactSnapshot,
         request: &QueryRequest,
+        scan_policy: ScanReadPolicy,
         _budget: &mut Budget,
     ) -> Result<Self> {
         match (snapshot.kind(), &request.physical.scope) {
@@ -1377,7 +1717,14 @@ impl<'a> UnitStream<'a> {
             {
                 Ok(Self::Walked(WalkedScope {
                     snapshot,
-                    cursor: snapshot.scope_cursor(&request.physical.scope)?,
+                    cursor: match scan_policy {
+                        ScanReadPolicy::Direct | ScanReadPolicy::WalkedLinear => {
+                            snapshot.scope_cursor(&request.physical.scope)?
+                        }
+                        ScanReadPolicy::RetainedRoot => {
+                            snapshot.scope_cursor_retained_root(&request.physical.scope)?
+                        }
+                    },
                     examined: Vec::new(),
                     exhausted: false,
                 }))
@@ -1394,7 +1741,14 @@ impl<'a> UnitStream<'a> {
             // into a report did — without building the report. A non-ZIP snapshot is refused by
             // the walk itself, whose refusal is propagated instead of being rewritten here.
             _ => Ok(Self::Entries(EntryScope {
-                cursor: snapshot.entry_cursor(&request.physical.scope)?,
+                cursor: match scan_policy {
+                    ScanReadPolicy::Direct | ScanReadPolicy::WalkedLinear => {
+                        snapshot.entry_cursor(&request.physical.scope)?
+                    }
+                    ScanReadPolicy::RetainedRoot => {
+                        snapshot.entry_cursor_retained_root(&request.physical.scope)?
+                    }
+                },
                 exhausted: false,
             })),
         }
@@ -1406,6 +1760,15 @@ impl<'a> UnitStream<'a> {
             Self::Standalone { unit, .. } => Ok(unit.take()),
             Self::Entries(scope) => scope.next_unit(budget),
             Self::Walked(walk) => walk.next_unit(budget),
+        }
+    }
+
+    /// Active container handle for the container the stream is currently inside, if any.
+    fn current_container_facts(&self) -> Option<ContainerFactsHandle> {
+        match self {
+            Self::Standalone { .. } => None,
+            Self::Entries(scope) => scope.cursor.container_facts(),
+            Self::Walked(walk) => walk.cursor.container_facts(),
         }
     }
 

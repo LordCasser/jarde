@@ -19,4 +19,4 @@ CI 守卫见 [`tests/fixture_behavior_guards.rs`](../../../fixture_behavior_guar
 的捕获写在 `super(seed)` 之前（字节序；`Base` 的构造器会跑用户代码，越序门不允许越过它）。根方法
 `create` 的投影形呈现由环 2 的 [`tests/anonymous_supertype_return.rs`](../../../anonymous_supertype_return.rs)
 钉住——本 fixture 的呈现**已由 `recover-anonymous-supertype-return`（合并 `23b69bcf`）从物理文本翻转为投影**。
-取证与分类见 [`openspec/changes/recover-fixture-behavior-guard-coverage/results/`](../../../../openspec/changes/recover-fixture-behavior-guard-coverage/results/README.md)。
+取证与分类见 [行为守卫归档](../../../../openspec/changes/archive/2026-12-05-recover-fixture-behavior-guard-coverage/results/README.md)。

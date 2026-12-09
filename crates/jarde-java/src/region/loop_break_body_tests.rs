@@ -81,7 +81,7 @@ fn with_method<R>(
         runtime_transformation: RuntimeUncertainty::None,
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {
@@ -121,16 +121,19 @@ fn with_method<R>(
 }
 
 fn walker<'a>(
-    canonical: &'a CanonicalCfg,
-    view: &'a NormalFlowView,
-    ssa: &'a SsaTable,
-    code: &'a MethodCodeFacts,
+    ir: RegionIr<'a>,
     pool: &'a [CpEntryFacts],
-    operations: &'a Operations,
     chains: &'a crate::concat::Plan,
     sites: &'a crate::init::Sites,
     budget: &'a mut Budget,
 ) -> Walker<'a> {
+    let RegionIr {
+        canonical,
+        view,
+        ssa,
+        operations,
+        code,
+    } = ir;
     Walker {
         canonical,
         edge_index: CanonicalEdgeIndex::from_canonical(canonical),
@@ -201,17 +204,20 @@ fn reader_recovers_complete_loop4_body_for_both_debug_profiles() {
         with_method(bytes, |canonical, ssa, code, pool, view, operations| {
             let mut budget = Budget::new(limits());
             let recovered = recover(
-                canonical,
-                view,
-                ssa,
-                operations,
-                pool,
-                &crate::concat::Plan::empty(),
-                &crate::init::Sites::empty(),
-                code,
-                Some(false),
-                false,
-                &crate::pass::JAVA_8,
+                RegionRecoveryInput {
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    pool,
+                    chains: &crate::concat::Plan::empty(),
+                    sites: &crate::init::Sites::empty(),
+                    code,
+                    method_synchronized: Some(false),
+                    return_is_boolean: false,
+                    profile: &crate::pass::JAVA_8,
+                    guarded_type_switch: None,
+                },
                 &mut budget,
             )
             .expect("ample budget recovers the exact Reader method");
@@ -290,12 +296,14 @@ fn reader_proof_owns_only_the_closed_route_and_refuses_occupied_or_scoped_candid
         let sites = crate::init::Sites::empty();
         let mut budget = Budget::new(limits());
         let mut w = walker(
-            canonical,
-            view,
-            ssa,
-            code,
+            RegionIr {
+                canonical,
+                view,
+                ssa,
+                operations,
+                code,
+            },
             pool,
-            operations,
             &chains,
             &sites,
             &mut budget,
@@ -353,18 +361,19 @@ fn reader_proof_owns_only_the_closed_route_and_refuses_occupied_or_scoped_candid
     });
 }
 
-fn walker_state(
-    walker: &Walker<'_>,
-) -> (
+type LoopCatchTerminalOwnerSnapshot = (usize, usize, usize, u32, BTreeSet<usize>);
+type WalkerStateSnapshot = (
     BTreeSet<usize>,
     Option<u32>,
     BTreeSet<(usize, usize)>,
-    Vec<(usize, usize, usize, u32, BTreeSet<usize>)>,
+    Vec<LoopCatchTerminalOwnerSnapshot>,
     Option<String>,
     BTreeSet<CanonicalBlockId>,
     Option<Vec<CanonicalBlockId>>,
     usize,
-) {
+);
+
+fn walker_state(walker: &Walker<'_>) -> WalkerStateSnapshot {
     (
         walker.visited.clone(),
         walker.unclosed_tail_at,
@@ -420,18 +429,15 @@ fn reader_late_implicit_latch_stop_restores_trial_state_without_refunding_usage(
         let chains = crate::concat::Plan::empty();
         let sites = crate::init::Sites::empty();
 
-        let mut full_budget = Budget::new(limits());
-        let mut full = walker(
+        let ir = RegionIr {
             canonical,
             view,
             ssa,
-            code,
-            pool,
             operations,
-            &chains,
-            &sites,
-            &mut full_budget,
-        );
+            code,
+        };
+        let mut full_budget = Budget::new(limits());
+        let mut full = walker(ir, pool, &chains, &sites, &mut full_budget);
         seed_trial_state(&mut full, &exit);
         let before_full = walker_state(&full);
         let full_output = full
@@ -459,17 +465,7 @@ fn reader_late_implicit_latch_stop_restores_trial_state_without_refunding_usage(
             analysis_steps: full_steps - 1,
             ..limits()
         });
-        let mut late = walker(
-            canonical,
-            view,
-            ssa,
-            code,
-            pool,
-            operations,
-            &chains,
-            &sites,
-            &mut late_budget,
-        );
+        let mut late = walker(ir, pool, &chains, &sites, &mut late_budget);
         seed_trial_state(&mut late, &exit);
         let checkpoint = walker_state(&late);
         assert_eq!(
@@ -655,13 +651,18 @@ fn comparison_gate_refuses_switch_and_budget_or_cancellation_stays_a_stop() {
 
         let chains = crate::concat::Plan::empty();
         let sites = crate::init::Sites::empty();
+        let ir = RegionIr {
+            canonical,
+            view,
+            ssa,
+            operations,
+            code,
+        };
         let mut tiny = Budget::new(Limits {
             analysis_steps: 0,
             ..limits()
         });
-        let mut tiny_walker = walker(
-            canonical, view, ssa, code, pool, operations, &chains, &sites, &mut tiny,
-        );
+        let mut tiny_walker = walker(ir, pool, &chains, &sites, &mut tiny);
         let exits = tiny_walker.loop_exit_nodes(&blocks);
         assert!(matches!(
             tiny_walker.loop_break_body_candidate_routes(
@@ -681,17 +682,7 @@ fn comparison_gate_refuses_switch_and_budget_or_cancellation_stays_a_stop() {
         let token = CancellationToken::new();
         token.cancel();
         let mut cancelled = Budget::with_cancellation_token(limits(), token);
-        let mut cancelled_walker = walker(
-            canonical,
-            view,
-            ssa,
-            code,
-            pool,
-            operations,
-            &chains,
-            &sites,
-            &mut cancelled,
-        );
+        let mut cancelled_walker = walker(ir, pool, &chains, &sites, &mut cancelled);
         let exits = cancelled_walker.loop_exit_nodes(&blocks);
         assert!(matches!(
             cancelled_walker.loop_break_body_candidate_routes(

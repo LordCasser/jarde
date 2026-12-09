@@ -520,6 +520,7 @@ impl Fold<'_> {
             kind: StmtKind::Assert { cond, message },
             origin: statement.origin.clone(),
             declared_field: false,
+            declared_call: false,
             #[cfg(any(test, feature = "test-support"))]
             observation: crate::observation::Token::new(crate::observation::Kind::Stmt),
         })
@@ -646,7 +647,15 @@ impl<'a> Iterator for ExprNodes<'a> {
                     push(arg);
                 }
             }
-            ExprKind::Lambda { body, .. } => push(body),
+            ExprKind::Lambda {
+                body: crate::ast::LambdaBody::Expression(body),
+                ..
+            } => push(body),
+            // A block body is a lexical boundary, not an expression node of this tree.
+            ExprKind::Lambda {
+                body: crate::ast::LambdaBody::Block(_),
+                ..
+            } => {}
             ExprKind::MethodReference { qualifier, .. } => push(qualifier),
             ExprKind::Field { receiver, .. } => push(receiver),
             ExprKind::Index { array, index } => {
@@ -683,6 +692,30 @@ impl<'a> Iterator for ExprNodes<'a> {
                 push(test);
                 push(when_true);
                 push(when_false);
+            }
+            ExprKind::IntegerSwitch {
+                selector,
+                arms,
+                default,
+            } => {
+                push(selector);
+                for arm in arms {
+                    push(&arm.value);
+                }
+                push(default);
+            }
+            ExprKind::TypeSwitch {
+                selector,
+                arms,
+                default,
+            } => {
+                push(selector);
+                for expression in arms.iter().flat_map(|arm| arm.expressions()) {
+                    push(expression);
+                }
+                if let Some(default) = default {
+                    push(default);
+                }
             }
             ExprKind::Concat { parts } => {
                 for part in parts {

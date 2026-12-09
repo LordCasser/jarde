@@ -15,7 +15,14 @@ const PROBE_SOURCE: &str = include_str!("fixtures/p3-bitwise/BitwiseProbe.java")
 const EFFECTS_SOURCE: &str = include_str!("fixtures/p3-bitwise/BitwiseEffects.java");
 const RUNNER_SOURCE: &str = include_str!("fixtures/p3-bitwise/BitwiseProbeRunner.java");
 
-const METHODS: &[(&[u8], &[u8], &[u32], &[&str])] = &[
+type BitwiseMethodCase = (
+    &'static [u8],
+    &'static [u8],
+    &'static [u32],
+    &'static [&'static str],
+);
+
+const METHODS: &[BitwiseMethodCase] = &[
     (b"<init>", b"()V", &[1], &["super();"]),
     (b"andInt", b"(II)I", &[0, 1, 2, 3], &["return arg0 & arg1;"]),
     (b"orInt", b"(II)I", &[0, 1, 2, 3], &["return arg0 | arg1;"]),

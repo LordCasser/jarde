@@ -8,8 +8,11 @@
 //! and by javac 23 `--release 8`):
 //! `openspec/evidence/java-syntax-2026-10-04/twr-javac8-codegen-patrol/fixture/`.
 
+mod common;
+
+use common::{ScratchDir, class_source_request, java_tool};
 use jarde::*;
-use std::slice;
+use std::{env, fs, path::Path, process::Command, slice};
 
 const REAL_JAVAC8: &[u8] = include_bytes!(
     "../tests/fixtures/recovered-inputs/evidence/java-syntax-2026-10-04/twr-javac8-codegen-patrol/fixture/real-javac8-TR/TR.class"
@@ -181,11 +184,134 @@ fn the_newer_lowerings_keep_their_resource_text_with_recovered_field_concats() {
 }
 
 #[test]
+#[ignore = "requires JAVA8_HOME and JDK 23 (JARDE_TEST_JAVA_HOME, JAVA_HOME, or PATH)"]
+fn single_resource_class_round_trips_with_both_jdks() {
+    // This source variant of the patrol fixture limits the input class to one resource.
+    let source = include_str!("fixtures/p3-twr-lead-sequence/single-resource/TR.java");
+    let java8_home = env::var_os("JAVA8_HOME").expect("set JAVA8_HOME to a native JDK 8 home");
+    let java8_bin = Path::new(&java8_home).join("bin");
+    let expected = b"closed:p\nused:p\n";
+    for (leg, javac, java, flags, version_prefix) in [
+        (
+            "native javac 8",
+            java8_bin.join("javac"),
+            java8_bin.join("java"),
+            &[][..],
+            "1.8",
+        ),
+        (
+            "javac 23 --release 8",
+            java_tool("javac"),
+            java_tool("java"),
+            &["--release", "8"][..],
+            "23",
+        ),
+    ] {
+        let version = Command::new(&javac)
+            .arg("-version")
+            .output()
+            .unwrap_or_else(|error| panic!("{leg}: javac -version starts: {error}"));
+        // JDK 8 reports the version on stderr, while JDK 23 reports it on stdout.
+        let version_text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&version.stdout),
+            String::from_utf8_lossy(&version.stderr)
+        );
+        let expected_version = format!("javac {version_prefix}");
+        assert!(
+            version.status.success()
+                && matches!(version_text.trim().strip_prefix(&expected_version), Some(suffix) if suffix.is_empty() || suffix.starts_with('.')),
+            "{leg}: unexpected javac version from {}: {version_text}",
+            javac.display()
+        );
+
+        let original = ScratchDir::new("twr-single-resource-original");
+        let recovered = ScratchDir::new("twr-single-resource-recovered");
+        compile_round_trip_source(&javac, flags, original.path(), source, leg, "original");
+
+        let engine = Engine::new();
+        let mut budget = Budget::new(limits());
+        let bytes = fs::read(original.path().join("TR.class")).expect("read original TR.class");
+        let snapshot = engine
+            .open(ArtifactInput::bytes(bytes), &mut budget)
+            .unwrap_or_else(|error| panic!("{leg}: original class opens: {error}"));
+        let request = class_source_request(&snapshot, "TR", EnvironmentPolicy::SingleClass);
+        let report = match engine
+            .class_source(slice::from_ref(&snapshot), &request, &mut budget)
+            .unwrap_or_else(|error| panic!("{leg}: class source request succeeds: {error}"))
+        {
+            OperationOutcome::Performed(report) => report,
+            other => panic!("{leg}: expected a class source report, got {other:?}"),
+        };
+        assert!(
+            matches!(report.execution, ExecutionReport::Complete { .. })
+                && report.text.contains("try (TR ")
+                && !report.text.contains("// jarde: not recovered:"),
+            "{leg}: expected complete single-resource recovery ({:?}):\n{}",
+            report.execution,
+            report.text
+        );
+        compile_round_trip_source(
+            &javac,
+            flags,
+            recovered.path(),
+            &report.text,
+            leg,
+            "recovered",
+        );
+
+        let original_stdout = run_round_trip_class(&java, original.path(), leg, "original");
+        let recovered_stdout = run_round_trip_class(&java, recovered.path(), leg, "recovered");
+        assert_eq!(original_stdout, expected, "{leg}: original stdout");
+        assert_eq!(recovered_stdout, original_stdout, "{leg}: recovered stdout");
+    }
+}
+
+fn compile_round_trip_source(
+    javac: &Path,
+    flags: &[&str],
+    dir: &Path,
+    source: &str,
+    leg: &str,
+    stage: &str,
+) {
+    fs::write(dir.join("TR.java"), source).expect("write the complete TR.java");
+    let output = Command::new(javac)
+        .current_dir(dir)
+        .args(flags)
+        .args(["-classpath", ".", "-d", ".", "TR.java"])
+        .output()
+        .unwrap_or_else(|error| panic!("{leg}: {stage} javac starts: {error}"));
+    assert!(
+        output.status.success(),
+        "{leg}: {stage} javac exited with {}:\n{}\nComplete source:\n{source}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn run_round_trip_class(java: &Path, dir: &Path, leg: &str, stage: &str) -> Vec<u8> {
+    let output = Command::new(java)
+        .current_dir(dir)
+        .args(["-Xverify:all", "-cp", ".", "TR"])
+        .output()
+        .unwrap_or_else(|error| panic!("{leg}: {stage} java starts: {error}"));
+    assert!(
+        output.status.success(),
+        "{leg}: {stage} java exited with {}:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+#[test]
 fn a_weakened_geometry_keeps_the_refusal() {
     // Each probe weakens exactly one of the facts the older lowering's proof reads, on the frozen
     // fixture itself: the body's catch-all row (the row that carries the relay's rethrow into the
     // close handler), and the suppression chain's head (the handler that rethrow reaches).
-    let weakened: [(&str, fn(Vec<u8>) -> Vec<u8>); 2] = [
+    type WeakenedProbe<'a> = (&'a str, fn(Vec<u8>) -> Vec<u8>);
+    let weakened: [WeakenedProbe<'_>; 2] = [
         ("body catch-all row typed", |bytes| {
             patch_row(&bytes, 2, |row| {
                 row[6..8].copy_from_slice(&15u16.to_be_bytes())
@@ -221,9 +347,119 @@ fn swapped_close_guard_targets_keep_the_refusal() {
     );
 }
 
+#[test]
+fn older_lowering_requires_full_exception_coverage() {
+    let control = class_source(REAL_JAVAC8);
+    assert!(!is_refused(&control, "one"));
+    assert!(method_text(&control, "one").contains("try (TR "));
+
+    let layout = one_code(REAL_JAVAC8);
+    let rows: Vec<_> = REAL_JAVAC8[layout.table..]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .take(u2(REAL_JAVAC8, layout.table - 2) as usize)
+        .map(|row| (u2(row, 0), u2(row, 2), u2(row, 4), u2(row, 6)))
+        .collect();
+    let [(relay, close_entry)] = rows
+        .windows(2)
+        .enumerate()
+        .filter_map(|(ordinal, pair)| {
+            let (start, end, _, catch) = pair[0];
+            let (next_start, next_end, handler, next_catch) = pair[1];
+            (layout.throwable_classes.contains(&catch)
+                && next_catch == 0
+                && (start, end) == (next_start, next_end))
+                .then_some((ordinal, handler))
+        })
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("one typed relay immediately precedes its same-range catch-all");
+    };
+    let [exceptional_guard] = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(ordinal, &(start, _, _, catch))| {
+            (start >= close_entry && layout.throwable_classes.contains(&catch)).then_some(ordinal)
+        })
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("one suppression guard protects the close in the catch-all handler");
+    };
+
+    // Exception leaves the body uncovered for AssertionError; Error leaves the close uncovered
+    // for RuntimeException. Append one type to the constant pool while preserving all existing
+    // indices and stack map frames.
+    let count = u2(REAL_JAVAC8, 8);
+    for (label, ordinal, catch_name) in [
+        ("relay", relay, "java/lang/Exception"),
+        (
+            "exceptional close guard",
+            exceptional_guard,
+            "java/lang/Error",
+        ),
+    ] {
+        let mut narrowed = patch_row(REAL_JAVAC8, ordinal, |row| {
+            row[6..8].copy_from_slice(&(count + 1).to_be_bytes());
+        });
+        let mut entries = vec![1];
+        entries.extend((catch_name.len() as u16).to_be_bytes());
+        entries.extend(catch_name.bytes());
+        entries.push(7);
+        entries.extend(count.to_be_bytes());
+        narrowed.splice(layout.pool_end..layout.pool_end, entries);
+        narrowed[8..10].copy_from_slice(&(count + 2).to_be_bytes());
+
+        let report = class_source(&narrowed);
+        let one = member(&report, "one");
+        let ClassSourceOutcome::Recovered { report: run, .. } = &one.outcome else {
+            panic!(
+                "{label}: expected a completed recovery report for one: {:?}",
+                one.outcome
+            );
+        };
+        assert_eq!(run.quality, Quality::Fallback, "{label}");
+        assert_eq!(run.content, RecoveryContent::ExplanationOnly, "{label}");
+        assert!(is_refused(&report, "one"), "{label}: expected refusal");
+        assert!(
+            !run.regions.iter().any(|region| {
+                region.structured && region.rule.is_some_and(|rule| rule.rule() == "twr")
+            }),
+            "{label}: no structured TWR region is admitted"
+        );
+        assert!(!one.text.contains("try (TR "), "{label}: no try is emitted");
+    }
+
+    // A catch-all on the exceptional close guard retains the legal proof and structured TWR.
+    let catch_all_guard = patch_row(REAL_JAVAC8, exceptional_guard, |row| {
+        row[6..8].copy_from_slice(&0u16.to_be_bytes());
+    });
+    let report = class_source(&catch_all_guard);
+    assert!(matches!(report.execution, ExecutionReport::Complete { .. }));
+    let one = member(&report, "one");
+    let ClassSourceOutcome::Recovered { report: run, .. } = &one.outcome else {
+        panic!(
+            "expected a completed recovery report for one: {:?}",
+            one.outcome
+        );
+    };
+    assert!(matches!(run.execution, ExecutionReport::Complete { .. }));
+    assert_eq!(run.quality, Quality::Structured);
+    assert!(run.fallbacks.is_empty());
+    assert!(!is_refused(&report, "one"));
+    assert!(run.regions.iter().any(|region| {
+        region.structured && region.rule.is_some_and(|rule| rule.rule() == "twr")
+    }));
+    assert!(
+        one.text.contains("try (TR "),
+        "the catch-all guard retains TWR:\n{}",
+        one.text
+    );
+}
+
 /// One exception-table row of `TR.one()`'s `Code` attribute, patched in place.
 fn patch_row(bytes: &[u8], ordinal: usize, patch: impl FnOnce(&mut [u8; 8])) -> Vec<u8> {
-    let table = one_code(bytes).1;
+    let table = one_code(bytes).table;
     let mut row = [0u8; 8];
     row.copy_from_slice(&bytes[table + ordinal * 8..table + ordinal * 8 + 8]);
     patch(&mut row);
@@ -241,7 +477,7 @@ fn swap_guard_targets(
     first_target: u32,
     second_target: u32,
 ) -> Vec<u8> {
-    let code = one_code(bytes).0;
+    let code = one_code(bytes).code;
     let mut patched = bytes.to_vec();
     for (at, target) in [(first, second_target), (second, first_target)] {
         let offset = i64::from(target) - i64::from(at);
@@ -252,18 +488,27 @@ fn swap_guard_targets(
     patched
 }
 
-/// The file offsets of `TR.one()`'s own code, and of its exception table.
-fn one_code(bytes: &[u8]) -> (usize, usize) {
-    fn u2(bytes: &[u8], at: usize) -> u16 {
-        u16::from_be_bytes([bytes[at], bytes[at + 1]])
-    }
+struct OneCode {
+    code: usize,
+    table: usize,
+    pool_end: usize,
+    throwable_classes: Vec<u16>,
+}
+
+fn u2(bytes: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([bytes[at], bytes[at + 1]])
+}
+
+/// The file offsets and constant-pool entries used to construct mutations of `TR.one()`.
+fn one_code(bytes: &[u8]) -> OneCode {
     fn u4(bytes: &[u8], at: usize) -> usize {
         u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
     }
     let mut at = 8;
     let cp_count = u2(bytes, at);
     at += 2;
-    let mut utf8: Vec<Option<String>> = vec![None; cp_count as usize];
+    let mut utf8 = vec![None; cp_count as usize];
+    let mut classes = Vec::new();
     let mut index = 1;
     while index < cp_count {
         let tag = bytes[at];
@@ -281,13 +526,18 @@ fn one_code(bytes: &[u8]) -> (usize, usize) {
                 at += 8;
                 index += 1;
             }
-            7 | 8 | 16 | 19 | 20 => at += 2,
+            7 => {
+                classes.push((index, u2(bytes, at)));
+                at += 2;
+            }
+            8 | 16 | 19 | 20 => at += 2,
             9 | 10 | 11 | 12 | 17 | 18 => at += 4,
             15 => at += 3,
             tag => panic!("known constant-pool tag {tag}"),
         }
         index += 1;
     }
+    let pool_end = at;
     at += 6;
     let interfaces = u2(bytes, at);
     at += 2 + 2 * interfaces as usize;
@@ -322,7 +572,18 @@ fn one_code(bytes: &[u8]) -> (usize, usize) {
                 let code = body + 8;
                 let count = u2(bytes, code + code_length);
                 assert_eq!(count, 5, "`one()` has the five rows the patrol recorded");
-                return (code, code + code_length + 2);
+                return OneCode {
+                    code,
+                    table: code + code_length + 2,
+                    pool_end,
+                    throwable_classes: classes
+                        .into_iter()
+                        .filter_map(|(class, name)| {
+                            (utf8[name as usize].as_deref() == Some("java/lang/Throwable"))
+                                .then_some(class)
+                        })
+                        .collect(),
+                };
             }
             at = body + length;
         }

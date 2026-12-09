@@ -497,7 +497,7 @@ fn two_resource_header_owns_each_construction_and_preserves_close_evidence() {
         assert!(
             recovered
                 .source_map
-                .text_of_bci(&text, bci)
+                .text_of_bci(text, bci)
                 .iter()
                 .any(|mapped| {
                     mapped.contains("try (MultiResourceTwr$Probe local0 =")
@@ -594,7 +594,8 @@ fn a_store_cannot_claim_a_different_value_than_the_proved_constructor_result() {
 
 #[test]
 fn malformed_companion_ranges_types_and_targets_remain_unexplained() {
-    let cases: [(&str, Box<dyn Fn(&mut [u8; 8])>); 5] = [
+    type RowPatchCase<'a> = (&'a str, Box<dyn Fn(&mut [u8; 8])>);
+    let cases: [RowPatchCase<'_>; 5] = [
         (
             "missing",
             Box::new(|row| row[..4].copy_from_slice(&[0, 59, 0, 60])),

@@ -75,6 +75,7 @@ pub mod bulk;
 pub mod class_source;
 pub mod facade;
 mod fact_port;
+pub mod focus;
 pub mod query_pipeline;
 pub mod source_tree;
 // The D0 1.3 counting port (change `add-demand-driven-core-results`): a bounded, test-support-only
@@ -111,7 +112,14 @@ pub use jarde_reader::ledger::{BulkStop, BulkStopKind, OperationLedger, UsageOwn
 // product types are re-exported here so a consumer of this crate imports one set of names.
 pub use class_source::*;
 pub use facade::*;
-pub use inspect::{ClassSource, ClassTarget, EngineBytecodeReport, EngineHeaderReport};
+pub use focus::*;
+pub use inspect::{
+    ClassSource, ClassTarget, EngineBytecodeReport, EngineDisassemblyReport, EngineHeaderReport,
+};
+pub use jarde_java::{
+    EmissionStyle, format_ergonomic_method, format_ergonomic_source,
+    format_ergonomic_source_with_import_scope,
+};
 pub use query_pipeline::*;
 pub use source_tree::*;
 // The facts cache (P5 2.3) crosses as the names a caller needs to switch it on and read what it
@@ -127,6 +135,7 @@ pub use jarde_query::query::{
     QueryReport, QueryRequest, QueryResolution, QueryTarget, XrefCertainty, XrefDerivation,
     XrefEvidence, XrefItem, XrefOperation, XrefTarget,
 };
+pub use jarde_reader::cp_bloom::{CP_BLOOM_BYTES, CpBloom};
 pub use jarde_reader::facts_cache::{
     CONTAINER_FACTS_SCHEMA, DEFINITION_READ_SCHEMA, FACTS_FORMAT, FactsCache, FactsCapacity,
     FactsIdentity, FactsReport,
@@ -190,13 +199,17 @@ pub use jarde_reader::classfile::{
     EnclosingMethodFacts, EntryDescriptor, ExceptionHandlerFact, HeaderInspection,
     HeaderStructuralRead, ImmediateValue, InnerClassFacts, InspectionMode, InstructionFact,
     InstructionOperands, Java8RuntimeCompatibility, LocalOperand, MemberHeader, MemberTablePhase,
-    MemberTableStop, MethodCodeFacts, MethodSelector, ModernFeature, ModernOrigin, ModuleFacts,
+    MemberTableStop, MethodCodeFacts, MethodDisassembly, MethodSelector, ModernFeature,
+    ModernOrigin, ModuleFacts, ModulePackageDirectiveFacts, ModuleRequiresFacts,
     NestedAttributeFact, OutputLevel, OutputLevelConflict, OutputLevelStatus, PreviewMarker,
-    ProvidesFacts, SwitchOperands, VerificationStatus, VersionCapability, VersionDialectSupport,
-    VersionRuleStatus, attribute_content, attribute_facts, attribute_slice, bootstrap_methods,
-    class_facts, code_nested_attributes, cp_class_name, cp_entry, cp_utf8, descriptor_types,
-    entry_descriptor, inspect_header, inspect_method_bytecode, method_code_coverage,
-    method_code_facts, push_unique,
+    ProvidesFacts, SwitchOperands, SymbolicCpRef, SymbolicCpTarget, SymbolicExceptionHandler,
+    SymbolicInstruction, SymbolicLocalVariable, SymbolicOperand, VerificationStatus,
+    VersionCapability, VersionDialectSupport, VersionRuleStatus, attribute_content,
+    attribute_facts, attribute_slice, bootstrap_methods, class_facts, code_nested_attributes,
+    cp_class_name, cp_entry, cp_module_name, cp_package_name, cp_utf8, descriptor_types,
+    disassemble_method_bytecode, disassemble_method_bytecode_with_charged_class, entry_descriptor,
+    inspect_header, inspect_method_bytecode, method_code_coverage, method_code_facts,
+    method_disassembly_coverage, newarray_type_name, opcode_mnemonic, push_unique,
 };
 // The modern structural facts (P4 1.2) cross the same way `classfile`'s names do: the fact types and
 // the one entry point that reads them, never the module path. What a caller gets is record

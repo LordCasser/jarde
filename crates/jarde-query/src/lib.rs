@@ -19,3 +19,5 @@ pub const IMPLEMENTATION_ID: &str = env!("JARDE_IMPLEMENTATION_ID");
 pub mod plugin;
 pub mod query;
 pub mod xref;
+
+pub use crate::xref::ScanReadPolicy;

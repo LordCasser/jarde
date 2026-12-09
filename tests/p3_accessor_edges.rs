@@ -1275,3 +1275,326 @@ fn raw_accessor_names_reach_the_same_physical_helper_and_keep_the_field_fold() {
         );
     }
 }
+
+#[test]
+fn switch_loop_jsr_clone_fallback_quotes_every_physical_instruction_once() {
+    let _gate = gate();
+    let class = include_bytes!("fixtures/p3-switch-jsr-clones/v49/SwitchLoopJsrClone.class");
+    let snapshot = open(class);
+    let method = method_id(&snapshot, class, b"run", b"(I)I");
+
+    // Reader facts are the independent physical witness; do not infer the expected list from the
+    // fallback quote or its source map.
+    let header = jarde_reader::classfile::class_facts(class, &mut Budget::new(limits()))
+        .expect("the frozen class header is readable");
+    let member = header
+        .methods
+        .iter()
+        .find(|member| member.name.raw().0 == b"run" && member.descriptor.raw().0 == b"(I)I")
+        .expect("run(I)I is declared");
+    let code =
+        jarde_reader::classfile::method_code_facts(class, member, &mut Budget::new(limits()))
+            .expect("the physical method code is readable");
+    assert!(
+        code.stopped_at.is_none(),
+        "the expected physical code is complete"
+    );
+    let facts: Vec<u32> = code
+        .instructions
+        .iter()
+        .map(|instruction| instruction.bci)
+        .collect();
+    assert_eq!(
+        facts,
+        [
+            0, 1, 2, 3, 4, 7, 10, 11, 12, 13, 14, 15, 16, 17, 20, 21, 48, 51, 54, 57, 60, 63, 66,
+            69
+        ]
+    );
+
+    let request = request_for(&snapshot, class, b"run", b"(I)I");
+    let recover_with = |evidence: &RecoveryEvidenceRequest| {
+        let mut budget = Budget::new(limits());
+        Engine::new()
+            .recover_method_with_evidence(
+                std::slice::from_ref(&snapshot),
+                jarde::SourceTarget::JAVA_8,
+                &request,
+                evidence,
+                &mut budget,
+            )
+            .expect("the public Engine recovery request is answered")
+    };
+    let default = recover_with(&RecoveryEvidenceRequest::default());
+    let all = recover_with(&RecoveryEvidenceRequest::all());
+    let default_report = default.recovery();
+    let report = all.recovery();
+
+    assert!(report.produced(), "{:?}", report.outcome);
+    assert_eq!(report.quality, Quality::Fallback);
+    assert_eq!(report.content, RecoveryContent::ExplanationOnly);
+    assert_eq!(report.fallbacks, ["jre_region_irreducible"]);
+    assert_eq!(
+        default_report.text, report.text,
+        "evidence selection preserves the body"
+    );
+    assert_eq!(default_report.fallbacks, report.fallbacks);
+    assert!(
+        default_report.source_map.is_empty(),
+        "default evidence does not materialize the source map"
+    );
+
+    let quoted = quoted_bcis(&report.text);
+    assert_eq!(
+        quoted, facts,
+        "quoted physical instruction starts match reader facts in order"
+    );
+    let anchors: Vec<_> = report
+        .source_map
+        .segments()
+        .iter()
+        .flat_map(|segment| {
+            std::iter::once(segment.origin().primary()).chain(segment.origin().derived().iter())
+        })
+        .map(|anchor| {
+            assert_eq!(
+                anchor.method(),
+                Some(&method),
+                "all anchors belong to run(I)I"
+            );
+            anchor.bci()
+        })
+        .collect();
+    assert_eq!(
+        anchors.len(),
+        facts.len(),
+        "one source anchor per quoted physical coordinate"
+    );
+    assert_eq!(
+        distinct_quoted(&anchors),
+        facts,
+        "source anchors cover exactly the physical quote coordinates"
+    );
+}
+
+/// Evidence publication phase: requesting the fallback's source map at the essential-only IR budget
+/// must stop publication without changing the refusal artifact or claiming complete evidence.
+#[test]
+fn preserve_region_fallback_instruction_origins_source_map_budget() {
+    let _gate = gate();
+    let class = include_bytes!("fixtures/p3-switch-jsr-clones/v49/SwitchLoopJsrClone.class");
+    let snapshot = open(class);
+    let request = request_for(&snapshot, class, b"run", b"(I)I");
+    let engine = Engine::new();
+
+    let mut essential_budget = Budget::new(limits());
+    let essential = engine
+        .recover_method_with_evidence(
+            std::slice::from_ref(&snapshot),
+            jarde::SourceTarget::JAVA_8,
+            &request,
+            &RecoveryEvidenceRequest::essential(),
+            &mut essential_budget,
+        )
+        .expect("essential recovery answers");
+    let essential_usage = essential_budget.usage();
+    let essential_report = essential.recovery();
+    assert_eq!(essential_report.fallbacks, ["jre_region_irreducible"]);
+    assert_eq!(essential_report.quality, Quality::Fallback);
+    assert_eq!(essential_report.content, RecoveryContent::ExplanationOnly);
+
+    let evidence = RecoveryEvidenceRequest::essential().with_kind(RecoveryEvidenceKind::SourceMap);
+    let mut constrained_limits = limits();
+    constrained_limits.ir_items = essential_usage.ir_items;
+    let mut constrained_budget = Budget::new(constrained_limits);
+    let constrained = engine
+        .recover_method_with_evidence(
+            std::slice::from_ref(&snapshot),
+            jarde::SourceTarget::JAVA_8,
+            &request,
+            &evidence,
+            &mut constrained_budget,
+        )
+        .expect("constrained evidence recovery answers with its artifact");
+    let constrained_usage = constrained_budget.usage();
+    let constrained_report = constrained.recovery();
+
+    assert_eq!(constrained_report.text, essential_report.text);
+    assert_eq!(constrained_report.fallbacks, essential_report.fallbacks);
+    assert_eq!(constrained_report.outcome, essential_report.outcome);
+    assert_eq!(
+        constrained_usage.analysis_steps,
+        essential_usage.analysis_steps
+    );
+    assert_eq!(constrained_usage.ir_items, essential_usage.ir_items);
+    assert!(matches!(
+        &constrained_report.execution,
+        ExecutionReport::Partial {
+            reason: TerminationReason::BudgetExceeded {
+                dimension: BudgetDimension::IrItems
+            },
+            ..
+        }
+    ));
+    assert!(constrained_report.source_map.is_empty());
+    assert_ne!(
+        constrained_report
+            .evidence
+            .state(RecoveryEvidenceKind::SourceMap),
+        EvidenceState::Complete
+    );
+
+    let mut complete_budget = Budget::new(limits());
+    let complete = engine
+        .recover_method_with_evidence(
+            std::slice::from_ref(&snapshot),
+            jarde::SourceTarget::JAVA_8,
+            &request,
+            &evidence,
+            &mut complete_budget,
+        )
+        .expect("sufficient-budget evidence recovery answers");
+    let complete_usage = complete_budget.usage();
+    let complete_report = complete.recovery();
+    assert_eq!(complete_report.text, essential_report.text);
+    assert_eq!(
+        complete_usage.analysis_steps,
+        essential_usage.analysis_steps
+    );
+    assert_eq!(
+        complete_usage.ir_items,
+        essential_usage.ir_items + 1,
+        "publishing the sole fallback reference segment costs one IrItems"
+    );
+    assert_eq!(complete_report.fallbacks, essential_report.fallbacks);
+    assert_eq!(
+        complete_report
+            .evidence
+            .state(RecoveryEvidenceKind::SourceMap),
+        EvidenceState::Complete
+    );
+    let reference_segments: Vec<_> = complete_report
+        .source_map
+        .segments()
+        .iter()
+        .filter(|segment| {
+            segment
+                .text(&complete_report.text)
+                .contains("// @bytecode ")
+        })
+        .collect();
+    assert_eq!(
+        reference_segments.len(),
+        1,
+        "one fallback reference segment"
+    );
+    assert_eq!(
+        quoted_bcis(reference_segments[0].text(&complete_report.text)).len(),
+        24,
+        "the reference segment quotes the 24 physical instruction starts"
+    );
+}
+
+/// Source-map collection charges one analysis step per physical instruction before quote formation.
+#[test]
+fn stop_region_fallback_instruction_origins_at_analysis_step_budget() {
+    let _gate = gate();
+    let class = include_bytes!("fixtures/p3-switch-jsr-clones/v49/SwitchLoopJsrClone.class");
+    let snapshot = open(class);
+    let request = request_for(&snapshot, class, b"run", b"(I)I");
+    let evidence = RecoveryEvidenceRequest::essential().with_kind(RecoveryEvidenceKind::SourceMap);
+    let engine = Engine::new();
+
+    let mut complete_budget = Budget::new(limits());
+    let complete = engine
+        .recover_method_with_evidence(
+            std::slice::from_ref(&snapshot),
+            jarde::SourceTarget::JAVA_8,
+            &request,
+            &evidence,
+            &mut complete_budget,
+        )
+        .expect("complete source-map recovery answers");
+    let full_analysis_steps = complete_budget.usage().analysis_steps;
+    let complete_report = complete.recovery();
+    assert!(complete_report.produced(), "{:?}", complete_report.outcome);
+    assert!(
+        !quoted_bcis(&complete_report.text).is_empty(),
+        "the complete run forms the fallback quote"
+    );
+    assert_eq!(
+        complete_report
+            .evidence
+            .state(RecoveryEvidenceKind::SourceMap),
+        EvidenceState::Complete
+    );
+
+    for (remaining_steps, stopped_at) in [(6, 63), (5, 66)] {
+        let limit = full_analysis_steps - remaining_steps;
+        let mut constrained_limits = limits();
+        constrained_limits.analysis_steps = limit;
+        let mut budget = Budget::new(constrained_limits);
+        let result = engine
+            .recover_method_with_evidence(
+                std::slice::from_ref(&snapshot),
+                jarde::SourceTarget::JAVA_8,
+                &request,
+                &evidence,
+                &mut budget,
+            )
+            .expect("budget stop is returned in the recovery report");
+        let report = result.recovery();
+
+        assert!(matches!(
+            &report.outcome,
+            RecoveryOutcome::Stopped(StopReason::Budget {
+                dimension: BudgetDimension::AnalysisSteps,
+                consumed,
+                requested: 1,
+                written: 0,
+                limit: stopped_limit,
+                at: Some(at),
+            }) if *consumed == limit && *stopped_limit == limit && *at == stopped_at
+        ));
+        assert_eq!(report.content, RecoveryContent::NotProduced);
+        assert!(report.text.is_empty());
+        assert!(report.source_map.is_empty());
+        assert_ne!(
+            report.evidence.state(RecoveryEvidenceKind::SourceMap),
+            EvidenceState::Complete
+        );
+    }
+}
+
+#[test]
+fn pre_cancelled_switch_loop_jsr_clone_recovery_publishes_no_artifact_or_source_map() {
+    let _gate = gate();
+    let class = include_bytes!("fixtures/p3-switch-jsr-clones/v49/SwitchLoopJsrClone.class");
+    let snapshot = open(class);
+    let request = request_for(&snapshot, class, b"run", b"(I)I");
+    let mut budget = Budget::new(limits());
+    budget.cancellation_token().cancel();
+
+    let recovered = Engine::new()
+        .recover_method_with_evidence(
+            std::slice::from_ref(&snapshot),
+            jarde::SourceTarget::JAVA_8,
+            &request,
+            &RecoveryEvidenceRequest::essential().with_kind(RecoveryEvidenceKind::SourceMap),
+            &mut budget,
+        )
+        .expect("pre-cancelled public recovery returns its recovery report");
+    let report = recovered.recovery();
+
+    assert!(matches!(
+        report.outcome,
+        RecoveryOutcome::Stopped(StopReason::Cancelled { at: None })
+    ));
+    assert!(matches!(
+        report.execution,
+        ExecutionReport::Cancelled { .. }
+    ));
+    assert_eq!(report.content, RecoveryContent::NotProduced);
+    assert!(report.text.is_empty());
+    assert!(report.source_map.is_empty());
+}

@@ -10,9 +10,12 @@ use std::ops::Range;
 use jarde_reader::artifact::budget_dimension_code;
 use jarde_reader::budget::{Budget, CountedBudgetDimension};
 use jarde_reader::error::Error as ReaderError;
+use jarde_reader::model::PhysicalMethodId;
 use serde::Serialize;
 
-use crate::source_map::{MemberFamilyDerivedProjection, MemberFamilyPhysicalAnchor};
+use crate::source_map::{
+    MemberFamilyDerivedKind, MemberFamilyDerivedProjection, MemberFamilyPhysicalAnchor,
+};
 
 /// Explicit publication state of a class-level [`ClassSourceMap`].
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
@@ -63,6 +66,7 @@ pub enum ClassSourceMapGapKind {
     MethodNotProduced,
     MethodFallback,
     MethodSourceMapStopped,
+    ProjectedMethodBodyUnmapped,
     MemberTableTruncated,
     MappingBudgetTruncated,
 }
@@ -149,6 +153,40 @@ impl ClassSourceMap {
 
     pub fn digest(&self) -> [u8; 32] {
         self.digest
+    }
+
+    /// Identify a placed first-pass method whose body has no origin in this class map.
+    /// `text` is the bound class text, and `projected` is the committed member row's text.
+    pub fn projected_method_body_gap(
+        &self,
+        text: &str,
+        method: &PhysicalMethodId,
+        projected: &str,
+    ) -> Option<ClassSourceMapGap> {
+        let declaration = self.metadata.iter().find(|entry| {
+            entry.kind == ClassSourceMetadataKind::MethodDeclaration
+                && matches!(&entry.anchor, MemberFamilyPhysicalAnchor::MethodSignature { method: member }
+                    if member == method)
+                && text.get(entry.start..entry.end) == Some(projected)
+        })?;
+        let has_body_origin = self.records.iter().any(|record| {
+            record.kind == MemberFamilyDerivedKind::MethodBodyOrigin
+                && declaration.start <= record.start
+                && record.end <= declaration.end
+                && record.anchors.iter().any(|anchor| {
+                    matches!(anchor, MemberFamilyPhysicalAnchor::MethodPoint { method: member, .. }
+                        if member == method)
+                })
+        });
+        if has_body_origin {
+            return None;
+        }
+        Some(ClassSourceMapGap {
+            kind: ClassSourceMapGapKind::ProjectedMethodBodyUnmapped,
+            range: None,
+            anchor: Some(declaration.anchor.clone()),
+            reason: "projected method body has no class source mapping".to_owned(),
+        })
     }
 
     /// Bind derived/body `records` to `text` in [`ClassSourceMapState::NotRequested`] state when

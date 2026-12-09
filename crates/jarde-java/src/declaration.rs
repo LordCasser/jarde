@@ -312,6 +312,9 @@ pub(crate) fn plan(method: &MethodFacts, source_target: crate::SourceTarget) -> 
                 .to_owned()
         ));
     }
+    if let Some(reason) = undeclarable_method_name(source_target, method.raw_name().0.as_slice()) {
+        return refuse!(Refusal::shape("jre_declaration_source_target", reason));
+    }
     Plan {
         declaration: Some(Declaration {
             form,
@@ -322,6 +325,24 @@ pub(crate) fn plan(method: &MethodFacts, source_target: crate::SourceTarget) -> 
         identity: method_identity,
         refusal: None,
     }
+}
+
+/// Why the target cannot declare a member with this raw name, when it cannot.
+///
+/// `_` is a keyword from Java 9 on (JLS 3.9), so no Java 9+ target can write a method named `_`.
+/// The name is never aliased: a renamed declaration is not the same physical member, so the
+/// declaration is refused and the member's physical identity stays in the report. Java 7 and 8
+/// keep the faithful spelling.
+pub fn undeclarable_method_name(
+    source_target: crate::SourceTarget,
+    raw_name: &[u8],
+) -> Option<String> {
+    (raw_name == b"_" && underscore_is_keyword(source_target)).then(|| {
+        format!(
+            "the raw method name `_` is a keyword from Java 9 on, so Java source target {} cannot declare it",
+            source_target.java_release()
+        )
+    })
 }
 
 /// What one run read of the presented member's declaration (P3 2.3).
@@ -932,19 +953,40 @@ pub fn is_default_method(class_flags: u16, flags: u16, has_code: bool) -> bool {
         && has_code
 }
 
-/// Refuse a whole source unit whose selected declarations require Java 8.
+/// Target release and physical class header checked by [`source_unit_target_refusal`].
+#[derive(Clone, Copy)]
+pub struct SourceUnitTargetHeader<'a> {
+    pub source_target: crate::SourceTarget,
+    pub class_name: &'a JvmString,
+    pub class_flags: u16,
+}
+
+/// Refuse a whole source unit whose selected declarations require Java 8,
+/// or whose package or top-level type name the target cannot declare.
 /// The caller lends existing report facts; no physical member or recovery result is changed.
 /// The method and annotation accessors only borrow facts and perform no reads or analysis.
 pub fn source_unit_target_refusal<F, M>(
-    source_target: crate::SourceTarget,
-    class_name: &JvmString,
-    class_flags: u16,
+    header: SourceUnitTargetHeader<'_>,
     fields: &[F],
     methods: &[M],
     method_body_facts: impl Fn(&M) -> (u16, bool),
     field_has_type_annotations: impl Fn(&F) -> bool,
     method_has_type_annotations: impl Fn(&M) -> bool,
 ) -> Option<String> {
+    let SourceUnitTargetHeader {
+        source_target,
+        class_name,
+        class_flags,
+    } = header;
+    if let Some((segment, position)) = restricted_unit_name(source_target, class_name) {
+        return Some(format!(
+            "// jarde: source_target_refused: `{}` names {} `{}`, which Java {} does not allow as an identifier. Physical declarations, annotations and method recoveries remain in this report.\n",
+            crate::emit::comment_text(&class_name.escaped()),
+            position,
+            segment,
+            source_target.java_release(),
+        ));
+    }
     if source_target.java_release() < 8 {
         let interface_body = class_flags & ACC_INTERFACE != 0
             && methods.iter().any(|method| {
@@ -967,6 +1009,57 @@ pub fn source_unit_target_refusal<F, M>(
         }
     }
     None
+}
+
+/// The release from which a lone `_` is a keyword in every identifier position (JLS 3.9).
+const UNDERSCORE_KEYWORD_RELEASE: u16 = 9;
+
+/// Contextual keywords that are still legal as package segments but cannot name a type from
+/// the stated release on (JLS 3.8), as javac reports: `var` 10, `yield` and `record` 14,
+/// `sealed` and `permits` 15.
+const RESTRICTED_TYPE_NAMES: [(&str, u16, &str); 5] = [
+    ("var", 10, "a restricted type name from Java 10 on"),
+    ("yield", 14, "a restricted type name from Java 14 on"),
+    ("record", 14, "a restricted type name from Java 14 on"),
+    ("sealed", 15, "a restricted type name from Java 15 on"),
+    ("permits", 15, "a restricted type name from Java 15 on"),
+];
+
+/// Why a raw name cannot be a Java type identifier (JLS 3.8, 3.9) under this target: the
+/// spelling and the rule. A top-level type name and a declared type parameter share this
+/// condition; a package segment only ever hits the keyword case. Java 7 and 8 declare all of them.
+pub fn undeclarable_type_identifier(
+    source_target: crate::SourceTarget,
+    raw_name: &[u8],
+) -> Option<(&'static str, &'static str)> {
+    let release = source_target.java_release();
+    if raw_name == b"_" && underscore_is_keyword(source_target) {
+        return Some(("_", "a keyword from Java 9 on"));
+    }
+    RESTRICTED_TYPE_NAMES
+        .iter()
+        .find(|(name, since, _)| release >= *since && raw_name == name.as_bytes())
+        .map(|(name, _, reason)| (*name, *reason))
+}
+
+/// Whether `_` is a keyword under this target, in every identifier position.
+fn underscore_is_keyword(source_target: crate::SourceTarget) -> bool {
+    source_target.java_release() >= UNDERSCORE_KEYWORD_RELEASE
+}
+
+/// The first spelling of this unit's raw internal name the target cannot declare, and where it
+/// sits: every segment before the last is a package segment, the last is the top-level type.
+/// Only the whole-segment spelling is judged; members and nested names are not this unit's.
+pub(crate) fn restricted_unit_name(
+    source_target: crate::SourceTarget,
+    class_name: &JvmString,
+) -> Option<(&'static str, &'static str)> {
+    let mut segments = class_name.raw().0.split(|byte| *byte == b'/');
+    let simple_name = segments.next_back()?;
+    if underscore_is_keyword(source_target) && segments.any(|segment| segment == b"_") {
+        return Some(("_", "a package segment"));
+    }
+    undeclarable_type_identifier(source_target, simple_name).map(|(name, _)| (name, "the type"))
 }
 
 /// Source-path eligibility is evaluated before annotation spelling by the caller.
@@ -1359,6 +1452,7 @@ pub fn spell_method_declaration(
 }
 
 const ACC_ENUM: u16 = 0x4000;
+const ACC_MODULE: u16 = 0x8000;
 const ACC_VOLATILE: u16 = 0x0040;
 const ACC_TRANSIENT: u16 = 0x0080;
 
@@ -1383,6 +1477,9 @@ pub fn class_source_declaration(
         .or_else(|| {
             raw.ends_with(b"/package-info")
                 .then(|| "package-info".to_owned())
+        })
+        .or_else(|| {
+            (raw == b"module-info" && (flags & ACC_MODULE) != 0).then(|| "module-info".to_owned())
         })
         .ok_or_else(refused)?;
     let declaration = class_declaration_with_types(
@@ -1452,6 +1549,37 @@ pub fn class_declaration_with_types(
     )
 }
 
+/// Optional generic clauses supplied to [`class_declaration_with_non_sealed`].
+#[derive(Clone, Copy, Default)]
+pub struct ClassDeclarationGenerics<'a> {
+    pub parameters: Option<&'a str>,
+    pub generic_superclass: Option<&'a str>,
+    pub generic_interfaces: Option<&'a [String]>,
+}
+
+pub fn class_declaration_with_non_sealed(
+    name: &str,
+    this_class: &JvmString,
+    flags: u16,
+    non_sealed: bool,
+    super_class: Option<&JvmString>,
+    interfaces: &[JvmString],
+    generics: ClassDeclarationGenerics<'_>,
+) -> Option<String> {
+    class_declaration_with_modifiers(
+        name,
+        this_class,
+        flags,
+        false,
+        non_sealed,
+        super_class,
+        interfaces,
+        generics.parameters,
+        generics.generic_superclass,
+        generics.generic_interfaces,
+    )
+}
+
 /// The one declaration grammar, with the `static` a folded child's lexical nested row states about
 /// the declaration's scope: `static` is a modifier and takes its place after the visibility and
 /// before the other modifiers and the kind. The physical flags never contribute it.
@@ -1467,10 +1595,41 @@ pub(crate) fn class_declaration_with_lexical_static(
     generic_superclass: Option<&str>,
     generic_interfaces: Option<&[String]>,
 ) -> Option<String> {
-    // The package-info path carries a physical metadata placeholder until the facade's dedicated
-    // package certificate replaces it. Ordinary and nested type declarations require a source name.
+    class_declaration_with_modifiers(
+        name,
+        this_class,
+        flags,
+        lexical_static,
+        false,
+        super_class,
+        interfaces,
+        parameters,
+        generic_superclass,
+        generic_interfaces,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn class_declaration_with_modifiers(
+    name: &str,
+    this_class: &JvmString,
+    flags: u16,
+    lexical_static: bool,
+    non_sealed: bool,
+    super_class: Option<&JvmString>,
+    interfaces: &[JvmString],
+    parameters: Option<&str>,
+    generic_superclass: Option<&str>,
+    generic_interfaces: Option<&[String]>,
+) -> Option<String> {
+    // The package-info and module-info paths carry physical metadata placeholders until the
+    // facade's dedicated certificates replace them. Ordinary and nested type declarations require
+    // a legal Java source name.
     let package_metadata = name == "package-info" && this_class.raw().0.ends_with(b"/package-info");
+    let module_metadata =
+        name == "module-info" && this_class.raw().0 == b"module-info" && (flags & ACC_MODULE) != 0;
     if !package_metadata
+        && !module_metadata
         && crate::names::source_class_name(&JvmBytes::from_unicode(name)).as_deref() != Some(name)
     {
         return None;
@@ -1485,6 +1644,9 @@ pub(crate) fn class_declaration_with_lexical_static(
     words.extend(visibility(flags));
     if lexical_static {
         words.push("static");
+    }
+    if non_sealed && !canonical_annotation && !enumeration {
+        words.push("non-sealed");
     }
     if !interface {
         if flags & ACC_ABSTRACT != 0 && !enumeration {
@@ -1640,4 +1802,43 @@ fn field_declaration(
         declaration.push_str(&constant.spelling());
     }
     declaration
+}
+
+#[cfg(test)]
+mod unit_name_tests {
+    use super::*;
+
+    fn refusal(target: crate::SourceTarget, name: &str) -> Option<(&'static str, &'static str)> {
+        restricted_unit_name(target, &JvmString::from_unicode(name))
+    }
+
+    #[test]
+    fn java7_and_8_declare_every_legacy_unit_name() {
+        for name in ["_", "_/C", "a/_/b/C", "record", "var/x/yield", "p/Plain"] {
+            assert_eq!(refusal(crate::SourceTarget::JAVA_7, name), None, "{name}");
+            assert_eq!(refusal(crate::SourceTarget::JAVA_8, name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn java17_refuses_underscore_everywhere_and_contextual_keywords_only_as_the_type() {
+        let seventeen = crate::SourceTarget::JAVA_17;
+        assert_eq!(refusal(seventeen, "_"), Some(("_", "the type")));
+        assert_eq!(refusal(seventeen, "_/C"), Some(("_", "a package segment")));
+        assert_eq!(
+            refusal(seventeen, "a/_/b/C"),
+            Some(("_", "a package segment"))
+        );
+        assert_eq!(
+            refusal(seventeen, "a/_/record"),
+            Some(("_", "a package segment"))
+        );
+        for name in ["var", "yield", "record", "sealed", "permits"] {
+            assert_eq!(refusal(seventeen, name), Some((name, "the type")));
+            assert_eq!(refusal(seventeen, &format!("{name}/In")), None);
+            assert_eq!(refusal(seventeen, &format!("x/{name}/In")), None);
+        }
+        assert_eq!(refusal(seventeen, "p/Plain"), None);
+        assert_eq!(refusal(seventeen, "p/Outer$record"), None);
+    }
 }

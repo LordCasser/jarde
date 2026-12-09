@@ -359,26 +359,33 @@ fn both_sealed_originals_recover_only_the_throwing_target_and_keep_all_seven_met
                 "{leg}: the original physical method `{name}` remains present"
             );
         }
-        // The two explicit-finally controls stay quoted fallbacks: their shapes are not claimed,
-        // and the quote names every physical instruction the fallback keeps.
+        // The two explicit-finally methods (`finallyReturns` and `finallyThrows`) now recover as
+        // structured `AbruptTerminal` `try/finally` blocks with zero fallbacks and every physical
+        // instruction anchored in the source map.
         for (name, descriptor) in [("finallyReturns", "()I"), ("finallyThrows", "()I")] {
             let member = sealed_member(&default, name, descriptor);
             let body = sealed_body(member);
             assert_eq!(
                 body.quality,
-                Quality::Fallback,
-                "{leg}: {name} keeps its fallback quality:\n{}",
+                Quality::Structured,
+                "{leg}: {name} recovers as Structured:\n{}",
                 body.text
             );
             assert!(
-                body.text.contains("@bytecode"),
-                "{leg}: {name} quotes its fallback region:\n{}",
+                !body.text.contains("@bytecode"),
+                "{leg}: {name} must not quote bytecode:\n{}",
                 body.text
             );
-            assert_eq!(
+            assert!(
+                body.fallbacks.is_empty(),
+                "{leg}: {name} has no fallbacks: {:?}\n{}",
                 body.fallbacks,
-                ["jre_region_exception_edge", "jre_region_uncovered_blocks"],
-                "{leg}: {name} keeps its observed fallback codes"
+                body.text
+            );
+            assert!(
+                body.text.contains("try {") && body.text.contains("finally {"),
+                "{leg}: {name} presents structured try/finally:\n{}",
+                body.text
             );
             let physical = physical_bcis(bytes, name, descriptor);
             let mapped: BTreeSet<u32> = body
@@ -405,13 +412,12 @@ fn both_sealed_originals_recover_only_the_throwing_target_and_keep_all_seven_met
             }
             assert_eq!(
                 mapped, physical,
-                "{leg}: {name} anchors every physical instruction of its fallback:\n{}",
+                "{leg}: {name} anchors every physical instruction:\n{}",
                 body.text
             );
-            assert_eq!(
-                quoted_bcis(&body.text),
-                physical,
-                "{leg}: {name} quotes exactly the physical instructions"
+            assert!(
+                quoted_bcis(&body.text).is_empty(),
+                "{leg}: {name} quotes no bytecode"
             );
             // The `all` evidence selection answers the same two shapes the same way.
             let all_body = sealed_body(sealed_member(&all, name, descriptor));

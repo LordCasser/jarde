@@ -48,8 +48,9 @@
 //!   established yet.
 
 use crate::artifact::{
-    ArtifactKind, ArtifactSnapshot, ContainerFacts, NestedArchiveState, PhysicalEntry,
-    child_container_facts, derive_child_origin, root_origin, tree_diagnostic,
+    ArtifactKind, ArtifactSnapshot, ContainerFacts, ContainerFactsHandle, MaterializedEntry,
+    NestedArchiveState, PhysicalEntry, child_container_facts, derive_child_origin, root_origin,
+    tree_diagnostic,
 };
 use crate::budget::Budget;
 use crate::error::{Error, Result};
@@ -132,8 +133,15 @@ pub struct EntryCursor {
     /// Whether the scope descends into nested containers: the artifact-tree scope does, the
     /// whole-snapshot scope is the root container's own entries.
     descend: bool,
+    /// Whether the root container may reuse already-retained container facts from the request's
+    /// retained store instead of re-parsing the root central directory.
+    retained_root: bool,
     /// The stack of containers being walked, outermost first; the last one is the current one.
     stack: Vec<ContainerWalk>,
+    /// Verified root container facts retained for the lifetime of this cursor after the root is
+    /// opened, so callers can still obtain the root handle once `stack` has drained at exhaustion
+    /// without registering anything in `held_facts`.
+    root_facts: Option<Arc<ContainerFacts>>,
     /// Every container this walk knows about, in the order it reached them.
     containers: Vec<ScopeContainer>,
     /// Every failure that ended a subtree, with the physical position of the entry it hangs from.
@@ -159,12 +167,28 @@ impl ArtifactSnapshot {
     /// artifact-tree scope whose root container is not this snapshot's own root is refused.
     /// Opening reads nothing — the root container is opened by the first [`EntryCursor::next_entry`].
     pub fn entry_cursor(&self, scope: &PhysicalScope) -> Result<EntryCursor> {
-        EntryCursor::new(self.clone(), scope)
+        EntryCursor::new(self.clone(), scope, false)
+    }
+
+    /// Opens one scope for incremental entry traversal, allowing the root container open to reuse
+    /// already-retained container facts from the request's retained store when present.
+    ///
+    /// On a retained hit for the root container, the central directory is reused with zero
+    /// `ArchiveEntries` charges while keeping entry order, duplicate diagnostics, containers,
+    /// coverage, and cancellation identical to [`Self::entry_cursor`]. On a miss or when no
+    /// retained store is attached, this falls back to the direct walked open and never consults
+    /// live held handles.
+    pub fn entry_cursor_retained_root(&self, scope: &PhysicalScope) -> Result<EntryCursor> {
+        EntryCursor::new(self.clone(), scope, true)
     }
 }
 
 impl EntryCursor {
-    pub(crate) fn new(snapshot: ArtifactSnapshot, scope: &PhysicalScope) -> Result<Self> {
+    pub(crate) fn new(
+        snapshot: ArtifactSnapshot,
+        scope: &PhysicalScope,
+        retained_root: bool,
+    ) -> Result<Self> {
         let root_container = root_origin(snapshot.id()).root_container;
         let descend = match (snapshot.kind(), scope) {
             (ArtifactKind::StandaloneClass, _) => {
@@ -192,7 +216,9 @@ impl EntryCursor {
         Ok(Self {
             snapshot,
             descend,
+            retained_root,
             stack: Vec::new(),
+            root_facts: None,
             containers: Vec::new(),
             diagnostics: Vec::new(),
             issue: None,
@@ -205,6 +231,44 @@ impl EntryCursor {
     /// The snapshot this cursor walks.
     pub fn snapshot(&self) -> &SnapshotId {
         self.snapshot.id()
+    }
+
+    /// The verified facts of the container this cursor is currently inside, or `None` before the
+    /// root opens or after the walk drains.
+    pub fn container_facts(&self) -> Option<ContainerFactsHandle> {
+        self.stack
+            .last()
+            .map(|walk| ContainerFactsHandle::new(Arc::clone(&walk.facts)))
+    }
+
+    /// The verified facts of the root container opened by this cursor, remaining available even
+    /// after the walk has exhausted and popped its stack.
+    pub fn root_container_facts(&self) -> Option<ContainerFactsHandle> {
+        self.root_facts
+            .as_ref()
+            .map(|facts| ContainerFactsHandle::new(Arc::clone(facts)))
+    }
+
+    /// Materializes `entry` from the container this cursor is currently inside in O(1) without
+    /// rescanning the central directory.
+    pub fn read_current_entry_for_analysis(
+        &self,
+        entry: &PhysicalEntry,
+        budget: &mut Budget,
+    ) -> Result<MaterializedEntry> {
+        if entry.id.snapshot() != self.snapshot.id() {
+            return Err(Error::invalid_input(
+                "entry_snapshot_mismatch",
+                "entry does not belong to this cursor's snapshot",
+            ));
+        }
+        let Some(top) = self.stack.last() else {
+            return Err(Error::invalid_input(
+                "entry_origin_mismatch",
+                "no container is currently open in this cursor",
+            ));
+        };
+        top.facts.read_entry_for_analysis(entry, budget)
     }
 
     /// Every container this walk knows about, in the order it reached it.
@@ -310,7 +374,15 @@ impl EntryCursor {
             // this walk's own validation — it is what the coverage ranges of this invocation
             // state — so a store's retention of an earlier request does not answer it.
             let root = root_origin(self.snapshot.id());
-            let facts = self.snapshot.walked_container_facts(&root, budget)?;
+            let facts = if self.retained_root {
+                match self.snapshot.retained_container_facts(&root, budget)? {
+                    Some(facts) => facts,
+                    None => self.snapshot.walked_container_facts(&root, budget)?,
+                }
+            } else {
+                self.snapshot.walked_container_facts(&root, budget)?
+            };
+            self.root_facts = Some(Arc::clone(&facts));
             self.note_container(&root, &facts)?;
             self.stack.push(ContainerWalk {
                 facts,
@@ -349,7 +421,17 @@ impl EntryCursor {
             .origin()
             .clone();
         let origin = derive_child_origin(&parent, &entry.id);
-        let opened = {
+        let opened = if self.retained_root {
+            match self.snapshot.retained_container_facts(&origin, budget) {
+                Ok(Some(facts)) => Ok(facts),
+                Ok(None) => {
+                    let parent_facts =
+                        Arc::clone(&self.stack.last().expect("a container is open").facts);
+                    child_container_facts(&parent_facts, candidate, budget)
+                }
+                Err(error) => Err(error),
+            }
+        } else {
             let parent_facts = Arc::clone(&self.stack.last().expect("a container is open").facts);
             child_container_facts(&parent_facts, candidate, budget)
         };

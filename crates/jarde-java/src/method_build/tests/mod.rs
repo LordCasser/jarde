@@ -40,6 +40,7 @@ fn class_operands_spell_mutf8_without_descriptor_or_lossy_aliases() {
 }
 mod array_initializer_budget_tests;
 mod constructor_predicate_local_type_tests;
+mod disjoint_catch_slot_tests;
 mod field_test_copy_tests;
 mod loop3_constructor_store_tests;
 mod loop5_catch_binding_tests;
@@ -277,7 +278,7 @@ fn proved_int_array_subtract_uses_real_ir_and_keeps_existing_boundaries() {
             .updates
             .iter()
             .filter_map(|(store, update)| match *update {
-                CompoundUpdate::Array { add, op, .. } => Some((*store, add, op)),
+                CompoundUpdate::Array { op_bci, op, .. } => Some((*store, op_bci, op)),
                 CompoundUpdate::Field { .. } => None,
             })
             .collect();
@@ -291,12 +292,17 @@ fn proved_int_array_subtract_uses_real_ir_and_keeps_existing_boundaries() {
                 .iter()
                 .map(|(_, _, op)| *op)
                 .collect::<Vec<_>>(),
-            vec![ArithmeticOp::Add, ArithmeticOp::Subtract]
+            vec![AssignOp::Add, AssignOp::Subtract]
         );
         for (store_bci, arithmetic_bci, op) in &array_updates {
+            let expected_arith = match op {
+                AssignOp::Add => ArithmeticOp::Add,
+                AssignOp::Subtract => ArithmeticOp::Subtract,
+                other => panic!("unexpected op {other:?}"),
+            };
             assert!(matches!(
                 operations.get(*arithmetic_bci),
-                Some(Operation::Arithmetic { op: actual }) if actual == op
+                Some(Operation::Arithmetic { op: actual }) if *actual == expected_arith
             ));
             assert!(matches!(
                 operations.get(*store_bci),
@@ -306,11 +312,11 @@ fn proved_int_array_subtract_uses_real_ir_and_keeps_existing_boundaries() {
             ));
         }
 
-        // An equal-width arithmetic substitution preserves the reader/SSA shape but is not an
-        // approved compound operator. Reanalyze the changed bytes; do not forge IR facts.
+        // Substituting `isub` (0x64) with `imul` (0x68) now proves `AssignOp::Multiply` across all
+        // 11 supported compound operators, while retaining the independent original addition.
         let (subtract_store, subtract_bci, _) = array_updates
             .iter()
-            .find(|entry| entry.2 == ArithmeticOp::Subtract)
+            .find(|entry| entry.2 == AssignOp::Subtract)
             .copied()
             .expect("the original subtraction plan exists");
         let original_instruction = code
@@ -342,16 +348,22 @@ fn proved_int_array_subtract_uses_real_ir_and_keeps_existing_boundaries() {
             None,
             &mut multiply_budget,
         )
-        .expect("unapproved-operator refusal completes normally");
-        assert!(!multiply_plan.updates.contains_key(&subtract_store));
+        .expect("multiply compound proof completes normally");
+        assert!(matches!(
+            multiply_plan.updates.get(&subtract_store),
+            Some(CompoundUpdate::Array {
+                op: AssignOp::Multiply,
+                ..
+            })
+        ));
         assert_eq!(
             multiply_plan
                 .updates
                 .values()
                 .filter(|update| matches!(**update, CompoundUpdate::Array { .. }))
                 .count(),
-            1,
-            "the independent original addition remains proved"
+            2,
+            "both the original addition and substituted multiplication are proved"
         );
 
         // The plan is one transaction: an interrupted complete scan yields Stop, never the
@@ -400,12 +412,14 @@ fn static_prefix_test_fields(
         ir.ssa().unwrap(),
         operations,
         &|_| None,
-        Some(&declaration),
-        b"bump",
-        b"()I",
-        ir.class_fields(),
-        &[],
-        None,
+        field::FieldPlanContext {
+            declaring: Some(&declaration),
+            method_name: b"bump",
+            method_descriptor: b"()I",
+            class_fields: ir.class_fields(),
+            superclass_writes: &[],
+            declared_types: None,
+        },
         &mut child_array_test_budget(),
     )
     .unwrap()
@@ -717,14 +731,17 @@ fn forward_conditional_carry_proves_real_retired_stack_phi_and_rejects_wrong_val
             matches!(facts.def(), Definition::Instruction { bci: 0, .. }).then_some(value)
         })
         .unwrap();
+    let ir_ctx = ForwardCarryIr {
+        canonical,
+        ssa,
+        operations: &operations,
+        code,
+    };
     let carry = prove_forward_conditional_carry(
         producer,
         &context.regions,
         Some(proof.phi),
-        canonical,
-        ssa,
-        &operations,
-        code,
+        ir_ctx,
         &mut budget,
     )
     .unwrap()
@@ -752,10 +769,7 @@ fn forward_conditional_carry_proves_real_retired_stack_phi_and_rejects_wrong_val
                 value,
                 &context.regions,
                 Some(proof.phi),
-                canonical,
-                ssa,
-                &operations,
-                code,
+                ir_ctx,
                 &mut budget
             )
             .unwrap()
@@ -763,18 +777,9 @@ fn forward_conditional_carry_proves_real_retired_stack_phi_and_rejects_wrong_val
         );
     }
     assert!(
-        prove_forward_conditional_carry(
-            producer,
-            &context.regions,
-            None,
-            canonical,
-            ssa,
-            &operations,
-            code,
-            &mut budget
-        )
-        .unwrap()
-        .is_none()
+        prove_forward_conditional_carry(producer, &context.regions, None, ir_ctx, &mut budget)
+            .unwrap()
+            .is_none()
     );
     let mut handler_code = code.clone();
     handler_code.exception_handler_count = 1;
@@ -783,10 +788,10 @@ fn forward_conditional_carry_proves_real_retired_stack_phi_and_rejects_wrong_val
             producer,
             &context.regions,
             Some(proof.phi),
-            canonical,
-            ssa,
-            &operations,
-            &handler_code,
+            ForwardCarryIr {
+                code: &handler_code,
+                ..ir_ctx
+            },
             &mut budget
         )
         .unwrap()
@@ -799,10 +804,7 @@ fn forward_conditional_carry_proves_real_retired_stack_phi_and_rejects_wrong_val
             producer,
             &extra_regions,
             Some(proof.phi),
-            canonical,
-            ssa,
-            &operations,
-            code,
+            ir_ctx,
             &mut budget
         )
         .unwrap()
@@ -901,10 +903,12 @@ fn forward_conditional_carry_rejects_physical_mixed_and_extra_reader_controls() 
                 producer,
                 &context.regions,
                 Some(folded),
-                canonical,
-                ssa,
-                &operations,
-                code,
+                ForwardCarryIr {
+                    canonical,
+                    ssa,
+                    operations: &operations,
+                    code,
+                },
                 &mut budget
             )
             .unwrap()
@@ -948,10 +952,23 @@ fn forward_conditional_carry_rejects_physical_mixed_and_extra_reader_controls() 
             Some(proof.consumer_bci),
             "the generic same-value carry premises alone match this refused object chain",
         );
-        assert!(prove_forward_conditional_carry(producer, &context.regions,
-            Some(proof.phi), canonical, ssa, &operations, code, &mut budget)
-            .unwrap().is_none(),
-            "object construction/concat receivers retain their original ownership proof");
+        assert!(
+            prove_forward_conditional_carry(
+                producer,
+                &context.regions,
+                Some(proof.phi),
+                ForwardCarryIr {
+                    canonical,
+                    ssa,
+                    operations: &operations,
+                    code,
+                },
+                &mut budget
+            )
+            .unwrap()
+            .is_none(),
+            "object construction/concat receivers retain their original ownership proof"
+        );
     }
     let bi = include_bytes!(
         "../../../../../tests/fixtures/recover-conditional-rhs-field-compound/v8/BI.class"
@@ -980,10 +997,12 @@ fn forward_conditional_carry_rejects_physical_mixed_and_extra_reader_controls() 
             producer,
             &context.regions,
             Some(producer),
-            canonical,
-            ssa,
-            &operations,
-            code,
+            ForwardCarryIr {
+                canonical,
+                ssa,
+                operations: &operations,
+                code,
+            },
             &mut child_array_test_budget()
         )
         .unwrap()
@@ -1055,15 +1074,18 @@ fn forward_conditional_carry_late_budget_and_ledger_cancellation_return_no_certi
         OperationLedger::new(&measured).with_observer(observer.clone()),
         UsageOwner::Methods,
     );
+    let ir_ctx = ForwardCarryIr {
+        canonical,
+        ssa,
+        operations: &operations,
+        code,
+    };
     assert!(
         prove_forward_conditional_carry(
             producer,
             &context.regions,
             Some(folded),
-            canonical,
-            ssa,
-            &operations,
-            code,
+            ir_ctx,
             &mut measured
         )
         .unwrap()
@@ -1077,10 +1099,7 @@ fn forward_conditional_carry_late_budget_and_ledger_cancellation_return_no_certi
             producer,
             &context.regions,
             Some(folded),
-            canonical,
-            ssa,
-            &operations,
-            code,
+            ir_ctx,
             &mut stopped
         ),
         Err(StopReason::Budget {
@@ -1112,10 +1131,7 @@ fn forward_conditional_carry_late_budget_and_ledger_cancellation_return_no_certi
             producer,
             &context.regions,
             Some(folded),
-            canonical,
-            ssa,
-            &operations,
-            code,
+            ir_ctx,
             &mut cancelled
         ),
         Err(StopReason::Cancelled { at: Some(0) })
@@ -1171,17 +1187,20 @@ fn iterator_test_context(
     let normal = crate::normal_flow::NormalFlowView::build(canonical, &mut budget)
         .expect("fixture normal-flow view");
     let regions = crate::region::recover(
-        canonical,
-        &normal,
-        ssa,
-        &operations,
-        ir.constant_pool(),
-        &chains,
-        &sites,
-        code,
-        Some(declaration.access_flags() & 0x0020 != 0),
-        matches!(return_type(descriptor).as_ref(), Some(Type::Boolean)),
-        &crate::pass::JAVA_8,
+        crate::region::RegionRecoveryInput {
+            canonical,
+            view: &normal,
+            ssa,
+            operations: &operations,
+            pool: ir.constant_pool(),
+            chains: &chains,
+            sites: &sites,
+            code,
+            method_synchronized: Some(declaration.access_flags() & 0x0020 != 0),
+            return_is_boolean: matches!(return_type(descriptor).as_ref(), Some(Type::Boolean)),
+            profile: &crate::pass::JAVA_8,
+            guarded_type_switch: None,
+        },
         &mut budget,
     )
     .expect("fixture regions")
@@ -1193,10 +1212,12 @@ fn iterator_test_context(
         canonical,
         &operations,
         &regions,
-        code.max_locals,
-        declaration.parameter_slots(),
-        &debug_locals,
-        &resources,
+        reuse::ReuseSlotInputs {
+            slots: code.max_locals,
+            parameters: declaration.parameter_slots(),
+            debug: &debug_locals,
+            resources: &resources,
+        },
         &mut budget,
     )
     .expect("fixture split-aware reuse plan");
@@ -1768,10 +1789,12 @@ fn raw_alias_escape_without_lvt_keeps_the_existing_unnamed_split() {
         canonical,
         &operations,
         &context.regions,
-        code.max_locals,
-        declaration.parameter_slots(),
-        &[],
-        &resources,
+        reuse::ReuseSlotInputs {
+            slots: code.max_locals,
+            parameters: declaration.parameter_slots(),
+            debug: &[],
+            resources: &resources,
+        },
         &mut budget,
     )
     .expect("no-LVT reference identity proof completes");
@@ -1839,10 +1862,12 @@ fn raw_alias_escape_rejects_ambiguous_or_incomplete_lvt_rows_atomically() {
             canonical,
             &operations,
             &context.regions,
-            code.max_locals,
-            declaration.parameter_slots(),
-            &records,
-            &resources,
+            reuse::ReuseSlotInputs {
+                slots: code.max_locals,
+                parameters: declaration.parameter_slots(),
+                debug: &records,
+                resources: &resources,
+            },
             &mut budget,
         )
         .expect("bad debug mapping declines the split without a partial plan");
@@ -1883,10 +1908,12 @@ fn raw_alias_escape_full_reuse_plan_stops_atomically_during_lvt_matching() {
             canonical,
             &operations,
             &context.regions,
-            code.max_locals,
-            declaration.parameter_slots(),
-            &debug,
-            &resources,
+            reuse::ReuseSlotInputs {
+                slots: code.max_locals,
+                parameters: declaration.parameter_slots(),
+                debug: &debug,
+                resources: &resources,
+            },
             budget,
         )
     };
@@ -2067,7 +2094,7 @@ fn run_local_reference_write_test_case(
     case: &LocalReferenceWriteTestCase,
     accesses: &[SlotUse],
     return_type: Option<&Type>,
-    cache: &mut Option<BTreeMap<u16, Vec<(u32, Option<LocalVariable>)>>>,
+    cache: &mut crate::types::locals::PhysicalObjectWriteCache,
     budget: &mut Budget,
 ) -> Result<Option<Decided>, StopReason> {
     let ir = case.context.analysis.ir();
@@ -2529,19 +2556,23 @@ fn call_iterator_declaration_gate(
         .expect("iterator local identity");
     let name = context.names.text(variable).expect("iterator local name");
     iterator_declaration_for_loop(
-        declarations,
-        declared,
-        &context.names,
-        &context.reuse,
-        statements,
-        path,
-        name,
-        5,
-        false,
-        statements.len(),
-        0,
-        [33, 35, 45],
-        33,
+        IteratorDeclEnv {
+            declarations,
+            declared,
+            names: &context.names,
+            reuse: &context.reuse,
+        },
+        IteratorLoopCandidate {
+            statements,
+            path,
+            iterator_name: name,
+            slot: 5,
+            named_catch_slot: false,
+            init_index: statements.len(),
+            init_call_bci: 0,
+            access_bcis: [33, 35, 45],
+            init_store_bci: 33,
+        },
         budget,
     )
 }
@@ -3234,7 +3265,7 @@ fn iterator_declaration_gate_uses_real_local_owner_and_refuses_incomplete_facts(
             &context,
             &context.declarations,
             &declared,
-            &[row.clone()],
+            std::slice::from_ref(&row),
             &[1, 1],
             &mut budget,
         )
@@ -3490,9 +3521,11 @@ fn iterator_declaration_gate_requires_catch_certificate_for_unplaced_init_row() 
             &context.regions,
             &actual_path,
             slot,
-            &operations,
-            &instructions,
-            ssa,
+            crate::types::locals::CatchSlotLookup {
+                operations: &operations,
+                instructions: &instructions,
+                ssa,
+            },
             &mut child_array_test_budget(),
             has_next_bci,
         )
@@ -3543,19 +3576,23 @@ fn iterator_declaration_gate_requires_catch_certificate_for_unplaced_init_row() 
                  call_bci: u32,
                  named_catch_slot: bool| {
         iterator_declaration_for_loop(
-            declarations,
-            declared,
-            &context.names,
-            &context.reuse,
-            std::slice::from_ref(row),
-            owner_path,
-            &iterator_name,
-            slot,
-            named_catch_slot,
-            0,
-            call_bci,
-            [init_store_bci, test_load_bci, next_load_bci],
-            init_store_bci,
+            IteratorDeclEnv {
+                declarations,
+                declared,
+                names: &context.names,
+                reuse: &context.reuse,
+            },
+            IteratorLoopCandidate {
+                statements: std::slice::from_ref(row),
+                path: owner_path,
+                iterator_name: &iterator_name,
+                slot,
+                named_catch_slot,
+                init_index: 0,
+                init_call_bci: call_bci,
+                access_bcis: [init_store_bci, test_load_bci, next_load_bci],
+                init_store_bci,
+            },
             &mut child_array_test_budget(),
         )
     };
@@ -3658,19 +3695,23 @@ fn iterator_declaration_gate_rejects_real_split_slot_identity_changes() {
     let mut budget = child_array_test_budget();
     assert_eq!(
         iterator_declaration_for_loop(
-            &context.declarations,
-            &declared,
-            &context.names,
-            &context.reuse,
-            &[],
-            &[],
-            context.names.text(first).expect("first split-local name"),
-            3,
-            false,
-            0,
-            0,
-            [8, 17, 8],
-            7,
+            IteratorDeclEnv {
+                declarations: &context.declarations,
+                declared: &declared,
+                names: &context.names,
+                reuse: &context.reuse,
+            },
+            IteratorLoopCandidate {
+                statements: &[],
+                path: &[],
+                iterator_name: context.names.text(first).expect("first split-local name"),
+                slot: 3,
+                named_catch_slot: false,
+                init_index: 0,
+                init_call_bci: 0,
+                access_bcis: [8, 17, 8],
+                init_store_bci: 7,
+            },
             &mut budget,
         )
         .unwrap(),
@@ -4040,10 +4081,10 @@ fn mixed_iterator_real_phi_is_live_and_fails_the_production_use_gate() {
         if let Operation::Store {
             slot: operation_slot,
         } = operation
+            && *operation_slot == slot
+            && context.reuse.variable_at(slot, *bci) == Some(variable)
         {
-            if *operation_slot == slot && context.reuse.variable_at(slot, *bci) == Some(variable) {
-                stores += 1;
-            }
+            stores += 1;
         }
     }
     assert_eq!(
@@ -4264,15 +4305,17 @@ fn build_own_grid(
         budget,
     )?;
     let sites = crate::init::sites_after_array_composition(
-        ssa,
-        &operations,
-        &chains,
-        chains.owned(),
-        &fields,
+        crate::init::SitesContext {
+            ssa,
+            operations: &operations,
+            chains: &chains,
+            reserved: chains.owned(),
+            fields: &fields,
+            member_targets: &[],
+            method: &method,
+            code,
+        },
         &mut arrays,
-        &[],
-        &method,
-        code,
         budget,
     )?;
     let regions = vec![crate::region::Region::Straight {
@@ -4299,6 +4342,7 @@ fn build_own_grid(
             pool: ir.constant_pool(),
             bootstrap: ir.bootstrap_methods(),
             profile: crate::pass::JAVA_8,
+            type_switch: None,
             runtime_release: 8,
             parameters: 0,
             has_receiver: false,
@@ -4319,6 +4363,7 @@ fn build_own_grid(
             declared_types: None,
             captured_outer_reads: &[],
             outer_super_calls: &[],
+            direct_super_init_calls: &[],
             source_names: crate::names::SourceClassNames::default(),
             pool_spelled_members: false,
             physical_method: Some(physical_method),
@@ -4366,17 +4411,20 @@ fn loop_transfer_unprojected_fixture(
     let chains = crate::concat::Plan::empty();
     let sites = crate::init::Sites::empty();
     let recovered = crate::region::recover(
-        canonical,
-        &view,
-        ssa,
-        &operations,
-        ir.constant_pool(),
-        &chains,
-        &sites,
-        code,
-        Some(false),
-        false,
-        &crate::pass::JAVA_8,
+        crate::region::RegionRecoveryInput {
+            canonical,
+            view: &view,
+            ssa,
+            operations: &operations,
+            pool: ir.constant_pool(),
+            chains: &chains,
+            sites: &sites,
+            code,
+            method_synchronized: Some(false),
+            return_is_boolean: false,
+            profile: &crate::pass::JAVA_8,
+            guarded_type_switch: None,
+        },
         &mut budget,
     )
     .unwrap();
@@ -4410,6 +4458,7 @@ fn loop_transfer_unprojected_fixture(
             pool: ir.constant_pool(),
             bootstrap: ir.bootstrap_methods(),
             profile: crate::pass::JAVA_8,
+            type_switch: None,
             runtime_release: 8,
             parameters: 1,
             has_receiver: false,
@@ -4430,6 +4479,7 @@ fn loop_transfer_unprojected_fixture(
             declared_types: None,
             captured_outer_reads: &[],
             outer_super_calls: &[],
+            direct_super_init_calls: &[],
             source_names: crate::names::SourceClassNames::default(),
             pool_spelled_members: false,
             physical_method: Some(declaration.identity()),
@@ -6605,21 +6655,21 @@ fn initializer_snapshot_widening_requires_the_exact_store_and_full_type_pair() {
         "example.Child[]",
         "example.Parent[]",
         23,
-        &[proof.clone()]
+        std::slice::from_ref(&proof)
     ));
     assert!(!initializer_reference_widens(
         8,
         "example.Child[]",
         "example.Parent[]",
         24,
-        &[proof.clone()]
+        std::slice::from_ref(&proof)
     ));
     assert!(!initializer_reference_widens(
         8,
         "example.Child[]",
         "example.Other[]",
         23,
-        &[proof.clone()]
+        std::slice::from_ref(&proof)
     ));
     assert!(!initializer_reference_widens(
         8,
@@ -6651,7 +6701,10 @@ fn an_immediate_functional_receiver_is_typed_only_by_its_same_interface_owner() 
     let kinds = [
         ExprKind::Lambda {
             params: vec![],
-            body: Box::new(Expr::direct(ExprKind::Integer(1), 10)),
+            body: crate::ast::LambdaBody::Expression(Box::new(Expr::direct(
+                ExprKind::Integer(1),
+                10,
+            ))),
         },
         ExprKind::MethodReference {
             qualifier: Box::new(Expr::direct(
@@ -7327,13 +7380,7 @@ fn fixture_conditional_tree_attempt(
     (region, ordinary, report, tree)
 }
 
-fn fixture_value_attempts_with_tree(
-    class: &[u8],
-    name: &str,
-    descriptor: &str,
-    short_region: Option<&Region>,
-    mutate_region: Option<fn(&mut Region)>,
-) -> (
+type FixtureValueAttemptsWithTree = (
     Region,
     ConditionalValueAttempt,
     Option<(u32, u32)>,
@@ -7343,7 +7390,15 @@ fn fixture_value_attempts_with_tree(
     Option<ConditionalTreeProof>,
     IntermediateJoinAttempt,
     Vec<(u32, Vec<SsaUse>)>,
-) {
+);
+
+fn fixture_value_attempts_with_tree(
+    class: &[u8],
+    name: &str,
+    descriptor: &str,
+    short_region: Option<&Region>,
+    mutate_region: Option<fn(&mut Region)>,
+) -> FixtureValueAttemptsWithTree {
     fixture_value_attempts_with_tree_observing(
         class,
         name,
@@ -7374,17 +7429,7 @@ fn fixture_value_attempts_with_tree_observing(
         &crate::concat::Plan,
         &mut Budget,
     ),
-) -> (
-    Region,
-    ConditionalValueAttempt,
-    Option<(u32, u32)>,
-    crate::region::Recovered,
-    crate::report::RecoveryReport,
-    ShortCircuitValueAttempt,
-    Option<ConditionalTreeProof>,
-    IntermediateJoinAttempt,
-    Vec<(u32, Vec<SsaUse>)>,
-) {
+) -> FixtureValueAttemptsWithTree {
     use jarde_jvm::engine::analyze_method_ir;
     use jarde_jvm::environment::ResolutionEnvironment;
     use jarde_jvm::ir::{AnalysisStage, MethodAnalysisRequest};
@@ -7486,17 +7531,21 @@ fn fixture_value_attempts_with_tree_observing(
     let view = crate::normal_flow::NormalFlowView::build(canonical, &mut budget)
         .expect("the bounded normal-flow view builds");
     let recovered = crate::region::recover(
-        canonical,
-        &view,
-        ssa,
-        &operations,
-        ir.constant_pool(),
-        &chains,
-        &crate::init::Sites::empty(),
-        code,
-        Some(false),
-        return_type(descriptor).is_some_and(|ty| matches!(ty, crate::ast::Type::Boolean)),
-        &crate::pass::JAVA_8,
+        crate::region::RegionRecoveryInput {
+            canonical,
+            view: &view,
+            ssa,
+            operations: &operations,
+            pool: ir.constant_pool(),
+            chains: &chains,
+            sites: &crate::init::Sites::empty(),
+            code,
+            method_synchronized: Some(false),
+            return_is_boolean: return_type(descriptor)
+                .is_some_and(|ty| matches!(ty, crate::ast::Type::Boolean)),
+            profile: &crate::pass::JAVA_8,
+            guarded_type_switch: None,
+        },
         &mut budget,
     )
     .expect("the fixture region tree is bounded");
@@ -7538,33 +7587,32 @@ fn fixture_value_attempts_with_tree_observing(
         .filter(|phi| matches!(phi.slot(), Slot::Stack(_)))
         .map(|phi| (phi.block().bci(), ssa.value(phi.value()).uses().to_vec()))
         .collect();
-    if name == "run" {
-        if let Region::If {
+    if name == "run"
+        && let Region::If {
             join: Some(join), ..
         } = &candidate
-        {
-            let stack_phis: Vec<_> = ssa
-                .phis()
-                .iter()
-                .filter(|phi| {
-                    phi.block() == join
-                        && matches!(phi.slot(), Slot::Stack(_))
-                        && phi.inputs().len() == 3
-                })
-                .collect::<Vec<_>>();
-            let [phi] = stack_phis.as_slice() else {
-                panic!("the repeated-use fixture has one three-input stack Phi at {join:?}");
-            };
-            assert_eq!(join.bci(), 21);
-            let uses = ssa.value(phi.value()).uses();
-            assert_eq!(uses.len(), 3);
-            assert_eq!(
-                uses.iter().map(|usage| usage.bci()).collect::<Vec<_>>(),
-                vec![None, None, Some(30)],
-                "the joined value has two carried-phi uses and one final consumer"
-            );
-            assert!(tree_attempt.is_none());
-        }
+    {
+        let stack_phis: Vec<_> = ssa
+            .phis()
+            .iter()
+            .filter(|phi| {
+                phi.block() == join
+                    && matches!(phi.slot(), Slot::Stack(_))
+                    && phi.inputs().len() == 3
+            })
+            .collect::<Vec<_>>();
+        let [phi] = stack_phis.as_slice() else {
+            panic!("the repeated-use fixture has one three-input stack Phi at {join:?}");
+        };
+        assert_eq!(join.bci(), 21);
+        let uses = ssa.value(phi.value()).uses();
+        assert_eq!(uses.len(), 3);
+        assert_eq!(
+            uses.iter().map(|usage| usage.bci()).collect::<Vec<_>>(),
+            vec![None, None, Some(30)],
+            "the joined value has two carried-phi uses and one final consumer"
+        );
+        assert!(tree_attempt.is_none());
     }
     let short_candidate = recovered
         .regions
@@ -7704,11 +7752,13 @@ fn compound_test_builder<'a>(
         regions,
         ssa,
         operations,
-        names,
-        reuse,
+        LocalAssignmentMethodEnv {
+            names,
+            reuse,
+            parameters,
+            parameter_types,
+        },
         &mut declarations,
-        parameters,
-        parameter_types,
         setup_budget,
     )
     .expect("the fixture local assignment plan completes");
@@ -7747,6 +7797,7 @@ fn compound_test_builder<'a>(
         declared_types: None,
         captured_outer_reads: &[],
         outer_super_calls: &[],
+        direct_super_init_calls: &[],
         source_names: crate::names::SourceClassNames::default(),
         pool_spelled_members: false,
         declaring_class,
@@ -7821,10 +7872,14 @@ fn compound_test_builder<'a>(
         body_span: None,
         nested_pair: None,
         finally_return: None,
+        finally_inline_saved_return: false,
+        abrupt_dead_save: None,
+        finally_skip_bcis: BTreeSet::new(),
         multi_return_finally: None,
         segmented_null_lead: None,
         finally_catch_pop: None,
         shared_finally: None,
+        type_switch_bindings: Vec::new(),
     }
 }
 
@@ -7922,9 +7977,20 @@ fn exception_only_finally_builder_restores_every_budget_stop() {
             let owner = if local_parameter { "ExceptionOnlyLocal" } else { "ExceptionOnlyFinally" };
             let declaring = crate::facts::DeclaringClass::new(owner, 0x0021);
             let fields = field::plan(
-                ssa, operations, &|_| None, Some(&declaring), method.raw_name().0.as_slice(),
-                method.raw_descriptor().0.as_slice(), class_fields, &[], None, &mut setup,
-            ).expect("the actual fixture field accesses are proved");
+                ssa,
+                operations,
+                &|_| None,
+                field::FieldPlanContext {
+                    declaring: Some(&declaring),
+                    method_name: method.raw_name().0.as_slice(),
+                    method_descriptor: method.raw_descriptor().0.as_slice(),
+                    class_fields,
+                    superclass_writes: &[],
+                    declared_types: None,
+                },
+                &mut setup,
+            )
+            .expect("the actual fixture field accesses are proved");
             let field_copies = FieldCopies::default();
             let prologues = crate::init::Prologues::none();
             let enums = crate::enumswitch::Plan::empty();
@@ -7937,15 +8003,17 @@ fn exception_only_finally_builder_restores_every_budget_stop() {
             )
             .unwrap();
             let sites = crate::init::sites_after_array_composition(
-                ssa,
-                operations,
-                chains,
-                chains.owned(),
-                &fields,
+                crate::init::SitesContext {
+                    ssa,
+                    operations,
+                    chains,
+                    reserved: chains.owned(),
+                    fields: &fields,
+                    member_targets: &[],
+                    method: &method,
+                    code,
+                },
                 &mut arrays,
-                &[],
-                &method,
-                code,
                 &mut setup,
             )
             .unwrap();
@@ -7955,10 +8023,12 @@ fn exception_only_finally_builder_restores_every_budget_stop() {
                 canonical,
                 operations,
                 &recovered.regions,
-                code.max_locals,
-                parameters,
-                &[],
-                &resources,
+                crate::reuse::ReuseSlotInputs {
+                    slots: code.max_locals,
+                    parameters,
+                    debug: &[],
+                    resources: &resources,
+                },
                 &mut setup,
             )
             .unwrap();
@@ -7997,7 +8067,7 @@ fn exception_only_finally_builder_restores_every_budget_stop() {
                         &mut setup,
                         $budget,
                     );
-                    builder.prepare_conditional_regions(&recovered.regions).unwrap();
+                    builder.prepare_conditional_regions(&recovered.regions, None).unwrap();
                     builder.prepare_deferred_bindings().unwrap();
                     builder.declare_at(&[]).unwrap();
                     builder
@@ -8147,6 +8217,325 @@ fn exception_only_finally_builder_restores_every_budget_stop() {
 }
 
 #[test]
+fn saved_return_structured_finally_builder_restores_every_budget_stop() {
+    let class = include_bytes!(
+        "../../../../../tests/fixtures/recovered-inputs/evidence/java-syntax-2026-09-22/finally-completion/implicit-cleanup/ImplicitCleanup.class"
+    );
+    let (header_analysis, _) = analyze_test_method(class, "run", "()I", 8);
+    let class_fields = header_analysis.ir().class_fields();
+    fixture_value_attempts_with_tree_observing(
+        class,
+        "run",
+        "()I",
+        None,
+        None,
+        |recovered,
+         canonical,
+         ssa,
+         operations,
+         code,
+         pool,
+         bootstrap,
+         direct_super_class,
+         direct_interfaces,
+         class_methods,
+         chains,
+         _| {
+            let guards: Vec<_> = recovered
+                .regions
+                .iter()
+                .enumerate()
+                .filter(|(_, region)| {
+                    matches!(region, Region::Guard { plan, .. }
+                    if matches!(plan.shape(), guard::Shape::Finally {
+                        completion: guard::FinallyCompletion::SavedReturn { .. }, ..
+                    }))
+                })
+                .collect();
+            assert_eq!(
+                guards.len(),
+                1,
+                "the physical method owns one saved-return Guard"
+            );
+            let (guard_index, region) = guards[0];
+            let path = child(&[], u32::try_from(guard_index).unwrap());
+            let (save_bci, return_bci) = match region {
+                Region::Guard { plan, .. } => match plan.shape() {
+                    guard::Shape::Finally {
+                        completion: guard::FinallyCompletion::SavedReturn { save, returns },
+                        ..
+                    } => (*save, *returns),
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            };
+            let method = crate::facts::MethodFacts::new("run", "()I", 0).with_access_flags(0x0009);
+            let parameter_types = method.parameter_types();
+            let mut setup = compound_test_budget(1 << 25);
+            let declaring = crate::facts::DeclaringClass::new("ImplicitCleanup", 0x0021);
+            let fields = field::plan(
+                ssa,
+                operations,
+                &|_| None,
+                field::FieldPlanContext {
+                    declaring: Some(&declaring),
+                    method_name: method.raw_name().0.as_slice(),
+                    method_descriptor: method.raw_descriptor().0.as_slice(),
+                    class_fields,
+                    superclass_writes: &[],
+                    declared_types: None,
+                },
+                &mut setup,
+            )
+            .expect("the fixture field accesses are proved");
+            let field_copies = FieldCopies::default();
+            let prologues = crate::init::Prologues::none();
+            let enums = crate::enumswitch::Plan::empty();
+            let mut arrays = ArrayInitializers::prove_with_composition(
+                ssa, operations, &fields, None, &mut setup,
+            )
+            .unwrap();
+            let sites = crate::init::sites_after_array_composition(
+                crate::init::SitesContext {
+                    ssa,
+                    operations,
+                    chains,
+                    reserved: chains.owned(),
+                    fields: &fields,
+                    member_targets: &[],
+                    method: &method,
+                    code,
+                },
+                &mut arrays,
+                &mut setup,
+            )
+            .unwrap();
+            let resources = resource_slots(&recovered.regions);
+            let reuse = crate::reuse::plan(
+                ssa,
+                canonical,
+                operations,
+                &recovered.regions,
+                crate::reuse::ReuseSlotInputs {
+                    slots: code.max_locals,
+                    parameters: 0,
+                    debug: &[],
+                    resources: &resources,
+                },
+                &mut setup,
+            )
+            .unwrap();
+            let names = NameTable::build(0, code.max_locals, reuse.evidence());
+            macro_rules! budgeted_builder {
+                ($budget:expr) => {{
+                    let mut builder = compound_test_builder(
+                        canonical,
+                        ssa,
+                        code,
+                        operations,
+                        pool,
+                        bootstrap,
+                        direct_super_class,
+                        direct_interfaces,
+                        class_methods,
+                        chains,
+                        &recovered.regions,
+                        &names,
+                        &reuse,
+                        &parameter_types,
+                        &sites,
+                        &fields,
+                        &arrays,
+                        &field_copies,
+                        &prologues,
+                        &enums,
+                        0,
+                        Some(Type::Int),
+                        Some("ImplicitCleanup"),
+                        &mut setup,
+                        $budget,
+                    );
+                    builder
+                        .prepare_conditional_regions(&recovered.regions, None)
+                        .unwrap();
+                    builder.prepare_deferred_bindings().unwrap();
+                    builder.declare_at(&[]).unwrap();
+                    builder
+                }};
+            }
+
+            let mut enough = compound_test_budget(1 << 25);
+            let mut successful = budgeted_builder!(&mut enough);
+            successful.region(region, &path).unwrap();
+            assert_eq!(successful.stmts.len(), 1);
+            let StmtKind::Try {
+                body,
+                finally_body: Some(cleanup),
+                ..
+            } = &successful.stmts[0].kind
+            else {
+                panic!(
+                    "saved-return Guard emits one structured Try: {:#?}",
+                    successful.stmts
+                );
+            };
+            fn collect_returns(statements: &[Stmt], returns: &mut Vec<(u32, Vec<u32>)>) {
+                for statement in statements {
+                    if matches!(&statement.kind, StmtKind::Return { value: Some(_) }) {
+                        returns.push((
+                            statement.origin.primary().bci(),
+                            statement.origin.bcis().into_iter().collect(),
+                        ));
+                    }
+                    if let StmtKind::If {
+                        then_body,
+                        else_body,
+                        ..
+                    } = &statement.kind
+                    {
+                        collect_returns(then_body, returns);
+                        collect_returns(else_body, returns);
+                    }
+                }
+            }
+            let mut returns = Vec::new();
+            collect_returns(body, &mut returns);
+            assert_eq!(
+                returns.len(),
+                1,
+                "the protected subtree owns one saved return"
+            );
+            assert_eq!(returns[0].0, return_bci);
+            assert_ne!(
+                save_bci, return_bci,
+                "the Guard records a distinct saved-value store"
+            );
+            assert_eq!(cleanup.len(), 1, "the fixture cleanup call is emitted once");
+
+            // These anchors come from the frozen fixture's actual AST: its saved return is
+            // nested in the protected `if`, cleanup is the finally body's call, and the last
+            // anchor is the enclosing Try. The charge order is collected below from real
+            // Builder runs because recursive region walking pushes children before their parent.
+            let StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } = &body[0].kind
+            else {
+                panic!("the protected subtree is not the fixture's structured if: {body:#?}");
+            };
+            assert!(!then_body.is_empty(), "protected child block is empty");
+            let saved_return = else_body
+                .last()
+                .expect("saved-return branch ends in return");
+            assert!(matches!(
+                &saved_return.kind,
+                StmtKind::Return { value: Some(_) }
+            ));
+            let protected_child_bci = then_body[0].origin.primary().bci();
+            let protected_if_bci = body[0].origin.primary().bci();
+            let saved_return_bci = saved_return.origin.primary().bci();
+            let cleanup_bci = cleanup[0].origin.primary().bci();
+            let try_bci = successful.stmts[0].origin.primary().bci();
+            assert_eq!(saved_return_bci, return_bci);
+            assert_eq!(
+                protected_child_bci, 7,
+                "the frozen run() child call is at BCI 7"
+            );
+            assert_eq!(
+                protected_if_bci, 3,
+                "the frozen run() conditional branch is at BCI 3"
+            );
+            assert_eq!(
+                save_bci, 19,
+                "the frozen run() saved local store is at BCI 19"
+            );
+            assert_eq!(
+                saved_return_bci, 24,
+                "the frozen run() saved return is at BCI 24"
+            );
+            assert_eq!(
+                cleanup_bci, 20,
+                "the frozen run() cleanup call is at BCI 20"
+            );
+            assert_eq!(
+                try_bci, 0,
+                "the frozen run() protected range starts at BCI 0"
+            );
+            assert_ne!(save_bci, saved_return_bci);
+            drop(successful);
+
+            let mut observed_stops = Vec::new();
+            let mut completed = false;
+            for allowance in 0..=64_u64 {
+                let mut budget = compound_test_budget(1 << 25);
+                let mut builder = budgeted_builder!(&mut budget);
+                let before = format!("{:?}", builder.finally_checkpoint());
+                let mut limits = builder.budget.limits().clone();
+                limits.ir_items = allowance;
+                *builder.budget = Budget::new(limits);
+                match builder.region(region, &path) {
+                    Err(
+                        stop @ StopReason::Budget {
+                            dimension: jarde_reader::budget::BudgetDimension::IrItems,
+                            at: Some(at),
+                            ..
+                        },
+                    ) => {
+                        observed_stops.push(at);
+                        assert_eq!(
+                            format!("{:?}", builder.finally_checkpoint()),
+                            before,
+                            "FinallyCheckpoint restores at ir_items={allowance}, stop BCI {at}"
+                        );
+                        assert!(
+                            !builder
+                                .stmts
+                                .iter()
+                                .any(|statement| matches!(statement.kind, StmtKind::Try { .. })),
+                            "a failed trial leaves no partial Try at BCI {at}: {stop:?}"
+                        );
+                    }
+                    Ok(()) => {
+                        assert_eq!(builder.stmts.len(), 1);
+                        assert!(matches!(builder.stmts[0].kind, StmtKind::Try { .. }));
+                        completed = true;
+                        break;
+                    }
+                    Err(stop) => panic!(
+                        "unexpected stop during IrItems sweep at allowance {allowance}: {stop:?}"
+                    ),
+                }
+            }
+            assert!(
+                completed,
+                "the IrItems sweep must reach the full structured Try"
+            );
+            assert!(
+                observed_stops.contains(&protected_child_bci),
+                "sweep did not stop in the protected child block: {observed_stops:?}"
+            );
+            assert!(
+                observed_stops.contains(&saved_return_bci),
+                "sweep did not stop inside the saved-return branch: {observed_stops:?}"
+            );
+            assert!(
+                observed_stops.contains(&protected_if_bci),
+                "sweep did not stop at the protected if: {observed_stops:?}"
+            );
+            assert!(
+                observed_stops.contains(&cleanup_bci),
+                "sweep did not stop in cleanup: {observed_stops:?}"
+            );
+            assert!(
+                observed_stops.contains(&try_bci),
+                "sweep did not stop at the enclosing Try: {observed_stops:?}"
+            );
+        },
+    );
+}
+
+#[test]
 fn failed_forward_carry_declarations_restore_the_original_whole_value_refusal() {
     use jarde_reader::budget::CancellationToken;
     use jarde_reader::ledger::{
@@ -8207,15 +8596,17 @@ fn failed_forward_carry_declarations_restore_the_original_whole_value_refusal() 
             )
             .unwrap();
             let sites = crate::init::sites_after_array_composition(
-                ssa,
-                operations,
-                chains,
-                chains.owned(),
-                &fields,
+                crate::init::SitesContext {
+                    ssa,
+                    operations,
+                    chains,
+                    reserved: chains.owned(),
+                    fields: &fields,
+                    member_targets: &[],
+                    method: &method,
+                    code,
+                },
                 &mut arrays,
-                &[],
-                &method,
-                code,
                 &mut setup,
             )
             .unwrap();
@@ -8225,10 +8616,12 @@ fn failed_forward_carry_declarations_restore_the_original_whole_value_refusal() 
                 canonical,
                 operations,
                 &recovered.regions,
-                code.max_locals,
-                1,
-                &[],
-                &resources,
+                crate::reuse::ReuseSlotInputs {
+                    slots: code.max_locals,
+                    parameters: 1,
+                    debug: &[],
+                    resources: &resources,
+                },
                 &mut setup,
             )
             .unwrap();
@@ -8255,10 +8648,12 @@ fn failed_forward_carry_declarations_restore_the_original_whole_value_refusal() 
                 value,
                 &recovered.regions,
                 Some(proof.phi),
-                canonical,
-                ssa,
-                operations,
-                code,
+                ForwardCarryIr {
+                    canonical,
+                    ssa,
+                    operations,
+                    code,
+                },
                 &mut setup,
             )
             .unwrap()
@@ -8414,7 +8809,7 @@ fn failed_forward_carry_declarations_restore_the_original_whole_value_refusal() 
                     &mut budget,
                 );
                 builder
-                    .prepare_conditional_regions(&recovered.regions)
+                    .prepare_conditional_regions(&recovered.regions, None)
                     .unwrap();
                 assert!(matches!(
                     builder.conditional_branches.values().next(),
@@ -8611,15 +9006,17 @@ fn compound_builder_proof_and_emission_stops_restore_the_trial() {
             )
             .expect("fixture array plan completes");
             let sites = crate::init::sites_after_array_composition(
-                ssa,
-                operations,
-                chains,
-                chains.owned(),
-                &fields,
+                crate::init::SitesContext {
+                    ssa,
+                    operations,
+                    chains,
+                    reserved: chains.owned(),
+                    fields: &fields,
+                    member_targets: &[],
+                    method: &method,
+                    code,
+                },
                 &mut arrays,
-                &[],
-                &method,
-                code,
                 &mut setup_budget,
             )
             .expect("fixture construction sites complete");
@@ -8629,10 +9026,12 @@ fn compound_builder_proof_and_emission_stops_restore_the_trial() {
                 canonical,
                 operations,
                 &recovered.regions,
-                code.max_locals,
-                5,
-                &[],
-                &resources,
+                crate::reuse::ReuseSlotInputs {
+                    slots: code.max_locals,
+                    parameters: 5,
+                    debug: &[],
+                    resources: &resources,
+                },
                 &mut setup_budget,
             )
             .expect("fixture reuse plan completes");
@@ -10597,6 +10996,70 @@ fn frozen_shared_true_write_proves_and_emits_one_delayed_rhs_assignment() {
 }
 
 #[test]
+fn swapped_shared_true_test_edge_polarity_is_refused_as_test() {
+    // Internal contract only: the frozen class bytes stay as decoded. A real conditional already
+    // names its taken and fall-through successors, so flipping its opcode or retargeting the jump
+    // can be another true formula. The region owns the ordered pair; exchanging one pair's fields
+    // keeps that undirected successor set, and the second call still reads the frozen CFG, SSA and
+    // data. It is not a JVM-negative class and not an equivalence replay.
+    let (region, _, _, _, _, attempt) =
+        fixture_value_attempts(SHORT_CIRCUIT_SHARED_TRUE_FIXTURE, "assign", "(Z)V", None);
+    let Region::ShortCircuitValue { test_edges, .. } = &region else {
+        panic!("frozen shared-true assign has no short-circuit region: {region:?}");
+    };
+    assert!(
+        matches!(attempt, ShortCircuitValueAttempt::Proved(_)),
+        "the decoded candidate must prove before its edge order is disturbed: {attempt:?}"
+    );
+    let undirected = |edges: &[(CanonicalBlockId, CanonicalBlockId)]| {
+        edges
+            .iter()
+            .map(|(fallthrough, taken)| {
+                let mut pair = [fallthrough.clone(), taken.clone()];
+                pair.sort();
+                pair
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = undirected(test_edges);
+    let mut swapped = region.clone();
+    {
+        let Region::ShortCircuitValue {
+            test_edges: swapped_edges,
+            ..
+        } = &mut swapped
+        else {
+            unreachable!("the clone keeps the short-circuit region");
+        };
+        let (fallthrough, taken) = &mut swapped_edges[0];
+        assert_ne!(
+            fallthrough, taken,
+            "the outer test needs two distinct successors"
+        );
+        std::mem::swap(fallthrough, taken);
+    }
+    let Region::ShortCircuitValue {
+        test_edges: swapped_edges,
+        ..
+    } = &swapped
+    else {
+        unreachable!("the clone keeps the short-circuit region");
+    };
+    assert_eq!(before, undirected(swapped_edges));
+    assert_ne!(test_edges, swapped_edges);
+    let (_, _, _, _, _, swapped_attempt) = fixture_value_attempts(
+        SHORT_CIRCUIT_SHARED_TRUE_FIXTURE,
+        "assign",
+        "(Z)V",
+        Some(&swapped),
+    );
+    assert_eq!(
+        swapped_attempt,
+        ShortCircuitValueAttempt::Refused(ShortCircuitValueRefusal::Test)
+    );
+}
+
+#[test]
 fn shared_true_duplicate_phi_consumer_is_freshly_quoted() {
     let (region, _, _, _, report, attempt) = fixture_value_attempts(
         SHORT_CIRCUIT_SHARED_TRUE_DUPLICATE_PHI_FIXTURE,
@@ -10831,7 +11294,10 @@ fn one_varargs_element_is_held_when_it_can_be_the_entire_array_argument() {
         &object_array
     ));
     assert!(!single_varargs_element_may_be_fixed_array(
-        &Expr::direct(ExprKind::Str("one".to_owned()), 4),
+        &Expr::direct(
+            ExprKind::Str(jarde_reader::model::JvmString::from_unicode("one")),
+            4
+        ),
         &object_array
     ));
     assert!(!single_varargs_element_may_be_fixed_array(
@@ -10914,6 +11380,7 @@ fn cf12_switch_break_mut(region: &mut Region, source_bci: u32) -> Option<&mut Re
         | Region::LoopContinue { .. }
         | Region::SwitchBreak { .. }
         | Region::Fallback { .. }
+        | Region::GuardedTypeSwitch { .. }
         | Region::EntrySplitLoop { .. } => None,
     }
 }
@@ -11067,6 +11534,7 @@ fn wrap_cf12_switch_break_region(
         | Region::LoopContinue { .. }
         | Region::SwitchBreak { .. }
         | Region::Fallback { .. }
+        | Region::GuardedTypeSwitch { .. }
         | Region::EntrySplitLoop { .. } => false,
     }
 }
@@ -11134,7 +11602,7 @@ fn build_cf12_switch_scope(
         descriptor: JvmBytes(b"(IZZ)Ljava/lang/String;".to_vec()),
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {
@@ -11238,32 +11706,37 @@ fn build_cf12_switch_scope(
     )
     .expect("the reader-backed array plan completes");
     let sites = crate::init::sites_after_array_composition(
-        ssa,
-        &operations,
-        &chains,
-        chains.owned(),
-        &fields,
+        crate::init::SitesContext {
+            ssa,
+            operations: &operations,
+            chains: &chains,
+            reserved: chains.owned(),
+            fields: &fields,
+            member_targets: &[],
+            method: &method_facts,
+            code,
+        },
         &mut array_initializers,
-        &[],
-        &method_facts,
-        code,
         &mut budget,
     )
     .expect("the reader-backed constructor-site plan completes");
     let normal = crate::normal_flow::NormalFlowView::build(canonical, &mut budget)
         .expect("the reader-backed normal-flow view builds");
     let mut recovered = crate::region::recover(
-        canonical,
-        &normal,
-        ssa,
-        &operations,
-        ir.constant_pool(),
-        &chains,
-        &sites,
-        code,
-        Some(declaration.access_flags() & 0x0020 != 0),
-        matches!(return_type.as_ref(), Some(crate::ast::Type::Boolean)),
-        &crate::pass::JAVA_8,
+        crate::region::RegionRecoveryInput {
+            canonical,
+            view: &normal,
+            ssa,
+            operations: &operations,
+            pool: ir.constant_pool(),
+            chains: &chains,
+            sites: &sites,
+            code,
+            method_synchronized: Some(declaration.access_flags() & 0x0020 != 0),
+            return_is_boolean: matches!(return_type.as_ref(), Some(crate::ast::Type::Boolean)),
+            profile: &crate::pass::JAVA_8,
+            guarded_type_switch: None,
+        },
         &mut budget,
     )
     .expect("the full reader-backed Region tree recovers");
@@ -11281,10 +11754,12 @@ fn build_cf12_switch_scope(
         canonical,
         &operations,
         &regions,
-        code.max_locals,
-        parameter_count,
-        &[],
-        &resources,
+        crate::reuse::ReuseSlotInputs {
+            slots: code.max_locals,
+            parameters: parameter_count,
+            debug: &[],
+            resources: &resources,
+        },
         &mut budget,
     )
     .expect("the reader-backed local-reuse plan completes");
@@ -11323,6 +11798,7 @@ fn build_cf12_switch_scope(
             pool: ir.constant_pool(),
             bootstrap: ir.bootstrap_methods(),
             profile: crate::pass::JAVA_8,
+            type_switch: None,
             runtime_release: 8,
             parameters: parameter_count,
             has_receiver,
@@ -11343,6 +11819,7 @@ fn build_cf12_switch_scope(
             declared_types: None,
             captured_outer_reads: &captured_outer_reads,
             outer_super_calls: &outer_super_calls,
+            direct_super_init_calls: &[],
             source_names: crate::names::SourceClassNames::default(),
             pool_spelled_members: false,
             physical_method: Some(declaration.identity()),
@@ -11758,15 +12235,17 @@ fn proved_loop_assignment_consumes_real_char_and_only_known_widenings() {
             )
             .expect("fixture array plan completes");
             let sites = crate::init::sites_after_array_composition(
-                ssa,
-                operations,
-                chains,
-                chains.owned(),
-                &fields,
+                crate::init::SitesContext {
+                    ssa,
+                    operations,
+                    chains,
+                    reserved: chains.owned(),
+                    fields: &fields,
+                    member_targets: &[],
+                    method: &method,
+                    code,
+                },
                 &mut arrays,
-                &[],
-                &method,
-                code,
                 &mut setup,
             )
             .expect("fixture construction sites complete");
@@ -11776,10 +12255,12 @@ fn proved_loop_assignment_consumes_real_char_and_only_known_widenings() {
                 canonical,
                 operations,
                 &recovered.regions,
-                code.max_locals,
-                2,
-                &[],
-                &resources,
+                crate::reuse::ReuseSlotInputs {
+                    slots: code.max_locals,
+                    parameters: 2,
+                    debug: &[],
+                    resources: &resources,
+                },
                 &mut setup,
             )
             .expect("fixture reuse plan completes");
@@ -12138,4 +12619,173 @@ fn literal_only_boolean_local_uses_the_real_read_phi_and_closes_the_full_access_
         ));
         assert_eq!(cancelled.usage().analysis_steps, 0);
     }
+}
+
+fn prove_synthetic_array_compounds(
+    descriptor: &[u8],
+    max_stack: u16,
+    max_locals: u16,
+    code: &[u8],
+    return_type: Option<&Type>,
+) -> CompoundAssignments {
+    let class = jarde_reader::classfile::test_class::single_method_floating(
+        49,
+        max_stack,
+        max_locals,
+        4,
+        &0u32.to_be_bytes(),
+        descriptor,
+        code,
+    );
+    let desc = std::str::from_utf8(descriptor).unwrap();
+    let (analysis, _) = analyze_test_method(&class, "method", desc, 8);
+    let ir = analysis.ir();
+    let ssa = ir.ssa().expect("synthetic method completes SSA");
+    let decoded = ir.code().expect("synthetic method decodes Code");
+    let operations = Operations::of(decoded, ir.constant_pool());
+    let fields = field::Plan::empty();
+    let mut budget = compound_test_budget(1 << 25);
+    CompoundAssignments::prove(ssa, &operations, &fields, return_type, &mut budget)
+        .expect("compound proof completes")
+}
+
+#[test]
+fn array_compound_forged_counterexamples_are_strictly_refused() {
+    // 1. Mismatched `dup2` wiring between load and store:
+    //    `aload_0; iload_1; dup2; pop; iload_2; iaload; iconst_1; iadd; iastore; return`
+    //    Here `dup2`'s top index copy is popped and replaced by `iload_2`, so load uses `arg2`
+    //    while store uses `arg1`.
+    let mismatched_index = [0x2a, 0x1b, 0x5c, 0x57, 0x1c, 0x2e, 0x04, 0x60, 0x4f, 0xb1];
+    let plan = prove_synthetic_array_compounds(b"([III)V", 8, 3, &mismatched_index, None);
+    assert!(
+        plan.updates.is_empty(),
+        "mismatched dup2 index copy must NOT fold into CompoundUpdate::Array"
+    );
+
+    // 2. Swapped operands on non-commutative op (`rhs - a[i]`):
+    //    `aload_0; iload_1; dup2; iaload; iload_2; swap; isub; iastore; return`
+    let swapped_sub = [0x2a, 0x1b, 0x5c, 0x2e, 0x1c, 0x5f, 0x64, 0x4f, 0xb1];
+    let plan = prove_synthetic_array_compounds(b"([III)V", 8, 3, &swapped_sub, None);
+    assert!(
+        plan.updates.is_empty(),
+        "swapped `rhs - a[i]` must NOT fold into `a[i] -= rhs`"
+    );
+
+    // 3. Narrow `byte[]`/`short[]`/`char[]` with wrong or missing narrowing conversion:
+    //    - `byte[]` with `i2s` (0x93) instead of `i2b` (0x91)
+    let byte_wrong_narrow = [0x2a, 0x1b, 0x5c, 0x33, 0x04, 0x60, 0x93, 0x54, 0xb1];
+    let plan = prove_synthetic_array_compounds(b"([BI)V", 6, 2, &byte_wrong_narrow, None);
+    assert!(plan.updates.is_empty(), "byte[] with i2s must be refused");
+
+    //    - `byte[]` missing `i2b`
+    let byte_missing_narrow = [0x2a, 0x1b, 0x5c, 0x33, 0x04, 0x60, 0x54, 0xb1];
+    let plan = prove_synthetic_array_compounds(b"([BI)V", 6, 2, &byte_missing_narrow, None);
+    assert!(
+        plan.updates.is_empty(),
+        "byte[] missing i2b must be refused"
+    );
+
+    //    - `short[]` with `i2b` (0x91) instead of `i2s` (0x93)
+    let short_wrong_narrow = [0x2a, 0x1b, 0x5c, 0x35, 0x04, 0x60, 0x91, 0x56, 0xb1];
+    let plan = prove_synthetic_array_compounds(b"([SI)V", 6, 2, &short_wrong_narrow, None);
+    assert!(plan.updates.is_empty(), "short[] with i2b must be refused");
+
+    //    - `char[]` with `i2s` (0x93) instead of `i2c` (0x92)
+    let char_wrong_narrow = [0x2a, 0x1b, 0x5c, 0x34, 0x04, 0x60, 0x93, 0x55, 0xb1];
+    let plan = prove_synthetic_array_compounds(b"([CI)V", 6, 2, &char_wrong_narrow, None);
+    assert!(plan.updates.is_empty(), "char[] with i2s must be refused");
+
+    // 4. `boolean[]` arithmetic/bitwise must be conservatively refused (`[Z` shares `baload`/`bastore`):
+    let bool_add = [0x2a, 0x1b, 0x5c, 0x33, 0x04, 0x60, 0x91, 0x54, 0xb1];
+    let plan = prove_synthetic_array_compounds(b"([ZI)V", 6, 2, &bool_add, None);
+    assert!(
+        plan.updates.is_empty(),
+        "boolean[] arithmetic must be refused"
+    );
+    let bool_and = [0x2a, 0x1b, 0x5c, 0x33, 0x1c, 0x7e, 0x54, 0xb1];
+    let plan = prove_synthetic_array_compounds(b"([ZIZ)V", 6, 3, &bool_and, None);
+    assert!(
+        plan.updates.is_empty(),
+        "boolean[] bitwise compound must be conservatively refused"
+    );
+
+    // 5. Forged expression-position `++ba[i]` missing `i2b` BEFORE `dup_x2`:
+    //    `aload_0; iload_1; dup2; baload; iconst_1; iadd; dup_x2; bastore; ireturn`
+    //    This returns un-truncated `int` (e.g. 128 instead of -128) and MUST be rejected!
+    let forged_pre_byte_no_i2b = [0x2a, 0x1b, 0x5c, 0x33, 0x04, 0x60, 0x5b, 0x54, 0xac];
+    let plan =
+        prove_synthetic_array_compounds(b"([BI)I", 8, 2, &forged_pre_byte_no_i2b, Some(&Type::Int));
+    assert!(
+        plan.expr_updates.is_empty(),
+        "forged ++ba[i] missing i2b before dup_x2 must be refused"
+    );
+
+    // 6. Forged `++ba[i]` with `i2b` placed AFTER `dup_x2` (returns un-truncated int!):
+    //    `aload_0; iload_1; dup2; baload; iconst_1; iadd; dup_x2; i2b; bastore; ireturn`
+    let forged_pre_byte_late_i2b = [0x2a, 0x1b, 0x5c, 0x33, 0x04, 0x60, 0x5b, 0x91, 0x54, 0xac];
+    let plan = prove_synthetic_array_compounds(
+        b"([BI)I",
+        8,
+        2,
+        &forged_pre_byte_late_i2b,
+        Some(&Type::Int),
+    );
+    assert!(
+        plan.expr_updates.is_empty(),
+        "forged ++ba[i] with i2b after dup_x2 must be refused"
+    );
+
+    // 7. Non-Form-2 `dup2_x2` (Form 1: 4 cat-1 values `[arr, idx, int, int]` -> 6 outputs):
+    //    `aload_0; iload_1; dup2; iaload; iconst_1; dup2_x2; iadd; iastore; pop; pop; return`
+    let dup2_x2_form1 = [
+        0x2a, 0x1b, 0x5c, 0x2e, 0x04, 0x5e, 0x60, 0x4f, 0x57, 0x57, 0xb1,
+    ];
+    let plan = prove_synthetic_array_compounds(b"([II)V", 10, 2, &dup2_x2_form1, None);
+    assert!(
+        plan.expr_updates.is_empty() && plan.updates.is_empty(),
+        "dup2_x2 Form 1 must be refused"
+    );
+
+    // 8. Positive controls: Cat-2 `dup2_x2` Form 2 (`l[i]++`, `++l[i]`, `d[i]--`, `++ba[i]`, `ba[i]++`):
+    let post_long = [0x2a, 0x1b, 0x5c, 0x2f, 0x5e, 0x0a, 0x61, 0x50, 0xad];
+    let plan = prove_synthetic_array_compounds(b"([JI)J", 10, 2, &post_long, Some(&Type::Long));
+    assert_eq!(plan.expr_updates.len(), 1);
+    let update = plan.expr_updates.values().next().unwrap();
+    assert_eq!(update.element, ArrayCompoundElement::Long);
+    assert_eq!(
+        update.kind,
+        ArrayExprKind::Postfix(PostfixDirection::Increment)
+    );
+
+    let pre_double = [0x2a, 0x1b, 0x5c, 0x31, 0x0f, 0x67, 0x5e, 0x52, 0xaf];
+    let plan = prove_synthetic_array_compounds(b"([DI)D", 10, 2, &pre_double, Some(&Type::Double));
+    assert_eq!(plan.expr_updates.len(), 1);
+    let update = plan.expr_updates.values().next().unwrap();
+    assert_eq!(update.element, ArrayCompoundElement::Double);
+    assert_eq!(
+        update.kind,
+        ArrayExprKind::Prefix(PostfixDirection::Decrement)
+    );
+
+    let pre_byte = [0x2a, 0x1b, 0x5c, 0x33, 0x04, 0x60, 0x91, 0x5b, 0x54, 0xac];
+    let plan = prove_synthetic_array_compounds(b"([BI)B", 8, 2, &pre_byte, Some(&Type::Byte));
+    assert_eq!(plan.expr_updates.len(), 1);
+    let update = plan.expr_updates.values().next().unwrap();
+    assert_eq!(update.element, ArrayCompoundElement::Byte);
+    assert_eq!(
+        update.kind,
+        ArrayExprKind::Prefix(PostfixDirection::Increment)
+    );
+    assert!(update.narrow.is_some());
+
+    let post_byte = [0x2a, 0x1b, 0x5c, 0x33, 0x5b, 0x04, 0x60, 0x91, 0x54, 0xac];
+    let plan = prove_synthetic_array_compounds(b"([BI)B", 8, 2, &post_byte, Some(&Type::Byte));
+    assert_eq!(plan.expr_updates.len(), 1);
+    let update = plan.expr_updates.values().next().unwrap();
+    assert_eq!(update.element, ArrayCompoundElement::Byte);
+    assert_eq!(
+        update.kind,
+        ArrayExprKind::Postfix(PostfixDirection::Increment)
+    );
+    assert!(update.narrow.is_some());
 }

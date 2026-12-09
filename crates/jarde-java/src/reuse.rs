@@ -103,6 +103,15 @@ impl Plan {
     }
 }
 
+/// Borrowed slot counts, debug locals, and guard-header resources consumed by [`plan`].
+#[derive(Clone, Copy)]
+pub(crate) struct ReuseSlotInputs<'a> {
+    pub(crate) slots: u16,
+    pub(crate) parameters: u16,
+    pub(crate) debug: &'a [DebugLocal],
+    pub(crate) resources: &'a BTreeSet<u16>,
+}
+
 /// Decides, from the body's own uses and the debug records it carries, which variables each local
 /// slot holds.
 ///
@@ -113,12 +122,15 @@ pub(crate) fn plan(
     canonical: &CanonicalCfg,
     operations: &Operations,
     regions: &[Region],
-    slots: u16,
-    parameters: u16,
-    debug: &[DebugLocal],
-    resources: &BTreeSet<u16>,
+    inputs: ReuseSlotInputs<'_>,
     budget: &mut Budget,
 ) -> Result<Plan, StopReason> {
+    let ReuseSlotInputs {
+        slots,
+        parameters,
+        debug,
+        resources,
+    } = inputs;
     let mut monitor_guards = None;
     let mut records: BTreeMap<u16, Vec<&DebugLocal>> = BTreeMap::new();
     for record in debug {
@@ -222,12 +234,15 @@ pub(crate) fn plan(
     Ok(plan)
 }
 
+type MonitorGuardBlocks = (BTreeSet<CanonicalBlockId>, BTreeSet<u32>);
+type NamedSplit = (Vec<Option<JvmBytes>>, Split);
+
 /// Only a recovered monitor guard can account for its synthetic cleanup exception edges.
 /// Region recovery has already proved and claimed every block in each plan.
 fn monitor_guard_blocks(
     regions: &[Region],
     budget: &mut Budget,
-) -> Result<Vec<(BTreeSet<CanonicalBlockId>, BTreeSet<u32>)>, StopReason> {
+) -> Result<Vec<MonitorGuardBlocks>, StopReason> {
     let mut pending: Vec<&Region> = regions.iter().rev().collect();
     let mut guards = Vec::new();
     while let Some(region) = pending.pop() {
@@ -237,6 +252,7 @@ fn monitor_guard_blocks(
                 plan,
                 body,
                 finally_body,
+                enclosing_catch,
                 ..
             } => {
                 if let crate::guard::Shape::Monitor { cleanup_rows, .. } = plan.shape() {
@@ -258,6 +274,9 @@ fn monitor_guard_blocks(
                 }
                 if let Some(cleanup) = finally_body {
                     pending.push(cleanup);
+                }
+                if let Some(clause) = enclosing_catch {
+                    pending.push(clause.body());
                 }
             }
             Region::Sequence { regions } | Region::Loop { body: regions, .. } => {
@@ -369,14 +388,14 @@ fn typed_split(
     canonical: &CanonicalCfg,
     operations: &Operations,
     regions: &[Region],
-    monitor_guards: &mut Option<Vec<(BTreeSet<CanonicalBlockId>, BTreeSet<u32>)>>,
+    monitor_guards: &mut Option<Vec<MonitorGuardBlocks>>,
     slot: u16,
     parameters: u16,
     records: &[&DebugLocal],
     accesses: Option<&Accesses>,
     resources: &BTreeSet<u16>,
     budget: &mut Budget,
-) -> Result<Option<(Vec<Option<JvmBytes>>, Split)>, StopReason> {
+) -> Result<Option<NamedSplit>, StopReason> {
     if slot < parameters || resources.contains(&slot) || !canonical.unreachable().is_empty() {
         return Ok(None);
     }
@@ -774,7 +793,7 @@ fn reference_retype_split(
     accesses: Option<&Accesses>,
     resources: &BTreeSet<u16>,
     budget: &mut Budget,
-) -> Result<Option<(Vec<Option<JvmBytes>>, Split)>, StopReason> {
+) -> Result<Option<NamedSplit>, StopReason> {
     if slot < parameters || resources.contains(&slot) || !canonical.unreachable().is_empty() {
         return Ok(None);
     }
@@ -867,7 +886,7 @@ fn exclusive_definition_split(
     accesses: Option<&Accesses>,
     resources: &BTreeSet<u16>,
     budget: &mut Budget,
-) -> Result<Option<(Vec<Option<JvmBytes>>, Split)>, StopReason> {
+) -> Result<Option<NamedSplit>, StopReason> {
     if slot < parameters || resources.contains(&slot) || !canonical.unreachable().is_empty() {
         return Ok(None);
     }
@@ -2025,17 +2044,20 @@ mod reference_split_name_tests {
         let normal = crate::normal_flow::NormalFlowView::build(canonical, &mut region_budget)
             .expect("actual normal-flow view");
         let regions = crate::region::recover(
-            canonical,
-            &normal,
-            ssa,
-            &operations,
-            ir.constant_pool(),
-            &crate::concat::Plan::empty(),
-            &crate::init::Sites::empty(),
-            code,
-            Some(declaration.access_flags() & 0x0020 != 0),
-            false,
-            &crate::pass::JAVA_8,
+            crate::region::RegionRecoveryInput {
+                canonical,
+                view: &normal,
+                ssa,
+                operations: &operations,
+                pool: ir.constant_pool(),
+                chains: &crate::concat::Plan::empty(),
+                sites: &crate::init::Sites::empty(),
+                code,
+                method_synchronized: Some(declaration.access_flags() & 0x0020 != 0),
+                return_is_boolean: false,
+                profile: &crate::pass::JAVA_8,
+                guarded_type_switch: None,
+            },
             &mut region_budget,
         )
         .expect("actual method regions")
@@ -2058,10 +2080,12 @@ mod reference_split_name_tests {
                 canonical,
                 &operations,
                 &regions,
-                code.max_locals,
-                declaration.parameter_slots(),
-                debug,
-                &resources,
+                ReuseSlotInputs {
+                    slots: code.max_locals,
+                    parameters: declaration.parameter_slots(),
+                    debug,
+                    resources: &resources,
+                },
                 &mut plan_budget,
             )
             .expect("the complete reuse plan refuses safely")

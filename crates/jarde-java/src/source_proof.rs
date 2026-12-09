@@ -9,7 +9,7 @@ use crate::StopReason;
 use crate::ast::{Expr, ExprKind, Type as JavaType};
 use crate::class_unit::model::{ClassSourceEnumConstructorText, ClassSourceEnumProjectionTexts};
 use crate::facts::{ACC_ABSTRACT, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, ACC_SYNTHETIC};
-use crate::names::source_class_name;
+use crate::names::{source_class_name, source_class_name_bytes};
 use jarde_jvm::ir::MethodAnalysisRequest;
 use jarde_jvm::method_ir::MethodIr;
 use jarde_jvm::resolver::{ReferenceUse, ResolutionState};
@@ -19,7 +19,9 @@ use jarde_reader::classfile::{
     InstructionFact, InstructionOperands, MemberHeader, cp_entry, descriptor_facts,
 };
 use jarde_reader::error::{Error, Result};
-use jarde_reader::model::{ExecutionReport, JvmBytes, PhysicalDefinitionId, PhysicalMethodId};
+use jarde_reader::model::{
+    ExecutionReport, JvmBytes, PhysicalDefinitionId, PhysicalMethodId, decode_mutf8_cow,
+};
 use jarde_reader::view::{DelegationPolicy, LoaderId, ModuleMode, RuntimeUncertainty};
 const ACC_INTERFACE: u16 = 0x0200;
 
@@ -27,6 +29,52 @@ const ACC_INTERFACE: u16 = 0x0200;
 pub const ENUM_SUPER: &[u8] = b"java/lang/Enum";
 const ENUM_VALUE_OF_DESCRIPTOR: &[u8] = b"(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;";
 const ACC_ENUM: u16 = 0x4000;
+
+pub type EnumChildRelationCheck<'m> = (Vec<Vec<u8>>, &'m MemberHeader);
+pub type ProvedEnumBodyGroupOutcome<C> = std::result::Result<
+    (
+        Vec<C>,
+        Option<String>,
+        Option<ProvedEnumUserConstructorTail>,
+    ),
+    String,
+>;
+pub type EnumBodyAllocationTarget<'a> = (
+    usize,
+    &'a jarde_java::report::AnonymousAllocationCandidate,
+    u32,
+    Vec<u8>,
+);
+pub type PreparedEnumBodyCandidate<'a> = (
+    &'a PhysicalMethodId,
+    &'a EnumMethodCodeCandidate,
+    Vec<EnumBodyAllocationTarget<'a>>,
+    Vec<PendingEnumConstantBodyConstant>,
+    Vec<PendingEnumConstantBodyMember>,
+    Vec<u8>,
+    Vec<EnumUserParameter>,
+    Vec<PendingEnumConstantBodyMember>,
+    EnumConstantCtorAccess,
+    Vec<PendingEnumConstantBodyMember>,
+    Option<&'a [u8]>,
+);
+pub type StaticFoldBodyEdit<'a, T> = (usize, usize, &'a T, std::collections::BTreeSet<u32>);
+pub type StaticFoldMethodEdits<'a, T> =
+    std::result::Result<Option<(Vec<StaticFoldBodyEdit<'a, T>>, Option<String>)>, String>;
+pub type FieldRewriteOutcome<P> = std::result::Result<Option<(String, Vec<P>)>, String>;
+pub type MemberFoldBodyEdits<'a, T> = std::result::Result<Vec<StaticFoldBodyEdit<'a, T>>, String>;
+pub type MethodRewritePlan = (Option<String>, Vec<(u32, usize)>, Option<u32>);
+pub type VerifiedBodyTokenEdit = (
+    usize,
+    usize,
+    String,
+    u32,
+    PhysicalDefinitionId,
+    PhysicalDefinitionId,
+);
+pub type StagedStaticInitializerGroup = (Vec<usize>, Vec<(usize, String)>);
+pub type StagedInstanceInitializerGroup = (Vec<(usize, String)>, Vec<(u64, String)>);
+pub type StagedCommonInstanceArrayInitializer = (u64, Vec<(usize, String, String)>, Option<usize>);
 
 /// A resolved constant-pool value needed by the fixed enum bytecode patterns.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -85,8 +133,11 @@ pub struct EnumMethodCodeCandidate {
 
 pub fn may_capture_group_code(class: &ClassFacts, member_table_complete: bool) -> bool {
     member_table_complete
-        && class.major_version == 52
-        && class.minor_version == 0
+        && jarde_java::facts::is_standard_classfile_at_least(
+            class.major_version,
+            class.minor_version,
+            jarde_java::facts::JAVA_5_MAJOR,
+        )
         && class.access_flags & ACC_ENUM != 0
         && class.access_flags & ACC_INTERFACE == 0
         && class
@@ -3010,12 +3061,15 @@ pub fn prove_ordinary_enum_group<'c, 'm>(
         return Ok(Ok(None));
     }
     let refuse = |reason: &str| Err(reason.to_owned());
-    if class_version != (52, 0)
-        || class_flags & (ACC_INTERFACE | ACC_ABSTRACT) != 0
+    if !jarde_java::facts::is_standard_classfile_at_least(
+        class_version.0,
+        class_version.1,
+        jarde_java::facts::JAVA_5_MAJOR,
+    ) || class_flags & (ACC_INTERFACE | ACC_ABSTRACT) != 0
         || super_class != Some(ENUM_SUPER)
     {
         return Ok(refuse(
-            "the class is not a concrete Java 8 enum extending java/lang/Enum",
+            "the class is not a concrete enum extending java/lang/Enum with a standard release classfile version",
         ));
     }
     if owner.is_empty() {
@@ -4634,7 +4688,7 @@ pub fn prove_enum_constant_child_relation<'m>(
     enclosing_method: Option<&jarde_reader::classfile::EnclosingMethodFacts>,
     child_methods: &'m [MemberHeader],
     budget: &mut Budget,
-) -> Result<Option<(Vec<Vec<u8>>, &'m MemberHeader)>> {
+) -> Result<Option<EnumChildRelationCheck<'m>>> {
     let inner_matches: Vec<_> = child_inner_classes
         .iter()
         .filter(|inner| {
@@ -5159,20 +5213,25 @@ pub fn static_member_constructor_recovery_is_supported(
 /// Static targets retain their own name domain: both names must decode, but only the root
 /// has the conservative segment predicate here. The physical relation proves the child path.
 pub fn static_member_root_source_name(root_name: &[u8], child_name: &[u8]) -> Option<String> {
-    let root_text = JvmBytes(root_name.to_vec()).to_unicode();
-    let child_text = JvmBytes(child_name.to_vec()).to_unicode();
-    let (Some(root_internal), Some(_child_internal)) =
-        (root_text.as_deref(), child_text.as_deref())
-    else {
-        return None;
-    };
+    let root_internal = decode_mutf8_cow(root_name)?;
+    let _child_internal = decode_mutf8_cow(child_name)?;
     if !root_internal
         .split('/')
         .all(crate::names::is_java_identifier)
     {
         return None;
     }
-    Some(root_internal.replace('/', "."))
+    if !root_internal.as_bytes().contains(&b'/') {
+        return Some(root_internal.into_owned());
+    }
+    let mut out = String::with_capacity(root_internal.len());
+    for (idx, segment) in root_internal.split('/').enumerate() {
+        if idx > 0 {
+            out.push('.');
+        }
+        out.push_str(segment);
+    }
+    Some(out)
 }
 
 /// Selected inputs for the closed Outer.super source check. The request owner performs reads
@@ -6211,10 +6270,10 @@ pub fn snapshot_header_chain_widens_try<E: From<Error>>(
         if depth >= max_depth {
             continue;
         }
-        if let Some(parent) = facts.super_name {
-            if parent != b"java/lang/Object" || target == b"java/lang/Object" {
-                pending.push((facts.loader.clone(), parent, depth.saturating_add(1)));
-            }
+        if let Some(parent) = facts.super_name
+            && (parent != b"java/lang/Object" || target == b"java/lang/Object")
+        {
+            pending.push((facts.loader.clone(), parent, depth.saturating_add(1)));
         }
         pending.extend(
             facts
@@ -6290,7 +6349,7 @@ fn same_caller_type<H: RecoveryHeaders>(
 /// The class-source path alone may relax the field rule's exact receiver-owner match. Each
 /// certificate names one instruction and one declaration in the selected direct parent of the
 /// actual receiver. The recovery layer rechecks that same SSA receiver before emitting a cast.
-pub fn prove_direct_parent_field_writes<H: RecoveryHeaders>(
+pub(crate) fn prove_direct_parent_field_writes<H: RecoveryHeaders>(
     ir: &jarde_jvm::method_ir::MethodIr,
     headers: &mut H,
     budget: &mut Budget,
@@ -6377,7 +6436,7 @@ pub fn prove_direct_parent_field_writes<H: RecoveryHeaders>(
 
 /// Only the exact static synthetic setter call selected on the direct parent receives the
 /// otherwise-unavailable B-to-A source cast. Its body is recovered independently as physical Code.
-pub fn prove_direct_parent_accessor_calls<H: RecoveryHeaders>(
+pub(crate) fn prove_direct_parent_accessor_calls<H: RecoveryHeaders>(
     ir: &jarde_jvm::method_ir::MethodIr,
     headers: &mut H,
     budget: &mut Budget,
@@ -6458,7 +6517,7 @@ pub fn prove_direct_parent_accessor_calls<H: RecoveryHeaders>(
         }
         let (Some(source), Some(target)) = (
             source_class_name(&JvmBytes(source.to_vec())),
-            source_class_name(&owner),
+            source_class_name(owner),
         ) else {
             continue;
         };
@@ -6716,7 +6775,7 @@ pub fn exact_private_reference_target(
     Ok(exact == 1)
 }
 
-pub fn prove_reference_overload_calls<H: RecoveryHeaders>(
+pub(crate) fn prove_reference_overload_calls<H: RecoveryHeaders>(
     request: &MethodAnalysisRequest,
     ir: &jarde_jvm::method_ir::MethodIr,
     headers: &mut H,
@@ -6806,11 +6865,13 @@ pub fn prove_reference_overload_calls<H: RecoveryHeaders>(
     Ok(proved)
 }
 
+pub type ReferenceParameterSite<'a> = (usize, &'a [u8]);
+
 pub fn reference_parameter_sites_checked<'a>(
     descriptor: &'a [u8],
     receiver_slots: usize,
     budget: &mut Budget,
-) -> Result<Option<Vec<(usize, &'a [u8])>>> {
+) -> Result<Option<Vec<ReferenceParameterSite<'a>>>> {
     let Ok(facts) = jarde_reader::classfile::descriptor_facts(
         descriptor,
         jarde_reader::classfile::DescriptorKind::Method,
@@ -7170,7 +7231,308 @@ pub fn prove_reference_relations<H: RecoveryHeaders>(
         }
     }
     append_local_reference_relations(request, ir, headers, budget, &mut proved)?;
+    append_multi_catch_reference_relations(request, ir, headers, budget, &mut proved)?;
     Ok(proved)
+}
+
+/// Proves whether `source` is a subtype of `target` along the class hierarchy for JLS §14.20
+/// multi-catch disjointness. Returns `Incompatible` only when the complete ancestor chain of
+/// `source` terminates without encountering `target` and without unresolved, ambiguous, or cyclic
+/// steps. Never synthesizes a positive `PlatformContract` after leaving a runtime-domain physical
+/// header, preserving single-sided platform refusal while still rejecting non-disjoint pairs.
+fn throwable_disjointness_relation<H: RecoveryHeaders>(
+    request: &MethodAnalysisRequest,
+    source: &[u8],
+    target: &[u8],
+    headers: &mut H,
+    budget: &mut Budget,
+) -> std::result::Result<crate::report::ReferenceRelation, H::Error> {
+    use crate::report::ReferenceRelation as Relation;
+    let runtime = &request.environment.runtime;
+    let platform_allowed = matches!(runtime.profile.java_release, 8 | 23)
+        && runtime.load_domain.delegation == DelegationPolicy::ParentFirst
+        && runtime.load_domain.module_mode == ModuleMode::ClassPath
+        && runtime.load_domain.external_override == RuntimeUncertainty::None
+        && runtime.load_domain.runtime_transformation == RuntimeUncertainty::None;
+    let platform_search_is_closed = |initiating: &LoaderId, budget: &mut Budget| -> Result<bool> {
+        let mut loader = initiating;
+        let mut visited = std::collections::BTreeSet::new();
+        loop {
+            budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+            if !visited.insert(loader.0.as_str()) {
+                return Ok(false);
+            }
+            let domain = if loader == &runtime.load_domain.loader {
+                Some(&runtime.load_domain)
+            } else {
+                let mut selected = None;
+                for domain in &request.environment.domains {
+                    budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                    if &domain.loader == loader {
+                        selected = Some(domain);
+                        break;
+                    }
+                }
+                selected
+            };
+            let Some(domain) = domain else {
+                return Ok(false);
+            };
+            if domain.delegation != DelegationPolicy::ParentFirst
+                || domain.module_mode != ModuleMode::ClassPath
+                || domain.external_override != RuntimeUncertainty::None
+                || domain.runtime_transformation != RuntimeUncertainty::None
+            {
+                return Ok(false);
+            }
+            match &domain.parent_loader {
+                Some(parent) => loader = parent,
+                None => return Ok(true),
+            }
+        }
+    };
+    let caller = headers.caller_loader().clone();
+    let mut pending = vec![(caller.clone(), source.to_vec(), 0_u64, false, false, false)];
+    let mut states = std::collections::BTreeMap::new();
+    let (mut missing, mut ambiguous, mut unknown) = (false, false, false);
+    while let Some((loader, name, depth, platform, from_runtime_header, exiting)) = pending.pop() {
+        budget.poll()?;
+        budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+        budget.observe_dependency_depth(depth)?;
+        let key = (loader.0.clone(), name.clone(), platform);
+        if exiting {
+            states.insert(key, false);
+            continue;
+        }
+        if let Some(active) = states.get(&key) {
+            unknown |= *active;
+            continue;
+        }
+        states.insert(key, true);
+        pending.push((
+            loader.clone(),
+            name.clone(),
+            depth,
+            platform,
+            from_runtime_header,
+            true,
+        ));
+        match headers.selected_from(&loader, &name, budget)? {
+            DependencyResult::Found(header) => {
+                if platform {
+                    unknown = true;
+                    continue;
+                }
+                if name == target {
+                    if loader == caller {
+                        return Ok(Relation::SelectedHeaders);
+                    }
+                    match headers.selected(target, budget)? {
+                        DependencyResult::Found(expected)
+                            if expected.loader == header.loader
+                                && expected.definition == header.definition =>
+                        {
+                            return Ok(Relation::SelectedHeaders);
+                        }
+                        DependencyResult::Found(_) => {}
+                        DependencyResult::Missing => missing = true,
+                        DependencyResult::Ambiguous => ambiguous = true,
+                        DependencyResult::Unknown => unknown = true,
+                    }
+                    continue;
+                }
+                if depth >= SNAPSHOT_HIERARCHY_WALK_DEPTH {
+                    unknown = true;
+                    continue;
+                }
+                let next_from_runtime =
+                    from_runtime_header || header.loader == runtime.load_domain.loader;
+                let mut direct_target = None;
+                for parent in header.super_name.into_iter().chain(header.interfaces) {
+                    budget.poll()?;
+                    budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                    if parent == target {
+                        if header.loader == caller {
+                            return Ok(Relation::SelectedHeaders);
+                        }
+                        direct_target = Some(parent);
+                    } else {
+                        pending.push((
+                            header.loader.clone(),
+                            parent,
+                            depth + 1,
+                            false,
+                            next_from_runtime,
+                            false,
+                        ));
+                    }
+                }
+                if let Some(parent) = direct_target {
+                    pending.push((
+                        header.loader.clone(),
+                        parent,
+                        depth + 1,
+                        false,
+                        next_from_runtime,
+                        false,
+                    ));
+                }
+            }
+            DependencyResult::Missing => {
+                let parents = if platform_allowed {
+                    crate::assignability::platform_parents(runtime.profile.java_release, &name)
+                } else {
+                    None
+                };
+                if parents.is_some() && !platform_search_is_closed(&loader, budget)? {
+                    unknown = true;
+                    continue;
+                }
+                let Some(parents) = parents else {
+                    missing = true;
+                    continue;
+                };
+                if name == target {
+                    if from_runtime_header {
+                        missing = true;
+                        continue;
+                    }
+                    if loader == caller {
+                        return Ok(Relation::PlatformContract {
+                            java_release: runtime.profile.java_release,
+                        });
+                    }
+                    match headers.selected(target, budget)? {
+                        DependencyResult::Missing => {
+                            return Ok(Relation::PlatformContract {
+                                java_release: runtime.profile.java_release,
+                            });
+                        }
+                        DependencyResult::Found(_) | DependencyResult::Unknown => unknown = true,
+                        DependencyResult::Ambiguous => ambiguous = true,
+                    }
+                    continue;
+                }
+                if depth >= SNAPSHOT_HIERARCHY_WALK_DEPTH {
+                    unknown = true;
+                    continue;
+                }
+                for parent in parents {
+                    budget.poll()?;
+                    budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                    pending.push((
+                        loader.clone(),
+                        parent.as_bytes().to_vec(),
+                        depth + 1,
+                        true,
+                        from_runtime_header,
+                        false,
+                    ));
+                }
+            }
+            DependencyResult::Ambiguous => ambiguous = true,
+            DependencyResult::Unknown => unknown = true,
+        }
+    }
+    Ok(if ambiguous {
+        Relation::Ambiguous
+    } else if unknown {
+        Relation::Unknown
+    } else if missing {
+        Relation::Missing
+    } else {
+        Relation::Incompatible
+    })
+}
+
+/// Appends pairwise disjointness relations at every exception-handler BCI targeted by two or more
+/// distinct named catch types, so `method_build` can enforce JLS §14.20 union disjointness.
+fn append_multi_catch_reference_relations<H: RecoveryHeaders>(
+    request: &MethodAnalysisRequest,
+    ir: &MethodIr,
+    headers: &mut H,
+    budget: &mut Budget,
+    proved: &mut Vec<crate::report::ReferenceRelationInput>,
+) -> std::result::Result<(), H::Error> {
+    use jarde_reader::classfile::{CpEntryKind, cp_entry};
+    use std::collections::{BTreeMap, BTreeSet};
+    let Some(code) = ir.code() else {
+        return Ok(());
+    };
+    if code.exception_handlers.len() < 2 {
+        return Ok(());
+    }
+    let mut by_handler: BTreeMap<u32, Vec<SnapshotReferenceShape>> = BTreeMap::new();
+    let mut seen_by_handler: BTreeMap<u32, BTreeSet<Vec<u8>>> = BTreeMap::new();
+    for handler in &code.exception_handlers {
+        budget.poll()?;
+        budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+        let Some(type_index) = handler.catch_type_index else {
+            continue;
+        };
+        let Ok(entry) = cp_entry(ir.constant_pool(), type_index) else {
+            continue;
+        };
+        let CpEntryKind::Class { name, .. } = &entry.kind else {
+            continue;
+        };
+        let Some(shape) = snapshot_reference_shape(&name.0) else {
+            continue;
+        };
+        if shape.rank != 0 {
+            continue;
+        }
+        if seen_by_handler
+            .entry(handler.handler_bci)
+            .or_default()
+            .insert(shape.leaf_class.clone())
+        {
+            by_handler
+                .entry(handler.handler_bci)
+                .or_default()
+                .push(shape);
+        }
+    }
+    let mut existing: BTreeSet<(u32, String, String)> = proved
+        .iter()
+        .map(|entry| (entry.bci, entry.source.clone(), entry.target.clone()))
+        .collect();
+    for (handler_bci, types) in by_handler {
+        if types.len() < 2 {
+            continue;
+        }
+        for (i, source) in types.iter().enumerate() {
+            for (j, target) in types.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                budget.poll()?;
+                budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                let key = (
+                    handler_bci,
+                    source.source_type.clone(),
+                    target.source_type.clone(),
+                );
+                if !existing.insert(key) {
+                    continue;
+                }
+                let relation = throwable_disjointness_relation(
+                    request,
+                    &source.leaf_class,
+                    &target.leaf_class,
+                    headers,
+                    budget,
+                )?;
+                proved.push(crate::report::ReferenceRelationInput {
+                    bci: handler_bci,
+                    source: source.source_type.clone(),
+                    target: target.source_type.clone(),
+                    relation,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn append_local_reference_relations<H: RecoveryHeaders>(
@@ -7216,14 +7578,16 @@ fn append_local_reference_relations<H: RecoveryHeaders>(
         } else if name.first() == Some(&b'[') {
             snapshot_reference_shape(name)
         } else {
-            source_class_name(&JvmBytes(name.to_vec())).map(|source_type| SnapshotReferenceShape {
+            source_class_name_bytes(name).map(|source_type| SnapshotReferenceShape {
                 source_type,
                 leaf_class: name.to_vec(),
                 rank: 0,
             })
         };
         if let Some(shape) = shape {
-            let leaf = shape.source_type.trim_end_matches("[]").to_owned();
+            let leaf = crate::names::peel_array_brackets(&shape.source_type)
+                .0
+                .to_owned();
             if let std::collections::btree_map::Entry::Vacant(entry) = raw.entry(leaf) {
                 budget.charge(CountedBudgetDimension::IrItems, 1)?;
                 entry.insert(shape.leaf_class);
@@ -7273,7 +7637,7 @@ fn append_local_reference_relations<H: RecoveryHeaders>(
             }
         }
     }
-    let mut pairs = BTreeSet::new();
+    let mut pairs = BTreeMap::<u32, BTreeMap<String, BTreeSet<String>>>::new();
     let mut insert = |bci, source: &str, target: &str, budget: &mut Budget| -> Result<()> {
         if source == target
             || target == "java.lang.Object"
@@ -7283,9 +7647,18 @@ fn append_local_reference_relations<H: RecoveryHeaders>(
         }
         budget.poll()?;
         budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
-        if !pairs.contains(&(bci, source.to_owned(), target.to_owned())) {
+        let already_present = pairs
+            .get(&bci)
+            .and_then(|by_source| by_source.get(source))
+            .is_some_and(|targets| targets.contains(target));
+        if !already_present {
             budget.charge(CountedBudgetDimension::IrItems, 1)?;
-            pairs.insert((bci, source.to_owned(), target.to_owned()));
+            let by_source = pairs.entry(bci).or_default();
+            if let Some(targets) = by_source.get_mut(source) {
+                targets.insert(target.to_owned());
+            } else {
+                by_source.insert(source.to_owned(), BTreeSet::from([target.to_owned()]));
+            }
         }
         Ok(())
     };
@@ -7371,47 +7744,69 @@ fn append_local_reference_relations<H: RecoveryHeaders>(
             }
         }
     }
-    let mut existing = BTreeSet::new();
+    let mut existing = BTreeMap::<u32, BTreeMap<String, BTreeSet<String>>>::new();
     for proof in proved.iter() {
         budget.poll()?;
         budget.charge(CountedBudgetDimension::IrItems, 1)?;
-        existing.insert((proof.bci, proof.source.clone(), proof.target.clone()));
-    }
-    let mut cache = BTreeMap::new();
-    for (bci, source, target) in pairs {
-        budget.poll()?;
-        budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
-        if existing.contains(&(bci, source.clone(), target.clone())) {
-            continue;
-        }
-        let key = (source.clone(), target.clone());
-        let relation = if let Some(relation) = cache.get(&key) {
-            *relation
+        let by_source = existing.entry(proof.bci).or_default();
+        if let Some(targets) = by_source.get_mut(proof.source.as_str()) {
+            targets.insert(proof.target.clone());
         } else {
-            let source_leaf = source.trim_end_matches("[]");
-            let target_leaf = target.trim_end_matches("[]");
-            let relation = if source.matches("[]").count() != target.matches("[]").count() {
-                ReferenceRelation::Incompatible
-            } else if let (Some(source_raw), Some(target_raw)) =
-                (raw.get(source_leaf), raw.get(target_leaf))
-            {
-                reference_relation(request, source_raw, target_raw, headers, budget)?
-            } else {
-                ReferenceRelation::Unknown
-            };
-            if relation != ReferenceRelation::Unknown {
+            by_source.insert(proof.source.clone(), BTreeSet::from([proof.target.clone()]));
+        }
+    }
+    let mut cache = BTreeMap::<String, BTreeMap<String, ReferenceRelation>>::new();
+    for (bci, by_source) in pairs {
+        for (source, targets) in by_source {
+            for target in targets {
+                budget.poll()?;
+                budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                if existing
+                    .get(&bci)
+                    .and_then(|existing_by_source| existing_by_source.get(source.as_str()))
+                    .is_some_and(|existing_targets| existing_targets.contains(target.as_str()))
+                {
+                    continue;
+                }
+                let relation = if let Some(relation) = cache
+                    .get(source.as_str())
+                    .and_then(|by_target| by_target.get(target.as_str()))
+                {
+                    *relation
+                } else {
+                    let (source_leaf, source_dims) = crate::names::peel_array_brackets(&source);
+                    let (target_leaf, target_dims) = crate::names::peel_array_brackets(&target);
+                    let relation = if source_dims != target_dims {
+                        ReferenceRelation::Incompatible
+                    } else if let (Some(source_raw), Some(target_raw)) =
+                        (raw.get(source_leaf), raw.get(target_leaf))
+                    {
+                        reference_relation(request, source_raw, target_raw, headers, budget)?
+                    } else {
+                        ReferenceRelation::Unknown
+                    };
+                    if relation != ReferenceRelation::Unknown {
+                        budget.charge(CountedBudgetDimension::IrItems, 1)?;
+                        if let Some(by_target) = cache.get_mut(source.as_str()) {
+                            by_target.insert(target.clone(), relation);
+                        } else {
+                            cache.insert(
+                                source.clone(),
+                                BTreeMap::from([(target.clone(), relation)]),
+                            );
+                        }
+                    }
+                    relation
+                };
                 budget.charge(CountedBudgetDimension::IrItems, 1)?;
-                cache.insert(key, relation);
+                proved.push(ReferenceRelationInput {
+                    bci,
+                    source: source.clone(),
+                    target,
+                    relation,
+                });
             }
-            relation
-        };
-        budget.charge(CountedBudgetDimension::IrItems, 1)?;
-        proved.push(ReferenceRelationInput {
-            bci,
-            source,
-            target,
-            relation,
-        });
+        }
     }
     Ok(())
 }
@@ -7963,6 +8358,48 @@ pub fn top_level_commas(text: &str) -> bool {
     false
 }
 
+/// Whether a parsed descriptor type component names `target_binary` directly (`L<binary>;`) or as
+/// the reference element of an array (`[+L<binary>;`).
+fn descriptor_type_names_binary(
+    ty: &jarde_reader::classfile::DescriptorComponent,
+    descriptor: &[u8],
+    target_binary: &[u8],
+) -> bool {
+    if ty.object_name().is_some_and(|name| name.0 == target_binary) {
+        return true;
+    }
+    let Some(raw) = ty.bytes(descriptor) else {
+        return false;
+    };
+    let dims = raw.iter().take_while(|&&byte| byte == b'[').count();
+    dims > 0
+        && raw[dims..]
+            .strip_prefix(b"L")
+            .and_then(|inner| inner.strip_suffix(b";"))
+            == Some(target_binary)
+}
+
+/// Whether a method descriptor's return or parameter types name `target_binary` directly
+/// (`L<binary>;`) or as an array element (`[+L<binary>;`), anchoring folded sibling component
+/// types returned by record accessors (such as `Box.p:()LOuter$Pair;`) or typed `null` arguments
+/// (such as `Box.<init>:(LOuter$Pair;I)V`).
+fn static_fold_method_descriptor_names_type(descriptor: &[u8], target_binary: &[u8]) -> bool {
+    use jarde_reader::classfile::{DescriptorKind, descriptor_facts};
+    let Ok(facts) = descriptor_facts(descriptor, DescriptorKind::Method) else {
+        return false;
+    };
+    if facts
+        .result()
+        .is_some_and(|result| descriptor_type_names_binary(result, descriptor, target_binary))
+    {
+        return true;
+    }
+    facts
+        .parameters()
+        .iter()
+        .any(|param| descriptor_type_names_binary(param, descriptor, target_binary))
+}
+
 /// Whether the loaded field or invoked result has this exact object type. A method parameter
 /// mentioning the class does not establish the type of the produced value.
 fn static_fold_pool_value_names_type(
@@ -8113,13 +8550,440 @@ pub fn source_type_path_segment(
     }
 }
 
+fn is_candidate_bridge_attribute(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"Code"
+            | b"Exceptions"
+            | b"MethodParameters"
+            | b"Deprecated"
+            | b"RuntimeVisibleAnnotations"
+            | b"RuntimeInvisibleAnnotations"
+            | b"RuntimeVisibleParameterAnnotations"
+            | b"RuntimeInvisibleParameterAnnotations"
+            | b"RuntimeVisibleTypeAnnotations"
+            | b"RuntimeInvisibleTypeAnnotations"
+    )
+}
+
+fn is_reconstructible_bridge_target_attribute(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"Code"
+            | b"Signature"
+            | b"Exceptions"
+            | b"RuntimeVisibleAnnotations"
+            | b"RuntimeInvisibleAnnotations"
+            | b"RuntimeVisibleParameterAnnotations"
+            | b"RuntimeInvisibleParameterAnnotations"
+            | b"RuntimeVisibleTypeAnnotations"
+            | b"RuntimeInvisibleTypeAnnotations"
+            | b"MethodParameters"
+            | b"Deprecated"
+    )
+}
+
+fn method_attributes_well_formed(
+    attributes: &[AttributeShell],
+    allow: impl Fn(&[u8]) -> bool,
+) -> bool {
+    let mut seen: Vec<&[u8]> = Vec::new();
+    let mut code_count = 0usize;
+    for attribute in attributes {
+        let name = attribute.name.raw().0.as_slice();
+        if !allow(name) {
+            return false;
+        }
+        if name == b"Code" {
+            code_count += 1;
+            continue;
+        }
+        if name == b"Deprecated" && attribute.content_span.length != 0 {
+            return false;
+        }
+        if seen.contains(&name) {
+            return false;
+        }
+        seen.push(name);
+    }
+    code_count == 1
+}
+
+fn element_values_equal(
+    lhs: &jarde_reader::classfile::ElementValueFacts,
+    lhs_pool: &[jarde_reader::classfile::CpEntryFacts],
+    rhs: &jarde_reader::classfile::ElementValueFacts,
+    rhs_pool: &[jarde_reader::classfile::CpEntryFacts],
+) -> bool {
+    use jarde_reader::classfile::ElementValueFacts;
+    match (lhs, rhs) {
+        (
+            ElementValueFacts::Constant { tag: lt, index: li },
+            ElementValueFacts::Constant { tag: rt, index: ri },
+        ) => {
+            lt == rt
+                && matches!(
+                    (cp_entry(lhs_pool, li.0), cp_entry(rhs_pool, ri.0)),
+                    (Ok(l), Ok(r)) if l.kind == r.kind
+                )
+        }
+        (ElementValueFacts::Utf8(l), ElementValueFacts::Utf8(r)) => l == r,
+        (
+            ElementValueFacts::Enum {
+                type_descriptor: lt,
+                constant_name: lc,
+            },
+            ElementValueFacts::Enum {
+                type_descriptor: rt,
+                constant_name: rc,
+            },
+        ) => lt == rt && lc == rc,
+        (ElementValueFacts::Class(l), ElementValueFacts::Class(r)) => l == r,
+        (
+            ElementValueFacts::Annotation {
+                type_descriptor: lt,
+                elements: le,
+            },
+            ElementValueFacts::Annotation {
+                type_descriptor: rt,
+                elements: re,
+            },
+        ) => {
+            lt == rt
+                && le.len() == re.len()
+                && le.iter().zip(re).all(|(lp, rp)| {
+                    lp.name == rp.name
+                        && element_values_equal(&lp.value, lhs_pool, &rp.value, rhs_pool)
+                })
+        }
+        (ElementValueFacts::Array(la), ElementValueFacts::Array(ra)) => {
+            element_value_slices_equal(la, lhs_pool, ra, rhs_pool)
+        }
+        _ => false,
+    }
+}
+
+fn element_value_slices_equal(
+    lhs: &[jarde_reader::classfile::ElementValueFacts],
+    lhs_pool: &[jarde_reader::classfile::CpEntryFacts],
+    rhs: &[jarde_reader::classfile::ElementValueFacts],
+    rhs_pool: &[jarde_reader::classfile::CpEntryFacts],
+) -> bool {
+    lhs.len() == rhs.len()
+        && lhs
+            .iter()
+            .zip(rhs)
+            .all(|(l, r)| element_values_equal(l, lhs_pool, r, rhs_pool))
+}
+
+fn parameter_annotations_equal(
+    lhs: Option<&jarde_reader::classfile::ParameterAnnotationFacts>,
+    lhs_pool: &[jarde_reader::classfile::CpEntryFacts],
+    rhs: Option<&jarde_reader::classfile::ParameterAnnotationFacts>,
+    rhs_pool: &[jarde_reader::classfile::CpEntryFacts],
+) -> bool {
+    match (lhs, rhs) {
+        (Some(l), Some(r)) => {
+            l.parameter_count == r.parameter_count
+                && l.parameters.len() == r.parameters.len()
+                && l.parameters
+                    .iter()
+                    .zip(&r.parameters)
+                    .all(|(lp, rp)| element_value_slices_equal(lp, lhs_pool, rp, rhs_pool))
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn type_annotations_equal(
+    lhs: &[jarde_reader::classfile::TypeAnnotationFacts],
+    lhs_pool: &[jarde_reader::classfile::CpEntryFacts],
+    rhs: &[jarde_reader::classfile::TypeAnnotationFacts],
+    rhs_pool: &[jarde_reader::classfile::CpEntryFacts],
+) -> bool {
+    lhs.len() == rhs.len()
+        && lhs.iter().zip(rhs).all(|(l, r)| {
+            l.target_type == r.target_type
+                && l.target_info == r.target_info
+                && l.type_path == r.type_path
+                && element_values_equal(&l.annotation, lhs_pool, &r.annotation, rhs_pool)
+        })
+}
+
+fn find_unique_attribute<'a>(
+    attributes: &'a [AttributeShell],
+    name: &[u8],
+) -> Option<&'a AttributeShell> {
+    let mut matches = attributes
+        .iter()
+        .filter(|attribute| attribute.name.raw().0.as_slice() == name);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn verify_bridge_non_exception_metadata(
+    bridge_bytes: &[u8],
+    bridge_header: &MemberHeader,
+    bridge_descriptor: &[u8],
+    target_bytes: &[u8],
+    target_header: &MemberHeader,
+    same_class: bool,
+    budget: &mut Budget,
+) -> Result<bool> {
+    const BRIDGE_ANNOTATION_ATTRS: [&[u8]; 6] = [
+        b"RuntimeVisibleAnnotations",
+        b"RuntimeInvisibleAnnotations",
+        b"RuntimeVisibleParameterAnnotations",
+        b"RuntimeInvisibleParameterAnnotations",
+        b"RuntimeVisibleTypeAnnotations",
+        b"RuntimeInvisibleTypeAnnotations",
+    ];
+
+    if find_unique_attribute(&bridge_header.attributes, b"Deprecated").is_some()
+        && !find_unique_attribute(&target_header.attributes, b"Deprecated")
+            .is_some_and(|attribute| attribute.content_span.length == 0)
+    {
+        return Ok(false);
+    }
+
+    let mut bridge_shells = Vec::new();
+    let mut target_shells = Vec::new();
+    let mut need_method_parameters = None;
+
+    if let Some(mp_attr) = find_unique_attribute(&bridge_header.attributes, b"MethodParameters") {
+        let Some(param_count) = bridge_parameter_count(bridge_descriptor) else {
+            return Ok(false);
+        };
+        if !bridge_method_parameters_canonical(bridge_bytes, mp_attr, param_count) {
+            let Some(target_mp) =
+                find_unique_attribute(&target_header.attributes, b"MethodParameters")
+            else {
+                return Ok(false);
+            };
+            bridge_shells.push(mp_attr.clone());
+            target_shells.push(target_mp.clone());
+            need_method_parameters = Some(param_count);
+        }
+    }
+
+    let mut checked_annotations = [false; 6];
+    for (index, attr_name) in BRIDGE_ANNOTATION_ATTRS.iter().enumerate() {
+        if let Some(bridge_attr) = find_unique_attribute(&bridge_header.attributes, attr_name) {
+            let Some(target_attr) = find_unique_attribute(&target_header.attributes, attr_name)
+            else {
+                return Ok(false);
+            };
+            bridge_shells.push(bridge_attr.clone());
+            target_shells.push(target_attr.clone());
+            checked_annotations[index] = true;
+        }
+    }
+
+    if bridge_shells.is_empty() {
+        return Ok(true);
+    }
+
+    let bridge_pool = match jarde_reader::classfile::class_constant_pool(bridge_bytes, budget) {
+        Ok(pool) => pool,
+        Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => {
+            return Err(error);
+        }
+        Err(_) => return Ok(false),
+    };
+    let owned_target_pool = if same_class {
+        None
+    } else {
+        match jarde_reader::classfile::class_constant_pool(target_bytes, budget) {
+            Ok(pool) => Some(pool),
+            Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => {
+                return Err(error);
+            }
+            Err(_) => return Ok(false),
+        }
+    };
+    let target_pool = owned_target_pool.as_deref().unwrap_or(&bridge_pool);
+
+    let bridge_attrs = match jarde_reader::classfile::attribute_facts(
+        bridge_bytes,
+        &bridge_shells,
+        &bridge_pool,
+        budget,
+    ) {
+        Ok(attrs) => attrs,
+        Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => {
+            return Err(error);
+        }
+        Err(_) => return Ok(false),
+    };
+    let target_attrs = match jarde_reader::classfile::attribute_facts(
+        target_bytes,
+        &target_shells,
+        target_pool,
+        budget,
+    ) {
+        Ok(attrs) => attrs,
+        Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => {
+            return Err(error);
+        }
+        Err(_) => return Ok(false),
+    };
+
+    if let Some(param_count) = need_method_parameters {
+        let (Some(bridge_params), Some(target_params)) = (
+            bridge_attrs.method_parameters.as_ref(),
+            target_attrs.method_parameters.as_ref(),
+        ) else {
+            return Ok(false);
+        };
+        if bridge_params.len() != param_count || target_params.len() != param_count {
+            return Ok(false);
+        }
+        const ACC_FINAL: u16 = 0x0010;
+        const ACC_SYNTHETIC: u16 = 0x1000;
+        let params_match = bridge_params.iter().zip(target_params).all(|(bp, tp)| {
+            (bp.access_flags == ACC_SYNTHETIC
+                || bp.access_flags == (ACC_SYNTHETIC | (tp.access_flags & ACC_FINAL)))
+                && (bp.name_index == 0 || (bp.name.is_some() && bp.name == tp.name))
+        });
+        if !params_match {
+            return Ok(false);
+        }
+    }
+
+    if checked_annotations[0]
+        && !element_value_slices_equal(
+            &bridge_attrs.runtime_visible_annotations,
+            &bridge_pool,
+            &target_attrs.runtime_visible_annotations,
+            target_pool,
+        )
+    {
+        return Ok(false);
+    }
+    if checked_annotations[1]
+        && !element_value_slices_equal(
+            &bridge_attrs.runtime_invisible_annotations,
+            &bridge_pool,
+            &target_attrs.runtime_invisible_annotations,
+            target_pool,
+        )
+    {
+        return Ok(false);
+    }
+    if checked_annotations[2]
+        && !parameter_annotations_equal(
+            bridge_attrs.runtime_visible_parameter_annotations.as_ref(),
+            &bridge_pool,
+            target_attrs.runtime_visible_parameter_annotations.as_ref(),
+            target_pool,
+        )
+    {
+        return Ok(false);
+    }
+    if checked_annotations[3]
+        && !parameter_annotations_equal(
+            bridge_attrs
+                .runtime_invisible_parameter_annotations
+                .as_ref(),
+            &bridge_pool,
+            target_attrs
+                .runtime_invisible_parameter_annotations
+                .as_ref(),
+            target_pool,
+        )
+    {
+        return Ok(false);
+    }
+    if checked_annotations[4]
+        && !type_annotations_equal(
+            &bridge_attrs.runtime_visible_type_annotations,
+            &bridge_pool,
+            &target_attrs.runtime_visible_type_annotations,
+            target_pool,
+        )
+    {
+        return Ok(false);
+    }
+    if checked_annotations[5]
+        && !type_annotations_equal(
+            &bridge_attrs.runtime_invisible_type_annotations,
+            &bridge_pool,
+            &target_attrs.runtime_invisible_type_annotations,
+            target_pool,
+        )
+    {
+        return Ok(false);
+    }
+
+    Ok(true)
+}
+
+fn read_method_exceptions(
+    class_bytes: &[u8],
+    header: &MemberHeader,
+    budget: &mut Budget,
+) -> Result<std::result::Result<Vec<JvmBytes>, &'static str>> {
+    let exception_attrs: Vec<_> = header
+        .attributes
+        .iter()
+        .filter(|attribute| attribute.name.raw().0.as_slice() == b"Exceptions")
+        .collect();
+    if exception_attrs.is_empty() {
+        return Ok(Ok(Vec::new()));
+    }
+    let [shell] = exception_attrs.as_slice() else {
+        return Ok(Err(
+            "the bridge declares method metadata whose source copying is unproved",
+        ));
+    };
+    let pool = match jarde_reader::classfile::class_constant_pool(class_bytes, budget) {
+        Ok(pool) => pool,
+        Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => {
+            return Err(error);
+        }
+        Err(_) => {
+            return Ok(Err(
+                "the bridge declares method metadata whose source copying is unproved",
+            ));
+        }
+    };
+    match jarde_reader::classfile::attribute_facts(
+        class_bytes,
+        std::slice::from_ref(*shell),
+        &pool,
+        budget,
+    ) {
+        Ok(attrs) => Ok(Ok(attrs.exceptions)),
+        Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => Err(error),
+        Err(_) => Ok(Err(
+            "the bridge declares method metadata whose source copying is unproved",
+        )),
+    }
+}
+
+enum ProvedBridgeTarget<'a, 'b> {
+    SameClass {
+        source: &'a PhysicalMethodId,
+        bridge_header: &'b MemberHeader,
+        source_header: &'b MemberHeader,
+        parameter_cast_form: bool,
+        call_bci: u32,
+    },
+    VisibilityCandidate {
+        direct_super_class: &'b [u8],
+        bridge_header: &'b MemberHeader,
+        call_bci: u32,
+    },
+}
+
 /// Prove one current-class bridge's source target from borrowed same-run facts.
 /// The iterator states (identity, flags, declaration-present, optional recovery/analysis).
 /// Only the selected-header callback may read dependencies; the facade retains inherited
 /// contract resolution, execution merging, stop rollback, and projection commit.
-pub fn prove_bridge_source_target<'a>(
+fn prove_bridge_source_target<'a, 'b>(
     class_bytes: &[u8],
-    facts: &ClassMemberFacts,
+    facts: &'b ClassMemberFacts,
     definition: &PhysicalDefinitionId,
     candidate: &crate::bridge::ClassSourceBridgeCandidate,
     methods: impl Clone
@@ -8134,15 +8998,17 @@ pub fn prove_bridge_source_target<'a>(
     initiating_loader: &LoaderId,
     budget: &mut Budget,
     header: impl FnMut(&LoaderId, &[u8], &mut Budget) -> Result<Option<ReferenceClassHeader>>,
-) -> Result<std::result::Result<(&'a PhysicalMethodId, bool, u32), &'static str>> {
+) -> Result<std::result::Result<ProvedBridgeTarget<'a, 'b>, &'static str>> {
     const ACC_PUBLIC: u16 = 0x0001;
     const ACC_PRIVATE: u16 = 0x0002;
+    const ACC_PROTECTED: u16 = 0x0004;
     const ACC_STATIC: u16 = 0x0008;
     const ACC_BRIDGE: u16 = 0x0040;
     const ACC_ABSTRACT: u16 = 0x0400;
     const ACC_NATIVE: u16 = 0x0100;
     const ACC_SYNTHETIC: u16 = 0x1000;
-    const RECONSTRUCTIBLE_BRIDGE_FLAGS: u16 = ACC_PUBLIC | ACC_BRIDGE | ACC_SYNTHETIC;
+    const RECONSTRUCTIBLE_BRIDGE_FLAGS: u16 =
+        ACC_PUBLIC | ACC_PROTECTED | ACC_BRIDGE | ACC_SYNTHETIC;
 
     let Some(member) = candidate.member.as_ref() else {
         return Ok(Err("the bridge sidecar has no physical method identity"));
@@ -8168,15 +9034,14 @@ pub fn prove_bridge_source_target<'a>(
     let Some(flags) = candidate.access_flags else {
         return Ok(Err("the bridge member flags were not stated"));
     };
-    // The bridge is reconstructible when its modifiers are `public bridge synthetic` — but the
-    // *public* bit itself follows the overridden contract: javac writes a package-private
-    // bridge for an override of a package-private parent method, and recompiling that source
-    // regenerates exactly that visibility. What must hold is the subset (no modifier beyond
-    // the three) and the bridge identity itself (`bridge` and `synthetic`, the declared fact
-    // this admission never infers from a body); that the bridge never out-views the kept
-    // source method is the source gate's own check below.
+    // The bridge is reconstructible when its visibility is `public`, `protected`, or
+    // package-private alongside `bridge synthetic` — matching the overridden contract's
+    // visibility (`public` and `protected` are mutually exclusive). Modifiers beyond those
+    // (`final`, `static`, `private`, `abstract`, `native`, ...) remain refused, and the target
+    // visibility check below guarantees the hidden bridge never out-views the kept source method.
     if flags & !RECONSTRUCTIBLE_BRIDGE_FLAGS != 0
         || flags & (ACC_BRIDGE | ACC_SYNTHETIC) != (ACC_BRIDGE | ACC_SYNTHETIC)
+        || (flags & ACC_PUBLIC != 0 && flags & ACC_PROTECTED != 0)
     {
         return Ok(Err(
             "the physical bridge has modifiers beyond public bridge synthetic that source reconstruction does not prove",
@@ -8222,27 +9087,7 @@ pub fn prove_bridge_source_target<'a>(
             "the physical bridge header does not declare exactly one Code attribute",
         ));
     }
-    // Beside its one Code body (checked above), the only method metadata a bridge may carry is
-    // the `MethodParameters` record javac writes for a bridge's mandated parameters: one entry
-    // per declared parameter, no name, `synthetic` — the record a recompiled source restates
-    // identically, so copying the member loses nothing. Any other attribute, a second
-    // `MethodParameters`, or an entry with a name, another flag or the wrong count is a fact
-    // the source copy cannot prove.
-    let reconstructible_metadata = bridge_header
-        .attributes
-        .iter()
-        .filter(|attribute| attribute.name.raw().0.as_slice() == b"MethodParameters")
-        .count()
-        <= 1
-        && bridge_header.attributes.iter().all(|attribute| {
-            let name = attribute.name.raw().0.as_slice();
-            name == b"Code"
-                || name == b"MethodParameters"
-                    && bridge_parameter_count(&member.descriptor.0).is_some_and(|count| {
-                        bridge_method_parameters_canonical(class_bytes, attribute, count)
-                    })
-        });
-    if !reconstructible_metadata {
+    if !method_attributes_well_formed(&bridge_header.attributes, is_candidate_bridge_attribute) {
         return Ok(Err(
             "the bridge declares method metadata whose source copying is unproved",
         ));
@@ -8261,6 +9106,78 @@ pub fn prove_bridge_source_target<'a>(
         return Ok(Err(
             "the bridge body recovery did not complete as a structured artifact",
         ));
+    }
+    if target.kind() == jarde_java::facts::InvokeKind::Special {
+        if facts.access_flags & ACC_PUBLIC == 0 || facts.access_flags & ACC_INTERFACE != 0 {
+            return Ok(Err(
+                "visibility bridge reconstruction requires a public non-interface class",
+            ));
+        }
+        if flags != (ACC_PUBLIC | ACC_BRIDGE | ACC_SYNTHETIC) {
+            return Ok(Err(
+                "visibility bridge reconstruction requires a public bridge synthetic method",
+            ));
+        }
+        let Some(direct_super_class) = facts.super_class.as_ref().map(|s| s.raw().0.as_slice())
+        else {
+            return Ok(Err(
+                "visibility bridge reconstruction requires a direct superclass",
+            ));
+        };
+        if target.is_interface_reference()
+            || direct_super_class == b"java/lang/Object"
+            || direct_super_class == class_name
+            || target.raw_owner().0.as_slice() != direct_super_class
+        {
+            return Ok(Err(
+                "visibility bridge invokespecial must target the direct superclass",
+            ));
+        }
+        if internal_package(class_name) != internal_package(direct_super_class) {
+            return Ok(Err(
+                "visibility bridge direct superclass must belong to the same package",
+            ));
+        }
+        if member.name.0.as_slice() == b"<init>"
+            || member.name.0.as_slice() == b"<clinit>"
+            || target.raw_name().0.as_slice() != member.name.0.as_slice()
+            || target.raw_descriptor().0.as_slice() != member.descriptor.0.as_slice()
+            || !candidate.parameter_casts.is_empty()
+            || candidate.cast_bci.is_some()
+        {
+            return Ok(Err(
+                "visibility bridge must forward identical name and descriptor with no casts",
+            ));
+        }
+        let Some((bridge_parameters, _)) = method_descriptor_parts(&member.descriptor.0) else {
+            return Ok(Err(
+                "the bridge descriptor is not a complete method descriptor",
+            ));
+        };
+        for other in &facts.methods {
+            if other.name.raw().0 != member.name.0 {
+                continue;
+            }
+            if other.descriptor.raw().0 == member.descriptor.0 {
+                continue;
+            }
+            let Some((other_parameters, _)) = method_descriptor_parts(&other.descriptor.raw().0)
+            else {
+                return Ok(Err(
+                    "a same-name method on this class has an unreadable descriptor",
+                ));
+            };
+            if other_parameters == bridge_parameters {
+                return Ok(Err(
+                    "this class declares another method with the same name and parameter types",
+                ));
+            }
+        }
+        return Ok(Ok(ProvedBridgeTarget::VisibilityCandidate {
+            direct_super_class,
+            bridge_header,
+            call_bci,
+        }));
     }
     if target.kind() != jarde_java::facts::InvokeKind::Virtual {
         return Ok(Err(
@@ -8316,6 +9233,7 @@ pub fn prove_bridge_source_target<'a>(
     // previously proved covariant form), or a subtype the snapshot's own class files prove by
     // their header chain — a covariant override of an interface-typed contract. A chain the
     // walk cannot reach stays refused exactly as before.
+    let mut header = header;
     let proved_return = if bridge_return == target_return {
         parameter_cast_form
     } else if bridge_return == b"Ljava/lang/Object;" {
@@ -8325,14 +9243,34 @@ pub fn prove_bridge_source_target<'a>(
             internal_reference_name(target_return),
             internal_reference_name(bridge_return),
         ) {
-            (Some(source_class), Some(bridge_class)) => snapshot_header_chain_widens_with(
-                source_class,
-                bridge_class,
-                initiating_loader.clone(),
-                SNAPSHOT_HIERARCHY_WALK_DEPTH,
-                budget,
-                header,
-            )?,
+            (Some(source_class), Some(bridge_class)) => {
+                if snapshot_header_chain_widens_with(
+                    source_class,
+                    bridge_class,
+                    initiating_loader.clone(),
+                    SNAPSHOT_HIERARCHY_WALK_DEPTH,
+                    budget,
+                    &mut header,
+                )? {
+                    true
+                } else if header(initiating_loader, source_class, budget)?.is_none()
+                    && header(initiating_loader, bridge_class, budget)?.is_none()
+                {
+                    match (
+                        jarde_java::names::source_class_name(&JvmBytes(source_class.to_vec())),
+                        jarde_java::names::source_class_name(&JvmBytes(bridge_class.to_vec())),
+                    ) {
+                        (Some(src), Some(dst)) => {
+                            jarde_java::assignability::reference_intrinsically_assignable(
+                                &src, &dst,
+                            )
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            }
             _ => false,
         }
     };
@@ -8371,11 +9309,12 @@ pub fn prove_bridge_source_target<'a>(
         ));
     }
     if source_flags & ACC_BRIDGE != 0
-        // The hidden member must never out-view the source override that replaces it: a
-        // public bridge whose source is not public would take a wider call surface with it.
-        // (flags here are the bridge's own; a package-private bridge beside a package-private
-        // source is the shape javac itself writes for a package-private contract.)
+        // The hidden member must never out-view the source override that replaces it:
+        // `public` bridge -> `public` target; `protected` bridge -> `public | protected` target;
+        // package-private bridge -> `public | protected | package-private` target.
+        || (source_flags & ACC_PUBLIC != 0 && source_flags & ACC_PROTECTED != 0)
         || (flags & ACC_PUBLIC != 0 && source_flags & ACC_PUBLIC == 0)
+        || (flags & ACC_PROTECTED != 0 && source_flags & (ACC_PUBLIC | ACC_PROTECTED) == 0)
         || source_flags & (ACC_PRIVATE | ACC_STATIC | ACC_ABSTRACT | ACC_NATIVE) != 0
         || source_flags & ACC_SYNTHETIC != 0
         || !source.2
@@ -8384,26 +9323,38 @@ pub fn prove_bridge_source_target<'a>(
             "the unique target is not a spellable, concrete public source method",
         ));
     }
-    if source_header
-        .attributes
-        .iter()
-        .any(|attribute| attribute.name.raw().0.as_slice() != b"Code")
-        || source_header
-            .attributes
-            .iter()
-            .filter(|attribute| attribute.name.raw().0.as_slice() == b"Code")
-            .count()
-            != 1
-    {
+    if !method_attributes_well_formed(
+        &source_header.attributes,
+        is_reconstructible_bridge_target_attribute,
+    ) {
         return Ok(Err(
             "the source method metadata could be copied to an elided bridge and is not proved reconstructible",
+        ));
+    }
+    if !verify_bridge_non_exception_metadata(
+        class_bytes,
+        bridge_header,
+        &member.descriptor.0,
+        class_bytes,
+        source_header,
+        true,
+        budget,
+    )? {
+        return Ok(Err(
+            "the bridge declares method metadata whose source copying is unproved",
         ));
     }
     let complete_source = complete_body(source.3);
     if !complete_source {
         return Ok(Err("the unique source method did not recover completely"));
     }
-    Ok(Ok((source.0, parameter_cast_form, call_bci)))
+    Ok(Ok(ProvedBridgeTarget::SameClass {
+        source: source.0,
+        bridge_header,
+        source_header,
+        parameter_cast_form,
+        call_bci,
+    }))
 }
 
 /// The exact erased Java SE 8 member, only after the caller proved clean platform absence.
@@ -8462,11 +9413,12 @@ pub fn prove_bridge_source_contract(
 /// Proves which same-run bridge methods may be omitted from the source projection.
 ///
 /// The class-file policy and its refusal vocabulary live here. The caller supplies only the
-/// selected header and real resolver operations owned by the facade; those callbacks merge the
-/// resolver's execution into the request before returning. `state` lets those separate callbacks
-/// share the facade's existing read cache and execution accumulator without this layer owning them.
+/// selected header, class-byte read, and real resolver operations owned by the facade; those
+/// callbacks merge the resolver's execution into the request before returning. `state` lets those
+/// separate callbacks share the facade's existing read cache and execution accumulator without
+/// this layer owning them.
 #[allow(clippy::too_many_arguments)]
-pub fn prove_class_source_bridges<'a, S>(
+pub(crate) fn prove_class_source_bridges<'a, S>(
     class_bytes: &[u8],
     facts: &ClassMemberFacts,
     definition: &PhysicalDefinitionId,
@@ -8493,6 +9445,11 @@ pub fn prove_class_source_bridges<'a, S>(
         &[u8],
         &mut Budget,
     ) -> Result<Option<ReferenceClassHeader>>,
+    mut read_class: impl FnMut(
+        &mut S,
+        &PhysicalDefinitionId,
+        &mut Budget,
+    ) -> Result<Option<(Vec<u8>, ClassMemberFacts)>>,
     mut resolve: impl FnMut(
         &mut S,
         &PhysicalMethodId,
@@ -8501,20 +9458,25 @@ pub fn prove_class_source_bridges<'a, S>(
         &mut Budget,
     ) -> Result<jarde_jvm::resolver::ResolutionReport>,
     mut stopped: impl FnMut(&mut S, &Error, &mut Budget),
-) -> Vec<crate::bridge::ClassSourceBridgeProof> {
+) -> Vec<crate::class_unit::channels::synthetic_hide::EvaluatedClassSourceBridge> {
     let class_name = facts.this_class.raw().0.as_slice();
     let mut proofs = Vec::new();
     for candidate in candidates {
         let Some(member) = candidate.member.as_ref() else {
             continue;
         };
-        let refuse = |reason: &str| crate::bridge::ClassSourceBridgeProof {
-            member: member.clone(),
-            target: None,
-            call_bci: candidate.call_bci,
-            admitted: false,
-            projected: false,
-            refusal: Some(reason.to_owned()),
+        let refuse = |reason: &str| {
+            crate::class_unit::channels::synthetic_hide::EvaluatedClassSourceBridge {
+                proof: crate::bridge::ClassSourceBridgeProof {
+                    member: member.clone(),
+                    target: None,
+                    call_bci: candidate.call_bci,
+                    admitted: false,
+                    projected: false,
+                    refusal: Some(reason.to_owned()),
+                },
+                detail: None,
+            }
         };
         let source_target = prove_bridge_source_target(
             class_bytes,
@@ -8526,7 +9488,7 @@ pub fn prove_class_source_bridges<'a, S>(
             budget,
             |loader, owner, budget| header(state, loader, owner, budget),
         );
-        let (source, parameter_cast_form, call_bci) = match source_target {
+        let proved_target = match source_target {
             Ok(Ok(target)) => target,
             Ok(Err(reason)) => {
                 proofs.push(refuse(reason));
@@ -8541,8 +9503,297 @@ pub fn prove_class_source_bridges<'a, S>(
                 return proofs;
             }
         };
+        if let ProvedBridgeTarget::VisibilityCandidate {
+            direct_super_class,
+            bridge_header,
+            call_bci,
+        } = proved_target
+        {
+            const ACC_PROTECTED: u16 = 0x0004;
+            const ACC_FINAL: u16 = 0x0010;
+            const ACC_BRIDGE: u16 = 0x0040;
+            if single_class {
+                proofs.push(refuse(
+                    "a direct parent or interface needed for the erased method is unresolved",
+                ));
+                continue;
+            }
+            let direct_super_header = match header(
+                state,
+                initiating_loader,
+                direct_super_class,
+                budget,
+            ) {
+                Ok(Some(direct_super_header)) => direct_super_header,
+                Ok(None) => {
+                    proofs.push(refuse(
+                        "a direct parent or interface needed for the erased method is unresolved",
+                    ));
+                    continue;
+                }
+                Err(error) => {
+                    stopped(state, &error, budget);
+                    proofs.clear();
+                    proofs.push(refuse(
+                            "reading the direct superclass header stopped before proving visibility bridge",
+                        ));
+                    return proofs;
+                }
+            };
+            if &direct_super_header.definition == definition {
+                proofs.push(refuse(
+                    "the existing resolver traversed back into this prepared class; admission is refused",
+                ));
+                continue;
+            }
+            if direct_super_header.flags & ACC_PUBLIC != 0
+                || direct_super_header.flags & ACC_INTERFACE != 0
+            {
+                proofs.push(refuse(
+                    "visibility bridge direct superclass must be a non-public class",
+                ));
+                continue;
+            }
+            let resolution = match resolve(
+                state,
+                member,
+                direct_super_class,
+                ReferenceUse::InvokeSpecial,
+                budget,
+            ) {
+                Ok(resolution) => resolution,
+                Err(error) => {
+                    stopped(state, &error, budget);
+                    proofs.clear();
+                    proofs.push(refuse(
+                        "resolution of the direct superclass method stopped before proving visibility bridge",
+                    ));
+                    return proofs;
+                }
+            };
+            if !matches!(&resolution.execution, ExecutionReport::Complete { .. }) {
+                proofs.clear();
+                proofs.push(refuse(
+                    "resolution of the direct superclass method stopped before proving visibility bridge",
+                ));
+                return proofs;
+            }
+            let reloaded_current = resolution.reads.iter().any(|read| {
+                &read.definition == definition
+                    && read.reason != jarde_jvm::resolver::ReadReason::MemberOwner
+            });
+            if reloaded_current {
+                proofs.push(refuse(
+                    "the existing resolver traversed back into this prepared class; admission is refused",
+                ));
+                continue;
+            }
+            let resolved = if resolution.state == Some(ResolutionState::Resolved)
+                && resolution.unresolved_dependencies.is_empty()
+                && !resolution
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code == "resolution_access_not_checked")
+            {
+                resolution.resolved.as_ref().filter(|resolved| {
+                    matches!(
+                        &resolved.member,
+                        jarde_reader::model::SymbolRef::Method { name, descriptor, .. }
+                            if name.0.as_slice() == member.name.0.as_slice()
+                                && descriptor.0.as_slice() == member.descriptor.0.as_slice()
+                    ) && resolution
+                        .reads
+                        .iter()
+                        .any(|read| read.definition == resolved.definition)
+                })
+            } else {
+                None
+            };
+            let Some(resolved) = resolved else {
+                let reason = if resolution.state == Some(ResolutionState::UnresolvedDependency)
+                    || resolution.state == Some(ResolutionState::Missing)
+                    || resolution.state == Some(ResolutionState::Ambiguous)
+                    || !resolution.unresolved_dependencies.is_empty()
+                {
+                    "a direct parent or interface needed for the erased method is unresolved"
+                } else {
+                    "no resolved direct superclass method backs the visibility bridge"
+                };
+                proofs.push(refuse(reason));
+                continue;
+            };
+            let declaring_super_owner = match &resolved.member {
+                jarde_reader::model::SymbolRef::Method { owner, .. } => owner.clone(),
+                _ => {
+                    proofs.push(refuse(
+                        "resolved visibility bridge target is not a method symbol",
+                    ));
+                    continue;
+                }
+            };
+            let (super_bytes, super_facts) = match read_class(state, &resolved.definition, budget) {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
+                    proofs.push(refuse(
+                        "resolved visibility bridge superclass bytes could not be read",
+                    ));
+                    continue;
+                }
+                Err(error) => {
+                    stopped(state, &error, budget);
+                    proofs.clear();
+                    proofs.push(refuse(
+                        "reading resolved superclass bytes stopped before proving visibility bridge",
+                    ));
+                    return proofs;
+                }
+            };
+            if super_facts.stopped_at.is_some()
+                || super_facts.access_flags & ACC_INTERFACE != 0
+                || super_facts.this_class.raw().0 != declaring_super_owner.0
+            {
+                proofs.push(refuse(
+                    "resolved visibility bridge owner is not a complete non-interface superclass",
+                ));
+                continue;
+            }
+            let matching_super_headers: Vec<_> = super_facts
+                .methods
+                .iter()
+                .filter(|method_header| {
+                    method_header.name.raw().0 == member.name.0
+                        && method_header.descriptor.raw().0 == member.descriptor.0
+                })
+                .collect();
+            let [super_header] = matching_super_headers.as_slice() else {
+                proofs.push(refuse(
+                    "resolved superclass method header is missing or ambiguous",
+                ));
+                continue;
+            };
+            let super_flags = super_header.access_flags;
+            if super_flags & ACC_PUBLIC == 0
+                || super_flags
+                    & (ACC_PRIVATE
+                        | ACC_PROTECTED
+                        | ACC_STATIC
+                        | ACC_FINAL
+                        | ACC_ABSTRACT
+                        | ACC_BRIDGE
+                        | ACC_SYNTHETIC)
+                    != 0
+            {
+                proofs.push(refuse(
+                    "resolved superclass method is not an inheritable concrete public instance method",
+                ));
+                continue;
+            }
+            let bridge_exceptions = match read_method_exceptions(class_bytes, bridge_header, budget)
+            {
+                Ok(Ok(exceptions)) => exceptions,
+                Ok(Err(reason)) => {
+                    proofs.push(refuse(reason));
+                    continue;
+                }
+                Err(error) => {
+                    stopped(state, &error, budget);
+                    proofs.clear();
+                    proofs.push(refuse(
+                        "the bridge Exceptions metadata check stopped before completing",
+                    ));
+                    return proofs;
+                }
+            };
+            let super_exceptions = match read_method_exceptions(&super_bytes, super_header, budget)
+            {
+                Ok(Ok(exceptions)) => exceptions,
+                Ok(Err(reason)) => {
+                    proofs.push(refuse(reason));
+                    continue;
+                }
+                Err(error) => {
+                    stopped(state, &error, budget);
+                    proofs.clear();
+                    proofs.push(refuse(
+                        "the superclass Exceptions metadata check stopped before completing",
+                    ));
+                    return proofs;
+                }
+            };
+            if bridge_exceptions != super_exceptions {
+                proofs.push(refuse(
+                    "the bridge declares method metadata whose source copying is unproved",
+                ));
+                continue;
+            }
+            match verify_bridge_non_exception_metadata(
+                class_bytes,
+                bridge_header,
+                &member.descriptor.0,
+                &super_bytes,
+                super_header,
+                false,
+                budget,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    proofs.push(refuse(
+                        "the bridge declares method metadata whose source copying is unproved",
+                    ));
+                    continue;
+                }
+                Err(error) => {
+                    stopped(state, &error, budget);
+                    proofs.clear();
+                    proofs.push(refuse(
+                        "the visibility bridge metadata check stopped before completing",
+                    ));
+                    return proofs;
+                }
+            }
+            proofs.push(
+                crate::class_unit::channels::synthetic_hide::EvaluatedClassSourceBridge {
+                    proof: crate::bridge::ClassSourceBridgeProof {
+                        member: member.clone(),
+                        target: Some(PhysicalMethodId {
+                            owner: resolved.definition.clone(),
+                            name: member.name.clone(),
+                            descriptor: member.descriptor.clone(),
+                        }),
+                        call_bci: Some(call_bci),
+                        admitted: true,
+                        projected: false,
+                        refusal: None,
+                    },
+                    detail: Some(
+                        crate::class_unit::channels::synthetic_hide::AdmittedBridgeDetail {
+                            kind:
+                                crate::class_unit::channels::synthetic_hide::BridgeForwardKind::VisibilityForward {
+                                    direct_super_owner: JvmBytes(direct_super_class.to_vec()),
+                                    declaring_super_owner,
+                                },
+                            parameter_cast_types: Vec::new(),
+                            bridge_exceptions,
+                        },
+                    ),
+                },
+            );
+            continue;
+        }
+        let ProvedBridgeTarget::SameClass {
+            source,
+            bridge_header,
+            source_header,
+            parameter_cast_form,
+            call_bci,
+        } = proved_target
+        else {
+            unreachable!("VisibilityCandidate handled above");
+        };
         let mut inherited = false;
         let mut inherited_owner: Option<(JvmBytes, ReferenceUse)> = None;
+        let mut resolved_contract: Option<jarde_jvm::resolver::ResolvedMemberRef> = None;
+        let mut resolved_index = 0usize;
         let mut saw_unresolved = false;
         let mut reloaded_current = false;
         let mut stopped_resolution = false;
@@ -8554,7 +9805,8 @@ pub fn prove_class_source_bridges<'a, S>(
         if let Some(super_class) = &facts.super_class {
             direct_supers.push((super_class.raw().clone(), ReferenceUse::InvokeVirtual));
         }
-        for (owner, use_kind) in direct_supers {
+        for (index, (owner, use_kind)) in direct_supers.iter().enumerate() {
+            let use_kind = *use_kind;
             if owner.0.as_slice() == class_name {
                 saw_unresolved = true;
                 continue;
@@ -8599,10 +9851,11 @@ pub fn prove_class_source_bridges<'a, S>(
                     && provided.environment_problems.is_empty()
                     && provided.unresolved_dependencies.is_empty()
                     && provided.candidates.is_empty()
-                    && bridge_platform_contract_member(&owner, member, use_kind)
+                    && bridge_platform_contract_member(owner, member, use_kind)
                 {
                     inherited = true;
                     inherited_owner = Some((owner.clone(), use_kind));
+                    resolved_index = index;
                     break;
                 }
             }
@@ -8631,7 +9884,7 @@ pub fn prove_class_source_bridges<'a, S>(
                     .iter()
                     .any(|diagnostic| diagnostic.code == "resolution_access_not_checked")
                 && !reloaded_current
-                && resolution.resolved.as_ref().is_some_and(|resolved| {
+                && let Some(resolved) = resolution.resolved.as_ref().filter(|resolved| {
                     matches!(
                         &resolved.member,
                         jarde_reader::model::SymbolRef::Method { name, descriptor, .. }
@@ -8645,6 +9898,8 @@ pub fn prove_class_source_bridges<'a, S>(
             {
                 inherited = true;
                 inherited_owner = Some((owner.clone(), use_kind));
+                resolved_contract = Some(resolved.clone());
+                resolved_index = index;
                 break;
             }
             if resolution.state == Some(ResolutionState::UnresolvedDependency)
@@ -8673,6 +9928,182 @@ pub fn prove_class_source_bridges<'a, S>(
             proofs.push(refuse(reason));
             continue;
         }
+        let bridge_exceptions = match read_method_exceptions(class_bytes, bridge_header, budget) {
+            Ok(Ok(exceptions)) => exceptions,
+            Ok(Err(reason)) => {
+                proofs.push(refuse(reason));
+                continue;
+            }
+            Err(error) => {
+                stopped(state, &error, budget);
+                proofs.clear();
+                proofs.push(refuse(
+                    "the bridge Exceptions metadata check stopped before completing",
+                ));
+                return proofs;
+            }
+        };
+        let mut extra_contract_owners: Vec<JvmBytes> = Vec::new();
+        if !bridge_exceptions.is_empty() {
+            let target_exceptions = match read_method_exceptions(class_bytes, source_header, budget)
+            {
+                Ok(Ok(exceptions)) => exceptions,
+                Ok(Err(reason)) => {
+                    proofs.push(refuse(reason));
+                    continue;
+                }
+                Err(error) => {
+                    stopped(state, &error, budget);
+                    proofs.clear();
+                    proofs.push(refuse(
+                        "the target Exceptions metadata check stopped before completing",
+                    ));
+                    return proofs;
+                }
+            };
+            let mut uncovered: Vec<&JvmBytes> = bridge_exceptions
+                .iter()
+                .filter(|ex| !target_exceptions.contains(ex))
+                .collect();
+            if !uncovered.is_empty() {
+                let mut contract_exceptions_for =
+                    |resolved: &jarde_jvm::resolver::ResolvedMemberRef,
+                     state: &mut S,
+                     budget: &mut Budget|
+                     -> Result<Option<Vec<JvmBytes>>> {
+                        let Some((contract_bytes, contract_facts)) =
+                            read_class(state, &resolved.definition, budget)?
+                        else {
+                            return Ok(None);
+                        };
+                        if contract_facts.stopped_at.is_some() {
+                            return Ok(None);
+                        }
+                        let matching_headers: Vec<_> = contract_facts
+                            .methods
+                            .iter()
+                            .filter(|method_header| {
+                                method_header.name.raw().0 == member.name.0
+                                    && method_header.descriptor.raw().0 == member.descriptor.0
+                            })
+                            .collect();
+                        let [contract_header] = matching_headers.as_slice() else {
+                            return Ok(None);
+                        };
+                        match read_method_exceptions(&contract_bytes, contract_header, budget)? {
+                            Ok(exceptions) => Ok(Some(exceptions)),
+                            Err(_) => Ok(None),
+                        }
+                    };
+                if let Some(resolved) = resolved_contract.as_ref() {
+                    match contract_exceptions_for(resolved, state, budget) {
+                        Ok(Some(contract_exceptions)) => {
+                            uncovered.retain(|ex| !contract_exceptions.contains(ex));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            stopped(state, &error, budget);
+                            proofs.clear();
+                            proofs.push(refuse(
+                                "reading inherited contract Exceptions stopped before completing",
+                            ));
+                            return proofs;
+                        }
+                    }
+                }
+                if !uncovered.is_empty() && !single_class {
+                    let mut stopped_extra = false;
+                    for (owner, use_kind) in direct_supers.iter().skip(resolved_index + 1) {
+                        let use_kind = *use_kind;
+                        if owner.0.as_slice() == class_name
+                            || (use_kind == ReferenceUse::InvokeVirtual
+                                && owner.0.as_slice() == b"java/lang/Object")
+                        {
+                            continue;
+                        }
+                        let resolution = match resolve(state, member, &owner.0, use_kind, budget) {
+                            Ok(resolution) => resolution,
+                            Err(error) => {
+                                stopped(state, &error, budget);
+                                stopped_extra = true;
+                                break;
+                            }
+                        };
+                        if !matches!(&resolution.execution, ExecutionReport::Complete { .. }) {
+                            stopped_extra = true;
+                            break;
+                        }
+                        let reloaded = resolution.reads.iter().any(|read| {
+                            &read.definition == definition
+                                && read.reason != jarde_jvm::resolver::ReadReason::MemberOwner
+                        });
+                        if reloaded {
+                            continue;
+                        }
+                        if resolution.state == Some(ResolutionState::Resolved)
+                            && resolution.unresolved_dependencies.is_empty()
+                            && !resolution
+                                .diagnostics
+                                .iter()
+                                .any(|diagnostic| diagnostic.code == "resolution_access_not_checked")
+                            && let Some(resolved) = resolution.resolved.as_ref().filter(|resolved| {
+                                matches!(
+                                    &resolved.member,
+                                    jarde_reader::model::SymbolRef::Method { name, descriptor, .. }
+                                        if name.0.as_slice() == member.name.0.as_slice()
+                                            && descriptor.0.as_slice() == member.descriptor.0.as_slice()
+                                ) && resolution
+                                    .reads
+                                    .iter()
+                                    .any(|read| read.definition == resolved.definition)
+                            })
+                        {
+                            match contract_exceptions_for(resolved, state, budget) {
+                                Ok(Some(contract_exceptions)) => {
+                                    let before = uncovered.len();
+                                    uncovered.retain(|ex| !contract_exceptions.contains(ex));
+                                    if uncovered.len() < before {
+                                        if !extra_contract_owners.contains(owner) {
+                                            extra_contract_owners.push(owner.clone());
+                                        }
+                                        if let jarde_reader::model::SymbolRef::Method {
+                                            owner: declaring_owner,
+                                            ..
+                                        } = &resolved.member
+                                            && !extra_contract_owners.contains(declaring_owner)
+                                        {
+                                            extra_contract_owners.push(declaring_owner.clone());
+                                        }
+                                    }
+                                    if uncovered.is_empty() {
+                                        break;
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    stopped(state, &error, budget);
+                                    stopped_extra = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if stopped_extra {
+                        proofs.clear();
+                        proofs.push(refuse(
+                            "reading inherited contract Exceptions stopped before completing",
+                        ));
+                        return proofs;
+                    }
+                }
+                if !uncovered.is_empty() {
+                    proofs.push(refuse(
+                        "the bridge declares method metadata whose source copying is unproved",
+                    ));
+                    continue;
+                }
+            }
+        }
         match prove_bridge_source_contract(
             class_bytes,
             facts,
@@ -8698,14 +10129,50 @@ pub fn prove_class_source_bridges<'a, S>(
                 return proofs;
             }
         }
-        proofs.push(crate::bridge::ClassSourceBridgeProof {
-            member: member.clone(),
-            target: Some(source.clone()),
-            call_bci: Some(call_bci),
-            admitted: true,
-            projected: false,
-            refusal: None,
-        });
+        let mut inherited_contract_owners = Vec::new();
+        if let Some((owner, _)) = &inherited_owner {
+            inherited_contract_owners.push(owner.clone());
+        }
+        if let Some(resolved) = &resolved_contract
+            && let jarde_reader::model::SymbolRef::Method {
+                owner: declaring_owner,
+                ..
+            } = &resolved.member
+            && !inherited_contract_owners.contains(declaring_owner)
+        {
+            inherited_contract_owners.push(declaring_owner.clone());
+        }
+        for owner in extra_contract_owners {
+            if !inherited_contract_owners.contains(&owner) {
+                inherited_contract_owners.push(owner);
+            }
+        }
+        proofs.push(
+            crate::class_unit::channels::synthetic_hide::EvaluatedClassSourceBridge {
+                proof: crate::bridge::ClassSourceBridgeProof {
+                    member: member.clone(),
+                    target: Some(source.clone()),
+                    call_bci: Some(call_bci),
+                    admitted: true,
+                    projected: false,
+                    refusal: None,
+                },
+                detail: Some(
+                    crate::class_unit::channels::synthetic_hide::AdmittedBridgeDetail {
+                        kind:
+                            crate::class_unit::channels::synthetic_hide::BridgeForwardKind::SameClassForward {
+                                inherited_contract_owners,
+                            },
+                        parameter_cast_types: candidate
+                            .parameter_casts
+                            .iter()
+                            .map(|cast| cast.ty.clone())
+                            .collect(),
+                        bridge_exceptions,
+                    },
+                ),
+            },
+        );
     }
     proofs
 }
@@ -9580,6 +11047,44 @@ pub fn prove_enum_string_constructor_candidate(
     })
 }
 
+fn prove_enum_body_values_array_slice(
+    instructions: &[EnumCodeInstruction],
+    start: usize,
+    owner: &[u8],
+    constants: &[PendingEnumConstantBodyConstant],
+    refused: impl Fn() -> String,
+) -> std::result::Result<Vec<u32>, String> {
+    let array_len = 2 + constants.len() * 4;
+    if instructions.len() < start + array_len {
+        return Err(refused());
+    }
+    if !int_constant_at(instructions, start, constants.len() as i32)
+        || !matches!(&instructions[start + 1].reference,
+            Some(EnumCodeReference::Class(actual))
+                if instructions[start + 1].opcode == 0xbd && actual == owner)
+    {
+        return Err(refused());
+    }
+    let mut field_read_bcis = Vec::with_capacity(constants.len());
+    for (ordinal, constant) in constants.iter().enumerate() {
+        let elem = start + 2 + ordinal * 4;
+        if instructions[elem].opcode != 0x59
+            || !int_constant_at(instructions, elem + 1, ordinal as i32)
+            || !matches!(&instructions[elem + 2].reference,
+                Some(EnumCodeReference::Field { owner: field_owner, name, descriptor })
+                    if instructions[elem + 2].opcode == 0xb2
+                        && field_owner == owner
+                        && name == &constant.field_name
+                        && descriptor == &[b"L".as_slice(), owner, b";"].concat())
+            || instructions[elem + 3].opcode != 0x53
+        {
+            return Err(refused());
+        }
+        field_read_bcis.push(instructions[elem + 2].bci);
+    }
+    Ok(field_read_bcis)
+}
+
 fn prove_enum_body_values_factory(
     code: &EnumMethodCodeCandidate,
     owner: &[u8],
@@ -9602,30 +11107,10 @@ fn prove_enum_body_values_factory(
             .checked_add(instruction.width)
             .ok_or_else(refused)?;
     }
-    if !int_constant_at(instructions, 0, constants.len() as i32)
-        || !matches!(&instructions[1].reference,
-            Some(EnumCodeReference::Class(actual))
-                if instructions[1].opcode == 0xbd && actual == owner)
-        || instructions[expected_length - 1].opcode != 0xb0
-    {
+    let field_read_bcis =
+        prove_enum_body_values_array_slice(instructions, 0, owner, constants, refused)?;
+    if instructions[expected_length - 1].opcode != 0xb0 {
         return Err(refused());
-    }
-    let mut field_read_bcis = Vec::with_capacity(constants.len());
-    for (ordinal, constant) in constants.iter().enumerate() {
-        let start = 2 + ordinal * 4;
-        if instructions[start].opcode != 0x59
-            || !int_constant_at(instructions, start + 1, ordinal as i32)
-            || !matches!(&instructions[start + 2].reference,
-                Some(EnumCodeReference::Field { owner: field_owner, name, descriptor })
-                    if instructions[start + 2].opcode == 0xb2
-                        && field_owner == owner
-                        && name == &constant.field_name
-                        && descriptor == &[b"L".as_slice(), owner, b";"].concat())
-            || instructions[start + 3].opcode != 0x53
-        {
-            return Err(refused());
-        }
-        field_read_bcis.push(instructions[start + 2].bci);
     }
     Ok(field_read_bcis)
 }
@@ -9740,25 +11225,40 @@ pub fn prove_enum_body_initializer_prefix(
         source_arguments.push(arguments);
         cursor += width;
     }
-    let factory_call = instructions.get(cursor).ok_or_else(refused)?;
     let values_descriptor = [b"()[L".as_slice(), owner, b";"].concat();
-    if !matches!(&factory_call.reference,
-        Some(EnumCodeReference::Method { owner: actual_owner, name, descriptor, interface: false })
-            if factory_call.opcode == 0xb8 && actual_owner == owner && name == b"$values"
-                && descriptor == &values_descriptor)
-        || !field(
-            instructions.get(cursor + 1),
-            &values_field.name,
-            &values_field.descriptor,
-        )
+    let (values_factory_element_bcis, values_factory_call_bci, store_index) = if let Some(factory) =
+        factory
     {
+        let factory_call = instructions.get(cursor).ok_or_else(refused)?;
+        if !matches!(&factory_call.reference,
+                Some(EnumCodeReference::Method { owner: actual_owner, name, descriptor, interface: false })
+                    if factory_call.opcode == 0xb8 && actual_owner == owner && name == b"$values"
+                        && descriptor == &values_descriptor)
+        {
+            return Err(refused());
+        }
+        let element_bcis = prove_enum_body_values_factory(factory, owner, constants)?;
+        (element_bcis, factory_call.bci, cursor + 1)
+    } else {
+        let array_start = instructions.get(cursor).ok_or_else(refused)?;
+        let element_bcis =
+            prove_enum_body_values_array_slice(instructions, cursor, owner, constants, refused)?;
+        (
+            element_bcis,
+            array_start.bci,
+            cursor + 2 + constants.len() * 4,
+        )
+    };
+    if !field(
+        instructions.get(store_index),
+        &values_field.name,
+        &values_field.descriptor,
+    ) {
         return Err(refused());
     }
-    let store = &instructions[cursor + 1];
+    let store = &instructions[store_index];
     let prefix_end_bci = store.bci.checked_add(store.width).ok_or_else(refused)?;
-    let factory = factory.ok_or_else(|| "the same-run $values() Code is absent".to_owned())?;
-    let values_factory_element_bcis = prove_enum_body_values_factory(factory, owner, constants)?;
-    let suffix = instructions.get(cursor + 2..).ok_or_else(refused)?;
+    let suffix = instructions.get(store_index + 1..).ok_or_else(refused)?;
     if !matches!(suffix.last(), Some(last) if plain(Some(last), 0xb1))
         || suffix.iter().any(|instruction| {
             // A transfer back into the prefix (or an early exit) would invalidate its
@@ -9781,11 +11281,29 @@ pub fn prove_enum_body_initializer_prefix(
     Ok(PendingEnumConstantBodyInitializerPrefix {
         constant_field_write_bcis: field_write_bcis,
         values_factory_element_bcis,
-        values_factory_call_bci: factory_call.bci,
+        values_factory_call_bci,
         values_field_write_bci: store.bci,
         prefix_end_bci,
         source_arguments,
     })
+}
+
+/// How constant-specific anonymous enum subclasses invoke the parent enum's private constructor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EnumConstantCtorAccess {
+    /// Pre-JEP 181 synthetic access bridge constructor `<init>(..., Marker)` forwarding to the
+    /// parent's `private <init>(...)`.
+    SyntheticBridge {
+        bridge_table_index: u64,
+        bridge_descriptor: Vec<u8>,
+        marker_owner: Vec<u8>,
+    },
+    /// JEP 181 Nestmate direct private constructor call (`major >= 55`), verified by JVMS §5.4.4
+    /// nest reciprocity in the facade.
+    NestmateDirectPrivate {
+        private_table_index: u64,
+        private_descriptor: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -9798,6 +11316,8 @@ pub struct PendingEnumConstantBodyGroupShape {
     /// inherits its required body signature instead of declaring it itself.
     pub interface_methods: Vec<PendingEnumConstantBodyMember>,
     pub constructors: Vec<PendingEnumConstantBodyMember>,
+    /// How constant-body subclasses access the parent enum's private constructor.
+    pub ctor_access: EnumConstantCtorAccess,
     /// The private constructor reaches java/lang/Enum unchanged; the optional synthetic
     /// access constructor reaches that private constructor unchanged and ignores its marker.
     pub constructor_chain: std::result::Result<Vec<PendingEnumConstructorEdge>, String>,
@@ -9877,16 +11397,7 @@ pub fn prove_enum_constant_body_group<'a, M: 'a, F: 'a, R: 'a, C>(
         Option<&std::sync::Arc<[M]>>,
     ) -> C,
     budget: &mut Budget,
-) -> Result<
-    std::result::Result<
-        (
-            Vec<C>,
-            Option<String>,
-            Option<ProvedEnumUserConstructorTail>,
-        ),
-        String,
-    >,
-> {
+) -> Result<ProvedEnumBodyGroupOutcome<C>> {
     let refuse = |reason: &str| Err(reason.to_owned());
     let Some(shape) = relations.first().map(|relation| relation_facts(relation).0) else {
         return Ok(refuse("the body group has no selected child"));
@@ -9906,7 +11417,7 @@ pub fn prove_enum_constant_body_group<'a, M: 'a, F: 'a, R: 'a, C>(
         ));
     };
     if shape.constants.is_empty()
-        || shape.implicit_members.len() != 6
+        || !matches!(shape.implicit_members.len(), 5 | 6)
         || chain.is_empty()
         || prefix.constant_field_write_bcis.len() != shape.constants.len()
         || prefix.source_arguments.len() != shape.constants.len()
@@ -9916,14 +11427,21 @@ pub fn prove_enum_constant_body_group<'a, M: 'a, F: 'a, R: 'a, C>(
     {
         return Ok(refuse("the pending constant-body group is incomplete"));
     }
-    // The two fixed two-constant slices keep their proven scope; the mixed group covers the
-    // remaining shapes where every constant carries its proved arbitrary user tail.
+    // The fixed two-constant single-String interface slice keeps its proven scope; zero-argument
+    // constant-body groups accept any non-empty constant list, and the arbitrary-tail group covers
+    // remaining shapes where every constant carries its proved user constructor tail.
     let string_arguments = shape.constants.len() == 2
+        && shape.enum_access_flags & 0x0400 != 0
+        && shape.interface_methods.len() == 1
+        && !shape
+            .constants
+            .iter()
+            .any(|constant| constant.allocation_owner == owner)
         && shape.constants.iter().all(|constant| {
             constant.source_parameters.len() == 1
                 && constant.constructor_descriptor == b"(Ljava/lang/String;ILjava/lang/String;)V"
         });
-    let zero_arguments = shape.constants.len() == 2
+    let zero_arguments = !shape.constants.is_empty()
         && shape.constants.iter().all(|constant| {
             constant.source_parameters.is_empty()
                 && constant.constructor_descriptor == b"(Ljava/lang/String;I)V"
@@ -9937,18 +11455,6 @@ pub fn prove_enum_constant_body_group<'a, M: 'a, F: 'a, R: 'a, C>(
     if !string_arguments && !zero_arguments && !arbitrary {
         return Ok(refuse(
             "the constants do not share one supported constructor shape",
-        ));
-    }
-    if string_arguments
-        && (shape.enum_access_flags & 0x0400 == 0
-            || shape.interface_methods.len() != 1
-            || shape
-                .constants
-                .iter()
-                .any(|constant| constant.allocation_owner == owner))
-    {
-        return Ok(refuse(
-            "the String-argument slice requires two abstract-enum anonymous bodies",
         ));
     }
     // The single-String slice's ASCII gate lives in the constant-step proof: its proved
@@ -9975,22 +11481,38 @@ pub fn prove_enum_constant_body_group<'a, M: 'a, F: 'a, R: 'a, C>(
             ));
         }
     }
-    let [
-        backing,
-        initializer,
-        values,
-        value_of,
-        factory,
-        private_constructor,
-    ] = shape.implicit_members.as_slice()
-    else {
-        return Ok(refuse("the implicit member set is incomplete"));
-    };
+    let (backing, initializer, values, value_of, factory, private_constructor) =
+        match shape.implicit_members.as_slice() {
+            [
+                backing,
+                initializer,
+                values,
+                value_of,
+                factory,
+                private_constructor,
+            ] => (
+                backing,
+                initializer,
+                values,
+                value_of,
+                Some(factory),
+                private_constructor,
+            ),
+            [backing, initializer, values, value_of, private_constructor] => (
+                backing,
+                initializer,
+                values,
+                value_of,
+                None,
+                private_constructor,
+            ),
+            _ => return Ok(refuse("the implicit member set is incomplete")),
+        };
     if backing.name != b"$VALUES"
         || initializer.name != b"<clinit>"
         || values.name != b"values"
         || value_of.name != b"valueOf"
-        || factory.name != b"$values"
+        || factory.is_some_and(|member| member.name != b"$values")
         || private_constructor.name != b"<init>"
     {
         return Ok(refuse("the pending implicit members changed"));
@@ -10086,6 +11608,26 @@ pub fn prove_enum_constant_body_group<'a, M: 'a, F: 'a, R: 'a, C>(
         } else {
             [b"[L".as_slice(), owner, b";"].concat()
         };
+        let field_reads_valid = match write.field_reads.as_ref() {
+            Some(reads) if order == shape.constants.len() && factory.is_none() => {
+                reads.len() == shape.constants.len()
+                    && reads
+                        .iter()
+                        .zip(
+                            shape
+                                .constants
+                                .iter()
+                                .zip(&prefix.values_factory_element_bcis),
+                        )
+                        .all(|(read, (constant, expected_bci))| {
+                            read.bci == *expected_bci
+                                && read.owner.0.as_slice() == owner
+                                && read.name.0.as_slice() == constant.field_name.as_slice()
+                        })
+            }
+            Some(reads) => reads.is_empty(),
+            None => false,
+        };
         if write.order != order
             || write.bci != bci
             || !write.is_static
@@ -10093,10 +11635,7 @@ pub fn prove_enum_constant_body_group<'a, M: 'a, F: 'a, R: 'a, C>(
             || write.name.0.as_slice() != name
             || write.descriptor.0.as_slice() != descriptor
             || write.op != jarde_java::ast::AssignOp::Assign
-            || write
-                .field_reads
-                .as_ref()
-                .is_none_or(|reads| !reads.is_empty())
+            || !field_reads_valid
         {
             return Ok(refuse(
                 "an initializer write has unproved structured effects",
@@ -10488,6 +12027,7 @@ fn enum_constant_constructor_matches(
 /// The tuple transfers existing local facts; it creates no retained candidate/report mirror.
 pub fn prepare_enum_body_candidate<'a>(
     enum_owner: &[u8],
+    enum_major_version: u16,
     enum_access_flags: u16,
     enum_interfaces: &'a [Vec<u8>],
     fields: &[MemberHeader],
@@ -10498,26 +12038,7 @@ pub fn prepare_enum_body_candidate<'a>(
         Option<jarde_java::report::AnonymousAllocationScan>,
     )],
     budget: &mut Budget,
-) -> Result<
-    Option<(
-        &'a PhysicalMethodId,
-        &'a EnumMethodCodeCandidate,
-        Vec<(
-            usize,
-            &'a jarde_java::report::AnonymousAllocationCandidate,
-            u32,
-            Vec<u8>,
-        )>,
-        Vec<PendingEnumConstantBodyConstant>,
-        Vec<PendingEnumConstantBodyMember>,
-        Vec<u8>,
-        Vec<EnumUserParameter>,
-        Vec<PendingEnumConstantBodyMember>,
-        bool,
-        Vec<PendingEnumConstantBodyMember>,
-        Option<&'a [u8]>,
-    )>,
-> {
+) -> Result<Option<PreparedEnumBodyCandidate<'a>>> {
     const ACC_PRIVATE: u16 = 0x0002;
     const ACC_STATIC: u16 = 0x0008;
     const ACC_FINAL: u16 = 0x0010;
@@ -10530,6 +12051,12 @@ pub fn prepare_enum_body_candidate<'a>(
         CountedBudgetDimension::AnalysisSteps,
         u64::try_from(methods.len()).unwrap_or(u64::MAX),
     )?;
+    // A constant-body enum is subclassed by its anonymous constant classes and can never legally
+    // declare `ACC_FINAL` (JVMS §5.3.5 / §4.7.31); reject early so no `final` enum can fold or
+    // suppress `PermittedSubclasses` validation.
+    if enum_access_flags & ACC_FINAL != 0 {
+        return Ok(None);
+    }
     let clinit_headers: Vec<_> = methods
         .iter()
         .enumerate()
@@ -10793,25 +12320,39 @@ pub fn prepare_enum_body_candidate<'a>(
         return Ok(None);
     }
     let shared_source_parameters = constant_shape[0].source_parameters.clone();
-    for (name, descriptor, flags) in [
-        (b"<clinit>".as_slice(), b"()V".as_slice(), ACC_STATIC),
+    let has_values_factory = methods
+        .iter()
+        .any(|method| method.name.raw().0 == b"$values");
+    for (name, descriptor, flags, optional) in [
+        (b"<clinit>".as_slice(), b"()V".as_slice(), ACC_STATIC, false),
         (
             b"values".as_slice(),
             values_method_descriptor.as_slice(),
             0x0001 | ACC_STATIC,
+            false,
         ),
         (
             b"valueOf".as_slice(),
             value_of_method_descriptor.as_slice(),
             0x0001 | ACC_STATIC,
+            false,
         ),
         (
             b"$values".as_slice(),
             values_method_descriptor.as_slice(),
             ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC,
+            !has_values_factory,
         ),
-        (b"<init>".as_slice(), source_ctor.as_slice(), ACC_PRIVATE),
+        (
+            b"<init>".as_slice(),
+            source_ctor.as_slice(),
+            ACC_PRIVATE,
+            false,
+        ),
     ] {
+        if optional {
+            continue;
+        }
         let Some(member) = unique_method_record(name, descriptor) else {
             return Ok(None);
         };
@@ -10826,30 +12367,32 @@ pub fn prepare_enum_body_candidate<'a>(
         .filter(|(_, method)| method.name.raw().0 == b"<init>")
         .map(|(index, method)| enum_body_physical_member(index, method))
         .collect();
+    let private_ctors: Vec<_> = constructors
+        .iter()
+        .filter(|method| method.descriptor == source_ctor)
+        .collect();
+    let [private_ctor] = private_ctors.as_slice() else {
+        return Ok(None);
+    };
+    let private_table_index = private_ctor.table_index;
+    let private_descriptor = private_ctor.descriptor.clone();
     let bridge_indexes: Vec<_> = constructors
         .iter()
         .filter_map(|method| {
             if method.access_flags == ACC_SYNTHETIC {
                 enum_access_constructor_marker_owner(&method.descriptor)
-                    .map(|owner| (method.table_index, owner))
+                    .map(|owner| (method.table_index, method.descriptor.clone(), owner))
             } else {
                 None
             }
         })
         .collect();
-    let needs_bridge = constant_shape
-        .iter()
-        .any(|constant| constant.allocation_owner != enum_owner);
-    if constructors
-        .iter()
-        .filter(|method| method.descriptor == source_ctor)
-        .count()
-        != 1
-        || bridge_indexes.len() != usize::from(needs_bridge)
-        || bridge_indexes.iter().any(|(table_index, owner)| {
-            !constructors
-                .iter()
-                .any(|constructor| constructor.table_index == *table_index && constructor.has_code)
+    let ctor_access = match bridge_indexes.as_slice() {
+        [(table_index, bridge_descriptor, owner)] => {
+            if constructors.len() != 2
+                || !constructors.iter().any(|constructor| {
+                    constructor.table_index == *table_index && constructor.has_code
+                })
                 // The marker parameter type is javac's overload-disambiguation artifact, not a
                 // semantic input: a top-level enum reuses its first constant's anonymous
                 // subclass (`Op$1`), while a nested enum takes the enclosing scope's synthetic
@@ -10861,24 +12404,35 @@ pub fn prepare_enum_body_candidate<'a>(
                 // (the per-relation bridge proof below). The one name rule that remains is
                 // that the marker is not the enum owner itself.
                 || owner.as_slice() == enum_owner
-        })
-        || constructors.iter().any(|constructor| {
-            constructor.descriptor != source_ctor
-                && !bridge_indexes
-                    .iter()
-                    .any(|(table_index, _)| *table_index == constructor.table_index)
-        })
-    {
-        return Ok(None);
-    }
-    for (table_index, owner) in bridge_indexes {
-        if let Some(constructor) = constructors
-            .iter_mut()
-            .find(|constructor| constructor.table_index == table_index)
-        {
-            constructor.access_marker_owner = Some(owner);
+            {
+                return Ok(None);
+            }
+            if let Some(constructor) = constructors
+                .iter_mut()
+                .find(|constructor| constructor.table_index == *table_index)
+            {
+                constructor.access_marker_owner = Some(owner.clone());
+            }
+            EnumConstantCtorAccess::SyntheticBridge {
+                bridge_table_index: *table_index,
+                bridge_descriptor: bridge_descriptor.clone(),
+                marker_owner: owner.clone(),
+            }
         }
-    }
+        [] => {
+            // JEP 181 Nestmates (Java 11+, major >= 55) omit the synthetic bridge constructor;
+            // constant-body subclasses invoke the parent's `private <init>` directly. Classfiles
+            // below major 55 cannot use nestmate private access and must keep rejecting.
+            if enum_major_version < 55 || constructors.len() != 1 {
+                return Ok(None);
+            }
+            EnumConstantCtorAccess::NestmateDirectPrivate {
+                private_table_index,
+                private_descriptor,
+            }
+        }
+        _ => return Ok(None),
+    };
     let abstract_methods: Vec<_> = methods
         .iter()
         .enumerate()
@@ -10902,7 +12456,7 @@ pub fn prepare_enum_body_candidate<'a>(
         source_ctor,
         shared_source_parameters,
         constructors,
-        needs_bridge,
+        ctor_access,
         abstract_methods,
         interface_owner,
     )))
@@ -10913,17 +12467,25 @@ pub fn enum_body_interface_member(
     access_flags: u16,
     methods: &[MemberHeader],
 ) -> Option<PendingEnumConstantBodyMember> {
-    if access_flags & 0x0200 == 0 || methods.len() != 1 {
+    if access_flags & 0x0200 == 0 {
         return None;
     }
-    let method = &methods[0];
+    let abstract_methods: Vec<_> = methods
+        .iter()
+        .filter(|method| {
+            method.access_flags & ACC_ABSTRACT != 0
+                && !method
+                    .attributes
+                    .iter()
+                    .any(|attribute| attribute.name.raw().0 == b"Code")
+        })
+        .collect();
+    let [method] = abstract_methods.as_slice() else {
+        return None;
+    };
     if method.access_flags != (0x0001 | ACC_ABSTRACT)
         || method.name.raw().0.is_empty()
         || method.descriptor.raw().0.is_empty()
-        || method
-            .attributes
-            .iter()
-            .any(|attribute| attribute.name.raw().0 == b"Code")
     {
         return None;
     }
@@ -10953,7 +12515,7 @@ pub fn prove_enum_body_candidate_shape(
     source_ctor: &[u8],
     shared_source_parameters: &[EnumUserParameter],
     constructors: Vec<PendingEnumConstantBodyMember>,
-    needs_bridge: bool,
+    ctor_access: EnumConstantCtorAccess,
     abstract_methods: Vec<PendingEnumConstantBodyMember>,
     interface_methods: Vec<PendingEnumConstantBodyMember>,
     source_field_declared: impl Fn(usize) -> bool,
@@ -10974,20 +12536,27 @@ pub fn prove_enum_body_candidate_shape(
         u64::try_from(code_candidates.len()).unwrap_or(u64::MAX),
     )?;
     budget.poll()?;
-    let factory_codes: Vec<_> = code_candidates
+    let factory_member = implicit_members
         .iter()
-        .filter(|candidate| {
-            candidate.table_index == implicit_members[4].table_index
-                && candidate.member.as_ref().is_some_and(|member| {
-                    member.owner == clinit_identity.owner
-                        && member.name.0 == b"$values"
-                        && member.descriptor.0 == implicit_members[4].descriptor
-                })
-        })
-        .collect();
-    let factory_code = match factory_codes.as_slice() {
-        [factory] => Some(*factory),
-        _ => None,
+        .find(|member| member.name == b"$values");
+    let factory_code = if let Some(factory_member) = factory_member {
+        let factory_codes: Vec<_> = code_candidates
+            .iter()
+            .filter(|candidate| {
+                candidate.table_index == factory_member.table_index
+                    && candidate.member.as_ref().is_some_and(|member| {
+                        member.owner == clinit_identity.owner
+                            && member.name.0 == b"$values"
+                            && member.descriptor.0 == factory_member.descriptor
+                    })
+            })
+            .collect();
+        match factory_codes.as_slice() {
+            [factory] => Some(*factory),
+            _ => return Ok(None),
+        }
+    } else {
+        None
     };
     budget.charge(
         CountedBudgetDimension::AnalysisSteps,
@@ -11054,7 +12623,14 @@ pub fn prove_enum_body_candidate_shape(
                 },
                 None,
             )
-        } else if source_ctor == STRING_CTOR {
+        } else if source_ctor == STRING_CTOR
+            && constant_shape.len() == 2
+            && enum_access_flags & ACC_ABSTRACT != 0
+            && interface_methods.len() == 1
+            && !constant_shape
+                .iter()
+                .any(|constant| constant.allocation_owner == enum_owner)
+        {
             (
                 match prove_enum_string_constructor_candidate(
                     code_candidates,
@@ -11084,7 +12660,7 @@ pub fn prove_enum_body_candidate_shape(
             let (tail, super_call_bci) = match prove_arbitrary_user_constructor(
                 code,
                 enum_owner,
-                &shared_source_parameters,
+                shared_source_parameters,
                 fields,
                 &source_field_declared,
                 budget,
@@ -11111,29 +12687,46 @@ pub fn prove_enum_body_candidate_shape(
             )
         };
         let mut edges = vec![private_edge];
-        if needs_bridge {
-            let Some(access) = constructors
-                .iter()
-                .find(|member| member.access_marker_owner.is_some())
-            else {
-                return Ok((
-                    Err("the unique synthetic access constructor is absent".to_owned()),
-                    None,
-                ));
-            };
-            edges.push(
-                match prove_enum_constructor_candidate(
-                    code_candidates,
-                    access,
-                    &constructor_identity(access),
-                    enum_owner,
-                    &source_ctor,
-                    &shared_source_parameters,
-                ) {
-                    Ok(edge) => edge,
-                    Err(reason) => return Ok((Err(reason), None)),
-                },
-            );
+        match &ctor_access {
+            EnumConstantCtorAccess::SyntheticBridge {
+                bridge_table_index, ..
+            } => {
+                let Some(access) = constructors
+                    .iter()
+                    .find(|member| member.table_index == *bridge_table_index)
+                else {
+                    return Ok((
+                        Err("the unique synthetic access constructor is absent".to_owned()),
+                        None,
+                    ));
+                };
+                edges.push(
+                    match prove_enum_constructor_candidate(
+                        code_candidates,
+                        access,
+                        &constructor_identity(access),
+                        enum_owner,
+                        source_ctor,
+                        shared_source_parameters,
+                    ) {
+                        Ok(edge) => edge,
+                        Err(reason) => return Ok((Err(reason), None)),
+                    },
+                );
+            }
+            EnumConstantCtorAccess::NestmateDirectPrivate {
+                private_table_index,
+                private_descriptor,
+            } => {
+                if private.table_index != *private_table_index
+                    || private.descriptor != *private_descriptor
+                {
+                    return Ok((
+                        Err("the nestmate private enum constructor changed".to_owned()),
+                        None,
+                    ));
+                }
+            }
         }
         Ok((Ok(edges), user_tail))
     })()?;
@@ -11153,6 +12746,7 @@ pub fn prove_enum_body_candidate_shape(
         abstract_methods,
         interface_methods,
         constructors,
+        ctor_access,
         constructor_chain,
         constructor_user_tail,
         direct_constant_bcis,
@@ -11164,17 +12758,82 @@ pub fn prove_enum_body_candidate_shape(
 
 /// One block of text, every non-blank line prefixed with `depth` levels of indentation.
 pub fn indent(text: &str, depth: usize) -> String {
-    let pad = "    ".repeat(depth);
-    let mut out = String::new();
+    if depth == 0 || text.is_empty() {
+        return text.to_owned();
+    }
+    const SPACES_64: &str = "                                                                ";
+    let pad_len = depth.saturating_mul(4);
+    let line_count = text
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+        .saturating_add(1);
+    let mut out = String::with_capacity(
+        text.len()
+            .saturating_add(line_count.saturating_mul(pad_len)),
+    );
     for line in text.split_inclusive('\n') {
         if line.trim_end_matches('\n').is_empty() {
             out.push_str(line);
             continue;
         }
-        out.push_str(&pad);
+        let mut rem = depth;
+        while rem > 16 {
+            out.push_str(SPACES_64);
+            rem -= 16;
+        }
+        out.push_str(&SPACES_64[..rem * 4]);
         out.push_str(line);
     }
     out
+}
+
+#[cfg(test)]
+mod indent_tests {
+    use super::indent;
+
+    fn reference_indent(text: &str, depth: usize) -> String {
+        let pad = "    ".repeat(depth);
+        let mut out = String::new();
+        for line in text.split_inclusive('\n') {
+            if line.trim_end_matches('\n').is_empty() {
+                out.push_str(line);
+                continue;
+            }
+            out.push_str(&pad);
+            out.push_str(line);
+        }
+        out
+    }
+
+    #[test]
+    fn indent_matches_reference_across_depths_and_blank_line_boundaries() {
+        let samples = [
+            "",
+            "\n",
+            "\n\n",
+            " \n",
+            "\r\n",
+            "no trailing newline",
+            "line1\nline2",
+            "line1\n\nline3\n",
+            "a\n \n\r\n\nb\n变量\n𐐀",
+        ];
+        for depth in [0usize, 1, 2, 15, 16, 17, 32, 33, 200] {
+            for &sample in &samples {
+                assert_eq!(
+                    indent(sample, depth),
+                    reference_indent(sample, depth),
+                    "depth={depth} sample={sample:?}"
+                );
+            }
+        }
+        // Explicit spot checks for blank-line rules: "\n" unindented, " \n" and "\r\n" indented.
+        assert_eq!(indent("\n", 1), "\n");
+        assert_eq!(indent(" \n", 1), "     \n");
+        assert_eq!(indent("\r\n", 1), "    \r\n");
+        assert_eq!(indent("x", 200).len(), 801);
+    }
 }
 
 /// Method-text bytes of one placed recovery slice.
@@ -11281,12 +12940,13 @@ pub fn prepare_enum_constant_body_source_projection<F, M, C>(
 ) -> Result<Option<crate::class_unit::model::ClassSourceEnumProjectionTexts>> {
     if constants.is_empty()
         || shape.constants.len() != constants.len()
-        || shape.implicit_members.len() != 6
+        || !matches!(shape.implicit_members.len(), 5 | 6)
     {
         return Ok(None);
     }
     let mut constants_text = String::new();
     let mut constant_field_indices = Vec::with_capacity(constants.len());
+    let mut folded_subclasses = Vec::new();
     for (position, constant) in constants.iter().enumerate() {
         budget.poll()?;
         let (field_index, constructor_bci, source_arguments, subclass, body_methods) =
@@ -11347,6 +13007,9 @@ pub fn prepare_enum_constant_body_source_projection<F, M, C>(
                     constants_text.push_str(&indent(text, 1));
                 }
                 constants_text.push_str("    }");
+                if !folded_subclasses.contains(subclass) {
+                    folded_subclasses.push(subclass.clone());
+                }
             }
             _ => return Ok(None),
         }
@@ -11472,6 +13135,7 @@ pub fn prepare_enum_constant_body_source_projection<F, M, C>(
         constants_text,
         constructor_texts,
         initializer_text: None,
+        folded_subclasses,
     }))
 }
 
@@ -11702,7 +13366,7 @@ pub fn prepare_enum_constant_source_projection<F, M>(
             format!("    {delegating_declaration} {{\n        this(0);\n    }}\n");
         constructor_texts.push(ClassSourceEnumConstructorText {
             member: delegating_index,
-            text: prefix_method_annotations(delegating_body, &delegating_annotations),
+            text: prefix_method_annotations(delegating_body, delegating_annotations),
         });
 
         let source_parameter_type_uses = constructor_type_annotations
@@ -11742,7 +13406,7 @@ pub fn prepare_enum_constant_source_projection<F, M>(
         let terminal_body = format!("    {terminal_declaration} {{\n{statements}    }}\n");
         constructor_texts.push(ClassSourceEnumConstructorText {
             member: group.constructor_method_index,
-            text: prefix_method_annotations(terminal_body, &constructor_annotations),
+            text: prefix_method_annotations(terminal_body, constructor_annotations),
         });
     } else {
         if terminal_constructor_body.is_some() {
@@ -11759,7 +13423,7 @@ pub fn prepare_enum_constant_source_projection<F, M>(
                         constructor_access_flags,
                         tail,
                     ),
-                    &constructor_annotations,
+                    constructor_annotations,
                 ),
             });
         } else if !no_source_constructor {
@@ -11829,7 +13493,7 @@ pub fn prepare_enum_constant_source_projection<F, M>(
             // source tail independently; no other constructor marker is absorbed by this projection.
             constructor_texts.push(ClassSourceEnumConstructorText {
                 member: group.constructor_method_index,
-                text: prefix_method_annotations(constructor_body, &constructor_annotations),
+                text: prefix_method_annotations(constructor_body, constructor_annotations),
             });
         }
     }
@@ -11964,6 +13628,7 @@ pub fn prepare_enum_constant_source_projection<F, M>(
         constants_text,
         constructor_texts,
         initializer_text,
+        folded_subclasses: Vec::new(),
     }))
 }
 
@@ -11987,15 +13652,7 @@ pub fn prepare_nested_enum_reference_edits<'a, T>(
     recovery_text: &str,
     projection_origins: &[crate::source_map::Segment],
     budget: &mut Budget,
-) -> Result<
-    std::result::Result<
-        Option<(
-            Vec<(usize, usize, &'a T, std::collections::BTreeSet<u32>)>,
-            Option<String>,
-        )>,
-        String,
-    >,
-> {
+) -> Result<StaticFoldMethodEdits<'a, T>> {
     let mut edits = Vec::new();
     for target in targets {
         // The lexical scan examines every byte even when it finds no candidate. Charge that
@@ -12014,7 +13671,7 @@ pub fn prepare_nested_enum_reference_edits<'a, T>(
         // The body states the class as the pool spells it or as an enum-switch plan already
         // dotted it; both spell the class this fold declares, and both become the fold's own
         // nested spelling below.
-        let Some(dotted_spans) = java_code_name_spans(recovery_text, &dotted_name) else {
+        let Some(dotted_spans) = java_code_name_spans(recovery_text, dotted_name) else {
             return Ok(Err("nested enum source artifact is malformed".to_owned()));
         };
         let Some(pool_spans) = java_code_name_spans(recovery_text, &pool_name) else {
@@ -12118,6 +13775,7 @@ pub fn prepare_nested_enum_reference_edits<'a, T>(
 }
 
 /// Prove prepared reference edits against the caller's already-read IR and physical field keys.
+#[allow(clippy::type_complexity)]
 pub fn prove_nested_enum_reference_replacements<T, F>(
     own_prefix: &str,
     method_index: u64,
@@ -12129,7 +13787,7 @@ pub fn prove_nested_enum_reference_replacements<T, F>(
         &Vec<u8>,
         &String,
         &[F],
-        Option<&ProvedOrdinaryEnumConstantGroup>,
+        Vec<u64>,
         &PhysicalDefinitionId,
         &PhysicalDefinitionId,
     ),
@@ -12140,8 +13798,7 @@ pub fn prove_nested_enum_reference_replacements<T, F>(
         usize,
         String,
         u32,
-        jarde_reader::model::PhysicalMemberId,
-        u64,
+        Option<(jarde_reader::model::PhysicalMemberId, u64)>,
         PhysicalDefinitionId,
         PhysicalDefinitionId,
     )>,
@@ -12151,71 +13808,145 @@ pub fn prove_nested_enum_reference_replacements<T, F>(
     let Some(code) = ir.code() else {
         return Err("nested enum source reference has no complete bytecode".to_owned());
     };
+    let ssa = ir.ssa();
+    let descriptor_contains = |bytes: &[u8], internal: &[u8]| -> bool {
+        let mut needle = Vec::with_capacity(internal.len() + 2);
+        needle.push(b'L');
+        needle.extend_from_slice(internal);
+        needle.push(b';');
+        bytes.windows(needle.len()).any(|w| w == needle.as_slice())
+    };
+    let class_name_matches = |name: &[u8], internal: &[u8]| -> bool {
+        name == internal || (name.starts_with(b"[") && descriptor_contains(name, internal))
+    };
     for (start, end, target, source_bcis) in edits {
-        let (child_internal, source_name, fields, group, owner_definition, child_definition) =
-            target_facts(target);
-        let Some(group) = group else {
-            return Err("nested enum reference target has no ordinary enum proof".to_owned());
-        };
-        let mut matching = Vec::new();
-        for bci in source_bcis {
-            let Some(instruction) = code.instructions.iter().find(|insn| insn.bci == bci) else {
-                continue;
-            };
-            if instruction.opcode != 0xb2 {
-                continue;
-            }
-            let Some(index) = instruction.constant_pool_index else {
-                continue;
-            };
-            let Ok(entry) = jarde_reader::classfile::cp_entry(ir.constant_pool(), index) else {
-                continue;
-            };
-            let jarde_reader::classfile::CpEntryKind::FieldRef {
-                owner: field_owner,
-                name,
-                descriptor,
-                ..
-            } = &entry.kind
-            else {
-                continue;
-            };
-            if field_owner.0 != *child_internal {
-                continue;
-            }
-            let Some(field) = fields.iter().find(|field| {
-                let jarde_reader::model::MemberKey::Field {
-                    name: physical_name,
-                    descriptor: physical_descriptor,
-                } = &field_facts(field).0.member
-                else {
-                    return false;
-                };
-                physical_name.0 == name.0
-                    && physical_descriptor.0 == descriptor.0
-                    && group
-                        .constants
-                        .iter()
-                        .any(|constant| constant.field_index == field_facts(field).1)
-            }) else {
-                continue;
-            };
-            matching.push((bci, field));
+        let (
+            child_internal,
+            source_name,
+            fields,
+            constant_field_indices,
+            owner_definition,
+            child_definition,
+        ) = target_facts(target);
+        if constant_field_indices.is_empty() {
+            return Err("nested enum reference target has no proved enum constants".to_owned());
         }
-        if matching.len() != 1 {
+        let mut field_matches = Vec::new();
+        let mut type_matches = Vec::new();
+        for bci in &source_bcis {
+            let Some(instruction) = code.instructions.iter().find(|insn| insn.bci == *bci) else {
+                continue;
+            };
+            if let Some(index) = instruction.constant_pool_index
+                && let Ok(entry) = jarde_reader::classfile::cp_entry(ir.constant_pool(), index)
+            {
+                match (&entry.kind, instruction.opcode) {
+                    (
+                        jarde_reader::classfile::CpEntryKind::FieldRef {
+                            owner: field_owner,
+                            name,
+                            descriptor,
+                            ..
+                        },
+                        0xb2,
+                    ) if field_owner.0 == *child_internal => {
+                        if let Some(field) = fields.iter().find(|field| {
+                            let jarde_reader::model::MemberKey::Field {
+                                name: physical_name,
+                                descriptor: physical_descriptor,
+                            } = &field_facts(field).0.member
+                            else {
+                                return false;
+                            };
+                            physical_name.0 == name.0
+                                && physical_descriptor.0 == descriptor.0
+                                && constant_field_indices.contains(&field_facts(field).1)
+                        }) {
+                            field_matches.push((*bci, field));
+                            continue;
+                        }
+                    }
+                    (
+                        jarde_reader::classfile::CpEntryKind::Class { name, .. },
+                        0x12 | 0x13 | 0xbd | 0xc0 | 0xc1 | 0xc5,
+                    ) if class_name_matches(&name.0, child_internal) => {
+                        type_matches.push(*bci);
+                        continue;
+                    }
+                    (
+                        jarde_reader::classfile::CpEntryKind::MethodRef {
+                            owner: method_owner,
+                            descriptor,
+                            ..
+                        }
+                        | jarde_reader::classfile::CpEntryKind::InterfaceMethodRef {
+                            owner: method_owner,
+                            descriptor,
+                            ..
+                        },
+                        0xb6..=0xb9,
+                    ) if method_owner.0 == *child_internal
+                        || descriptor_contains(&descriptor.0, child_internal) =>
+                    {
+                        type_matches.push(*bci);
+                        continue;
+                    }
+                    (
+                        jarde_reader::classfile::CpEntryKind::FieldRef {
+                            owner: field_owner,
+                            descriptor,
+                            ..
+                        },
+                        0xb2..=0xb5,
+                    ) if field_owner.0 == *child_internal
+                        || descriptor_contains(&descriptor.0, child_internal) =>
+                    {
+                        type_matches.push(*bci);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ssa) = ssa {
+                let ssa_mentions_child =
+                    ssa.blocks().iter().any(|block| {
+                        block.instructions().iter().any(|insn| {
+                            insn.bci() == *bci
+                                && insn.reads().iter().chain(insn.writes().iter()).any(
+                                    |(_, value)| {
+                                        matches!(
+                                            ssa.value(*value).ty(),
+                                            jarde_jvm::method_ir::Value::Ref(
+                                                jarde_jvm::method_ir::RefType::Named { name, .. }
+                                            ) if descriptor_contains(name, child_internal)
+                                        )
+                                    },
+                                )
+                        })
+                    });
+                if ssa_mentions_child {
+                    type_matches.push(*bci);
+                }
+            }
+        }
+        let (bci, field_anchor) = if field_matches.len() == 1 {
+            let (bci, field) = field_matches[0];
+            let (member_id, field_index) = field_facts(field);
+            (bci, Some((member_id.clone(), field_index)))
+        } else if field_matches.is_empty() && !type_matches.is_empty() {
+            (type_matches[0], None)
+        } else {
             return Err(format!(
-                "nested enum token in method {} is not tied to one proved enum constant reference",
+                "nested enum token in method {} is not tied to one proved enum reference",
                 method_index
             ));
-        }
-        let (bci, field) = matching[0];
+        };
         replacements.push((
             start,
             end,
             nested_enum_reference_spelling(own_prefix, source_name),
             bci,
-            field_facts(field).0.clone(),
-            field_facts(field).1,
+            field_anchor,
             owner_definition.clone(),
             child_definition.clone(),
         ));
@@ -12225,6 +13956,7 @@ pub fn prove_nested_enum_reference_replacements<T, F>(
 
 /// Apply complete reference replacements and adjust their placed ranges before final publication.
 /// The callbacks place existing method text and assemble the caller's original projection record.
+#[allow(clippy::type_complexity)]
 pub fn render_nested_enum_reference_method<P>(
     recovery: &crate::report::RecoveryReport,
     mut replacements: Vec<(
@@ -12232,8 +13964,7 @@ pub fn render_nested_enum_reference_method<P>(
         usize,
         String,
         u32,
-        jarde_reader::model::PhysicalMemberId,
-        u64,
+        Option<(jarde_reader::model::PhysicalMemberId, u64)>,
         PhysicalDefinitionId,
         PhysicalDefinitionId,
     )>,
@@ -12248,8 +13979,7 @@ pub fn render_nested_enum_reference_method<P>(
         usize,
         usize,
         u32,
-        &jarde_reader::model::PhysicalMemberId,
-        u64,
+        Option<(&jarde_reader::model::PhysicalMemberId, u64)>,
         &PhysicalDefinitionId,
         &PhysicalDefinitionId,
     ) -> P,
@@ -12265,7 +13995,7 @@ pub fn render_nested_enum_reference_method<P>(
     }
     let mut adjusted = Vec::new();
     let mut prefix_delta = 0isize;
-    for (start, end, replacement, bci, field, index, owner_definition, child_definition) in
+    for (start, end, replacement, bci, field_anchor, owner_definition, child_definition) in
         &replacements
     {
         let final_start = start.checked_add_signed(prefix_delta).ok_or_else(|| {
@@ -12283,8 +14013,7 @@ pub fn render_nested_enum_reference_method<P>(
             local_start,
             local_end,
             *bci,
-            field,
-            *index,
+            field_anchor.as_ref().map(|(field, index)| (field, *index)),
             owner_definition,
             child_definition,
         ));
@@ -12325,7 +14054,7 @@ pub fn project_static_fold_field<T, P>(
     ) -> P,
     render_field: impl Fn(&str) -> String,
     budget: &mut Budget,
-) -> Result<std::result::Result<Option<(String, Vec<P>)>, String>> {
+) -> Result<FieldRewriteOutcome<P>> {
     budget.poll()?;
     let Some(declaration) = declaration else {
         return Ok(Ok(None));
@@ -12453,8 +14182,7 @@ pub fn scan_static_fold_body_references<'a, T, S>(
     projected_segments: Option<&[S]>,
     segment_facts: impl Fn(&S) -> (u64, u64, &[u32]),
     budget: &mut Budget,
-) -> Result<std::result::Result<Vec<(usize, usize, &'a T, std::collections::BTreeSet<u32>)>, String>>
-{
+) -> Result<MemberFoldBodyEdits<'a, T>> {
     let mut edits = Vec::new();
     for target in targets {
         // The lexical scan examines every byte even when it finds no candidate. Charge that
@@ -12611,7 +14339,7 @@ pub fn prepare_static_fold_method_edits<R>(
     overrides: &[(PhysicalMethodId, crate::report::RecoveryReport)],
     bridge_calls: &[(PhysicalMethodId, u32, usize)],
     ctor_removals: &[(PhysicalMethodId, u32)],
-) -> std::result::Result<Option<(Option<String>, Vec<(u32, usize)>, Option<u32>)>, String> {
+) -> std::result::Result<Option<MethodRewritePlan>, String> {
     declaration_edits.sort_by_key(|(start, ..)| *start);
     if declaration_edits
         .windows(2)
@@ -12677,17 +14405,7 @@ pub fn prove_static_fold_body_references<T>(
         &PhysicalDefinitionId,
         &PhysicalDefinitionId,
     ),
-) -> std::result::Result<
-    Vec<(
-        usize,
-        usize,
-        String,
-        u32,
-        PhysicalDefinitionId,
-        PhysicalDefinitionId,
-    )>,
-    String,
-> {
+) -> std::result::Result<Vec<VerifiedBodyTokenEdit>, String> {
     let mut replacements = Vec::new();
     let Some(code) = ir.code() else {
         return Err("static fold source reference has no complete bytecode".to_owned());
@@ -12713,16 +14431,30 @@ pub fn prove_static_fold_body_references<T>(
             };
             let names_target = match &entry.kind {
                 jarde_reader::classfile::CpEntryKind::Class { name, .. } => {
-                    // The class's own name, or the array descriptor whose element is this
+                    // The class's own name, or an array descriptor whose element is this
                     // class: the array class literal the text spells (`Nested[].class`)
                     // carries the element's name inside the descriptor, and the token it
                     // re-spells is that element's name.
-                    name.0 == *binary || name.0 == [b"[L".as_slice(), binary, b";"].concat()
+                    name.0 == *binary || {
+                        let dims = name.0.iter().take_while(|&&byte| byte == b'[').count();
+                        dims > 0
+                            && name.0[dims..]
+                                .strip_prefix(b"L")
+                                .and_then(|raw| raw.strip_suffix(b";"))
+                                == Some(binary.as_slice())
+                    }
                 }
-                jarde_reader::classfile::CpEntryKind::FieldRef { owner, .. }
-                | jarde_reader::classfile::CpEntryKind::MethodRef { owner, .. }
-                | jarde_reader::classfile::CpEntryKind::InterfaceMethodRef { owner, .. } => {
+                jarde_reader::classfile::CpEntryKind::FieldRef { owner, .. } => owner.0 == *binary,
+                jarde_reader::classfile::CpEntryKind::MethodRef {
+                    owner, descriptor, ..
+                }
+                | jarde_reader::classfile::CpEntryKind::InterfaceMethodRef {
+                    owner,
+                    descriptor,
+                    ..
+                } => {
                     owner.0 == *binary
+                        || static_fold_method_descriptor_names_type(&descriptor.0, binary)
                 }
                 _ => false,
             };
@@ -12880,14 +14612,15 @@ pub fn render_static_fold_method<B, P>(
     // Every edit this fold states in one body: the spans were all computed on the same
     // recovery text, so one ordered walk carries every offset — applied innermost-last,
     // recorded with the deltas of every edit before it.
+    struct PendingTokenEdit {
+        start: usize,
+        end: usize,
+        bci: u32,
+        root: PhysicalDefinitionId,
+        child: PhysicalDefinitionId,
+    }
     enum PendingEdit {
-        Token {
-            start: usize,
-            end: usize,
-            bci: u32,
-            root: PhysicalDefinitionId,
-            child: PhysicalDefinitionId,
-        },
+        Token(Box<PendingTokenEdit>),
         Bridge {
             start: usize,
             end: usize,
@@ -12904,13 +14637,13 @@ pub fn render_static_fold_method<B, P>(
         .map(|(start, end, _spelling, bci, root, child)| {
             (
                 *start,
-                PendingEdit::Token {
+                PendingEdit::Token(Box::new(PendingTokenEdit {
                     start: *start,
                     end: *end,
                     bci: *bci,
                     root: root.clone(),
                     child: child.clone(),
-                },
+                })),
             )
         })
         .chain(bridge_edits.iter().map(|(start, end, _, bci, index)| {
@@ -12936,12 +14669,12 @@ pub fn render_static_fold_method<B, P>(
         .collect();
     pending.sort_by_key(|(start, _)| *start);
     let end_of = |edit: &PendingEdit| match edit {
-        PendingEdit::Token { end, .. } | PendingEdit::Bridge { end, .. } => *end,
-        PendingEdit::Write { end, .. } => *end,
+        PendingEdit::Token(token) => token.end,
+        PendingEdit::Bridge { end, .. } | PendingEdit::Write { end, .. } => *end,
     };
     let start_of = |edit: &PendingEdit| match edit {
-        PendingEdit::Token { start, .. } | PendingEdit::Bridge { start, .. } => *start,
-        PendingEdit::Write { start, .. } => *start,
+        PendingEdit::Token(token) => token.start,
+        PendingEdit::Bridge { start, .. } | PendingEdit::Write { start, .. } => *start,
     };
     if pending
         .windows(2)
@@ -12952,12 +14685,13 @@ pub fn render_static_fold_method<B, P>(
     let mut rewritten_text = body_text.to_owned();
     for (_, edit) in pending.iter().rev() {
         match edit {
-            PendingEdit::Token { start, end, .. } => {
-                let Some((_, _, spelling, ..)) = replacements.iter().find(|(at, ..)| at == start)
+            PendingEdit::Token(token) => {
+                let Some((_, _, spelling, ..)) =
+                    replacements.iter().find(|(at, ..)| *at == token.start)
                 else {
                     unreachable!("token edit carries its spelling")
                 };
-                rewritten_text.replace_range(start..end, spelling);
+                rewritten_text.replace_range(token.start..token.end, spelling);
             }
             PendingEdit::Bridge { start, end, .. } => {
                 let Some((_, _, replacement, ..)) =
@@ -13002,13 +14736,14 @@ pub fn render_static_fold_method<B, P>(
     for (at, edit) in &pending {
         let _ = at;
         match edit {
-            PendingEdit::Token {
-                start,
-                end,
-                bci,
-                root,
-                child,
-            } => {
+            PendingEdit::Token(token) => {
+                let PendingTokenEdit {
+                    start,
+                    end,
+                    bci,
+                    root,
+                    child,
+                } = token.as_ref();
                 let Some((_, _, spelling, ..)) = replacements
                     .iter()
                     .find(|(candidate, ..)| candidate == start)
@@ -13857,7 +15592,7 @@ pub fn stage_static_initializer_group<'a, F: 'a, M: 'a>(
     field_facts: impl Fn(&'a F) -> (u64, bool),
     method_identity: impl Fn(&'a M) -> &'a PhysicalMethodId,
     budget: &mut Budget,
-) -> std::result::Result<Option<(Vec<usize>, Vec<(usize, String)>)>, InitializerProjectionFailure> {
+) -> std::result::Result<Option<StagedStaticInitializerGroup>, InitializerProjectionFailure> {
     let ClassSourceInitializerProof::Proved {
         fields: proved_fields,
     } = proof
@@ -14057,7 +15792,7 @@ fn validate_initializer_expression(
                 };
                 if !consumed_reads.insert(read_bci)
                     || claim.name != JvmBytes::from_unicode(name)
-                    || !claim.is_static && claim.owner == JvmBytes::from_unicode(&class_name)
+                    || !claim.is_static && claim.owner == JvmBytes::from_unicode(class_name)
                 {
                     return Ok(Some(format!(
                         "field read at BCI {read_bci} does not match its unique claim"
@@ -14096,7 +15831,7 @@ fn validate_initializer_expression(
                     }
                     pending.push(receiver);
                 }
-                if claim.owner == JvmBytes::from_unicode(&class_name) {
+                if claim.owner == JvmBytes::from_unicode(class_name) {
                     let key = (claim.name.0.clone(), claim.descriptor.0.clone());
                     let Some(&target_index) = field_by_identity.get(&key) else {
                         return Ok(Some(format!(
@@ -14226,6 +15961,11 @@ fn validate_initializer_expression(
                         .to_owned(),
                 ));
             }
+            ExprKind::IntegerSwitch { .. } | ExprKind::TypeSwitch { .. } => {
+                return Ok(Some(
+                    "switch expression constant-expression phase proof is unavailable".to_owned(),
+                ));
+            }
             ExprKind::Local(name) => {
                 return Ok(Some(format!("RHS refers to unscoped local `{name}`")));
             }
@@ -14299,9 +16039,10 @@ pub fn certify_enum_int_static_fields<R>(
     )>,
     budget: &mut Budget,
 ) -> Result<Option<String>> {
+    type StaticFieldRefKey = (Vec<u8>, Vec<u8>, Vec<u8>);
     fn collect(
         argument: &ProvedEnumIntArgument,
-        refs: &mut std::collections::BTreeMap<(Vec<u8>, Vec<u8>, Vec<u8>), String>,
+        refs: &mut std::collections::BTreeMap<StaticFieldRefKey, String>,
         budget: &mut Budget,
     ) -> Result<()> {
         budget.poll()?;
@@ -14379,14 +16120,21 @@ pub fn certify_enum_int_static_fields<R>(
                 u16::from_be_bytes([version[2], version[3]]),
             )
         });
+        let version_ok = class_version.is_some_and(|(minor, major)| {
+            jarde_java::facts::is_standard_classfile_at_least(
+                major,
+                minor,
+                jarde_java::facts::JAVA_5_MAJOR,
+            )
+        });
         if facts.stopped_at.is_some()
             || facts.field_count != u64::try_from(facts.fields.len()).unwrap_or(u64::MAX)
             || facts.this_class.raw().0.as_slice() != owner
-            || class_version != Some((0, 52))
+            || !version_ok
             || facts.access_flags & (0x0002 | 0x0004 | 0x0200 | 0x1000 | 0x2000 | 0x8000) != 0
         {
             return Ok(Some(format!(
-                "enum constructor argument field owner {} is not a complete Java 8 top-level accessible class",
+                "enum constructor argument field owner {} is not a complete top-level accessible class",
                 source_owner
             )));
         }
@@ -14535,10 +16283,7 @@ pub fn stage_instance_array_initializer_group<'a, F: 'a, M: 'a, A: 'a>(
         &'a jarde_reader::model::JvmString,
     ),
     budget: &mut Budget,
-) -> std::result::Result<
-    Option<(Vec<(usize, String)>, Vec<(u64, String)>)>,
-    InitializerProjectionFailure,
-> {
+) -> std::result::Result<Option<StagedInstanceInitializerGroup>, InitializerProjectionFailure> {
     if class_flags & (ACC_INTERFACE | jarde_java::facts::ACC_ANNOTATION | 0x4000 | 0x8000) != 0
         || headers.len() != methods.len()
         || field_headers.len() != fields.len()
@@ -15438,7 +17183,7 @@ pub fn scan_nested_enum_root(
     resolved_inner_classes: &[jarde_reader::classfile::ResolvedInnerClass],
     budget: &mut Budget,
 ) -> Result<FamilyRootScan> {
-    if major_version != Some(52) {
+    if !major_version.is_some_and(|major| major >= jarde_java::facts::JAVA_5_MAJOR) {
         return Ok(FamilyRootScan::Absent);
     }
     const ACC_ENUM: u16 = 0x4000;
@@ -15510,7 +17255,7 @@ pub fn scan_nested_annotation_root(
     resolved_inner_classes: &[jarde_reader::classfile::ResolvedInnerClass],
     budget: &mut Budget,
 ) -> Result<FamilyRootScan> {
-    if major_version != Some(52) {
+    if !major_version.is_some_and(|major| major >= jarde_java::facts::JAVA_5_MAJOR) {
         return Ok(FamilyRootScan::Absent);
     }
     const ACC_INTERFACE: u16 = 0x0200;
@@ -15618,10 +17363,8 @@ pub fn stage_class_source_assert_statements<'a, F: 'a, M: 'a>(
         &'a jarde_reader::model::JvmString,
     ),
     budget: &mut Budget,
-) -> std::result::Result<
-    Option<(u64, Vec<(usize, String, String)>, Option<usize>)>,
-    InitializerProjectionFailure,
-> {
+) -> std::result::Result<Option<StagedCommonInstanceArrayInitializer>, InitializerProjectionFailure>
+{
     const ACC_SYNTHETIC: u16 = 0x1000;
     const ACC_STATIC_FINAL: u16 = 0x0008 | 0x0010;
     // The channels that would re-assemble this class's text from unretained inputs (the narrow
@@ -15708,18 +17451,25 @@ pub fn stage_class_source_assert_statements<'a, F: 'a, M: 'a>(
     else {
         return Ok(None);
     };
-    let Some(outermost_source) = JvmBytes(outermost.to_vec()).to_unicode() else {
+    let Some(outermost_source) = decode_mutf8_cow(outermost) else {
         return Ok(None);
     };
-    if line.class_literal != outermost_source.replace('/', ".") {
+    if line.class_literal.len() != outermost_source.len()
+        || !line
+            .class_literal
+            .bytes()
+            .zip(outermost_source.bytes())
+            .all(|(a, b)| a == if b == b'/' { b'.' } else { b })
+    {
         return Ok(None);
     }
     // The census: every member's own recovery named the field instructions it holds. A read the
     // fold did not consume — or a fold's read the records do not state — keeps the class
     // physical, and so does the `<clinit>` holding anything but the one line's write.
-    let Some(internal) = JvmBytes(this_class.to_vec()).to_unicode() else {
+    if decode_mutf8_cow(this_class).is_none() {
         return Ok(None);
-    };
+    }
+    let field_name_bytes = JvmBytes::from_unicode(field_name);
     let mut folds: Vec<(
         &jarde_java::report::ClassSourceMethodAst,
         jarde_java::report::ClassSourceAssertMemberFold,
@@ -15737,8 +17487,8 @@ pub fn stage_class_source_assert_statements<'a, F: 'a, M: 'a>(
             .iter()
             .filter(|record| record.member.as_ref() == Some(method_facts(method).1))
         {
-            if record.owner != JvmBytes::from_unicode(&internal)
-                || record.name != JvmBytes::from_unicode(field_name)
+            if record.owner.0.as_slice() != this_class
+                || record.name != field_name_bytes
                 || !record.is_static
             {
                 continue;
@@ -16436,10 +18186,12 @@ pub(crate) fn materialize_proved_enum_switch_map(
     let mut labels = std::collections::BTreeMap::new();
     let mut stores = Vec::new();
     for entry in proof.entries {
-        let Some(label) = JvmBytes(entry.constant.clone()).to_unicode() else {
+        let Some(label) = decode_mutf8_cow(&entry.constant) else {
             return Err("an enum constant name has no Unicode source label".to_owned());
         };
-        if !crate::names::is_java_identifier(&label) || labels.insert(entry.key, label).is_some() {
+        if !crate::names::is_java_identifier(&label)
+            || labels.insert(entry.key, label.into_owned()).is_some()
+        {
             return Err("the proven enum map has an invalid or repeated key/label".to_owned());
         }
         stores.push(entry);
@@ -16510,9 +18262,17 @@ pub fn stage_class_source_enum_switch_groups<
         &'m crate::report::MemberAnnotationUses,
     ),
     set_method: impl Fn(&mut M, String, Vec<String>),
+    method_report_mut: impl Fn(&mut M) -> Option<&mut crate::RecoveryReport>,
     budget: &mut Budget,
 ) -> Option<(Vec<M>, Vec<usize>)> {
-    let mut staged_enum_projections: Vec<(usize, String, Vec<String>, Vec<usize>)> = Vec::new();
+    type StagedEnumSwitchProjection = (
+        usize,
+        crate::emit::Emitted,
+        Option<(crate::source_map::SourceMap, crate::evidence::Materialized)>,
+        Vec<String>,
+        Vec<usize>,
+    );
+    let mut staged_enum_projections: Vec<StagedEnumSwitchProjection> = Vec::new();
     let mut enum_projection_stopped = false;
     if projection_complete && !candidate_runs.is_empty() {
         let mut by_method: Vec<(
@@ -16760,44 +18520,77 @@ pub fn stage_class_source_enum_switch_groups<
             if marker_stopped {
                 break;
             }
+            let source_map_publication =
+                method_facts(&methods[method_index])
+                    .1
+                    .and_then(|(report, _)| {
+                        match report
+                            .evidence
+                            .state(crate::evidence::RecoveryEvidenceKind::SourceMap)
+                        {
+                            crate::evidence::EvidenceState::Complete
+                            | crate::evidence::EvidenceState::Partial { .. } => {
+                                let pub_mode = crate::evidence::SegmentPublication::of(
+                                    report.evidence.requested(),
+                                );
+                                Some(
+                                    if matches!(
+                                        pub_mode,
+                                        crate::evidence::SegmentPublication::NotSelected
+                                    ) {
+                                        crate::evidence::SegmentPublication::Whole
+                                    } else {
+                                        pub_mode
+                                    },
+                                )
+                            }
+                            _ if !report.source_map.is_empty() => {
+                                Some(crate::evidence::SegmentPublication::Whole)
+                            }
+                            _ => None,
+                        }
+                    });
             let emitter_candidates = method_staged
                 .iter()
                 .map(|(candidate, labels, _, _)| (*candidate, labels))
                 .collect::<Vec<_>>();
-            let recovery_text = match crate::report::emit_class_source_enum_switch_group(
-                &emitter_candidates,
-                budget,
-            ) {
-                Ok(Some(text)) => text,
-                Ok(None) => {
-                    for (candidate, _, _, proof_index) in &method_staged {
-                        proofs[*proof_index].refusal = Some(format!(
-                            "the same-run AST did not contain the matching enum switch shape at BCI {}",
-                            candidate.switch_bci,
-                        ));
+            let (emitted, replayed_source_map) =
+                match crate::report::emit_class_source_enum_switch_group(
+                    &emitter_candidates,
+                    source_map_publication,
+                    budget,
+                ) {
+                    Ok(Some(emitted)) => emitted,
+                    Ok(None) => {
+                        for (candidate, _, _, proof_index) in &method_staged {
+                            proofs[*proof_index].refusal = Some(format!(
+                                "the same-run AST did not contain the matching enum switch shape at BCI {}",
+                                candidate.switch_bci,
+                            ));
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                Err(stop) => {
-                    let error = enum_projection_stop_error(
-                        stop,
-                        "grouped enum switch projection",
-                        "enum_switch_ir_missing",
-                    );
-                    for (candidate, _, _, proof_index) in &method_staged {
-                        proofs[*proof_index].refusal = Some(format!(
-                            "grouped projection emission stopped at BCI {}: {error}",
-                            candidate.switch_bci,
-                        ));
+                    Err(stop) => {
+                        let error = enum_projection_stop_error(
+                            stop,
+                            "grouped enum switch projection",
+                            "enum_switch_ir_missing",
+                        );
+                        for (candidate, _, _, proof_index) in &method_staged {
+                            proofs[*proof_index].refusal = Some(format!(
+                                "grouped projection emission stopped at BCI {}: {error}",
+                                candidate.switch_bci,
+                            ));
+                        }
+                        on_stop(error.into(), execution, budget);
+                        enum_projection_stopped = true;
+                        break;
                     }
-                    on_stop(error.into(), execution, budget);
-                    enum_projection_stopped = true;
-                    break;
-                }
-            };
+                };
             staged_enum_projections.push((
                 method_index,
-                recovery_text,
+                emitted,
+                replayed_source_map,
                 method_staged
                     .iter()
                     .map(|(_, _, marker, _)| marker.clone())
@@ -16812,14 +18605,16 @@ pub fn stage_class_source_enum_switch_groups<
     if !enum_projection_stopped {
         let mut projected_methods = methods.to_vec();
         let mut projected_proof_indices = Vec::new();
-        for (method_index, recovery_text, markers, proof_indices) in staged_enum_projections {
+        for (method_index, emitted, replayed_source_map, markers, proof_indices) in
+            staged_enum_projections
+        {
             let (declaration, existing_markers, annotations) =
                 writer_facts(&projected_methods[method_index]);
             let Some((text, placed_markers)) = place_enum_switch_method(
                 declaration,
                 existing_markers,
                 annotations,
-                &recovery_text,
+                &emitted.text,
                 markers,
             ) else {
                 enum_projection_stopped = true;
@@ -16832,6 +18627,14 @@ pub fn stage_class_source_enum_switch_groups<
                 break;
             };
             set_method(&mut projected_methods[method_index], text, placed_markers);
+            if let Some(report) = method_report_mut(&mut projected_methods[method_index]) {
+                report.apply_enum_switch_projection(
+                    emitted.text,
+                    replayed_source_map,
+                    emitted.projection_origins,
+                    emitted.has_own_origin,
+                );
+            }
             projected_proof_indices.extend(proof_indices);
         }
         if !enum_projection_stopped {
@@ -17045,40 +18848,25 @@ pub fn prepare_class_source_enum_switch<R, F: From<Error>>(
                 && method.descriptor.raw().0.as_slice() == b"()V"
         })
         .collect();
-    let enum_constructor_headers: Vec<_> = enum_facts
-        .methods
-        .iter()
-        .filter(|method| {
-            method.name.raw().0.as_slice() == b"<init>"
-                && method.descriptor.raw().0.as_slice() == b"(Ljava/lang/String;I)V"
-        })
-        .collect();
     let values_field_descriptor = [b"[L".as_slice(), enum_owner.0.as_slice(), b";"].concat();
     let values_fields: Vec<_> = enum_facts
         .fields
         .iter()
         .filter(|field| {
-            field.access_flags & (0x0008 | 0x0010 | 0x1000) == (0x0008 | 0x0010 | 0x1000)
+            field.access_flags & (0x0002 | 0x0008 | 0x0010 | 0x1000)
+                == (0x0002 | 0x0008 | 0x0010 | 0x1000)
                 && field.descriptor.raw().0.as_slice() == values_field_descriptor.as_slice()
         })
         .collect();
-    if enum_clinit_headers.len() != 1
-        || enum_constructor_headers.len() != 1
-        || values_fields.len() != 1
-    {
+    if enum_clinit_headers.len() != 1 || values_fields.len() != 1 {
         return Ok(Err(
-            "the enum has no unique <clinit> and (String,int) constructor for constant-identity proof".to_owned(),
+            "the enum has no unique <clinit> and private static final synthetic values array field for constant-identity proof".to_owned(),
         ));
     }
     let enum_clinit = PhysicalMethodId {
         owner: enum_definition.clone(),
         name: JvmBytes(b"<clinit>".to_vec()),
         descriptor: JvmBytes(b"()V".to_vec()),
-    };
-    let enum_constructor = PhysicalMethodId {
-        owner: enum_definition.clone(),
-        name: JvmBytes(b"<init>".to_vec()),
-        descriptor: JvmBytes(b"(Ljava/lang/String;I)V".to_vec()),
     };
     let values_field_name = values_fields[0].name.raw();
     let enum_clinit_analysis = analyze(&enum_clinit, execution, budget)?;
@@ -17093,13 +18881,14 @@ pub fn prepare_class_source_enum_switch<R, F: From<Error>>(
             "the enum <clinit> IR did not complete for the selected physical definition".to_owned(),
         ));
     }
-    let factory_name = match crate::enumswitch::enum_values_factory_name(
+    let clinit_plan = match crate::enumswitch::extract_enum_clinit_plan(
         enum_clinit_analysis.ir(),
         &enum_owner,
+        &constants,
         values_field_name,
         budget,
     ) {
-        Ok(Ok(name)) => name,
+        Ok(Ok(plan)) => plan,
         Ok(Err(reason)) => return Ok(Err(reason)),
         Err(stop) => {
             return Err(enum_projection_stop_error(
@@ -17110,51 +18899,47 @@ pub fn prepare_class_source_enum_switch<R, F: From<Error>>(
             .into());
         }
     };
-    let factory_headers: Vec<_> = enum_facts
-        .methods
-        .iter()
-        .filter(|method| {
-            method.name.raw() == &factory_name
-                && method.descriptor.raw().0.as_slice() == values_descriptor.as_slice()
-                && method.access_flags & (0x0002 | 0x0008 | 0x1000) == (0x0002 | 0x0008 | 0x1000)
-        })
-        .collect();
-    if factory_headers.len() != 1 || factory_name.0 == b"values" {
-        return Ok(Err(
-            "the enum <clinit> target is not one private static synthetic values-array factory"
-                .to_owned(),
-        ));
-    }
-    let enum_values_factory = PhysicalMethodId {
-        owner: enum_definition.clone(),
-        name: factory_name,
-        descriptor: JvmBytes(values_descriptor.clone()),
+
+    let enum_factory_analysis = match &clinit_plan.values_publication {
+        crate::enumswitch::EnumValuesPublication::Factory(factory_name) => {
+            let factory_headers: Vec<_> = enum_facts
+                .methods
+                .iter()
+                .filter(|method| {
+                    method.name.raw() == factory_name
+                        && method.descriptor.raw().0.as_slice() == values_descriptor.as_slice()
+                        && method.access_flags & (0x0002 | 0x0008 | 0x1000)
+                            == (0x0002 | 0x0008 | 0x1000)
+                })
+                .collect();
+            if factory_headers.len() != 1 || factory_name.0 == b"values" {
+                return Ok(Err(
+                    "the enum <clinit> target is not one private static synthetic values-array factory"
+                        .to_owned(),
+                ));
+            }
+            let enum_values_factory = PhysicalMethodId {
+                owner: enum_definition.clone(),
+                name: factory_name.clone(),
+                descriptor: JvmBytes(values_descriptor.clone()),
+            };
+            let analysis = analyze(&enum_values_factory, execution, budget)?;
+            if analysis.report().method != enum_values_factory
+                || !matches!(
+                    analysis.report().execution,
+                    ExecutionReport::Complete { .. }
+                )
+            {
+                return Ok(Err(
+                    "the enum values-array factory IR did not complete for the selected physical definition"
+                        .to_owned(),
+                ));
+            }
+            Some(analysis)
+        }
+        crate::enumswitch::EnumValuesPublication::Inline => None,
     };
-    let enum_constructor_analysis = analyze(&enum_constructor, execution, budget)?;
 
-    if enum_constructor_analysis.report().method != enum_constructor
-        || !matches!(
-            enum_constructor_analysis.report().execution,
-            ExecutionReport::Complete { .. }
-        )
-    {
-        return Ok(Err(
-            "the enum constructor IR did not complete for the selected physical definition"
-                .to_owned(),
-        ));
-    }
-    let enum_factory_analysis = analyze(&enum_values_factory, execution, budget)?;
-
-    if enum_factory_analysis.report().method != enum_values_factory
-        || !matches!(
-            enum_factory_analysis.report().execution,
-            ExecutionReport::Complete { .. }
-        )
-    {
-        return Ok(Err(
-            "the enum values-array factory IR did not complete for the selected physical definition".to_owned(),
-        ));
-    }
     let enum_values_method = PhysicalMethodId {
         owner: enum_definition.clone(),
         name: JvmBytes(b"values".to_vec()),
@@ -17173,10 +18958,9 @@ pub fn prepare_class_source_enum_switch<R, F: From<Error>>(
                 .to_owned(),
         ));
     }
-    match crate::enumswitch::prove_enum_constant_ordinals(
-        enum_clinit_analysis.ir(),
-        enum_constructor_analysis.ir(),
-        (enum_factory_analysis.ir(), enum_values_analysis.ir()),
+    match crate::enumswitch::prove_enum_values_bodies(
+        enum_factory_analysis.as_ref().map(|analysis| analysis.ir()),
+        enum_values_analysis.ir(),
         &enum_owner,
         &constants,
         values_field_name,
@@ -17185,34 +18969,135 @@ pub fn prepare_class_source_enum_switch<R, F: From<Error>>(
         Ok(Ok(())) => {}
         Ok(Err(reason)) => return Ok(Err(reason)),
         Err(stop) => {
-            return Err((match stop {
-                crate::StopReason::Budget {
-                    dimension,
-                    limit,
-                    consumed,
-                    requested,
-                    ..
-                } => Error::BudgetExceeded {
-                    dimension,
-                    limit,
-                    consumed,
-                    requested,
-                },
-                crate::StopReason::Cancelled { .. } => Error::Cancelled {
-                    reason: "enum constant identity proof was cancelled".to_owned(),
-                },
-                crate::StopReason::Interrupted { code, .. } => {
-                    Error::unsupported(code, "enum constant identity proof was interrupted")
-                }
-                crate::StopReason::IrTableMissing { table } => Error::unsupported(
-                    "enum_switch_ir_missing",
-                    format!("required IR table `{table}` is missing"),
-                ),
-                crate::StopReason::EvidenceRefused { code, message, .. } => {
-                    Error::unsupported(code, message)
-                }
-            })
+            return Err(enum_projection_stop_error(
+                stop,
+                "enum constant identity proof",
+                "enum_switch_ir_missing",
+            )
             .into());
+        }
+    }
+
+    // Prove every invoked constructor chain forwards `(this, name, ordinal)` untouched to
+    // `java/lang/Enum.<init>(Ljava/lang/String;I)V`, resolving any direct constant-specific
+    // subclass `T_k` and verifying it does not override `ordinal()I`.
+    const MAX_ENUM_CTOR_CHAIN_DEPTH: usize = 16;
+    let mut subclass_reads: std::collections::BTreeMap<Vec<u8>, (PhysicalDefinitionId, R)> =
+        std::collections::BTreeMap::new();
+    let mut proved_ctors: std::collections::BTreeSet<(Vec<u8>, Vec<u8>)> =
+        std::collections::BTreeSet::new();
+    for (start_owner, start_desc) in &clinit_plan.invoked_constructors {
+        let mut chain_seen: std::collections::BTreeSet<(Vec<u8>, Vec<u8>)> =
+            std::collections::BTreeSet::new();
+        let mut cur_owner = start_owner.clone();
+        let mut cur_desc = start_desc.clone();
+        loop {
+            budget.poll().map_err(F::from)?;
+            budget
+                .charge(CountedBudgetDimension::AnalysisSteps, 1)
+                .map_err(F::from)?;
+            let key = (cur_owner.0.clone(), cur_desc.0.clone());
+            if proved_ctors.contains(&key) {
+                proved_ctors.extend(chain_seen);
+                break;
+            }
+            if !chain_seen.insert(key) || chain_seen.len() > MAX_ENUM_CTOR_CHAIN_DEPTH {
+                return Ok(Err(
+                    "the enum constructor delegation chain is cyclic or exceeds depth bound"
+                        .to_owned(),
+                ));
+            }
+            let (ctor_owner_def, ctor_owner_facts) = if cur_owner == enum_owner {
+                (enum_definition.clone(), enum_facts)
+            } else {
+                if !subclass_reads.contains_key(&cur_owner.0) {
+                    let Some((sub_def, sub_read)) =
+                        read(candidate.member.as_ref(), &cur_owner.0, execution, budget)?
+                    else {
+                        return Ok(Err(
+                            "the selected environment did not uniquely resolve an enum constant subclass"
+                                .to_owned(),
+                        ));
+                    };
+                    let sub_facts = facts(&sub_read);
+                    let sub_overrides_ordinal = sub_facts.methods.iter().any(|method| {
+                        method.name.raw().0.as_slice() == b"ordinal"
+                            && method.descriptor.raw().0.as_slice() == b"()I"
+                    });
+                    if sub_facts.stopped_at.is_some()
+                        || sub_facts.this_class.raw() != &cur_owner
+                        || sub_facts.super_class.as_ref().map(|name| name.raw())
+                            != Some(&enum_owner)
+                        || sub_overrides_ordinal
+                    {
+                        return Ok(Err(
+                            "an enum constant subclass is incomplete, not a direct subclass of the enum, or overrides ordinal()I"
+                                .to_owned(),
+                        ));
+                    }
+                    subclass_reads.insert(cur_owner.0.clone(), (sub_def, sub_read));
+                }
+                let (sub_def, sub_read) = subclass_reads
+                    .get(&cur_owner.0)
+                    .expect("inserted directly above");
+                (sub_def.clone(), facts(sub_read))
+            };
+            let matching_ctors = ctor_owner_facts
+                .methods
+                .iter()
+                .filter(|method| {
+                    method.name.raw().0.as_slice() == b"<init>"
+                        && method.descriptor.raw() == &cur_desc
+                })
+                .count();
+            if matching_ctors != 1 {
+                return Ok(Err(
+                    "the enum or constant subclass lacks one unique invoked constructor".to_owned(),
+                ));
+            }
+            let ctor_id = PhysicalMethodId {
+                owner: ctor_owner_def,
+                name: JvmBytes(b"<init>".to_vec()),
+                descriptor: cur_desc.clone(),
+            };
+            let ctor_analysis = analyze(&ctor_id, execution, budget)?;
+            if ctor_analysis.report().method != ctor_id
+                || !matches!(
+                    ctor_analysis.report().execution,
+                    ExecutionReport::Complete { .. }
+                )
+            {
+                return Ok(Err(
+                    "the enum constructor IR did not complete for the selected physical definition"
+                        .to_owned(),
+                ));
+            }
+            match crate::enumswitch::prove_enum_constructor_step(
+                ctor_analysis.ir(),
+                &cur_owner,
+                &enum_owner,
+                &constants,
+                values_field_name,
+                budget,
+            ) {
+                Ok(Ok(crate::enumswitch::EnumConstructorStep::SuperEnum)) => {
+                    proved_ctors.extend(chain_seen);
+                    break;
+                }
+                Ok(Ok(crate::enumswitch::EnumConstructorStep::DelegatesToEnum(next_desc))) => {
+                    cur_owner = enum_owner.clone();
+                    cur_desc = next_desc;
+                }
+                Ok(Err(reason)) => return Ok(Err(reason)),
+                Err(stop) => {
+                    return Err(enum_projection_stop_error(
+                        stop,
+                        "enum constant identity proof",
+                        "enum_switch_ir_missing",
+                    )
+                    .into());
+                }
+            }
         }
     }
 
@@ -17823,7 +19708,7 @@ pub fn anonymous_return_projection_text(
 }
 
 /// Same-run member placement policy; caller retains physical identities and publication.
-pub fn anonymous_return_projection<P>(
+pub(crate) fn anonymous_return_projection<P>(
     declaration: Option<&str>,
     recovered: bool,
     markers: &[String],
@@ -17857,7 +19742,7 @@ pub fn anonymous_return_projection<P>(
 /// marker at one level of indentation and the declaration line, or the declaration line alone
 /// when those markers were written inside the block. The method text must begin with that
 /// prefix; a later copy of the declaration line does not change the match.
-pub fn projected_statements_method_text<P>(
+pub(crate) fn projected_statements_method_text<P>(
     declaration: Option<&str>,
     recovered: bool,
     markers: &[String],
@@ -17976,38 +19861,38 @@ pub struct MemberCaptureRead {
     pub consumer_bcis: Vec<u32>,
 }
 
-/// Source applicability over selected same-run facts; physical IO and publication stay with the caller.
-pub fn prepare_anonymous_interface_site<'a>(
-    sites: &'a [(
-        PhysicalMethodId,
-        u32,
-        u32,
-        JvmBytes,
-        String,
-        crate::report::AnonymousSiteShape,
-    )],
-    root_name: Option<&jarde_reader::model::JvmString>,
-    root_major_version: Option<u16>,
-    root_inner_classes: &[jarde_reader::classfile::ResolvedInnerClass],
-    root_asts: &'a [(
-        PhysicalMethodId,
-        crate::report::ClassSourceMethodAst,
-        Option<crate::report::GenericConstructorCandidate>,
-        Option<crate::report::AnonymousAllocationScan>,
-    )],
-) -> Result<(
-    &'a (
-        PhysicalMethodId,
-        u32,
-        u32,
-        JvmBytes,
-        String,
-        crate::report::AnonymousSiteShape,
-    ),
+pub type AnonymousReturnSite = (
+    PhysicalMethodId,
+    u32,
+    u32,
+    JvmBytes,
+    String,
+    crate::report::AnonymousSiteShape,
+);
+pub type RootMethodAstEntry = (
+    PhysicalMethodId,
+    crate::report::ClassSourceMethodAst,
+    Option<crate::report::GenericConstructorCandidate>,
+    Option<crate::report::AnonymousAllocationScan>,
+);
+pub type QualifiedAnonymousInterfaceRoot<'a> = (
+    &'a AnonymousReturnSite,
     Vec<u8>,
     &'a crate::report::ClassSourceMethodAst,
     u16,
-)> {
+);
+pub type ChildEnclosingMethod<'a> = (&'a [u8], Option<&'a (JvmBytes, JvmBytes)>);
+pub type QualifiedAnonymousInterfaceBody =
+    (Option<Vec<u8>>, Vec<u8>, String, Option<(u16, String)>);
+
+/// Source applicability over selected same-run facts; physical IO and publication stay with the caller.
+pub fn prepare_anonymous_interface_site<'a>(
+    sites: &'a [AnonymousReturnSite],
+    root_name: Option<&jarde_reader::model::JvmString>,
+    root_major_version: Option<u16>,
+    root_inner_classes: &[jarde_reader::classfile::ResolvedInnerClass],
+    root_asts: &'a [RootMethodAstEntry],
+) -> Result<QualifiedAnonymousInterfaceRoot<'a>> {
     let [(root_method, _, _, allocation_class, _, _)] = sites else {
         return Err(Error::unsupported(
             "anonymous_interface_site_not_unique",
@@ -18077,7 +19962,7 @@ pub fn qualify_anonymous_interface_nesting(
     root_row_flags: u16,
     child_major_version: Option<u16>,
     child_inner_classes: &[jarde_reader::classfile::ResolvedInnerClass],
-    child_enclosing: Option<(&[u8], Option<&(JvmBytes, JvmBytes)>)>,
+    child_enclosing: Option<ChildEnclosingMethod<'_>>,
 ) -> Result<()> {
     let child_self_rows: Vec<_> = child_inner_classes
         .iter()
@@ -18116,15 +20001,10 @@ pub fn qualify_anonymous_interface_child(
     constructor_bci: &u32,
     allocation_class: &JvmBytes,
     root_ast: &crate::report::ClassSourceMethodAst,
-    root_asts: &[(
-        PhysicalMethodId,
-        crate::report::ClassSourceMethodAst,
-        Option<crate::report::GenericConstructorCandidate>,
-        Option<crate::report::AnonymousAllocationScan>,
-    )],
+    root_asts: &[RootMethodAstEntry],
     capture_proof: Option<&MemberCaptureProof>,
     root_method_flags: impl FnOnce() -> Option<u16>,
-) -> Result<(Option<Vec<u8>>, Vec<u8>, String, Option<(u16, String)>)> {
+) -> Result<QualifiedAnonymousInterfaceBody> {
     let capture_descriptor = capture_proof
         .as_ref()
         .map(|_| child_facts.fields[0].descriptor.raw().0.clone());
@@ -18549,7 +20429,7 @@ pub fn complete_anonymous_method(
 }
 
 /// Source applicability over selected same-run facts; physical IO and publication stay with the caller.
-pub fn emit_anonymous_interface<M>(
+pub(crate) fn emit_anonymous_interface<M>(
     methods: &[M],
     identity_of: impl Fn(&M) -> &PhysicalMethodId,
     mut place_method: impl FnMut(&M, &str) -> Option<String>,
@@ -18629,7 +20509,7 @@ pub fn emit_anonymous_interface<M>(
                     .expect("a captured read has a capture proof")
                     .field_name
                     .clone(),
-                field_descriptor: JvmBytes([b"L".as_slice(), &root_name, b";"].concat()),
+                field_descriptor: JvmBytes([b"L".as_slice(), root_name, b";"].concat()),
                 outer_internal_name: JvmBytes(root_name.to_vec()),
                 outer_source_name: outer_source_name
                     .clone()

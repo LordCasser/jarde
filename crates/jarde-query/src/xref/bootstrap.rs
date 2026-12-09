@@ -170,16 +170,19 @@
 //! error, so `execution` is `Failed` in every one of them (a budget stop is `Partial` and a
 //! cancellation is `Cancelled`), and `coverage` is `Partial` in all of them.
 
-use super::{ScanContext, ScanUnit, class_content, to_u64};
+use super::{
+    EntryReadMode, ScanContext, ScanUnit, UnitMaterialization, class_content, retained_class_unit,
+    to_u64,
+};
 use crate::query::{
     BootstrapVia, ConsumerKind, LiteralValue, QueryRelation, QueryResolution, XrefCertainty,
     XrefDerivation, XrefEvidence, XrefItem, XrefOperation, XrefTarget,
 };
 use jarde_reader::budget::{BudgetDimension, Limits, UsageSnapshot};
 use jarde_reader::classfile::{
-    AttributeShell, BytecodeStop, ClassFacts, CpEntryFacts, CpEntryKind, EntryDescriptor,
-    MemberHeader, MethodCodeFacts, bootstrap_methods, class_facts_shared, cp_entry,
-    descriptor_types, entry_descriptor, method_code_facts,
+    AttributeShell, BytecodeStop, ClassCodeReader, ClassFacts, CpEntryFacts, CpEntryKind,
+    EntryDescriptor, MemberHeader, MethodCodeFacts, bootstrap_methods, class_facts_shared,
+    cp_entry, descriptor_types, entry_descriptor,
 };
 use jarde_reader::error::{Error, Result};
 use jarde_reader::model::{
@@ -222,6 +225,7 @@ const CODE_STOPPED_CODE: &str = "query_bootstrap_code_stopped";
 pub(super) fn scan(
     ctx: &mut ScanContext<'_>,
     unit: &ScanUnit,
+    unit_cells: &UnitMaterialization,
     out: &mut Vec<XrefItem>,
 ) -> Result<()> {
     // The raw constant-pool probe answers about pool entries, not about consumers, so the
@@ -243,17 +247,27 @@ pub(super) fn scan(
     // The shared rule, the read and the damaged-candidate failure are `super`'s: an
     // archive entry is a class only by name, a standalone CLASS snapshot root is one by
     // construction, and this stream reads bytes only once its category was requested.
-    let Some(content) = class_content(ctx, unit)? else {
-        return Ok(());
+    let owned_content;
+    let (content, facts) = if ctx.entry_read_mode() == EntryReadMode::RetainedRoot {
+        let Some((content, facts)) = retained_class_unit(ctx, unit, unit_cells)? else {
+            return Ok(());
+        };
+        (content, facts)
+    } else {
+        let Some(content) = class_content(ctx, unit)? else {
+            return Ok(());
+        };
+        owned_content = content;
+        let facts = {
+            let budget = ctx.budget();
+            class_facts_shared(&owned_content.bytes, budget)?
+        };
+        (&owned_content, facts)
     };
     let definition = unit.definition(ClassBytesId {
         digest: content.digest.clone(),
         length: to_u64(content.bytes.len())?,
     });
-    let facts = {
-        let budget = ctx.budget();
-        class_facts_shared(&content.bytes, budget)?
-    };
     let found = use_sites(ctx, &content.bytes, &facts, &definition)?;
     if found.sites.is_empty() {
         // Deferred: with no dynamic use-site the bootstrap table is not read at all, so a
@@ -314,6 +328,16 @@ fn use_sites(
     facts: &ClassFacts,
     definition: &PhysicalDefinitionId,
 ) -> Result<SiteScan> {
+    if !facts.methods.iter().any(has_code) {
+        return Ok(SiteScan {
+            sites: Vec::new(),
+            stopped: None,
+        });
+    }
+    let reader = {
+        let budget = ctx.budget();
+        ClassCodeReader::open(bytes, budget)?
+    };
     let mut sites = Vec::new();
     let mut stopped: Option<Error> = None;
     for (index, method) in facts.methods.iter().enumerate() {
@@ -324,7 +348,7 @@ fn use_sites(
         }
         let code = {
             let budget = ctx.budget();
-            method_code_facts(bytes, method, budget)?
+            reader.method_code(method, budget)?
         };
         let method_id = PhysicalMethodId {
             owner: definition.clone(),

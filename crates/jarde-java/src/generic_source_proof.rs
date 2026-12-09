@@ -2056,12 +2056,13 @@ pub fn classify_field_read_consumers(
             return false;
         }
     }
-    let mut consumers: Vec<(
+    type StackReadConsumer = (
         u8,
         Vec<(Slot, jarde_jvm::method_ir::ValueId)>,
         u32,
         Option<Vec<u8>>,
-    )> = Vec::new();
+    );
+    let mut consumers: Vec<StackReadConsumer> = Vec::new();
     for block in ssa.blocks() {
         for instruction in block.instructions() {
             if instruction.bci() == bci {
@@ -3638,10 +3639,9 @@ pub fn prove_same_class_overload_argument_upcasts(
         if candidate.method.name.0.as_slice() == target.raw_name().0.as_slice()
             && candidate.descriptor.as_slice() == target.raw_descriptor().0.as_slice()
             && target.raw_owner().0.as_slice() == candidate.owner
+            && selected.replace(index).is_some()
         {
-            if selected.replace(index).is_some() {
-                return Ok(None);
-            }
+            return Ok(None);
         }
     }
     let Some(selected) = selected else {
@@ -5945,106 +5945,104 @@ pub fn prove_raw_same_class_direct_return_incoming(
                 .receiver
                 .as_ref()
                 .is_some_and(|receiver| receiver.direct_local_name.as_deref() != Some("this"))
+            && let Some(receiver) = site.receiver.as_ref()
         {
-            if let Some(receiver) = site.receiver.as_ref() {
-                if receiver.primary.method.as_ref() != Some(caller)
-                    || !matches!(receiver.shape, Shape::Local)
-                {
-                    reject_raw_result_call!();
-                }
-                let Some(name) = receiver.direct_local_name.as_deref() else {
-                    reject_raw_result_call!();
-                };
-                let (Some(formals), Some(slots)) = (caller_formals.as_ref(), caller_slots.as_ref())
-                else {
-                    reject_raw_result_call!();
-                };
-                let mut formal = None;
-                for candidate in formals {
-                    budget.poll()?;
-                    budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
-                    if candidate.name == name {
-                        if formal.is_some() {
-                            reject_raw_result_call!();
-                        }
-                        formal = Some(candidate);
-                    }
-                }
-                let Some(formal) = formal else {
-                    reject_raw_result_call!();
-                };
-                let mut formal_position = None;
-                for (position, slot) in slots.iter().enumerate() {
-                    budget.poll()?;
-                    budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
-                    if *slot == formal.slot {
-                        if formal_position.is_some() {
-                            reject_raw_result_call!();
-                        }
-                        formal_position = Some(position);
-                    }
-                }
-                let Some(formal_position) = formal_position else {
-                    reject_raw_result_call!();
-                };
-                let Some(parameter) = caller_descriptor.parameters().get(formal_position) else {
-                    reject_raw_result_call!();
-                };
-                let Some(parameter_bytes) = parameter.bytes(&caller_header.descriptor.raw().0)
-                else {
-                    reject_raw_result_call!();
-                };
-                let mut own_class_descriptor = Vec::with_capacity(class_internal.len() + 2);
-                own_class_descriptor.push(b'L');
-                own_class_descriptor.extend_from_slice(class_internal);
-                own_class_descriptor.push(b';');
-                if parameter_bytes != own_class_descriptor.as_slice() {
-                    reject_raw_result_call!();
-                }
-                if caller_signature_projected {
-                    let Some(caller_contract) = caller_contract_from_signature(budget)? else {
-                        reject_raw_result_call!();
-                    };
-                    if !matches!(
-                        caller_contract.parameters.get(formal_position),
-                        Some(SignatureType::Class(class))
-                            if class.segments.len() == 1
-                                && class.segments[0].binary_name == class_internal
-                                && class.segments[0].arguments.is_empty()
-                    ) {
-                        reject_raw_result_call!();
-                    }
-                }
-                budget.poll()?;
-                budget.charge(
-                    CountedBudgetDimension::AnalysisSteps,
-                    u64::try_from(
-                        body_values
-                            .len()
-                            .saturating_mul(2)
-                            .saturating_add(invokes.len()),
-                    )
-                    .unwrap_or(u64::MAX),
-                )?;
-                let Some((receiver_load_bci, (receiver_slot, receiver_read))) =
-                    generic_call_load_source(body_values, receiver_fact, invoke.bci)
-                else {
-                    reject_raw_result_call!();
-                };
-                if receiver_load_bci != receiver.primary.bci
-                    || *receiver_slot != formal.slot
-                    || receiver_read.replaced_by.is_some()
-                    || !generic_call_load_matches_formal(
-                        body_values,
-                        receiver_fact,
-                        formal.slot,
-                        invoke.bci,
-                    )
-                {
-                    reject_raw_result_call!();
-                }
-                direct_raw_formal_receiver = true;
+            if receiver.primary.method.as_ref() != Some(caller)
+                || !matches!(receiver.shape, Shape::Local)
+            {
+                reject_raw_result_call!();
             }
+            let Some(name) = receiver.direct_local_name.as_deref() else {
+                reject_raw_result_call!();
+            };
+            let (Some(formals), Some(slots)) = (caller_formals.as_ref(), caller_slots.as_ref())
+            else {
+                reject_raw_result_call!();
+            };
+            let mut formal = None;
+            for candidate in formals {
+                budget.poll()?;
+                budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                if candidate.name == name {
+                    if formal.is_some() {
+                        reject_raw_result_call!();
+                    }
+                    formal = Some(candidate);
+                }
+            }
+            let Some(formal) = formal else {
+                reject_raw_result_call!();
+            };
+            let mut formal_position = None;
+            for (position, slot) in slots.iter().enumerate() {
+                budget.poll()?;
+                budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                if *slot == formal.slot {
+                    if formal_position.is_some() {
+                        reject_raw_result_call!();
+                    }
+                    formal_position = Some(position);
+                }
+            }
+            let Some(formal_position) = formal_position else {
+                reject_raw_result_call!();
+            };
+            let Some(parameter) = caller_descriptor.parameters().get(formal_position) else {
+                reject_raw_result_call!();
+            };
+            let Some(parameter_bytes) = parameter.bytes(&caller_header.descriptor.raw().0) else {
+                reject_raw_result_call!();
+            };
+            let mut own_class_descriptor = Vec::with_capacity(class_internal.len() + 2);
+            own_class_descriptor.push(b'L');
+            own_class_descriptor.extend_from_slice(class_internal);
+            own_class_descriptor.push(b';');
+            if parameter_bytes != own_class_descriptor.as_slice() {
+                reject_raw_result_call!();
+            }
+            if caller_signature_projected {
+                let Some(caller_contract) = caller_contract_from_signature(budget)? else {
+                    reject_raw_result_call!();
+                };
+                if !matches!(
+                    caller_contract.parameters.get(formal_position),
+                    Some(SignatureType::Class(class))
+                        if class.segments.len() == 1
+                            && class.segments[0].binary_name == class_internal
+                            && class.segments[0].arguments.is_empty()
+                ) {
+                    reject_raw_result_call!();
+                }
+            }
+            budget.poll()?;
+            budget.charge(
+                CountedBudgetDimension::AnalysisSteps,
+                u64::try_from(
+                    body_values
+                        .len()
+                        .saturating_mul(2)
+                        .saturating_add(invokes.len()),
+                )
+                .unwrap_or(u64::MAX),
+            )?;
+            let Some((receiver_load_bci, (receiver_slot, receiver_read))) =
+                generic_call_load_source(body_values, receiver_fact, invoke.bci)
+            else {
+                reject_raw_result_call!();
+            };
+            if receiver_load_bci != receiver.primary.bci
+                || *receiver_slot != formal.slot
+                || receiver_read.replaced_by.is_some()
+                || !generic_call_load_matches_formal(
+                    body_values,
+                    receiver_fact,
+                    formal.slot,
+                    invoke.bci,
+                )
+            {
+                reject_raw_result_call!();
+            }
+            direct_raw_formal_receiver = true;
         }
         if !direct_raw_formal_receiver {
             if let Some(receiver) = site.receiver.as_ref() {
@@ -6661,6 +6659,7 @@ pub struct DeclaredComponentMethod<'a> {
     pub published_signature: bool,
     pub body: Option<DeclaredComponentBody<'a>>,
     pub uses: Option<SameClassUseFacts<'a>>,
+    pub proved_direct_super_inits: &'a [u32],
 }
 
 impl DeclaredComponentMethod<'_> {
@@ -6933,9 +6932,116 @@ pub fn prove_declared_generic_components(
             let bridge = instance && row.access_flags & crate::facts::ACC_BRIDGE != 0;
             let mut potential_inheritance = false;
             let mut unbound_inheritance = false;
+            let mut unconsumed_super_init = false;
             for invoke in uses.invokes {
                 budget.poll()?;
                 budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                let is_super_init = constructor
+                    && invoke.opcode == 0xb7
+                    && invoke.name == b"<init>"
+                    && invoke.owner != class_internal
+                    && invoke.constructor_receiver != Some(SameClassConstructorReceiver::NewObject);
+                let non_trivial_super_init = if is_super_init {
+                    budget.charge(
+                        CountedBudgetDimension::AnalysisSteps,
+                        invoke.descriptor.len() as u64,
+                    )?;
+                    let has_reference_param = match jarde_reader::classfile::descriptor_facts(
+                        &invoke.descriptor,
+                        jarde_reader::classfile::DescriptorKind::Method,
+                    ) {
+                        Ok(facts) => facts
+                            .parameters()
+                            .iter()
+                            .any(|p| p.is_array() || p.object_name().is_some()),
+                        Err(_) => true,
+                    };
+                    has_reference_param
+                        || match header {
+                            DeclaredComponentHeader::Proposed { parent, .. } => {
+                                budget.charge(
+                                    CountedBudgetDimension::AnalysisSteps,
+                                    parent.methods.len() as u64,
+                                )?;
+                                parent.methods.iter().enumerate().any(|(pos, member)| {
+                                    member.name.raw().0 == b"<init>"
+                                        && member.descriptor.raw().0 == invoke.descriptor
+                                        && parent
+                                            .generic_signatures
+                                            .as_ref()
+                                            .and_then(|signatures| signatures.methods.get(pos))
+                                            .is_some_and(Option::is_some)
+                                })
+                            }
+                            _ => false,
+                        }
+                } else {
+                    false
+                };
+                if non_trivial_super_init {
+                    let direct_super_proved = if types.is_none() {
+                        budget.charge(
+                            CountedBudgetDimension::AnalysisSteps,
+                            method.proved_direct_super_inits.len() as u64,
+                        )?;
+                        method.proved_direct_super_inits.contains(&invoke.bci)
+                    } else {
+                        false
+                    };
+                    if !direct_super_proved {
+                        potential_inheritance = true;
+                        let binding = bindings.get(&invoke.bci).and_then(Option::as_ref);
+                        unbound_inheritance |= binding.is_none();
+                        let super_proof = match (binding, types) {
+                            (
+                                Some((
+                                    block,
+                                    Member::Method {
+                                        application,
+                                        parameters,
+                                        result,
+                                        ..
+                                    },
+                                    _,
+                                )),
+                                Some(types),
+                            ) => {
+                                let uniquely_bound = types
+                                    .unique_calls
+                                    .iter()
+                                    .any(|call| call.bci == invoke.bci && &call.block == *block);
+                                let needs_declared =
+                                    crate::generic_types::method_has_source_arguments(
+                                        types,
+                                        *application,
+                                        parameters,
+                                        *result,
+                                        budget,
+                                    )?;
+                                Some((uniquely_bound, needs_declared))
+                            }
+                            _ => None,
+                        };
+                        if let (Some(ast), Some((true, needs_declared))) = (ast, super_proof) {
+                            let consumed = !needs_declared
+                                || report::class_source_declared_call_consumed(
+                                    ast, invoke.bci, budget,
+                                )
+                                .map_err(|stop| {
+                                    enum_projection_stop_error(
+                                        stop,
+                                        "declared constructor call consumption",
+                                        "declared_constructor_call_consumption_stopped",
+                                    )
+                                })?;
+                            if !consumed {
+                                unconsumed_super_init = true;
+                            }
+                        } else {
+                            unconsumed_super_init = true;
+                        }
+                    }
+                }
                 if invoke.opcode != 0xb8
                     && invoke.name != b"<init>"
                     && (invoke.owner == class_internal || proposed && method.body.is_none())
@@ -7017,6 +7123,7 @@ pub fn prove_declared_generic_components(
                 erase_published_parents_on_header_refusal |= published && affected_hierarchy;
                 if fallback
                     || unsupported_instance
+                    || unconsumed_super_init
                     || (proposed && unbound_inheritance)
                     || (potential_inheritance && ast.is_none())
                     || (proposed && uses_header && ast.is_none())
@@ -7078,10 +7185,21 @@ pub fn prove_declared_generic_components(
             budget.poll()?;
             budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
             let binding = bindings.get(&invoke.bci).and_then(Option::as_ref);
-            // A foreign symbolic owner can still refer to an inherited own member. A
-            // physical binding to another definition lets us exclude it; absence does not.
+            // A foreign symbolic owner can still refer to an inherited own member when a
+            // subclass inherits this class's static method. Exclude it only when a physical
+            // binding already proves another declaring definition, or when an unresolved
+            // `invokestatic` cannot resolve back to this class: a `final` class or interface
+            // cannot be subclassed to inherit a static method, and a `java/*` owner cannot
+            // subclass a non-`java/*` class. Never exclude `javax/*`, `jdk/*`, or non-`final`
+            // classes (even with private constructors, which nested classes can still extend).
+            let cannot_resolve_to_self_static = invoke.opcode == 0xb8
+                && (class.access_flags & (ACC_FINAL | ACC_INTERFACE) != 0
+                    || (invoke.owner.starts_with(b"java/")
+                        && !class_internal.starts_with(b"java/")));
             if invoke.owner != class_internal
-                && binding.is_some_and(|(_, _, target)| target.definition != method.identity.owner)
+                && (binding
+                    .is_some_and(|(_, _, target)| target.definition != method.identity.owner)
+                    || (!bindings.contains_key(&invoke.bci) && cannot_resolve_to_self_static))
             {
                 continue;
             }
@@ -8337,7 +8455,7 @@ pub fn body_method_local_generic_throws_declaration(
             "void",
             &method_name,
             &[],
-            &[variable_name.to_owned()],
+            std::slice::from_ref(&variable_name),
         ))
     })())
 }
@@ -8682,6 +8800,39 @@ pub(crate) fn format_generic_method_header(
         },
         result,
         name,
+        arguments.join(", "),
+        if throws.is_empty() {
+            String::new()
+        } else {
+            format!(" throws {}", throws.join(", "))
+        }
+    )
+}
+
+pub(crate) fn format_generic_constructor_header(
+    flags: u16,
+    parameters: &[String],
+    name: &str,
+    arguments: &[String],
+    throws: &[String],
+) -> String {
+    let visibility = if flags & ACC_PUBLIC != 0 {
+        "public "
+    } else if flags & ACC_PROTECTED != 0 {
+        "protected "
+    } else if flags & ACC_PRIVATE != 0 {
+        "private "
+    } else {
+        ""
+    };
+    format!(
+        "{}{}{name}({}){}",
+        visibility,
+        if parameters.is_empty() {
+            String::new()
+        } else {
+            format!("<{}> ", parameters.join(", "))
+        },
         arguments.join(", "),
         if throws.is_empty() {
             String::new()
@@ -10463,9 +10614,17 @@ pub fn class_signature_source_shape(parsed: &ClassSignature) -> Option<(bool, bo
     });
     let direct_parent_candidate = parsed.type_parameters.is_empty()
         && matches!(parsed.superclass.segments.as_slice(), [segment]
-        if matches!(segment.arguments.as_slice(), [TypeArgument::Exact(SignatureType::Class(class))]
-            if matches!(class.segments.as_slice(), [string]
-                if string.binary_name == b"java/lang/String" && string.arguments.is_empty())));
+        if !segment.arguments.is_empty()
+            && segment.arguments.iter().all(|argument| {
+                matches!(
+                    argument,
+                    TypeArgument::Exact(SignatureType::Class(class))
+                        if matches!(
+                            class.segments.as_slice(),
+                            [arg_seg] if arg_seg.arguments.is_empty()
+                        )
+                )
+            }));
     // The interface-only shape: no type parameters of its own and no parameterized
     // superclass, so the one generic position the class `Signature` states is an
     // `implements` entry. It is the fourth path below, and it also decides what the
@@ -10606,29 +10765,26 @@ pub enum ClassHeaderParentProof {
     Contradicted,
 }
 
-/// 对已经由门面选定并读取的直接父类，证明现有单参数泛型父类源码域。
+/// 对已经由门面选定并读取的直接父类，证明其泛型类声明与参数个数。
 /// 只消费同次既有 facts/bytes；不选择定义、不读取 artifact、不提交类声明。
 /// 名称复用严格 MUTF-8 源码出口；保持短路和 CP/Signature/erasure 的预算及错误传播顺序。
 pub fn prove_selected_direct_generic_superclass(
     child: &PhysicalDefinitionId,
     definition: &PhysicalDefinitionId,
     parent_name: &[u8],
+    argument_count: usize,
     facts: &ClassMemberFacts,
     bytes: &[u8],
     budget: &mut Budget,
 ) -> Result<bool> {
-    if definition == child
+    if argument_count == 0
+        || definition == child
         || facts.stopped_at.is_some()
         || facts.method_count != facts.methods.len() as u64
         || facts.field_count != facts.fields.len() as u64
         || facts.this_class.raw().0 != parent_name
         || crate::names::source_class_name(facts.this_class.raw()).is_none()
         || facts.access_flags & (ACC_INTERFACE | ACC_ANNOTATION | 0x4000) != 0
-        || facts
-            .super_class
-            .as_ref()
-            .is_none_or(|name| name.raw().0 != b"java/lang/Object")
-        || !facts.interfaces.is_empty()
         || facts.attributes.iter().any(|attribute| {
             matches!(
                 attribute.name.raw().0.as_slice(),
@@ -10656,15 +10812,12 @@ pub fn prove_selected_direct_generic_superclass(
         Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => return Err(error),
         Err(_) => return Ok(false),
     };
-    let parameter_matches = matches!(parsed.type_parameters.as_slice(), [parameter]
-        if source_type_parameter_name(&parameter.name).is_some()
-        && matches!(parameter.class_bound.as_ref(), Some(jarde_reader::signature::SignatureType::Class(class))
-            if matches!(class.segments.as_slice(), [segment]
-                if segment.binary_name == b"java/lang/Object" && segment.arguments.is_empty()))
-        && parameter.interface_bounds.is_empty());
-    let object_super_matches = matches!(parsed.superclass.segments.as_slice(), [segment]
-        if segment.binary_name == b"java/lang/Object" && segment.arguments.is_empty());
-    if !parameter_matches || !object_super_matches || !parsed.interfaces.is_empty() {
+    let parameters_match = parsed.type_parameters.len() == argument_count
+        && parsed
+            .type_parameters
+            .iter()
+            .all(|parameter| source_type_parameter_name(&parameter.name).is_some());
+    if !parameters_match {
         return Ok(false);
     }
     let physical_interfaces: Vec<Vec<u8>> = facts
@@ -10685,7 +10838,7 @@ pub fn prove_selected_direct_generic_superclass(
         Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => return Err(error),
         Err(_) => return Ok(false),
     };
-    Ok(proof.type_parameters.len() == 1)
+    Ok(proof.type_parameters.len() == argument_count)
 }
 
 /// 对已经由门面选定并读取的接口，核对现有源码种类与泛型参数数量。
@@ -10745,6 +10898,8 @@ pub fn prove_selected_header_interface(
 /// `class_signature_source_shape` for this parsed Signature and performs the physical proofs.
 /// Parent definition selection remains in the supplied, budgeted callback. No class report is
 /// published here; the caller charges the final output and commits the complete tuple atomically.
+pub(crate) type SpelledClassHeaderProjection = (String, Option<String>, Vec<Vec<u8>>);
+
 pub fn project_class_signature_source_header(
     parsed: ClassSignature,
     proof: &ClassSignatureErasureProof,
@@ -10762,7 +10917,7 @@ pub fn project_class_signature_source_header(
         usize,
         &mut Budget,
     ) -> Result<ClassHeaderParentProof>,
-) -> Result<Option<(String, Option<String>, Vec<Vec<u8>>)>> {
+) -> Result<Option<SpelledClassHeaderProjection>> {
     let mut header_interface_arguments: Vec<Vec<u8>> = Vec::new();
     let mut projected_interfaces: Option<Vec<String>> = None;
     if direct_parent_candidate {
@@ -11029,4 +11184,713 @@ pub fn project_class_signature_source_header(
         type_parameters,
         header_interface_arguments,
     )))
+}
+
+/// Resolved direct generic superclass context retained when `C`'s direct generic superclass
+/// header `P<A_1, ..., A_k>` is proved during class preparation.
+#[derive(Clone, Debug)]
+pub(crate) struct DirectSuperclassInitContext {
+    pub(crate) child_name: JvmBytes,
+    pub(crate) child_signature: JvmBytes,
+    pub(crate) parent_loader: jarde_reader::view::LoaderId,
+    pub(crate) parent_definition: PhysicalDefinitionId,
+    pub(crate) parent_bytes: Vec<u8>,
+    pub(crate) parent_facts: ClassMemberFacts,
+}
+
+fn direct_super_internal_package(internal_name: &[u8]) -> &[u8] {
+    match internal_name.iter().rposition(|&b| b == b'/') {
+        Some(pos) => &internal_name[..pos],
+        None => b"",
+    }
+}
+
+fn primitive_type_from_signature_base(base: u8) -> Option<crate::ast::Type> {
+    Some(match base {
+        b'Z' => crate::ast::Type::Boolean,
+        b'B' => crate::ast::Type::Byte,
+        b'C' => crate::ast::Type::Char,
+        b'S' => crate::ast::Type::Short,
+        b'I' => crate::ast::Type::Int,
+        b'J' => crate::ast::Type::Long,
+        b'F' => crate::ast::Type::Float,
+        b'D' => crate::ast::Type::Double,
+        _ => return None,
+    })
+}
+
+fn concrete_zero_arg_ref_type(ty: &SignatureType) -> Option<crate::ast::Type> {
+    match ty {
+        SignatureType::Class(cls) => {
+            let [seg] = cls.segments.as_slice() else {
+                return None;
+            };
+            if !seg.arguments.is_empty() {
+                return None;
+            }
+            let spelled = crate::names::source_class_name_bytes(&seg.binary_name)?;
+            Some(crate::ast::Type::Reference(spelled))
+        }
+        SignatureType::Array(inner) => {
+            let mut dims = 1usize;
+            let mut cur = inner.as_ref();
+            while let SignatureType::Array(next) = cur {
+                dims = dims.checked_add(1)?;
+                if dims > 255 {
+                    return None;
+                }
+                cur = next.as_ref();
+            }
+            let elem_spelling = match cur {
+                SignatureType::Base(base) => primitive_type_from_signature_base(*base)?
+                    .spell()
+                    .to_owned(),
+                SignatureType::Class(cls) => {
+                    let [seg] = cls.segments.as_slice() else {
+                        return None;
+                    };
+                    if !seg.arguments.is_empty() {
+                        return None;
+                    }
+                    crate::names::source_class_name_bytes(&seg.binary_name)?
+                }
+                SignatureType::TypeVariable(_) | SignatureType::Array(_) => return None,
+            };
+            Some(crate::ast::Type::Reference(format!(
+                "{elem_spelling}{}",
+                "[]".repeat(dims)
+            )))
+        }
+        SignatureType::Base(_) | SignatureType::TypeVariable(_) => None,
+    }
+}
+
+fn is_valid_reference_signature(ty: &SignatureType) -> bool {
+    fn valid_inner(ty: &SignatureType, depth: usize) -> bool {
+        if depth > 128 {
+            return false;
+        }
+        match ty {
+            SignatureType::Base(_) => true,
+            SignatureType::TypeVariable(_) => false,
+            SignatureType::Array(inner) => valid_inner(inner, depth + 1),
+            SignatureType::Class(cls) => {
+                !cls.segments.is_empty()
+                    && cls.segments.iter().all(|seg| {
+                        !seg.binary_name.is_empty()
+                            && seg.arguments.iter().all(|arg| match arg {
+                                TypeArgument::Any => true,
+                                TypeArgument::Exact(inner)
+                                | TypeArgument::Extends(inner)
+                                | TypeArgument::Super(inner) => {
+                                    matches!(
+                                        inner,
+                                        SignatureType::Class(_) | SignatureType::Array(_)
+                                    ) && valid_inner(inner, depth + 1)
+                                }
+                            })
+                    })
+            }
+        }
+    }
+    matches!(ty, SignatureType::Class(_) | SignatureType::Array(_)) && valid_inner(ty, 0)
+}
+
+fn substitute_direct_super_signature_type(
+    ty: &SignatureType,
+    subst: &[(&[u8], &SignatureType)],
+    depth: usize,
+    budget: &mut Budget,
+) -> Result<Option<SignatureType>> {
+    if depth > 128 {
+        return Ok(None);
+    }
+    budget.poll()?;
+    budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+    match ty {
+        SignatureType::Base(base) => Ok(Some(SignatureType::Base(*base))),
+        SignatureType::TypeVariable(name) => Ok(subst
+            .iter()
+            .find(|(param, _)| *param == name.as_slice())
+            .map(|(_, replacement)| (*replacement).clone())),
+        SignatureType::Array(inner) => {
+            let Some(substituted) =
+                substitute_direct_super_signature_type(inner, subst, depth + 1, budget)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(SignatureType::Array(Box::new(substituted))))
+        }
+        SignatureType::Class(cls) => {
+            let mut segments = Vec::with_capacity(cls.segments.len());
+            for seg in &cls.segments {
+                let mut arguments = Vec::with_capacity(seg.arguments.len());
+                for arg in &seg.arguments {
+                    let mapped = match arg {
+                        TypeArgument::Any => TypeArgument::Any,
+                        TypeArgument::Exact(inner) => {
+                            let Some(s) = substitute_direct_super_signature_type(
+                                inner,
+                                subst,
+                                depth + 1,
+                                budget,
+                            )?
+                            else {
+                                return Ok(None);
+                            };
+                            TypeArgument::Exact(s)
+                        }
+                        TypeArgument::Extends(inner) => {
+                            let Some(s) = substitute_direct_super_signature_type(
+                                inner,
+                                subst,
+                                depth + 1,
+                                budget,
+                            )?
+                            else {
+                                return Ok(None);
+                            };
+                            TypeArgument::Extends(s)
+                        }
+                        TypeArgument::Super(inner) => {
+                            let Some(s) = substitute_direct_super_signature_type(
+                                inner,
+                                subst,
+                                depth + 1,
+                                budget,
+                            )?
+                            else {
+                                return Ok(None);
+                            };
+                            TypeArgument::Super(s)
+                        }
+                    };
+                    arguments.push(mapped);
+                }
+                segments.push(ClassTypeSegment {
+                    binary_name: seg.binary_name.clone(),
+                    arguments,
+                });
+            }
+            Ok(Some(SignatureType::Class(ClassType { segments })))
+        }
+    }
+}
+
+/// Prove direct-superclass `super(...)` `<init>` call contracts for `C.<init>` from the
+/// resolved direct superclass's closed `<init>` inventory and class/constructor `Signature`
+/// proofs, without requiring JDK headers.
+pub(crate) fn prove_direct_super_init_calls(
+    ir: &jarde_jvm::method_ir::MethodIr,
+    context: &DirectSuperclassInitContext,
+    budget: &mut Budget,
+) -> Result<Vec<crate::report::DirectSuperInitCallInput>> {
+    use crate::report::{DirectSuperInitCallInput, DirectSuperInitParam};
+    use jarde_jvm::method_ir::{Slot, Value};
+    use jarde_reader::classfile::{CpEntryKind, cp_class_name, cp_entry};
+    use jarde_reader::signature::{
+        parse_class_signature, prove_class_signature_erasure,
+        prove_method_signature_erasure_with_class_scope,
+    };
+    use std::collections::{BTreeMap, HashMap};
+
+    const ACC_MODULE: u16 = 0x8000;
+    const ACC_SYNTHETIC: u16 = 0x1000;
+    const ACC_BRIDGE: u16 = 0x0040;
+
+    let p_facts = &context.parent_facts;
+    if p_facts.stopped_at.is_some()
+        || p_facts.method_count != p_facts.methods.len() as u64
+        || p_facts.access_flags & (ACC_INTERFACE | ACC_ENUM | ACC_ANNOTATION | ACC_MODULE) != 0
+        || p_facts.this_class.raw().0 == context.child_name.0
+        || p_facts
+            .attributes
+            .iter()
+            .any(|attr| attr.name.raw().0 == b"EnclosingMethod")
+    {
+        return Ok(Vec::new());
+    }
+
+    let p_pool = match class_constant_pool(&context.parent_bytes, budget) {
+        Ok(pool) => pool,
+        Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => return Err(error),
+        Err(_) => return Ok(Vec::new()),
+    };
+
+    let ic_shells: Vec<_> = p_facts
+        .attributes
+        .iter()
+        .filter(|attr| attr.name.raw().0 == b"InnerClasses")
+        .cloned()
+        .collect();
+    if ic_shells.len() > 1 {
+        return Ok(Vec::new());
+    }
+    if !ic_shells.is_empty() {
+        let ic_facts = match attribute_facts(&context.parent_bytes, &ic_shells, &p_pool, budget) {
+            Ok(facts) => facts,
+            Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => {
+                return Err(error);
+            }
+            Err(_) => return Ok(Vec::new()),
+        };
+        if ic_facts.enclosing_method.is_some() {
+            return Ok(Vec::new());
+        }
+        let mut self_rows = 0usize;
+        for row in &ic_facts.inner_classes {
+            budget.poll()?;
+            budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+            let Ok(inner_name) = cp_class_name(&p_pool, row.class_index) else {
+                return Ok(Vec::new());
+            };
+            if inner_name.0 == p_facts.this_class.raw().0 {
+                self_rows += 1;
+                if self_rows > 1
+                    || row.outer_class_index == 0
+                    || row.inner_name.is_none()
+                    || row.access_flags & ACC_STATIC == 0
+                {
+                    return Ok(Vec::new());
+                }
+            }
+        }
+    }
+
+    let c_sig = match parse_class_signature(&context.child_signature.0, budget) {
+        Ok(sig) => sig,
+        Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => return Err(error),
+        Err(_) => return Ok(Vec::new()),
+    };
+    if !c_sig.type_parameters.is_empty() {
+        return Ok(Vec::new());
+    }
+    let [super_seg] = c_sig.superclass.segments.as_slice() else {
+        return Ok(Vec::new());
+    };
+    if super_seg.binary_name != p_facts.this_class.raw().0 || super_seg.arguments.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut c_args: Vec<&SignatureType> = Vec::with_capacity(super_seg.arguments.len());
+    for arg in &super_seg.arguments {
+        budget.poll()?;
+        budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+        let TypeArgument::Exact(sig_ty) = arg else {
+            return Ok(Vec::new());
+        };
+        if concrete_zero_arg_ref_type(sig_ty).is_none() {
+            return Ok(Vec::new());
+        }
+        c_args.push(sig_ty);
+    }
+
+    let p_sig_shells: Vec<_> = p_facts
+        .attributes
+        .iter()
+        .filter(|attr| attr.name.raw().0 == b"Signature")
+        .cloned()
+        .collect();
+    if p_sig_shells.len() != 1 {
+        return Ok(Vec::new());
+    }
+    let Some(p_sig_raw) =
+        (match attribute_facts(&context.parent_bytes, &p_sig_shells, &p_pool, budget) {
+            Ok(facts) => facts.signature,
+            Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => {
+                return Err(error);
+            }
+            Err(_) => return Ok(Vec::new()),
+        })
+    else {
+        return Ok(Vec::new());
+    };
+    let p_sig = match parse_class_signature(&p_sig_raw.0, budget) {
+        Ok(sig) => sig,
+        Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => return Err(error),
+        Err(_) => return Ok(Vec::new()),
+    };
+    if p_sig.type_parameters.len() != c_args.len() {
+        return Ok(Vec::new());
+    }
+    let Some(p_super) = p_facts.super_class.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let p_interfaces: Vec<Vec<u8>> = p_facts
+        .interfaces
+        .iter()
+        .map(|iface| iface.raw().0.clone())
+        .collect();
+    let p_class_proof =
+        match prove_class_signature_erasure(&p_sig, &p_super.raw().0, &p_interfaces, budget) {
+            Ok(proof) => proof,
+            Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => {
+                return Err(error);
+            }
+            Err(_) => return Ok(Vec::new()),
+        };
+    if p_class_proof.type_parameters.len() != c_args.len() {
+        return Ok(Vec::new());
+    }
+    let subst: Vec<(&[u8], &SignatureType)> = p_sig
+        .type_parameters
+        .iter()
+        .zip(&c_args)
+        .map(|(tp, arg)| (tp.name.as_slice(), *arg))
+        .collect();
+
+    // Closed `<init>` inventory on `P`: refuse if ANY `<init>` (any visibility) is varargs
+    // or has an unreadable descriptor.
+    let mut p_ctors: Vec<(&MemberHeader, usize)> = Vec::new();
+    for member in &p_facts.methods {
+        budget.poll()?;
+        budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+        if member.name.raw().0 != b"<init>" {
+            continue;
+        }
+        if member.access_flags & ACC_VARARGS != 0 {
+            return Ok(Vec::new());
+        }
+        let Ok(desc_facts) = descriptor_facts(&member.descriptor.raw().0, DescriptorKind::Method)
+        else {
+            return Ok(Vec::new());
+        };
+        p_ctors.push((member, desc_facts.parameters().len()));
+    }
+
+    let (Some(code), Some(ssa)) = (ir.code(), ir.ssa()) else {
+        return Ok(Vec::new());
+    };
+    if code.stopped_at.is_some() {
+        return Ok(Vec::new());
+    }
+    let mut code_cp_by_bci: HashMap<u32, u16> = HashMap::new();
+    for insn in &code.instructions {
+        if insn.opcode == 0xb7
+            && let Some(cp_idx) = insn.constant_pool_index
+        {
+            code_cp_by_bci.insert(insn.bci, cp_idx);
+        }
+    }
+    if code_cp_by_bci.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut super_sites: BTreeMap<u32, Option<&[u8]>> = BTreeMap::new();
+    let pool = ir.constant_pool();
+    for block in ssa.blocks() {
+        for insn in block.instructions() {
+            budget.poll()?;
+            budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+            if insn.opcode() != 0xb7 {
+                continue;
+            }
+            let bci = insn.bci();
+            let Some(&cp_idx) = code_cp_by_bci.get(&bci) else {
+                continue;
+            };
+            let Ok(entry) = cp_entry(pool, cp_idx) else {
+                continue;
+            };
+            let CpEntryKind::MethodRef {
+                owner,
+                name,
+                descriptor,
+                ..
+            } = &entry.kind
+            else {
+                continue;
+            };
+            if owner.0 != p_facts.this_class.raw().0 || name.0 != b"<init>" {
+                continue;
+            }
+            let receiver = insn
+                .reads()
+                .iter()
+                .filter_map(|(slot, value)| match slot {
+                    Slot::Stack(depth) => Some((*depth, *value)),
+                    _ => None,
+                })
+                .min_by_key(|(depth, _)| *depth)
+                .map(|(_, value)| value);
+            let is_uninit_this =
+                receiver.is_some_and(|v| matches!(ssa.value(v).ty(), Value::UninitializedThis));
+            if is_uninit_this {
+                super_sites
+                    .entry(bci)
+                    .and_modify(|slot| {
+                        if *slot != Some(descriptor.0.as_slice()) {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert(Some(descriptor.0.as_slice()));
+            } else {
+                super_sites.insert(bci, None);
+            }
+        }
+    }
+
+    let mut proved = Vec::new();
+    for (bci, desc_opt) in super_sites {
+        let Some(desc) = desc_opt else {
+            continue;
+        };
+        let Some((desc_params, None)) = crate::lambda::parse_method_bytes(desc) else {
+            continue;
+        };
+        let n = desc_params.len();
+        let mut arity_matches = p_ctors.iter().filter(|(_, arity)| *arity == n);
+        let Some(&(target_ctor, _)) = arity_matches.next() else {
+            continue;
+        };
+        if arity_matches.next().is_some() || target_ctor.descriptor.raw().0 != desc {
+            continue;
+        }
+        let flags = target_ctor.access_flags;
+        if flags & (ACC_SYNTHETIC | ACC_BRIDGE) != 0 {
+            continue;
+        }
+        let same_pkg = direct_super_internal_package(&context.child_name.0)
+            == direct_super_internal_package(&p_facts.this_class.raw().0);
+        let accessible =
+            flags & ACC_PRIVATE == 0 && (flags & (ACC_PUBLIC | ACC_PROTECTED) != 0 || same_pkg);
+        if !accessible {
+            continue;
+        }
+
+        let sig_shells: Vec<_> = target_ctor
+            .attributes
+            .iter()
+            .filter(|attr| attr.name.raw().0 == b"Signature")
+            .cloned()
+            .collect();
+        if sig_shells.len() > 1 {
+            continue;
+        }
+        let parameters = if sig_shells.len() == 1 {
+            let exc_shells: Vec<_> = target_ctor
+                .attributes
+                .iter()
+                .filter(|attr| attr.name.raw().0 == b"Exceptions")
+                .cloned()
+                .collect();
+            if exc_shells.len() > 1 {
+                continue;
+            }
+            let mut shells = sig_shells;
+            shells.extend(exc_shells);
+            let attr_facts = match attribute_facts(&context.parent_bytes, &shells, &p_pool, budget)
+            {
+                Ok(facts) => facts,
+                Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => {
+                    return Err(error);
+                }
+                Err(_) => continue,
+            };
+            let Some(raw_sig) = attr_facts.signature else {
+                continue;
+            };
+            let ctor_sig = match parse_method_signature(&raw_sig.0, budget) {
+                Ok(sig) => sig,
+                Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => {
+                    return Err(error);
+                }
+                Err(_) => continue,
+            };
+            if !ctor_sig.type_parameters.is_empty()
+                || ctor_sig.parameters.len() != n
+                || ctor_sig.result.is_some()
+            {
+                continue;
+            }
+            let exceptions: Vec<Vec<u8>> = attr_facts
+                .exceptions
+                .iter()
+                .map(|name| name.0.clone())
+                .collect();
+            match prove_method_signature_erasure_with_class_scope(
+                &ctor_sig,
+                desc,
+                &exceptions,
+                &p_class_proof.type_parameters,
+                budget,
+            ) {
+                Ok(_) => {}
+                Err(error @ (Error::BudgetExceeded { .. } | Error::Cancelled { .. })) => {
+                    return Err(error);
+                }
+                Err(_) => continue,
+            }
+            let mut params = Vec::with_capacity(n);
+            let mut valid = true;
+            for (s_j, d_j) in ctor_sig.parameters.iter().zip(&desc_params) {
+                let Some(s_prime) = substitute_direct_super_signature_type(s_j, &subst, 0, budget)?
+                else {
+                    valid = false;
+                    break;
+                };
+                if !matches!(d_j, crate::ast::Type::Reference(_)) {
+                    match s_prime {
+                        SignatureType::Base(base)
+                            if primitive_type_from_signature_base(base).as_ref() == Some(d_j) =>
+                        {
+                            params.push(DirectSuperInitParam::Primitive(d_j.clone()));
+                        }
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                } else if let Some(formal) = concrete_zero_arg_ref_type(&s_prime) {
+                    if &formal == d_j {
+                        params.push(DirectSuperInitParam::SameAsPhysicalReference);
+                    } else {
+                        params.push(DirectSuperInitParam::ExactReference(formal));
+                    }
+                } else if is_valid_reference_signature(&s_prime) {
+                    params.push(DirectSuperInitParam::NullOnlyReference);
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid {
+                continue;
+            }
+            params
+        } else {
+            desc_params
+                .into_iter()
+                .map(|d_j| {
+                    if matches!(d_j, crate::ast::Type::Reference(_)) {
+                        DirectSuperInitParam::SameAsPhysicalReference
+                    } else {
+                        DirectSuperInitParam::Primitive(d_j)
+                    }
+                })
+                .collect()
+        };
+
+        budget.charge(CountedBudgetDimension::IrItems, 1 + parameters.len() as u64)?;
+        proved.push(DirectSuperInitCallInput {
+            bci,
+            descriptor: JvmBytes(desc.to_vec()),
+            parameters,
+        });
+    }
+
+    Ok(proved)
+}
+
+#[cfg(test)]
+mod direct_super_init_tests {
+    use super::*;
+    use crate::ast::Type;
+    use jarde_reader::budget::Limits;
+    use jarde_reader::signature::parse_field_signature;
+
+    fn test_budget() -> Budget {
+        Budget::new(Limits {
+            analysis_steps: 100_000,
+            ir_items: 100_000,
+            elapsed_millis: u64::MAX,
+            ..Limits::default()
+        })
+    }
+
+    #[test]
+    fn concrete_zero_arg_ref_type_classifies_classes_arrays_and_rejects_generics() {
+        let mut budget = test_budget();
+        let int_ty = parse_field_signature(b"Ljava/lang/Integer;", &mut budget)
+            .unwrap()
+            .ty;
+        assert_eq!(
+            concrete_zero_arg_ref_type(&int_ty),
+            Some(Type::Reference("java.lang.Integer".to_owned()))
+        );
+
+        let str_arr = parse_field_signature(b"[Ljava/lang/String;", &mut budget)
+            .unwrap()
+            .ty;
+        assert_eq!(
+            concrete_zero_arg_ref_type(&str_arr),
+            Some(Type::Reference("java.lang.String[]".to_owned()))
+        );
+
+        let int_arr = parse_field_signature(b"[[I", &mut budget).unwrap().ty;
+        assert_eq!(
+            concrete_zero_arg_ref_type(&int_arr),
+            Some(Type::Reference("int[][]".to_owned()))
+        );
+
+        let param_ty =
+            parse_field_signature(b"Ljava/util/Comparator<Ljava/lang/Double;>;", &mut budget)
+                .unwrap()
+                .ty;
+        assert_eq!(concrete_zero_arg_ref_type(&param_ty), None);
+        assert!(is_valid_reference_signature(&param_ty));
+
+        let wildcard_ty =
+            parse_field_signature(b"Ljava/util/Comparator<-Ljava/lang/Double;>;", &mut budget)
+                .unwrap()
+                .ty;
+        assert_eq!(concrete_zero_arg_ref_type(&wildcard_ty), None);
+        assert!(is_valid_reference_signature(&wildcard_ty));
+
+        let outer_param =
+            parse_field_signature(b"Lpkg/Outer<Ljava/lang/String;>.Inner;", &mut budget)
+                .unwrap()
+                .ty;
+        assert_eq!(concrete_zero_arg_ref_type(&outer_param), None);
+        assert!(is_valid_reference_signature(&outer_param));
+
+        let type_var = parse_field_signature(b"TT;", &mut budget).unwrap().ty;
+        assert_eq!(concrete_zero_arg_ref_type(&type_var), None);
+        assert!(!is_valid_reference_signature(&type_var));
+    }
+
+    #[test]
+    fn substitute_direct_super_resolves_array_and_parameterized_formals_and_rejects_unbound() {
+        let mut budget = test_budget();
+        let arg_string = parse_field_signature(b"Ljava/lang/String;", &mut budget)
+            .unwrap()
+            .ty;
+        let subst = [(b"T".as_slice(), &arg_string)];
+
+        let arr_t = parse_field_signature(b"[TT;", &mut budget).unwrap().ty;
+        let substituted_arr =
+            substitute_direct_super_signature_type(&arr_t, &subst, 0, &mut budget)
+                .unwrap()
+                .expect("T[] substitutes to String[]");
+        assert_eq!(
+            concrete_zero_arg_ref_type(&substituted_arr),
+            Some(Type::Reference("java.lang.String[]".to_owned()))
+        );
+
+        let cmp_t = parse_field_signature(b"Ljava/util/Comparator<-TT;>;", &mut budget)
+            .unwrap()
+            .ty;
+        let substituted_cmp =
+            substitute_direct_super_signature_type(&cmp_t, &subst, 0, &mut budget)
+                .unwrap()
+                .expect("Comparator<? super T> substitutes cleanly");
+        assert_eq!(concrete_zero_arg_ref_type(&substituted_cmp), None);
+        assert!(is_valid_reference_signature(&substituted_cmp));
+
+        let unbound = parse_field_signature(b"TU;", &mut budget).unwrap().ty;
+        assert_eq!(
+            substitute_direct_super_signature_type(&unbound, &subst, 0, &mut budget).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn internal_package_distinguishes_same_and_cross_package() {
+        assert_eq!(direct_super_internal_package(b"pkg/Child"), b"pkg");
+        assert_eq!(direct_super_internal_package(b"pkg/Parent"), b"pkg");
+        assert_ne!(
+            direct_super_internal_package(b"pkg/a/Child"),
+            direct_super_internal_package(b"pkg/b/Parent")
+        );
+        assert_eq!(direct_super_internal_package(b"RootClass"), b"");
+    }
 }

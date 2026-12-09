@@ -193,6 +193,9 @@ fn standalone_class_war_nested_jar_and_mr_jar_deliver_deterministically_without_
         environment: default_env(&class_snap, EnvironmentPolicy::SingleClass),
         copy_resources: false,
         path_policy: SourceTreePathPolicy::DisambiguatePhysical,
+        workers: 1,
+        class_limits: None,
+        style: EmissionStyle::Ergonomic,
     };
     let single_manifest = engine
         .export_source_tree(
@@ -251,6 +254,9 @@ fn standalone_class_war_nested_jar_and_mr_jar_deliver_deterministically_without_
             environment: env,
             copy_resources,
             path_policy: SourceTreePathPolicy::DisambiguatePhysical,
+            workers: 1,
+            class_limits: None,
+            style: EmissionStyle::Ergonomic,
         };
         engine
             .export_source_tree(slice::from_ref(&snap), &req, &work.0.join(dir_name), &mut b)
@@ -340,6 +346,9 @@ fn duplicate_classes_never_overwrite_and_respect_path_policy() {
         environment: default_env(&snap, EnvironmentPolicy::PlainJar),
         copy_resources: false,
         path_policy: SourceTreePathPolicy::DisambiguatePhysical,
+        workers: 1,
+        class_limits: None,
+        style: EmissionStyle::Ergonomic,
     };
     let out1 = work.0.join("out_disambig");
     let m1 = engine
@@ -381,6 +390,9 @@ fn duplicate_classes_never_overwrite_and_respect_path_policy() {
         environment: default_env(&snap2, EnvironmentPolicy::PlainJar),
         copy_resources: false,
         path_policy: SourceTreePathPolicy::RefuseCollision,
+        workers: 1,
+        class_limits: None,
+        style: EmissionStyle::Ergonomic,
     };
     let out2 = work.0.join("out_refuse");
     let m2 = engine
@@ -420,6 +432,9 @@ fn path_traversal_cancellation_budget_stop_and_existing_file_refusal_stay_honest
         environment: default_env(&snap, EnvironmentPolicy::PlainJar),
         copy_resources: true,
         path_policy: SourceTreePathPolicy::DisambiguatePhysical,
+        workers: 1,
+        class_limits: None,
+        style: EmissionStyle::Ergonomic,
     };
     let m_trav = engine
         .export_source_tree(slice::from_ref(&snap), &req_trav, &out_trav, &mut b_trav)
@@ -533,6 +548,9 @@ fn proved_nested_class_folding_and_non_bmp_names_deliver_without_duplicate_files
         environment: default_env(&snap, EnvironmentPolicy::PlainJar),
         copy_resources: false,
         path_policy: SourceTreePathPolicy::DisambiguatePhysical,
+        workers: 1,
+        class_limits: None,
+        style: EmissionStyle::Ergonomic,
     };
     let out_dir = work.0.join("folded_out");
     let manifest = engine
@@ -579,6 +597,81 @@ fn proved_nested_class_folding_and_non_bmp_names_deliver_without_duplicate_files
             .contains(&folded_children[0].definition)
     );
 
+    // Give the larger archive exactly the method-body budget consumed by the owner and child.
+    let stopper = compile_java8(
+        &work.0,
+        "Stopper.java",
+        "public class Stopper { public int value() { return 24; } }",
+    );
+    let stopped_jar = store_zip(&[
+        ("FoldOuter$FoldInner.class", &inner_bytes),
+        ("FoldOuter.class", &outer_bytes),
+        ("Stopper.class", &stopper),
+    ]);
+    let mut limits = budget.limits().clone();
+    limits.method_bodies = manifest.usage.method_bodies;
+    let mut limited = Budget::new(limits);
+    let stopped_snap = engine
+        .open(ArtifactInput::bytes(stopped_jar), &mut limited)
+        .expect("open jar with Stopper");
+    let stopped_req = SourceTreeRequest {
+        environment: default_env(&stopped_snap, EnvironmentPolicy::PlainJar),
+        ..req
+    };
+    let stopped_out = work.0.join("stopped_out");
+    let stopped = engine
+        .export_source_tree(
+            slice::from_ref(&stopped_snap),
+            &stopped_req,
+            &stopped_out,
+            &mut limited,
+        )
+        .expect("export jar with limited method bodies");
+    let [owner, stopper, child] = stopped.units.as_slice() else {
+        panic!("expected one unit per physical class");
+    };
+    assert_eq!(owner.outcome, SourceUnitOutcome::Written);
+    assert_eq!(
+        owner.relative_path.as_deref(),
+        Some("sources/FoldOuter.java")
+    );
+    let owner_text = fs::read_to_string(stopped_out.join("sources/FoldOuter.java")).unwrap();
+    assert!(owner_text.contains("class FoldInner"));
+    assert_eq!(owner.folded_definitions, slice::from_ref(&child.definition));
+    assert_eq!(stopper.declared_class.raw().0, b"Stopper");
+    assert_eq!(child.declared_class.raw().0, b"FoldOuter$FoldInner");
+    assert!(matches!(
+        stopper.class_execution,
+        Some(ExecutionReport::Partial {
+            reason: TerminationReason::BudgetExceeded {
+                dimension: BudgetDimension::MethodBodies
+            },
+            ..
+        })
+    ));
+    assert!(matches!(
+        stopped.execution,
+        ExecutionReport::Partial {
+            reason: TerminationReason::BudgetExceeded {
+                dimension: BudgetDimension::MethodBodies
+            },
+            ..
+        }
+    ));
+    assert_eq!(
+        child.outcome,
+        SourceUnitOutcome::FoldedIntoOwner {
+            owner: owner.definition.clone(),
+            owner_path: "sources/FoldOuter.java".to_owned(),
+        }
+    );
+    assert_eq!(child.relative_path, owner.relative_path);
+    assert!(
+        !stopped_out
+            .join("sources/FoldOuter$FoldInner.java")
+            .exists()
+    );
+
     // 2. Non-BMP MUTF-8 class names (`p/𐐀Outer`) decode cleanly to valid Unicode paths.
     let non_bmp_jar = include_bytes!("fixtures/s1-raw-member-paths/simple/input.jar");
     let mut b2 = task_budget(&[]).expect("budget");
@@ -590,6 +683,9 @@ fn proved_nested_class_folding_and_non_bmp_names_deliver_without_duplicate_files
         environment: default_env(&snap2, EnvironmentPolicy::PlainJar),
         copy_resources: false,
         path_policy: SourceTreePathPolicy::DisambiguatePhysical,
+        workers: 1,
+        class_limits: None,
+        style: EmissionStyle::Ergonomic,
     };
     let non_bmp_out = work.0.join("non_bmp_out");
     let m2 = engine
@@ -600,4 +696,1264 @@ fn proved_nested_class_folding_and_non_bmp_names_deliver_without_duplicate_files
         u.relative_path.as_deref() == Some("sources/p/𐐀Outer.java")
             && u.outcome == SourceUnitOutcome::Written
     }));
+}
+
+#[test]
+fn parallel_source_tree_matches_serial_and_rejects_zero_workers() {
+    let work = TempDir::new("jvb-parallel-parity");
+    let engine = Engine::new();
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/s1-raw-member-paths/simple/input.jar");
+
+    let mut b_zero = bulk_budget(&[]).expect("bulk budget");
+    let snap_zero = engine
+        .open(ArtifactInput::Path(fixture.clone()), &mut b_zero)
+        .expect("open jar");
+    let req_zero = SourceTreeRequest {
+        source_target: SourceTarget::JAVA_8,
+        environment: default_env(&snap_zero, EnvironmentPolicy::PlainJar),
+        copy_resources: false,
+        path_policy: SourceTreePathPolicy::DisambiguatePhysical,
+        workers: 0,
+        class_limits: None,
+        style: EmissionStyle::Ergonomic,
+    };
+    let err = engine
+        .export_source_tree(
+            slice::from_ref(&snap_zero),
+            &req_zero,
+            &work.0.join("zero_out"),
+            &mut b_zero,
+        )
+        .expect_err("workers == 0 must be refused");
+    assert!(
+        err.to_string().contains("source_tree_invalid_workers"),
+        "unexpected error: {err}"
+    );
+
+    let mut b1 = bulk_budget(&[]).expect("bulk budget");
+    let snap1 = engine
+        .open(ArtifactInput::Path(fixture.clone()), &mut b1)
+        .expect("open jar");
+    let req1 = SourceTreeRequest {
+        source_target: SourceTarget::JAVA_8,
+        environment: default_env(&snap1, EnvironmentPolicy::PlainJar),
+        copy_resources: false,
+        path_policy: SourceTreePathPolicy::DisambiguatePhysical,
+        workers: 1,
+        class_limits: None,
+        style: EmissionStyle::Ergonomic,
+    };
+    let out1 = work.0.join("serial_out");
+    let m1 = engine
+        .export_source_tree(slice::from_ref(&snap1), &req1, &out1, &mut b1)
+        .expect("serial export");
+    assert!(matches!(m1.execution, ExecutionReport::Complete { .. }));
+
+    let mut b4 = bulk_budget(&[]).expect("bulk budget");
+    let snap4 = engine
+        .open(ArtifactInput::Path(fixture), &mut b4)
+        .expect("open jar");
+    let req4 = SourceTreeRequest {
+        source_target: SourceTarget::JAVA_8,
+        environment: default_env(&snap4, EnvironmentPolicy::PlainJar),
+        copy_resources: false,
+        path_policy: SourceTreePathPolicy::DisambiguatePhysical,
+        workers: 4,
+        class_limits: None,
+        style: EmissionStyle::Ergonomic,
+    };
+    let out4 = work.0.join("parallel_out");
+    let m4 = engine
+        .export_source_tree(slice::from_ref(&snap4), &req4, &out4, &mut b4)
+        .expect("parallel export");
+    assert!(matches!(m4.execution, ExecutionReport::Complete { .. }));
+    assert_eq!(m1.units.len(), m4.units.len());
+    for (u1, u4) in m1.units.iter().zip(m4.units.iter()) {
+        assert_eq!(u1.definition, u4.definition);
+        assert_eq!(u1.relative_path, u4.relative_path);
+        assert_eq!(u1.outcome, u4.outcome);
+        assert_eq!(u1.text_digest, u4.text_digest);
+        assert_eq!(u1.bytes_written, u4.bytes_written);
+        assert_eq!(u1.folded_definitions, u4.folded_definitions);
+        if let Some(rel) = u1.relative_path.as_deref()
+            && u1.outcome == SourceUnitOutcome::Written
+        {
+            assert_eq!(
+                fs::read(out1.join(rel)).unwrap(),
+                fs::read(out4.join(rel)).unwrap(),
+                "file bytes must match between workers=1 and workers=4 for {rel}"
+            );
+        }
+    }
+}
+
+#[test]
+fn copy_resources_usage_accounts_accurately_across_worker_and_ledger_modes() {
+    let work = TempDir::new("jvb-copy-resources-ledger");
+    let build = work.0.join("build");
+    fs::create_dir_all(&build).expect("create build dir");
+
+    let alpha_bytes = compile_java8(
+        &build,
+        "p/Alpha.java",
+        "package p;\npublic class Alpha {\n    public int add(int a, int b) { return a + b; }\n}\n",
+    );
+    let beta_bytes = compile_java8(
+        &build,
+        "p/Beta.java",
+        "package p;\npublic class Beta {\n    public int mul(int a, int b) { return a * b; }\n}\n",
+    );
+    let prop_bytes = b"service.name=jarde-ledger-check\nmode=strict\n";
+    let note_bytes = b"resource payload accounting verification bytes 0123456789abcdef\n";
+    let expected_resource_bytes = (prop_bytes.len() + note_bytes.len()) as u64;
+
+    let jar = store_zip(&[
+        ("p/Alpha.class", &alpha_bytes),
+        ("p/Beta.class", &beta_bytes),
+        ("META-INF/app.properties", prop_bytes),
+        ("config/note.txt", note_bytes),
+    ]);
+
+    let engine = Engine::new();
+    let per_class = task_limits(&[]).expect("task limits");
+
+    // Cover all four `(workers == 1 vs > 1) x (owns_ledger == true vs false)` combinations,
+    // plus an extra FactsCache-attached parallel case verifying O(1) root resource reads.
+    #[derive(Clone, Copy)]
+    struct Mode {
+        label: &'static str,
+        workers: usize,
+        with_class_limits: bool,
+        attach_external_ledger: bool,
+        attach_facts_cache: bool,
+    }
+
+    let modes = [
+        Mode {
+            label: "w1_owns_ledger_true",
+            workers: 1,
+            with_class_limits: true,
+            attach_external_ledger: false,
+            attach_facts_cache: false,
+        },
+        Mode {
+            label: "w2_owns_ledger_true",
+            workers: 2,
+            with_class_limits: true,
+            attach_external_ledger: false,
+            attach_facts_cache: false,
+        },
+        Mode {
+            label: "w1_owns_ledger_false_no_ledger",
+            workers: 1,
+            with_class_limits: false,
+            attach_external_ledger: false,
+            attach_facts_cache: false,
+        },
+        Mode {
+            label: "w1_owns_ledger_false_external_ledger",
+            workers: 1,
+            with_class_limits: true,
+            attach_external_ledger: true,
+            attach_facts_cache: false,
+        },
+        Mode {
+            label: "w2_owns_ledger_false_external_ledger",
+            workers: 2,
+            with_class_limits: true,
+            attach_external_ledger: true,
+            attach_facts_cache: false,
+        },
+        Mode {
+            label: "w2_owns_ledger_true_facts_cache",
+            workers: 2,
+            with_class_limits: true,
+            attach_external_ledger: false,
+            attach_facts_cache: true,
+        },
+    ];
+
+    fn execution_usage(execution: &ExecutionReport) -> &UsageSnapshot {
+        match execution {
+            ExecutionReport::Complete { usage }
+            | ExecutionReport::Partial { usage, .. }
+            | ExecutionReport::Cancelled { usage }
+            | ExecutionReport::Failed { usage, .. } => usage,
+        }
+    }
+
+    for mode in modes {
+        let run = |copy_resources: bool, tag: &str| -> SourceTreeManifest {
+            let mut budget = bulk_budget(&[]).expect("bulk budget");
+            if mode.attach_facts_cache {
+                budget = budget.with_facts_cache(FactsCache::current(BULK_FACTS_CAPACITY));
+            }
+            let snap = engine
+                .open(ArtifactInput::bytes(jar.clone()), &mut budget)
+                .expect("open jar");
+            if mode.attach_external_ledger {
+                let external = OperationLedger::new_isolated(&budget);
+                budget.with_ledger(external, UsageOwner::Discovery);
+            }
+            let req = SourceTreeRequest {
+                source_target: SourceTarget::JAVA_8,
+                environment: default_env(&snap, EnvironmentPolicy::PlainJar),
+                copy_resources,
+                path_policy: SourceTreePathPolicy::DisambiguatePhysical,
+                workers: mode.workers,
+                class_limits: mode.with_class_limits.then(|| per_class.clone()),
+                style: EmissionStyle::Ergonomic,
+            };
+            let out_dir = work.0.join(format!("{}_{}", mode.label, tag));
+            let manifest = engine
+                .export_source_tree(slice::from_ref(&snap), &req, &out_dir, &mut budget)
+                .expect("export_source_tree");
+            assert!(
+                matches!(manifest.execution, ExecutionReport::Complete { .. }),
+                "{} ({tag}): expected Complete, got {:?}",
+                mode.label,
+                manifest.execution
+            );
+            assert_eq!(
+                manifest.usage.output_bytes,
+                execution_usage(&manifest.execution).output_bytes,
+                "{} ({tag}): manifest.usage and execution.usage must match",
+                mode.label
+            );
+            manifest
+        };
+
+        let without = run(false, "no_res");
+        let with = run(true, "with_res");
+
+        let copied_total: u64 = with
+            .resources
+            .iter()
+            .filter(|r| r.outcome == ResourceDeliveryOutcome::Copied)
+            .map(|r| r.bytes_written)
+            .sum();
+        assert_eq!(
+            copied_total, expected_resource_bytes,
+            "{}: copied resource bytes mismatch",
+            mode.label
+        );
+        // Each copied resource is charged once as `CallerOutput` inside `snapshot.read_entry`
+        // AND once by `charge_output_bytes` before writing the file to `output_dir`, so total
+        // `output_bytes` increases by `2 * expected_resource_bytes` across every worker/ledger mode.
+        let without_usage = execution_usage(&without.execution);
+        let with_usage = execution_usage(&with.execution);
+        assert_eq!(
+            with_usage
+                .output_bytes
+                .saturating_sub(without_usage.output_bytes),
+            expected_resource_bytes * 2,
+            "{}: execution.usage.output_bytes did not include resource-copy charges (without={}, with={})",
+            mode.label,
+            without_usage.output_bytes,
+            with_usage.output_bytes
+        );
+        assert_eq!(
+            with_usage
+                .entry_bytes
+                .saturating_sub(without_usage.entry_bytes),
+            expected_resource_bytes,
+            "{}: execution.usage.entry_bytes did not include resource-copy charges",
+            mode.label
+        );
+    }
+}
+
+fn minimal_pad_class(internal_name: &[u8]) -> Vec<u8> {
+    let object = b"java/lang/Object";
+    let mut pool = Vec::new();
+    pool.push(1_u8);
+    pool.extend_from_slice(
+        &u16::try_from(internal_name.len())
+            .expect("name len fits u16")
+            .to_be_bytes(),
+    );
+    pool.extend_from_slice(internal_name);
+    pool.extend_from_slice(&[7, 0, 1]);
+    pool.push(1_u8);
+    pool.extend_from_slice(
+        &u16::try_from(object.len())
+            .expect("object len fits u16")
+            .to_be_bytes(),
+    );
+    pool.extend_from_slice(object);
+    pool.extend_from_slice(&[7, 0, 3]);
+
+    let mut bytes = 0xcafebabe_u32.to_be_bytes().to_vec();
+    bytes.extend_from_slice(&0_u16.to_be_bytes());
+    bytes.extend_from_slice(&52_u16.to_be_bytes());
+    bytes.extend_from_slice(&5_u16.to_be_bytes());
+    bytes.extend_from_slice(&pool);
+    bytes.extend_from_slice(&0x0021_u16.to_be_bytes());
+    bytes.extend_from_slice(&2_u16.to_be_bytes());
+    bytes.extend_from_slice(&4_u16.to_be_bytes());
+    for _ in 0..4 {
+        bytes.extend_from_slice(&0_u16.to_be_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn declaration_references_with_read_mode_matches_direct_and_skips_root_scans() {
+    let work = TempDir::new("jvb-decl-ref-read-mode");
+    let build = work.0.join("build");
+    fs::create_dir_all(&build).expect("create build dir");
+
+    let caller_bytes = compile_java8(
+        &build,
+        "p/Caller.java",
+        "package p;\nclass Callee {\n    static int ping(int x) { return x + 1; }\n}\npublic class Caller {\n    public int run(int x) { return Callee.ping(x); }\n}\n",
+    );
+    let target_bytes = fs::read(build.join("p/Callee.class")).expect("read Callee.class");
+
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..16 {
+        let name = format!("p/Pad{i:02}");
+        entries.push((format!("{name}.class"), minimal_pad_class(name.as_bytes())));
+    }
+    entries.push(("p/Callee.class".to_owned(), target_bytes));
+    entries.push(("p/Caller.class".to_owned(), caller_bytes));
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    let jar = store_zip(&refs);
+
+    let engine = Engine::new();
+    let mut open_b = bulk_budget(&[]).expect("bulk budget");
+    let snap = engine
+        .open(ArtifactInput::bytes(jar), &mut open_b)
+        .expect("open jar");
+    let decls = engine
+        .list_class_declarations(&snap, &PhysicalScope::SnapshotAll, &mut open_b)
+        .expect("list declarations");
+    let callee_def = decls
+        .items
+        .iter()
+        .find(|item| item.declaration.this_class.raw().0 == b"p/Callee")
+        .expect("Callee declaration")
+        .definition
+        .clone();
+
+    let env_req = default_env(&snap, EnvironmentPolicy::PlainJar);
+    let env = env_req
+        .build(slice::from_ref(&snap))
+        .expect("build environment");
+    let query = jarde_jvm::resolver::DeclarationRefQuery {
+        environment: env,
+        declaration: jarde_jvm::resolver::ResolvedMemberRef {
+            loader: LoaderId("app".to_owned()),
+            definition: callee_def,
+            member: SymbolRef::Method {
+                owner: JvmBytes(b"p/Callee".to_vec()),
+                name: JvmBytes(b"ping".to_vec()),
+                descriptor: JvmBytes(b"(I)I".to_vec()),
+            },
+        },
+        scope: PhysicalScope::SnapshotAll,
+        consumers: ConsumerSchema::new(
+            1,
+            [
+                ConsumerKind::Invocation,
+                ConsumerKind::Constant,
+                ConsumerKind::Bootstrap,
+            ],
+        ),
+        max_items: 0,
+    };
+
+    let store = FactsCache::current(BULK_FACTS_CAPACITY);
+    let root = ContainerOrigin {
+        snapshot: snap.id().clone(),
+        root_container: ContainerId("root".into()),
+        steps: Vec::new(),
+    };
+    let mut warm_setup = bulk_budget(&[])
+        .expect("budget")
+        .with_facts_cache(store.clone());
+    let _ = snap
+        .container_candidates(&root, b"p/Callee.class", &mut warm_setup)
+        .expect("warm root container");
+
+    let mut direct_b = bulk_budget(&[]).expect("direct budget");
+    let direct = jarde_jvm::declaration_references_with_read_mode(
+        slice::from_ref(&snap),
+        &query,
+        jarde_query::xref::EntryReadMode::Direct,
+        &mut direct_b,
+    )
+    .expect("direct declaration_references");
+
+    let mut off_retained_b = bulk_budget(&[]).expect("off retained budget");
+    let off_retained = jarde_jvm::declaration_references_with_read_mode(
+        slice::from_ref(&snap),
+        &query,
+        jarde_query::xref::EntryReadMode::RetainedRoot,
+        &mut off_retained_b,
+    )
+    .expect("off retained declaration_references");
+
+    let mut zero_ae = task_limits(&[]).expect("task limits");
+    zero_ae.archive_entries = 0;
+    let mut warm_retained_b = Budget::new(zero_ae).with_facts_cache(store.clone());
+    let warm_retained = jarde_jvm::declaration_references_with_read_mode(
+        slice::from_ref(&snap),
+        &query,
+        jarde_query::xref::EntryReadMode::RetainedRoot,
+        &mut warm_retained_b,
+    )
+    .expect("warm retained declaration_references succeeds with 0 archive_entries");
+
+    assert_eq!(direct.items.len(), 1);
+    assert_eq!(warm_retained.items, direct.items);
+    assert_eq!(warm_retained.coverage, direct.coverage);
+    assert_eq!(warm_retained.diagnostics, direct.diagnostics);
+    assert_eq!(
+        warm_retained.unresolved_candidates,
+        direct.unresolved_candidates
+    );
+    assert_eq!(warm_retained.has_more, direct.has_more);
+    assert_eq!(off_retained.items, direct.items);
+    assert_eq!(off_retained.coverage, direct.coverage);
+    assert_eq!(off_retained.diagnostics, direct.diagnostics);
+    assert_eq!(warm_retained_b.usage().archive_entries, 0);
+    // With cache OFF, `RetainedRoot` still scans the root directly, while single-pass per-unit
+    // materialization shares one unit read across `Code` and `Bootstrap` instead of repeating
+    // the read per consumer as `Direct` does.
+    assert!(off_retained_b.usage().archive_entries > 0);
+    assert!(
+        off_retained_b.usage().archive_entries < direct_b.usage().archive_entries,
+        "expected RetainedRoot single-pass unit sharing to charge fewer archive_entries than Direct (off_retained={}, direct={})",
+        off_retained_b.usage().archive_entries,
+        direct_b.usage().archive_entries
+    );
+    assert!(direct_b.usage().archive_entries > 150);
+}
+
+#[test]
+fn large_root_jar_anonymous_folding_avoids_archive_entries_overflow() {
+    let work = TempDir::new("jvb-large-root-anon-fold");
+    let build = work.0.join("build");
+    fs::create_dir_all(&build).expect("create build dir");
+
+    let host_bytes = compile_java8(
+        &build,
+        "p/AnonHost.java",
+        "package p;\npublic class AnonHost {\n    public Runnable make() {\n        return new Runnable() {\n            @Override public void run() {}\n        };\n    }\n}\n",
+    );
+    let anon_bytes = fs::read(build.join("p/AnonHost$1.class")).expect("read AnonHost$1.class");
+
+    // 420 filler classes + 2 real classes = 422 entries; a linear O(N^2) owner XRef scan would
+    // require 422 + 422*423/2 = 89,675 > 65,536 (`task_limits.archive_entries`) and fail folding.
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(422);
+    for i in 0..420 {
+        let name = format!("p/Pad{i:03}");
+        entries.push((format!("{name}.class"), minimal_pad_class(name.as_bytes())));
+    }
+    entries.push(("p/AnonHost.class".to_owned(), host_bytes));
+    entries.push(("p/AnonHost$1.class".to_owned(), anon_bytes));
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    let jar = store_zip(&refs);
+
+    let engine = Engine::new();
+    let mut budget = bulk_budget(&[])
+        .expect("bulk budget")
+        .with_facts_cache(FactsCache::current(BULK_FACTS_CAPACITY));
+    let snap = engine
+        .open(ArtifactInput::bytes(jar), &mut budget)
+        .expect("open large jar");
+
+    let req = SourceTreeRequest {
+        source_target: SourceTarget::JAVA_8,
+        environment: default_env(&snap, EnvironmentPolicy::PlainJar),
+        copy_resources: false,
+        path_policy: SourceTreePathPolicy::DisambiguatePhysical,
+        workers: 2,
+        class_limits: Some(task_limits(&[]).expect("task limits")),
+        style: EmissionStyle::Ergonomic,
+    };
+    let out_dir = work.0.join("out");
+    let manifest = engine
+        .export_source_tree(slice::from_ref(&snap), &req, &out_dir, &mut budget)
+        .expect("export_source_tree");
+
+    assert!(
+        matches!(manifest.execution, ExecutionReport::Complete { .. }),
+        "expected Complete manifest, got {:?}; diags={:?}",
+        manifest.execution,
+        manifest.diagnostics
+    );
+    let ae_diags: Vec<_> = manifest
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "budget_exceeded_archive_entries")
+        .collect();
+    assert!(
+        ae_diags.is_empty(),
+        "expected 0 budget_exceeded_archive_entries diagnostics, got {ae_diags:?}"
+    );
+    let host_unit = manifest
+        .units
+        .iter()
+        .find(|u| u.declared_class.raw().0 == b"p/AnonHost")
+        .expect("AnonHost unit");
+    let anon_unit = manifest
+        .units
+        .iter()
+        .find(|u| u.declared_class.raw().0 == b"p/AnonHost$1")
+        .expect("AnonHost$1 unit");
+    assert_eq!(host_unit.outcome, SourceUnitOutcome::Written);
+    assert_eq!(
+        anon_unit.outcome,
+        SourceUnitOutcome::FoldedIntoOwner {
+            owner: host_unit.definition.clone(),
+            owner_path: "sources/p/AnonHost.java".to_owned(),
+        }
+    );
+    assert!(
+        !out_dir.join("sources/p/AnonHost$1.java").exists(),
+        "folded anonymous class must not emit a separate file"
+    );
+}
+
+#[test]
+fn folding_fixtures_match_between_serial_parallel_and_unprefiltered_class_source() {
+    let work = TempDir::new("om3-folding-parity");
+    let build = work.0.join("build");
+    fs::create_dir_all(&build).expect("create build dir");
+
+    // 1. Anonymous interface class
+    let _ = compile_java8(
+        &build,
+        "fold/AnonHost.java",
+        "package fold;\npublic class AnonHost {\n    public Runnable make() {\n        return new Runnable() {\n            public void run() {}\n        };\n    }\n}\n",
+    );
+    // 2. Enum with constant-specific class bodies
+    let _ = compile_java8(
+        &build,
+        "fold/CalcOp.java",
+        "package fold;\npublic enum CalcOp {\n    ADD { public int apply(int a, int b) { return a + b; } },\n    SUB { public int apply(int a, int b) { return a - b; } };\n    public abstract int apply(int a, int b);\n}\n",
+    );
+    // 3. Member inner class (non-static inner with capture + private field access bridge)
+    //    and separate static nested member class + outer-super bridge fixture.
+    let _ = compile_java8(
+        &build,
+        "fold/MemberOuter.java",
+        "package fold;\npublic class MemberOuter {\n    private int secret = 7;\n    public class Inner {\n        public int reveal() { return secret; }\n    }\n    public Inner make() { return new Inner(); }\n}\n",
+    );
+    let _ = compile_java8(
+        &build,
+        "fold/StaticOuter.java",
+        "package fold;\npublic class StaticOuter {\n    public static class Helper {\n        public int bump(int x) { return x + 1; }\n    }\n    public int use(int x) { return new Helper().bump(x); }\n}\n",
+    );
+    // 4. Covariant return bridge method (package-private base + public subclass in one javac unit)
+    let _ = compile_java8(
+        &build,
+        "fold/BridgeSub.java",
+        "package fold;\nclass BridgeBase {\n    public Number value() { return 0; }\n}\npublic class BridgeSub extends BridgeBase {\n    public Integer value() { return 42; }\n}\n",
+    );
+
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry in fs::read_dir(build.join("fold")).expect("read fold classes") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("class") {
+            let name = format!(
+                "fold/{}",
+                path.file_name().expect("file name").to_string_lossy()
+            );
+            entries.push((name, fs::read(&path).expect("read class")));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for i in 0..32 {
+        let name = format!("pad/Pad{i:02}");
+        entries.push((format!("{name}.class"), minimal_pad_class(name.as_bytes())));
+    }
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    let jar = store_zip(&refs);
+
+    let engine = Engine::new();
+    let run_tree = |workers: usize, tag: &str| -> (SourceTreeManifest, PathBuf) {
+        let mut budget = bulk_budget(&[])
+            .expect("bulk budget")
+            .with_facts_cache(FactsCache::current(BULK_FACTS_CAPACITY));
+        let snap = engine
+            .open(ArtifactInput::bytes(jar.clone()), &mut budget)
+            .expect("open jar");
+        let req = SourceTreeRequest {
+            source_target: SourceTarget::JAVA_8,
+            environment: default_env(&snap, EnvironmentPolicy::PlainJar),
+            copy_resources: false,
+            path_policy: SourceTreePathPolicy::DisambiguatePhysical,
+            workers,
+            class_limits: Some(task_limits(&[]).expect("task limits")),
+            style: EmissionStyle::Canonical,
+        };
+        let out_dir = work.0.join(tag);
+        let manifest = engine
+            .export_source_tree(slice::from_ref(&snap), &req, &out_dir, &mut budget)
+            .expect("export_source_tree");
+        (manifest, out_dir)
+    };
+
+    let (m1, out1) = run_tree(1, "tree_w1");
+    let (m4, out4) = run_tree(4, "tree_w4");
+    assert!(
+        matches!(m1.execution, ExecutionReport::Complete { .. }),
+        "w1 execution={:?} diags={:?}",
+        m1.execution,
+        m1.diagnostics
+    );
+    assert!(
+        matches!(m4.execution, ExecutionReport::Complete { .. }),
+        "w4 execution={:?} diags={:?}",
+        m4.execution,
+        m4.diagnostics
+    );
+    assert_eq!(m1.units.len(), m4.units.len());
+
+    // Confirm real folding happened across anonymous, enum constant body, and member inner fixtures.
+    let folded_names: Vec<String> = m1
+        .units
+        .iter()
+        .filter(|u| matches!(u.outcome, SourceUnitOutcome::FoldedIntoOwner { .. }))
+        .map(|u| String::from_utf8_lossy(&u.declared_class.raw().0).into_owned())
+        .collect();
+    assert!(
+        folded_names.iter().any(|n| n == "fold/AnonHost$1"),
+        "expected AnonHost$1 to fold: {folded_names:?}"
+    );
+    assert!(
+        folded_names.iter().any(|n| n == "fold/MemberOuter$Inner"),
+        "expected MemberOuter$Inner to fold: {folded_names:?}"
+    );
+    assert!(
+        folded_names.iter().any(|n| n == "fold/StaticOuter$Helper"),
+        "expected StaticOuter$Helper to fold: {folded_names:?}"
+    );
+    assert!(
+        folded_names.iter().any(|n| n == "fold/CalcOp$1")
+            && folded_names.iter().any(|n| n == "fold/CalcOp$2"),
+        "expected top-level CalcOp$1 and CalcOp$2 to fold: {folded_names:?}"
+    );
+    let calc_op_text =
+        fs::read_to_string(out1.join("sources/fold/CalcOp.java")).expect("read CalcOp.java");
+    assert!(
+        calc_op_text.contains("ADD {") && calc_op_text.contains("SUB {"),
+        "expected CalcOp enum constant bodies to project:\n{calc_op_text}"
+    );
+
+    // 1. workers=1 vs workers=4 byte-for-byte parity on all units and files.
+    for (u1, u4) in m1.units.iter().zip(m4.units.iter()) {
+        assert_eq!(u1.definition, u4.definition);
+        assert_eq!(u1.relative_path, u4.relative_path);
+        assert_eq!(u1.outcome, u4.outcome);
+        assert_eq!(u1.text_digest, u4.text_digest);
+        assert_eq!(u1.bytes_written, u4.bytes_written);
+        assert_eq!(u1.folded_definitions, u4.folded_definitions);
+        if u1.outcome == SourceUnitOutcome::Written
+            && let Some(rel) = u1.relative_path.as_deref()
+        {
+            assert_eq!(
+                fs::read(out1.join(rel)).expect("read w1 file"),
+                fs::read(out4.join(rel)).expect("read w4 file"),
+                "w1 vs w4 mismatch on {rel}"
+            );
+        }
+    }
+
+    // 2. Compare `export_source_tree` (using `CensusBloomIndex`) against standalone unprefiltered
+    //    `Engine::class_source` (`census_bloom = None`) for every written `fold/*` owner class.
+    let mut open_b = bulk_budget(&[]).expect("bulk budget");
+    let snap = engine
+        .open(ArtifactInput::bytes(jar), &mut open_b)
+        .expect("open jar for standalone comparison");
+    for unit in m1.units.iter().filter(|u| {
+        u.outcome == SourceUnitOutcome::Written && u.declared_class.raw().0.starts_with(b"fold/")
+    }) {
+        let mut cs_b = bulk_budget(&[]).expect("bulk budget");
+        let req = ClassSourceRequest {
+            source_target: SourceTarget::JAVA_8,
+            class: ClassRef::Definition {
+                definition: unit.definition.clone(),
+            },
+            environment: default_env(&snap, EnvironmentPolicy::PlainJar),
+        };
+        let OperationOutcome::Performed(report) = engine
+            .class_source(slice::from_ref(&snap), &req, &mut cs_b)
+            .expect("standalone class_source")
+        else {
+            panic!("expected Performed for {:?}", unit.declared_class);
+        };
+        let rel = unit.relative_path.as_deref().expect("written path");
+        let tree_text = fs::read_to_string(out1.join(rel)).expect("read tree file");
+        assert_eq!(
+            tree_text, report.text,
+            "CensusBloomIndex-prefiltered export_source_tree drifted from unprefiltered Engine::class_source on {rel}"
+        );
+    }
+}
+
+#[test]
+fn parallel_64_class_wave_preserves_budget_stop_reason_and_emits_zero_post_halt_path_diagnostics() {
+    let work = TempDir::new("om3-wave-stop");
+    let build = work.0.join("build");
+    fs::create_dir_all(&build).expect("create build dir");
+
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(64);
+    for i in 0..60 {
+        let name = format!("wave/Class{i:02}");
+        let src = format!(
+            "package wave;\npublic class Class{i:02} {{\n    public int a(int x) {{ return x + {i}; }}\n    public int b(int x) {{ return x * 2 + {i}; }}\n}}\n"
+        );
+        let bytes = compile_java8(&build, &format!("{name}.java"), &src);
+        entries.push((format!("{name}.class"), bytes));
+    }
+    // Place colliding duplicates of slots 56..59 at slots 60..63 INSIDE the exact same 64-class
+    // parallel chunk (`workers = 8` -> `chunk_size = 64`), keeping slots 0..55 uniquely bound.
+    // Under `RefuseCollision`, none of these post-halt tail entries may emit
+    // `source_tree_path_collision` or `source_tree_duplicate_path` once an earlier class in the
+    // same 64-class chunk halts on a global budget stop!
+    for i in 56..60 {
+        let dup_bytes = entries[i].1.clone();
+        entries.push((format!("wave/Class{i:02}.class"), dup_bytes));
+    }
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    let jar = store_zip(&refs);
+
+    let engine = Engine::new();
+    // Run across multiple tight MethodBodies thresholds with `workers = 8` (`chunk_size = 64`,
+    // putting 64 classes in a single parallel wave) so worker completion order varies while
+    // verifying `BudgetExceeded { MethodBodies }` is NEVER masked as `Cancelled`.
+    for (run_idx, method_body_limit) in [3u64, 9, 18, 30].into_iter().enumerate() {
+        let mut limits = bulk_budget(&[]).expect("bulk budget").limits().clone();
+        limits.method_bodies = method_body_limit;
+        let mut budget =
+            Budget::new(limits).with_facts_cache(FactsCache::current(BULK_FACTS_CAPACITY));
+        let snap = engine
+            .open(ArtifactInput::bytes(jar.clone()), &mut budget)
+            .expect("open wave jar");
+        let req = SourceTreeRequest {
+            source_target: SourceTarget::JAVA_8,
+            environment: default_env(&snap, EnvironmentPolicy::PlainJar),
+            copy_resources: false,
+            path_policy: SourceTreePathPolicy::RefuseCollision,
+            workers: 8,
+            class_limits: None,
+            style: EmissionStyle::Ergonomic,
+        };
+        let out_dir = work.0.join(format!("wave_stop_{run_idx}"));
+        let manifest = engine
+            .export_source_tree(slice::from_ref(&snap), &req, &out_dir, &mut budget)
+            .expect("export wave jar");
+
+        assert!(
+            matches!(
+                manifest.execution,
+                ExecutionReport::Partial {
+                    reason: TerminationReason::BudgetExceeded {
+                        dimension: BudgetDimension::MethodBodies
+                    },
+                    ..
+                }
+            ),
+            "run {run_idx} (limit={method_body_limit}): global MethodBodies exhaustion must NEVER be masked as Cancelled; got {:?}; diags={:?}",
+            manifest.execution,
+            manifest.diagnostics
+        );
+
+        let first_stopped = manifest
+            .units
+            .iter()
+            .position(|u| u.outcome == SourceUnitOutcome::Stopped)
+            .expect("at least one Stopped unit");
+        assert!(
+            manifest.units[first_stopped + 1..]
+                .iter()
+                .all(|u| u.outcome == SourceUnitOutcome::Unprocessed),
+            "all units after first Stopped unit must be Unprocessed"
+        );
+
+        // Zero collision/unsafe/duplicate diagnostics emitted for the post-halt duplicate tail.
+        let path_diags: Vec<_> = manifest
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.code.as_str(),
+                    "source_tree_path_collision"
+                        | "source_tree_duplicate_path"
+                        | "source_tree_unsafe_path"
+                )
+            })
+            .collect();
+        assert!(
+            path_diags.is_empty(),
+            "post-halt tail entries must emit ZERO path/collision diagnostics, got {path_diags:?}"
+        );
+    }
+
+    // R2.2 precedence check: colliding entry under `RefuseCollision` paired with tight local
+    // `class_limits` so speculative recovery stops locally STILL yields `SkippedCollision`.
+    let dup_jar = store_zip(&[
+        ("wave/Class00.class", &entries[0].1),
+        ("wave/Class00.class", &entries[0].1),
+    ]);
+    let mut b_prec = bulk_budget(&[])
+        .expect("bulk budget")
+        .with_facts_cache(FactsCache::current(BULK_FACTS_CAPACITY));
+    let snap_prec = engine
+        .open(ArtifactInput::bytes(dup_jar), &mut b_prec)
+        .expect("open dup jar");
+    let mut tiny_local = task_limits(&[]).expect("task limits");
+    tiny_local.method_bodies = 1;
+    let req_prec = SourceTreeRequest {
+        source_target: SourceTarget::JAVA_8,
+        environment: default_env(&snap_prec, EnvironmentPolicy::PlainJar),
+        copy_resources: false,
+        path_policy: SourceTreePathPolicy::RefuseCollision,
+        workers: 2,
+        class_limits: Some(tiny_local),
+        style: EmissionStyle::Ergonomic,
+    };
+    let out_prec = work.0.join("r22_precedence");
+    let m_prec = engine
+        .export_source_tree(
+            slice::from_ref(&snap_prec),
+            &req_prec,
+            &out_prec,
+            &mut b_prec,
+        )
+        .expect("export dup jar with tight local class_limits");
+    assert!(
+        matches!(
+            m_prec.units[1].outcome,
+            SourceUnitOutcome::SkippedCollision { .. }
+        ),
+        "R2.2: colliding path must retain SkippedCollision precedence over local speculative stop, got {:?}",
+        m_prec.units[1].outcome
+    );
+}
+
+#[test]
+fn public_class_source_keeps_direct_read_mode_on_warm_store() {
+    let work = TempDir::new("om3-public-class-source-direct");
+    let build = work.0.join("build");
+    fs::create_dir_all(&build).expect("create build dir");
+
+    let host_bytes = compile_java8(
+        &build,
+        "p/AnonHost.java",
+        "package p;\npublic class AnonHost {\n    public Runnable make() {\n        return new Runnable() {\n            @Override public void run() {}\n        };\n    }\n}\n",
+    );
+    let anon_bytes = fs::read(build.join("p/AnonHost$1.class")).expect("read AnonHost$1.class");
+
+    // 40 filler classes + 2 real classes = 42 entries: Direct owner census walks O(N^2) entries
+    // (~900+), whereas a leaked RetainedRoot read mode drops archive_entries to ~O(N) or 0.
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(42);
+    for i in 0..40 {
+        let name = format!("p/Pad{i:03}");
+        entries.push((format!("{name}.class"), minimal_pad_class(name.as_bytes())));
+    }
+    entries.push(("p/AnonHost.class".to_owned(), host_bytes));
+    entries.push(("p/AnonHost$1.class".to_owned(), anon_bytes));
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    let jar = store_zip(&refs);
+
+    let engine = Engine::new();
+    let mut setup_budget = bulk_budget(&[]).expect("setup budget");
+    let snap = engine
+        .open(ArtifactInput::bytes(jar), &mut setup_budget)
+        .expect("open jar");
+    let decls = engine
+        .list_class_declarations(&snap, &PhysicalScope::SnapshotAll, &mut setup_budget)
+        .expect("list declarations");
+    let host_def = decls
+        .items
+        .iter()
+        .find(|d| d.declaration.this_class.raw().0 == b"p/AnonHost")
+        .expect("AnonHost declaration")
+        .definition
+        .clone();
+
+    let req = ClassSourceRequest {
+        class: ClassRef::Definition {
+            definition: host_def,
+        },
+        environment: default_env(&snap, EnvironmentPolicy::PlainJar),
+        source_target: SourceTarget::JAVA_8,
+    };
+
+    // Warm root container facts in a retained store (without caching definition reads).
+    let store = FactsCache::current(BULK_FACTS_CAPACITY);
+    let root = jarde_reader::model::ContainerOrigin {
+        snapshot: snap.id().clone(),
+        root_container: jarde_reader::model::ContainerId("root".into()),
+        steps: Vec::new(),
+    };
+    let mut warm_setup = bulk_budget(&[])
+        .expect("warm setup budget")
+        .with_facts_cache(store.clone());
+    let _ = snap
+        .container_candidates(&root, b"p/AnonHost.class", &mut warm_setup)
+        .expect("warm root container");
+
+    let mut cold_budget = bulk_budget(&[]).expect("cold budget");
+    let cold_out = engine
+        .class_source(slice::from_ref(&snap), &req, &mut cold_budget)
+        .expect("cold public class_source");
+
+    let store_for_tree = store.clone();
+    let mut warm_budget = bulk_budget(&[])
+        .expect("warm budget")
+        .with_facts_cache(store);
+    let warm_out = engine
+        .class_source(slice::from_ref(&snap), &req, &mut warm_budget)
+        .expect("warm public class_source");
+
+    let OperationOutcome::Performed(cold_report) = cold_out else {
+        panic!("expected cold class_source Performed");
+    };
+    let OperationOutcome::Performed(warm_report) = warm_out else {
+        panic!("expected warm class_source Performed");
+    };
+    assert_eq!(warm_report.text, cold_report.text);
+    assert!(
+        warm_report.text.contains("Runnable()") && warm_report.text.contains("public void run()"),
+        "expected folded anonymous Runnable in public class_source output, got:\n{}",
+        warm_report.text
+    );
+    // Public `Engine::class_source` may legitimately reuse `ContainerFacts` (`container_candidates`)
+    // and `definition_read` entries from a warm `FactsCache`, while its folding owner census runs on
+    // `ScanReadPolicy::WalkedLinear` — still independently validating all 42 root directory entries
+    // (`archive_entries >= 42`) rather than leaking `EntryReadMode::RetainedRoot` (which collapses
+    // root directory validation on a warm store to 0).
+    let root_entry_count = 42_u64;
+    assert!(
+        warm_budget.usage().archive_entries >= root_entry_count,
+        "public Engine::class_source on a warm store leaked RetainedRoot: archive_entries={} < root directory entry count {root_entry_count} (cold={})",
+        warm_budget.usage().archive_entries,
+        cold_budget.usage().archive_entries
+    );
+    assert!(
+        cold_budget.usage().archive_entries >= warm_budget.usage().archive_entries,
+        "expected cold archive_entries ({}) >= warm archive_entries ({})",
+        cold_budget.usage().archive_entries,
+        warm_budget.usage().archive_entries
+    );
+
+    // By contrast, `export_source_tree` uses `class_source_for_tree` (`EntryReadMode::RetainedRoot`
+    // + `CensusBloomIndex`), so on the exact same warm store it avoids the O(N^2) Direct archive
+    // walks altogether.
+    let mut tree_budget = bulk_budget(&[])
+        .expect("tree budget")
+        .with_facts_cache(store_for_tree);
+    let tree_req = SourceTreeRequest {
+        source_target: SourceTarget::JAVA_8,
+        environment: default_env(&snap, EnvironmentPolicy::PlainJar),
+        copy_resources: false,
+        path_policy: SourceTreePathPolicy::DisambiguatePhysical,
+        workers: 1,
+        class_limits: Some(task_limits(&[]).expect("task limits")),
+        style: EmissionStyle::Ergonomic,
+    };
+    let out_dir = work.0.join("out_tree");
+    let manifest = engine
+        .export_source_tree(
+            slice::from_ref(&snap),
+            &tree_req,
+            &out_dir,
+            &mut tree_budget,
+        )
+        .expect("export_source_tree on warm store");
+    assert!(matches!(
+        manifest.execution,
+        ExecutionReport::Complete { .. }
+    ));
+    assert!(
+        tree_budget.usage().archive_entries < warm_budget.usage().archive_entries,
+        "expected export_source_tree on warm store to charge fewer archive_entries than public class_source (tree={}, warm_class_source={})",
+        tree_budget.usage().archive_entries,
+        warm_budget.usage().archive_entries
+    );
+}
+
+#[test]
+fn top_level_seven_constant_body_enum_folds_all_subclasses_in_source_tree_and_recompiles() {
+    let work = TempDir::new("top-level-enum-7-fold");
+    let orig_dir = work.0.join("orig");
+    fs::create_dir_all(&orig_dir).expect("create orig dir");
+
+    let enum_src = r#"package p;
+public enum SevenOps {
+    ADD { @Override public int eval(int a, int b) { return a + b; } },
+    SUB { @Override public int eval(int a, int b) { return a - b; } },
+    MUL { @Override public int eval(int a, int b) { return a * b; } },
+    DIV { @Override public int eval(int a, int b) { return a / b; } },
+    MOD { @Override public int eval(int a, int b) { return a % b; } },
+    MAX { @Override public int eval(int a, int b) { return a >= b ? a : b; } },
+    MIN { @Override public int eval(int a, int b) { return a <= b ? a : b; } };
+
+    public abstract int eval(int a, int b);
+}
+"#;
+    let _ = compile_java8(&orig_dir, "p/SevenOps.java", enum_src);
+
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry in fs::read_dir(orig_dir.join("p")).expect("read orig classes") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("class") {
+            let name = format!(
+                "p/{}",
+                path.file_name().expect("file name").to_string_lossy()
+            );
+            entries.push((name, fs::read(&path).expect("read class")));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(entries.len(), 8, "expected SevenOps + 7 subclasses");
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    let jar = store_zip(&refs);
+
+    let engine = Engine::new();
+    let mut budget = bulk_budget(&[]).expect("bulk budget");
+    let snap = engine
+        .open(ArtifactInput::bytes(jar), &mut budget)
+        .expect("open jar");
+    let req = SourceTreeRequest {
+        source_target: SourceTarget::JAVA_8,
+        environment: default_env(&snap, EnvironmentPolicy::PlainJar),
+        copy_resources: false,
+        path_policy: SourceTreePathPolicy::RefuseCollision,
+        workers: 1,
+        class_limits: Some(task_limits(&[]).expect("task limits")),
+        style: EmissionStyle::Canonical,
+    };
+    let out_dir = work.0.join("exported");
+    let manifest = engine
+        .export_source_tree(slice::from_ref(&snap), &req, &out_dir, &mut budget)
+        .expect("export_source_tree");
+    assert!(
+        matches!(manifest.execution, ExecutionReport::Complete { .. }),
+        "expected Complete manifest, got {:?}; diags={:?}",
+        manifest.execution,
+        manifest.diagnostics
+    );
+
+    let owner_unit = manifest
+        .units
+        .iter()
+        .find(|u| u.declared_class.raw().0 == b"p/SevenOps")
+        .expect("SevenOps unit");
+    assert_eq!(owner_unit.outcome, SourceUnitOutcome::Written);
+    assert_eq!(owner_unit.folded_definitions.len(), 7);
+
+    for idx in 1..=7 {
+        let expected_name = format!("p/SevenOps${idx}");
+        let sub_unit = manifest
+            .units
+            .iter()
+            .find(|u| u.declared_class.raw().0 == expected_name.as_bytes())
+            .unwrap_or_else(|| panic!("missing unit for {expected_name}"));
+        assert_eq!(
+            sub_unit.outcome,
+            SourceUnitOutcome::FoldedIntoOwner {
+                owner: owner_unit.definition.clone(),
+                owner_path: "sources/p/SevenOps.java".to_owned(),
+            },
+            "expected {expected_name} to fold into SevenOps"
+        );
+        assert!(
+            !out_dir
+                .join(format!("sources/p/SevenOps${idx}.java"))
+                .exists(),
+            "folded {expected_name}.java must not exist on disk"
+        );
+    }
+
+    let exported_java_files: Vec<_> = fs::read_dir(out_dir.join("sources/p"))
+        .expect("read exported p dir")
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(exported_java_files, vec!["SevenOps.java".to_owned()]);
+
+    // Recompile the entire exported source tree with `javac --release 8` and compare runtime
+    // behavior + reflection against the original compiled classes under `java -Xverify:all`.
+    let recompiled_dir = work.0.join("recompiled");
+    fs::create_dir_all(&recompiled_dir).expect("create recompiled dir");
+    let javac_out = Command::new("javac")
+        .args(["--release", "8", "-d"])
+        .arg(&recompiled_dir)
+        .arg(out_dir.join("sources/p/SevenOps.java"))
+        .output()
+        .expect("run javac on exported tree");
+    assert!(
+        javac_out.status.success(),
+        "exported SevenOps.java failed to compile:\n{}\n--- source ---\n{}",
+        String::from_utf8_lossy(&javac_out.stderr),
+        fs::read_to_string(out_dir.join("sources/p/SevenOps.java")).unwrap_or_default()
+    );
+
+    let driver_src = r#"package p;
+public class Driver {
+    public static void main(String[] args) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(SevenOps.class.isEnum()).append('|');
+        for (SevenOps op : SevenOps.values()) {
+            sb.append(op.name()).append(':')
+              .append(op.ordinal()).append(':')
+              .append(op.eval(17, 5)).append(':')
+              .append(op.getClass().getSuperclass() == SevenOps.class).append(';');
+        }
+        System.out.print(sb.toString());
+    }
+}
+"#;
+    let run_driver = |classes_dir: &std::path::Path, tag: &str| -> String {
+        let driver_dir = work.0.join(format!("driver_{tag}"));
+        fs::create_dir_all(&driver_dir).expect("create driver dir");
+        let driver_file = driver_dir.join("p/Driver.java");
+        fs::create_dir_all(driver_file.parent().expect("parent")).expect("create driver pkg");
+        fs::write(&driver_file, driver_src).expect("write driver");
+        let compile = Command::new("javac")
+            .args(["--release", "8", "-cp"])
+            .arg(classes_dir)
+            .arg("-d")
+            .arg(&driver_dir)
+            .arg(&driver_file)
+            .output()
+            .expect("compile driver");
+        assert!(
+            compile.status.success(),
+            "driver compile failed ({tag}): {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let cp = format!("{}:{}", classes_dir.display(), driver_dir.display());
+        let run = Command::new("java")
+            .args(["-Xverify:all", "-cp", &cp, "p.Driver"])
+            .output()
+            .expect("run driver");
+        assert!(
+            run.status.success(),
+            "driver run failed ({tag}): {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        String::from_utf8(run.stdout).expect("utf8 stdout")
+    };
+    let orig_stdout = run_driver(&orig_dir, "orig");
+    let recomp_stdout = run_driver(&recompiled_dir, "recomp");
+    assert_eq!(orig_stdout, recomp_stdout);
+    assert!(
+        orig_stdout.contains("ADD:0:22:true;") && orig_stdout.contains("MIN:6:5:true;"),
+        "unexpected driver output: {orig_stdout}"
+    );
+}
+
+#[test]
+fn top_level_enum_with_refused_constant_body_leaves_subclasses_unfolded() {
+    let work = TempDir::new("top-level-enum-refused");
+    let orig_dir = work.0.join("orig");
+    fs::create_dir_all(&orig_dir).expect("create orig dir");
+
+    // Constant B declares an extra instance field, which causes the enum constant-body proof to
+    // refuse the whole group conservatively. Neither subclass may be marked `FoldedIntoOwner`.
+    let enum_src = r#"package p;
+public enum RefusedOps {
+    A { @Override public int eval(int x) { return x + 1; } },
+    B {
+        private int bonus = 10;
+        @Override public int eval(int x) { return x + bonus; }
+    };
+    public abstract int eval(int x);
+}
+"#;
+    let _ = compile_java8(&orig_dir, "p/RefusedOps.java", enum_src);
+
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry in fs::read_dir(orig_dir.join("p")).expect("read orig classes") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("class") {
+            let name = format!(
+                "p/{}",
+                path.file_name().expect("file name").to_string_lossy()
+            );
+            entries.push((name, fs::read(&path).expect("read class")));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(entries.len(), 3, "expected RefusedOps + 2 subclasses");
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    let jar = store_zip(&refs);
+
+    let engine = Engine::new();
+    let mut budget = bulk_budget(&[]).expect("bulk budget");
+    let snap = engine
+        .open(ArtifactInput::bytes(jar), &mut budget)
+        .expect("open jar");
+    let req = SourceTreeRequest {
+        source_target: SourceTarget::JAVA_8,
+        environment: default_env(&snap, EnvironmentPolicy::PlainJar),
+        copy_resources: false,
+        path_policy: SourceTreePathPolicy::RefuseCollision,
+        workers: 1,
+        class_limits: Some(task_limits(&[]).expect("task limits")),
+        style: EmissionStyle::Canonical,
+    };
+    let out_dir = work.0.join("exported");
+    let manifest = engine
+        .export_source_tree(slice::from_ref(&snap), &req, &out_dir, &mut budget)
+        .expect("export_source_tree");
+
+    let owner_unit = manifest
+        .units
+        .iter()
+        .find(|u| u.declared_class.raw().0 == b"p/RefusedOps")
+        .expect("RefusedOps unit");
+    assert!(
+        owner_unit.folded_definitions.is_empty(),
+        "refused enum must not report folded_definitions: {:?}",
+        owner_unit.folded_definitions
+    );
+    for idx in 1..=2 {
+        let expected_name = format!("p/RefusedOps${idx}");
+        let sub_unit = manifest
+            .units
+            .iter()
+            .find(|u| u.declared_class.raw().0 == expected_name.as_bytes())
+            .unwrap_or_else(|| panic!("missing unit for {expected_name}"));
+        assert!(
+            !matches!(sub_unit.outcome, SourceUnitOutcome::FoldedIntoOwner { .. }),
+            "refused enum subclass {expected_name} must NOT be FoldedIntoOwner, got {:?}",
+            sub_unit.outcome
+        );
+    }
 }

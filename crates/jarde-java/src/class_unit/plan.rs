@@ -78,6 +78,7 @@ pub enum ProjectionKind {
     DeclaredGenericTypes,
     GenericCallComponent,
     PackageInfo,
+    ModuleInfo,
     MemberFamily,
     DeclarationPair,
     NestedEnum,
@@ -90,6 +91,12 @@ pub enum ProjectionKind {
     DirectOverride,
     IntegerConstantNames,
     PoolSpelledFallback,
+    /// The whole `record` header javac regenerates from proved components; the physical
+    /// fields and methods are hidden as the compiler-derived members of that header.
+    RecordDeclaration,
+    /// The `sealed` header whose `permits` clause every selected physical subclass proved; the
+    /// members stay the ordinary write under that header.
+    SealedDeclaration,
 }
 
 /// One declaration a candidate can hide, named by its full physical identity — never by a table
@@ -357,7 +364,7 @@ pub enum UseSite {
     },
     MetadataRef {
         owner: PhysicalDefinitionId,
-        anchor: MemberFamilyPhysicalAnchor,
+        anchor: Box<MemberFamilyPhysicalAnchor>,
         disposition: UseDisposition,
     },
 }
@@ -851,7 +858,6 @@ impl ClassModificationPlan {
     /// places a byte.
     ///
     /// The caller forwards the candidate's own facts; acceptance stays the ledger's.
-    #[doc(hidden)]
     pub fn paired_writer_placement(
         &mut self,
         candidate: ProjectionKind,
@@ -969,13 +975,13 @@ impl ClassModificationPlan {
     pub fn validate<P>(&self, candidate: &CandidatePlan<P>) -> Result<ValidatedPlan, Conflict> {
         let channel = candidate.channel;
 
-        if candidate.require_closed_uses {
-            if let RelatedUses::Incomplete { reason, .. } = &candidate.uses {
-                return Err(Conflict::IncompleteUseClosure {
-                    candidate: channel,
-                    reason: reason.clone(),
-                });
-            }
+        if candidate.require_closed_uses
+            && let RelatedUses::Incomplete { reason, .. } = &candidate.uses
+        {
+            return Err(Conflict::IncompleteUseClosure {
+                candidate: channel,
+                reason: reason.clone(),
+            });
         }
 
         // Generic projection channels rewrite declarations whose meaning their class's own use
@@ -1115,15 +1121,15 @@ impl ClassModificationPlan {
                     }
                     for receipt in &self.committed {
                         for dependency in &receipt.dependencies {
-                            if let Dependency::SourceSpellingPreserved(claimed) = dependency {
-                                if claimed.key() == key {
-                                    return Err(Conflict::BrokenDependency {
-                                        candidate: channel,
-                                        existing: receipt.id,
-                                        existing_channel: receipt.channel,
-                                        dependency: dependency.clone(),
-                                    });
-                                }
+                            if let Dependency::SourceSpellingPreserved(claimed) = dependency
+                                && claimed.key() == key
+                            {
+                                return Err(Conflict::BrokenDependency {
+                                    candidate: channel,
+                                    existing: receipt.id,
+                                    existing_channel: receipt.channel,
+                                    dependency: dependency.clone(),
+                                });
                             }
                         }
                     }
@@ -1168,15 +1174,15 @@ impl ClassModificationPlan {
                     }
                     for receipt in &self.committed {
                         for dependency in &receipt.dependencies {
-                            if let Dependency::SourceDeclarationVisible(claimed) = dependency {
-                                if claimed.key() == key {
-                                    return Err(Conflict::BrokenDependency {
-                                        candidate: channel,
-                                        existing: receipt.id,
-                                        existing_channel: receipt.channel,
-                                        dependency: dependency.clone(),
-                                    });
-                                }
+                            if let Dependency::SourceDeclarationVisible(claimed) = dependency
+                                && claimed.key() == key
+                            {
+                                return Err(Conflict::BrokenDependency {
+                                    candidate: channel,
+                                    existing: receipt.id,
+                                    existing_channel: receipt.channel,
+                                    dependency: dependency.clone(),
+                                });
                             }
                         }
                     }
@@ -1787,6 +1793,126 @@ fn canonical_pairs<'a>(
         return Err(error);
     }
     Ok(sorted)
+}
+
+pub(crate) fn method_signature_origin(method: &PhysicalMethodId) -> OriginSeed {
+    OriginSeed::Metadata(MemberFamilyPhysicalAnchor::MethodSignature {
+        method: method.clone(),
+    })
+}
+
+pub(crate) fn method_bci_origin(method: &PhysicalMethodId, bci: u32) -> OriginSeed {
+    OriginSeed::MethodBci {
+        method: method.clone(),
+        bci,
+    }
+}
+
+pub(crate) fn field_anchor(field: &PhysicalMemberId, index: u64) -> OriginSeed {
+    OriginSeed::Metadata(MemberFamilyPhysicalAnchor::Field {
+        field: field.clone(),
+        index,
+    })
+}
+
+pub(crate) fn class_definition_origin(definition: &PhysicalDefinitionId) -> OriginSeed {
+    OriginSeed::Metadata(MemberFamilyPhysicalAnchor::ClassDefinition {
+        definition: definition.clone(),
+    })
+}
+
+pub(crate) fn member_slots_plan(
+    channel: ProjectionKind,
+    primary: Declaration,
+    uses: RelatedUses,
+    effects: Vec<EffectRequirement>,
+    edits: Vec<Edit<()>>,
+    require_closed_uses: bool,
+) -> CandidatePlan<()> {
+    CandidatePlan {
+        channel,
+        primary,
+        uses,
+        effects,
+        dependencies: Vec::new(),
+        edits,
+        placement: Placement::MemberSlots,
+        require_closed_uses,
+    }
+}
+
+impl ClassModificationPlan {
+    pub(crate) fn method_body_written(&self, method: &PhysicalMethodId) -> bool {
+        self.committed().iter().any(|receipt| {
+            receipt
+                .written_slots
+                .iter()
+                .any(|slot| matches!(slot, Slot::MethodBody { id, .. } if id == method))
+        })
+    }
+
+    pub(crate) fn method_declaration_written(&self, method: &PhysicalMethodId) -> bool {
+        self.committed().iter().any(|receipt| {
+            receipt
+                .written_slots
+                .iter()
+                .any(|slot| matches!(slot, Slot::MethodDeclaration { id, .. } if id == method))
+        })
+    }
+
+    pub(crate) fn declaration_hidden(&self, key_method: &PhysicalMethodId) -> bool {
+        self.committed().iter().any(|receipt| {
+            receipt.hidden_targets.iter().any(
+                |(target, _)| matches!(target, Declaration::Method { id, .. } if id == key_method),
+            )
+        })
+    }
+}
+
+pub(crate) fn bind_report_class_map(
+    report: &mut crate::class_unit::source_model::ClassSourceReport,
+    plan: &ClassModificationPlan,
+) {
+    let records = plan
+        .live_derived()
+        .iter()
+        .map(|(_, projection)| projection.clone())
+        .collect();
+    let metadata = plan.live_metadata().to_vec();
+    report.class_map = crate::class_unit::ClassSourceMap::bind_full(
+        &report.text,
+        report.class_map.state().clone(),
+        records,
+        metadata,
+        Vec::new(),
+    )
+    .unwrap_or_else(|| {
+        crate::class_unit::ClassSourceMap::bind(&report.text, Vec::new()).unwrap_or_default()
+    });
+}
+
+pub(crate) fn record_post_commit_conflict(
+    plan: &ClassModificationPlan,
+    report: &mut crate::class_unit::source_model::ClassSourceReport,
+    conflict: &Conflict,
+    budget: &Budget,
+) {
+    use jarde_reader::model::{Diagnostic, DiagnosticSeverity, ExecutionReport, TerminationReason};
+    report.diagnostics.push(Diagnostic {
+        code: "class_projection_conflict".to_owned(),
+        severity: DiagnosticSeverity::Warning,
+        message: format!("projection refused by the class modification plan: {conflict:?}"),
+        provenance: Some(crate::class_unit::definition_provenance(&report.class)),
+    });
+    if !plan.committed().is_empty() && matches!(report.execution, ExecutionReport::Complete { .. })
+    {
+        report.execution = ExecutionReport::Partial {
+            reason: TerminationReason::Unsupported {
+                code: "independent_commit_kept".to_owned(),
+            },
+            usage: budget.usage(),
+        };
+    }
 }
 
 #[cfg(test)]

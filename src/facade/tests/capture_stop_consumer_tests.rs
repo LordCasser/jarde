@@ -145,10 +145,11 @@ fn failure(f: &DependencyProofFailure) -> serde_json::Value {
 pub(super) fn consumed(f: &DependencyProofFailure) {
     OBSERVED.with(|x| {
         let mut x = x.borrow_mut();
-        if let Some(o) = x.as_mut() {
-            if o.triggered && o.mode != "none" {
-                o.consumed.push(failure(f));
-            }
+        if let Some(o) = x.as_mut()
+            && o.triggered
+            && o.mode != "none"
+        {
+            o.consumed.push(failure(f));
         }
     });
 }
@@ -220,6 +221,7 @@ fn run(case: &'static str, mode: &'static str) -> serde_json::Value {
         &env,
         None,
         &target.0,
+        ClassSourceContext::DIRECT,
         &mut execution,
         &mut setup,
     )

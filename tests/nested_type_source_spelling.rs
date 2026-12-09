@@ -231,7 +231,7 @@ fn recompile_and_run(
 
 #[test]
 fn nested_enum_references_spell_as_source_and_the_family_recompiles() {
-    let report = source_of(&V1_JAR, "V1");
+    let report = source_of(V1_JAR, "V1");
     // The patrol's two findings: the parameter type of `enumSwitch` and the constant qualifier in
     // `main`, both in the self-nested simple spelling the source file itself used.
     assert!(
@@ -264,7 +264,7 @@ fn nested_enum_references_spell_as_source_and_the_family_recompiles() {
 
 #[test]
 fn cross_class_nested_references_spell_dotted_in_every_position() {
-    let report = source_of(&VN1_JAR, "VN1");
+    let report = source_of(VN1_JAR, "VN1");
     for expected in [
         "static Other.Inner box = new Other.Inner();",
         "static int use(Other.Inner arg0, int arg1)",
@@ -302,7 +302,7 @@ fn cross_class_nested_references_spell_dotted_in_every_position() {
 
 #[test]
 fn packaged_deep_chains_spell_dotted_and_self_nested_keeps_the_pool_name() {
-    let report = source_of(&VN2_JAR, "p/VN2");
+    let report = source_of(VN2_JAR, "p/VN2");
     // A cross-class chain keeps its package and dots every `$`.
     assert!(
         report
@@ -341,7 +341,7 @@ fn packaged_deep_chains_spell_dotted_and_self_nested_keeps_the_pool_name() {
 
 #[test]
 fn synthetic_anonymous_names_stay_verbatim() {
-    let report = source_of(&VN3_JAR, "VN3");
+    let report = source_of(VN3_JAR, "VN3");
     // The interface is a member of VN3 itself and this text folds no declaration for it, so it
     // keeps the pool spelling like every self-nested reference without a fold; the anonymous
     // capture class keeps the pool spelling the separated presentation writes for its own class.
@@ -364,7 +364,7 @@ fn synthetic_anonymous_names_stay_verbatim() {
 
 #[test]
 fn static_nested_class_and_interface_positions_spell_dotted() {
-    let report = source_of(&VN4_JAR, "VN4");
+    let report = source_of(VN4_JAR, "VN4");
     // The static nested class and interface of another top-level class, in every type position
     // this subset writes: a parameter, a local declaration, a `new`, a cast and an `instanceof`.
     for expected in [
@@ -406,7 +406,7 @@ fn a_refused_fold_keeps_the_pool_spelling_of_the_member() {
     // the text. The self-nested references then keep the pool spelling — exactly the rule that
     // keeps a flat family of physical member units resolvable — while the same jar input with
     // the child present folds and spells `Op` (the test above).
-    let report = source_with(&V1_CLASS, "V1", EnvironmentPolicy::SingleClass);
+    let report = source_with(V1_CLASS, "V1", EnvironmentPolicy::SingleClass);
     assert!(
         report
             .text

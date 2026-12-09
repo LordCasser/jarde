@@ -193,16 +193,30 @@ impl Region {
                     body: Some(clause.body()),
                 })
                 .collect(),
-            Self::Guard { plan, .. } => plan
-                .enclosing()
-                .map(|enclosing| RegionExceptionClause {
-                    types: crate::guard::CatchTypes::Named(vec![enclosing.catch_type()]),
-                    handler: enclosing.handler().clone(),
-                    parameter: enclosing.parameter(),
-                    body: None,
-                })
-                .into_iter()
-                .collect(),
+            Self::Guard {
+                plan,
+                enclosing_catch,
+                ..
+            } => {
+                if let Some(clause) = enclosing_catch.as_deref() {
+                    vec![RegionExceptionClause {
+                        types: clause.types().clone(),
+                        handler: clause.handler().clone(),
+                        parameter: clause.parameter(),
+                        body: Some(clause.body()),
+                    }]
+                } else {
+                    plan.enclosing()
+                        .map(|enclosing| RegionExceptionClause {
+                            types: crate::guard::CatchTypes::Named(vec![enclosing.catch_type()]),
+                            handler: enclosing.handler().clone(),
+                            parameter: enclosing.parameter(),
+                            body: None,
+                        })
+                        .into_iter()
+                        .collect()
+                }
+            }
             _ => Vec::new(),
         }
     }
@@ -266,7 +280,10 @@ impl Region {
                 children
             }
             Self::Guard {
-                body, finally_body, ..
+                body,
+                finally_body,
+                enclosing_catch,
+                ..
             } => {
                 let mut children: Vec<&Region> = Vec::new();
                 if let Some(body) = body {
@@ -275,11 +292,15 @@ impl Region {
                 if let Some(cleanup) = finally_body {
                     children.push(cleanup);
                 }
+                if let Some(clause) = enclosing_catch {
+                    children.push(clause.body());
+                }
                 children
             }
             Self::Straight { .. }
             | Self::TwoExitReturn { .. }
             | Self::SharedTailEarlyReturn { .. }
+            | Self::GuardedTypeSwitch { .. }
             | Self::EntrySplitLoop { .. }
             | Self::LoopBreak { .. }
             | Self::LoopContinue { .. }

@@ -84,12 +84,14 @@ fn with_field_method<R>(
         ir.ssa().expect("Reader supplied SSA"),
         &operations,
         &|_| None,
-        Some(&declaring),
-        ir.declaration().unwrap().name().0.as_slice(),
-        ir.declaration().unwrap().descriptor().0.as_slice(),
-        ir.class_fields(),
-        &[],
-        None,
+        field::FieldPlanContext {
+            declaring: Some(&declaring),
+            method_name: ir.declaration().unwrap().name().0.as_slice(),
+            method_descriptor: ir.declaration().unwrap().descriptor().0.as_slice(),
+            class_fields: ir.class_fields(),
+            superclass_writes: &[],
+            declared_types: None,
+        },
         &mut child_array_test_budget(),
     )
     .expect("Reader field symbols and this-class declaration form a real field plan");

@@ -89,15 +89,18 @@
 //! descriptor's own first-appearance order. The page cursor in `super` depends on that
 //! order.
 
-use super::{ScanContext, ScanUnit, UnitContent, class_content, to_u64};
+use super::{
+    EntryReadMode, ScanContext, ScanUnit, UnitMaterialization, class_content, retained_class_unit,
+    to_u64,
+};
 use crate::query::{
     ConsumerKind, LiteralValue, QueryPosition, QueryRelation, QueryResolution, QueryTarget,
     XrefCertainty, XrefDerivation, XrefEvidence, XrefItem, XrefOperation, XrefTarget,
 };
 use jarde_reader::classfile::{
-    BytecodeStop, ClassFacts, CpEntryFacts, CpEntryKind, EntryDescriptor, ExceptionHandlerFact,
-    InstructionFact, MethodCodeFacts, class_facts_shared, cp_class_name, cp_entry,
-    descriptor_types, entry_descriptor, method_code_facts,
+    BytecodeStop, ClassCodeReader, ClassFacts, CpEntryFacts, CpEntryKind, EntryDescriptor,
+    ExceptionHandlerFact, InstructionFact, MethodCodeFacts, class_facts_shared, cp_class_name,
+    cp_entry, descriptor_types, entry_descriptor,
 };
 use jarde_reader::error::{Error, Result};
 use jarde_reader::model::{
@@ -135,15 +138,15 @@ const CODE_CATEGORIES: [ConsumerKind; 5] = [
 /// stitching the pages together needs. The unpaged scan, and every scan whose page reaches
 /// the end of the unit's method stream, reports the failure as one terminal error exactly as
 /// before.
-pub(super) struct CodeWalk {
-    state: State,
+pub(super) struct CodeWalk<'a> {
+    state: State<'a>,
     /// A member whose body could not be decoded: reported once the method stream ends, so
     /// the readable members keep their facts and the unit still ends with the error.
     pending: Option<Error>,
 }
 
 /// How far the code producer got with one unit.
-enum State {
+enum State<'a> {
     /// The producer has not looked at the unit yet.
     Unopened,
     /// The producer answers nothing for this unit: the entry is not a class candidate, or
@@ -151,14 +154,16 @@ enum State {
     Absent,
     /// The unit's class file is decoded and the walk stands inside it. Boxed because the
     /// decoded facts are much larger than the two states the producer is between.
-    Open(Box<Open>),
+    Open(Box<Open<'a>>),
 }
 
 /// One open code producer: the unit's class file and where in it the walk stands.
-struct Open {
-    content: UnitContent,
+struct Open<'a> {
     facts: Arc<ClassFacts>,
     definition: PhysicalDefinitionId,
+    /// Pre-parsed class reader for decoding method bodies; `None` for raw constant-pool probes
+    /// or when no remaining method at `at..` declares a `Code` attribute.
+    reader: Option<ClassCodeReader<'a>>,
     /// The next member this walk decodes, in the class file's own method list.
     at: usize,
 }
@@ -171,7 +176,7 @@ pub(super) enum CodeOutcome {
     Finished,
 }
 
-impl CodeWalk {
+impl<'a> CodeWalk<'a> {
     /// A producer that has not read anything yet.
     pub(super) fn unopened() -> Self {
         Self {
@@ -190,6 +195,7 @@ impl CodeWalk {
         &mut self,
         ctx: &mut ScanContext<'_>,
         unit: &ScanUnit,
+        unit_cells: &'a UnitMaterialization,
         position: QueryPosition,
         out: &mut Vec<XrefItem>,
     ) -> Result<CodeOutcome> {
@@ -208,7 +214,7 @@ impl CodeWalk {
             return Ok(CodeOutcome::Finished);
         }
         if matches!(self.state, State::Unopened) {
-            self.state = match open(ctx, unit, &position)? {
+            self.state = match open(ctx, unit, unit_cells, &position, pool_probe)? {
                 Some(open) => State::Open(Box::new(open)),
                 None => State::Absent,
             };
@@ -236,7 +242,10 @@ impl CodeWalk {
             let method = &open.facts.methods[index];
             let code = {
                 let budget = ctx.budget();
-                method_code_facts(&open.content.bytes, method, budget)?
+                open.reader
+                    .as_ref()
+                    .expect("ClassCodeReader opened whenever any remaining method has Code")
+                    .method_code(method, budget)?
             };
             let method_id = PhysicalMethodId {
                 owner: open.definition.clone(),
@@ -293,23 +302,41 @@ impl CodeWalk {
 /// exist, must declare a body and must carry exactly the raw name and descriptor the
 /// position was issued for. A position that does not is a cursor that does not describe this
 /// unit, never a member to skip over.
-fn open(
+fn open<'a>(
     ctx: &mut ScanContext<'_>,
     unit: &ScanUnit,
+    unit_cells: &'a UnitMaterialization,
     position: &QueryPosition,
-) -> Result<Option<Open>> {
+    pool_probe: bool,
+) -> Result<Option<Open<'a>>> {
     // The shared rule, the read and the damaged-candidate failure are `super`'s: this
     // stream only appears here once it really needs class bytes.
-    let Some(content) = class_content(ctx, unit)? else {
-        return Ok(None);
+    let (content, facts) = if ctx.entry_read_mode() == EntryReadMode::RetainedRoot {
+        let Some((content, facts)) = retained_class_unit(ctx, unit, unit_cells)? else {
+            return Ok(None);
+        };
+        (content, facts)
+    } else {
+        let Some(content) = class_content(ctx, unit)? else {
+            return Ok(None);
+        };
+        if unit_cells.content.set(content).is_err() {
+            unreachable!("CodeWalk::open runs at most once per unit");
+        }
+        let content = unit_cells
+            .content
+            .get()
+            .expect("unit code content initialized");
+        let facts = {
+            let budget = ctx.budget();
+            class_facts_shared(content.bytes.as_slice(), budget)?
+        };
+        (content, facts)
     };
-    let facts = {
-        let budget = ctx.budget();
-        class_facts_shared(&content.bytes, budget)?
-    };
+    let bytes: &'a [u8] = content.bytes.as_slice();
     let definition = unit.definition(ClassBytesId {
         digest: content.digest.clone(),
-        length: to_u64(content.bytes.len())?,
+        length: to_u64(bytes.len())?,
     });
     let at = match position {
         QueryPosition::Method {
@@ -332,10 +359,16 @@ fn open(
         }
         _ => 0,
     };
+    let reader = if !pool_probe && facts.methods[at..].iter().any(has_code) {
+        let budget = ctx.budget();
+        Some(ClassCodeReader::open(bytes, budget)?)
+    } else {
+        None
+    };
     Ok(Some(Open {
-        content,
         facts,
         definition,
+        reader,
         at,
     }))
 }

@@ -302,6 +302,7 @@ fn exact_bridge_closure_requires_every_static_call_and_a_complete_scan() {
         &environment,
         None,
         b"OuterReceiverCases",
+        ClassSourceContext::DIRECT,
         &mut ExecutionReport::Complete {
             usage: budget.usage(),
         },
@@ -315,6 +316,7 @@ fn exact_bridge_closure_requires_every_static_call_and_a_complete_scan() {
         &environment,
         None,
         b"ReceiverBase",
+        ClassSourceContext::DIRECT,
         &mut ExecutionReport::Complete {
             usage: budget.usage(),
         },
@@ -396,6 +398,7 @@ fn exact_bridge_closure_requires_every_static_call_and_a_complete_scan() {
             child,
             &jarde_java::class_unit::GenericSignatureDispositions::default(),
             &closure,
+            ClassSourceContext::DIRECT,
             &mut execution,
             &mut budget,
         )
@@ -428,6 +431,7 @@ fn exact_bridge_closure_requires_every_static_call_and_a_complete_scan() {
             child,
             &jarde_java::class_unit::GenericSignatureDispositions::default(),
             &closure,
+            ClassSourceContext::DIRECT,
             &mut execution,
             &mut budget,
         )
@@ -448,6 +452,7 @@ fn exact_bridge_closure_requires_every_static_call_and_a_complete_scan() {
             child,
             &jarde_java::class_unit::GenericSignatureDispositions::default(),
             &wrong_closure,
+            ClassSourceContext::DIRECT,
             &mut execution,
             &mut budget,
         )
@@ -460,18 +465,21 @@ fn exact_bridge_closure_requires_every_static_call_and_a_complete_scan() {
     }];
     assert!(
         direct_member_bridge_invocation(
-            ConsumerKind::Invocation,
-            jarde_query::query::XrefOperation::InvokeStatic,
+            jarde_java::port::CensusConsumer::Invocation,
+            jarde_java::port::CensusOperation::InvokeStatic,
             &direct_origin,
             child,
         )
         .is_some()
     );
-    for consumer in [ConsumerKind::Constant, ConsumerKind::Bootstrap] {
+    for consumer in [
+        jarde_java::port::CensusConsumer::Constant,
+        jarde_java::port::CensusConsumer::Bootstrap,
+    ] {
         assert!(
             direct_member_bridge_invocation(
                 consumer,
-                jarde_query::query::XrefOperation::InvokeStatic,
+                jarde_java::port::CensusOperation::InvokeStatic,
                 &direct_origin,
                 child,
             )
@@ -480,8 +488,8 @@ fn exact_bridge_closure_requires_every_static_call_and_a_complete_scan() {
     }
     assert!(
         direct_member_bridge_invocation(
-            ConsumerKind::Invocation,
-            jarde_query::query::XrefOperation::InvokeStatic,
+            jarde_java::port::CensusConsumer::Invocation,
+            jarde_java::port::CensusOperation::InvokeStatic,
             &[OriginMember::MethodPoint {
                 method: bridge_id.clone(),
                 bci: 38

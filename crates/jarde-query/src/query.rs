@@ -107,6 +107,38 @@ pub enum QueryTarget {
     Literal { value: LiteralValue },
 }
 
+impl QueryTarget {
+    /// Zero-false-negative constant-pool Bloom filter pre-check for this query target.
+    ///
+    /// Returning `false` proves no constant-pool entry, bytecode instruction, descriptor,
+    /// signature, annotation, nest/inner attribute, module entry, or bootstrap method in the
+    /// classfile can match this target under the requested consumer set.
+    pub fn may_match_bloom(
+        &self,
+        bloom: &jarde_reader::cp_bloom::CpBloom,
+        consumers: &ConsumerSchema,
+    ) -> bool {
+        let include_metadata = consumers.kinds.contains(&ConsumerKind::Annotation)
+            || consumers.kinds.contains(&ConsumerKind::InnerNest)
+            || consumers.kinds.contains(&ConsumerKind::Signature)
+            || consumers.kinds.contains(&ConsumerKind::Module);
+        match self {
+            Self::Symbol { value } => bloom.may_contain_symbol(value, include_metadata),
+            Self::Literal { value } => match value {
+                LiteralValue::String { value } => bloom.may_contain_string_literal(
+                    &value.0,
+                    consumers.kinds.contains(&ConsumerKind::Annotation),
+                ),
+                LiteralValue::Class { value } => bloom.may_contain_class(&value.0),
+                LiteralValue::Integer { value } => bloom.may_contain_int_literal(*value),
+                LiteralValue::Long { value } => bloom.may_contain_long_literal(*value),
+                LiteralValue::Float { value } => bloom.may_contain_float_literal(*value),
+                LiteralValue::Double { value } => bloom.may_contain_double_literal(*value),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LiteralValue {
@@ -435,14 +467,100 @@ pub(crate) fn not_requested_coverage() -> Coverage {
 /// `references_definition` and `may_dispatch_to` have no resolver in P1, so they report
 /// the `UnsupportedAnalysis` state and keep the raw constant-pool candidates the scan
 /// still answers instead of returning an empty, unexplained result.
+pub use crate::xref::{EntryReadMode, ScanReadPolicy};
+
 pub fn execute(
     snapshot: &ArtifactSnapshot,
     request: &QueryRequest,
     budget: &mut Budget,
 ) -> Result<QueryReport> {
+    execute_inner(
+        snapshot,
+        request,
+        ScanReadPolicy::WalkedLinear,
+        budget,
+        &mut |_| true,
+    )
+}
+
+/// Runs [`execute`] with an explicit root-entry [`EntryReadMode`].
+pub fn execute_with_read_mode(
+    snapshot: &ArtifactSnapshot,
+    request: &QueryRequest,
+    read_mode: EntryReadMode,
+    budget: &mut Budget,
+) -> Result<QueryReport> {
+    execute_inner(
+        snapshot,
+        request,
+        ScanReadPolicy::from_explicit_read_mode(read_mode),
+        budget,
+        &mut |_| true,
+    )
+}
+
+/// Runs the exact same XRef query as [`execute`], consulting a caller-supplied zero-false-negative
+/// class pre-filter (such as a `CpBloom` index) before reading archive `.class` entries.
+///
+/// Non-class resource entries, standalone roots, and cursor-resumed units are never filtered out.
+/// Returning `false` for a `.class` entry skips decompressing and scanning that entry while
+/// keeping coverage, ordering, and result semantics identical to [`execute`].
+pub fn execute_with_class_prefilter(
+    snapshot: &ArtifactSnapshot,
+    request: &QueryRequest,
+    budget: &mut Budget,
+    should_scan_class: &mut dyn FnMut(&jarde_reader::model::PhysicalClassLocation) -> bool,
+) -> Result<QueryReport> {
+    execute_inner(
+        snapshot,
+        request,
+        ScanReadPolicy::WalkedLinear,
+        budget,
+        should_scan_class,
+    )
+}
+
+/// Runs [`execute`] with both an explicit root-entry [`EntryReadMode`] and a caller-supplied
+/// zero-false-negative class pre-filter invoked before opening archive `.class` entries.
+pub fn execute_with_read_mode_and_prefilter(
+    snapshot: &ArtifactSnapshot,
+    request: &QueryRequest,
+    read_mode: EntryReadMode,
+    budget: &mut Budget,
+    should_scan_class: &mut dyn FnMut(&jarde_reader::model::PhysicalClassLocation) -> bool,
+) -> Result<QueryReport> {
+    execute_inner(
+        snapshot,
+        request,
+        ScanReadPolicy::from_explicit_read_mode(read_mode),
+        budget,
+        should_scan_class,
+    )
+}
+
+/// Runs [`execute`] with an explicit [`ScanReadPolicy`] and a caller-supplied
+/// zero-false-negative class pre-filter invoked before opening archive `.class` entries.
+pub fn execute_with_policy_and_prefilter(
+    snapshot: &ArtifactSnapshot,
+    request: &QueryRequest,
+    scan_policy: ScanReadPolicy,
+    budget: &mut Budget,
+    should_scan_class: &mut dyn FnMut(&jarde_reader::model::PhysicalClassLocation) -> bool,
+) -> Result<QueryReport> {
+    execute_inner(snapshot, request, scan_policy, budget, should_scan_class)
+}
+
+fn execute_inner(
+    snapshot: &ArtifactSnapshot,
+    request: &QueryRequest,
+    scan_policy: ScanReadPolicy,
+    budget: &mut Budget,
+    should_scan_class: &mut dyn FnMut(&jarde_reader::model::PhysicalClassLocation) -> bool,
+) -> Result<QueryReport> {
     validate_request(snapshot, request)?;
     let analysis = analysis_of(request.relation);
-    let scan = crate::xref::scan(snapshot, request, budget)?;
+    let scan =
+        crate::xref::scan_with_options(snapshot, request, scan_policy, budget, should_scan_class)?;
     let mut diagnostics = Vec::with_capacity(scan.diagnostics.len() + 1);
     if let QueryAnalysis::UnsupportedAnalysis { relation } = analysis {
         // The explanation of the analysis state comes first: it describes the request

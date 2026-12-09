@@ -60,7 +60,9 @@ pub use callee::{
 };
 pub use engine::{
     AnalyzedMethod, analyze_method, analyze_method_ir, analyze_method_ir_owning_the_read,
-    analyze_prepared_method_ir, declaration_references, reflection_patterns, resolve_symbol,
+    analyze_method_ir_with_read_mode, analyze_prepared_method_ir, declaration_references,
+    declaration_references_with_read_mode, declaration_references_with_read_mode_and_prefilter,
+    declaration_references_with_scan_policy_and_prefilter, reflection_patterns, resolve_symbol,
     resolve_symbol_from_ir, resolve_symbol_from_prepared,
 };
 

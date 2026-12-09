@@ -117,7 +117,7 @@ fn install(mode: &str, budget: &mut Budget) {
     let entry = Budget::with_cancellation_token(limits, budget.cancellation_token());
     budget.with_ledger(OperationLedger::new(&entry), UsageOwner::Methods);
 }
-pub(super) fn before_scan(child: &PhysicalDefinitionId, budget: &mut Budget) {
+pub(crate) fn before_scan(child: &PhysicalDefinitionId, budget: &mut Budget) {
     OBSERVED.with(|x| {
         let mut x = x.borrow_mut();
         let Some(o) = x.as_mut() else {
@@ -147,7 +147,7 @@ fn failure(value: &DependencyProofFailure) -> serde_json::Value {
         }
     }
 }
-pub(super) fn scanned(
+pub(crate) fn scanned(
     child: &PhysicalDefinitionId,
     mut result: Result<CandidateScan>,
 ) -> Result<CandidateScan> {
@@ -173,19 +173,21 @@ pub(super) fn scanned(
 }
 pub(super) fn accepted(child: &PhysicalDefinitionId) {
     OBSERVED.with(|x| {
-        if let Some(o) = x.borrow_mut().as_mut() {
-            if o.active && child == &o.definition {
-                o.accepted = true;
-            }
+        if let Some(o) = x.borrow_mut().as_mut()
+            && o.active
+            && child == &o.definition
+        {
+            o.accepted = true;
         }
     });
 }
 pub(super) fn consumed(value: &DependencyProofFailure) {
     OBSERVED.with(|x| {
-        if let Some(o) = x.borrow_mut().as_mut() {
-            if o.entries > 0 && o.stopped.is_some() {
-                o.consumed.push(failure(value));
-            }
+        if let Some(o) = x.borrow_mut().as_mut()
+            && o.entries > 0
+            && o.stopped.is_some()
+        {
+            o.consumed.push(failure(value));
         }
     });
 }
@@ -277,6 +279,7 @@ fn run(case: &'static str, mode: &'static str) -> serde_json::Value {
         &env,
         None,
         &target.0,
+        ClassSourceContext::DIRECT,
         &mut execution,
         &mut setup,
     )

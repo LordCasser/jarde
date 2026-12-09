@@ -271,12 +271,12 @@ fn a_value_the_slot_no_longer_holds_is_not_returned_through_the_slot_name() {
 #[test]
 fn a_once_mixed_artifact_now_recovers_whole_with_a_complete_scan_and_origin_map() {
     let engine = &Engine::new();
-    let fixture = fixture(&engine);
+    let fixture = fixture(engine);
     let mut budget = Budget::new(limits());
     // `post` (and `cast` below it) are the two members this sample once answered with quoted
     // bytecode; both now recover as structured Java, so this test pins the planes the file has
     // always separated: the scan stays complete while the presentation states what it proved.
-    let recovered = recover_all(&engine, &fixture, b"post", b"(I)I", &mut budget);
+    let recovered = recover_all(engine, &fixture, b"post", b"(I)I", &mut budget);
     let report = recovered.recovery();
     let text = &report.text;
 

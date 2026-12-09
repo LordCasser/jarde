@@ -31,39 +31,27 @@ const MULTI_RETURN_LOOP_TEST5: &[u8] = include_bytes!(
 const MULTI_RETURN_LOOP_TEST5_NEIGHBORS: [(&str, &[u8]); 6] = [
     (
         "different-receiver",
-        include_bytes!(
-            "../../../openspec/changes/recover-multi-return-loop-finally/verification/neighbors/different-receiver.class"
-        ),
+        include_bytes!("fixtures/multi-return-loop-finally/different-receiver.class"),
     ),
     (
         "different-target",
-        include_bytes!(
-            "../../../openspec/changes/recover-multi-return-loop-finally/verification/neighbors/different-target.class"
-        ),
+        include_bytes!("fixtures/multi-return-loop-finally/different-target.class"),
     ),
     (
         "saved-value-rewritten",
-        include_bytes!(
-            "../../../openspec/changes/recover-multi-return-loop-finally/verification/neighbors/saved-value-rewritten.class"
-        ),
+        include_bytes!("fixtures/multi-return-loop-finally/saved-value-rewritten.class"),
     ),
     (
         "self-row-expanded",
-        include_bytes!(
-            "../../../openspec/changes/recover-multi-return-loop-finally/verification/neighbors/self-row-expanded.class"
-        ),
+        include_bytes!("fixtures/multi-return-loop-finally/self-row-expanded.class"),
     ),
     (
         "throwable-rewritten",
-        include_bytes!(
-            "../../../openspec/changes/recover-multi-return-loop-finally/verification/neighbors/throwable-rewritten.class"
-        ),
+        include_bytes!("fixtures/multi-return-loop-finally/throwable-rewritten.class"),
     ),
     (
         "loop-extra-exit",
-        include_bytes!(
-            "../../../openspec/changes/recover-multi-return-loop-finally/verification/neighbors/loop-extra-exit.class"
-        ),
+        include_bytes!("fixtures/multi-return-loop-finally/loop-extra-exit.class"),
     ),
 ];
 
@@ -1828,16 +1816,49 @@ fn catch_loop_test3_verifier_valid_neighbors_refuse_finally() {
             0x0009,
             None,
         );
-        assert!(
-            !report.text.contains("finally {"),
-            "{name}: {}",
-            report.text
-        );
-        assert!(report.text.contains("@bytecode"), "{name}: {}", report.text);
         if name == "unknown-body-invoke" {
-            assert_eq!(report.quality, Quality::Fallback);
-            assert!(report.text.contains("@bytecode 0 11 20 38 45 65"));
+            // General SSA catch-escape analysis proves `arg1.listIter()` in the try body cannot
+            // receive the catch parameter, so this valid sibling-scoped try/catch/finally recovers
+            // cleanly without a method-name whitelist.
+            assert!(
+                report.produced(),
+                "{name}: {:?}\n{}",
+                report.outcome,
+                report.text
+            );
+            assert!(
+                report.regions.iter().all(|region| region.structured),
+                "{name}"
+            );
+            assert!(
+                !report.text.contains("@bytecode"),
+                "{name}: {}",
+                report.text
+            );
+            assert!(
+                report.text.contains("arg1.listIter()"),
+                "{name}: {}",
+                report.text
+            );
+            assert_eq!(
+                report.text.matches("finally {").count(),
+                1,
+                "{name}: {}",
+                report.text
+            );
+            assert_eq!(
+                report.text.matches("arg0.unload();").count(),
+                1,
+                "{name}: {}",
+                report.text
+            );
         } else {
+            assert!(
+                !report.text.contains("finally {"),
+                "{name}: {}",
+                report.text
+            );
+            assert!(report.text.contains("@bytecode"), "{name}: {}", report.text);
             assert!(
                 report.regions.iter().any(|region| !region.structured),
                 "{name}"
@@ -1925,7 +1946,7 @@ fn recover_method_with_parameters(
         runtime_transformation: RuntimeUncertainty::None,
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {

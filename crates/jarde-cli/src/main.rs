@@ -5,12 +5,13 @@ use clap::Parser;
 use jarde::{
     AnalysisStage, ArtifactInput, ArtifactTreeReport, Budget, CalleeReadReport, ClassTarget,
     CompositeQueryCursor, CompositeQueryReport, CompositeQueryRequest, CompositeRecoveryStage,
-    CompositeResolutionStage, ConsumerSchema, CountedBudgetDimension, Engine, EngineBytecodeReport,
-    EngineHeaderReport, EnumerationReport, EnvironmentRequest, Error, InspectionMode, JvmBytes,
-    Limits, MethodAnalysisReport, MethodAnalysisRequest, MethodSelector, PhysicalEntry,
-    PhysicalMethodId, PhysicalScope, PhysicalView, QueryCursor, QueryRelation, QueryReport,
-    QueryRequest, QueryTarget, RecoveryEvidenceRequest, RecoveryReport, ResolutionEnvironment,
-    SourceTarget, SourceTreeManifest, SourceTreePathPolicy, SourceTreeRequest, UsageSnapshot,
+    CompositeResolutionStage, ConsumerSchema, CountedBudgetDimension, EmissionStyle, Engine,
+    EngineBytecodeReport, EngineHeaderReport, EnumerationReport, EnvironmentRequest, Error,
+    InspectionMode, JvmBytes, Limits, MethodAnalysisReport, MethodAnalysisRequest, MethodSelector,
+    PhysicalEntry, PhysicalMethodId, PhysicalScope, PhysicalView, QueryCursor, QueryRelation,
+    QueryReport, QueryRequest, QueryTarget, RecoveryEvidenceRequest, RecoveryReport,
+    ResolutionEnvironment, SourceTarget, SourceTreeManifest, SourceTreePathPolicy,
+    SourceTreeRequest, UsageSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
@@ -214,7 +215,15 @@ enum Operation {
         copy_resources: bool,
         #[serde(default)]
         path_policy: SourceTreePathPolicy,
+        #[serde(default = "default_source_tree_workers")]
+        workers: usize,
+        #[serde(default)]
+        style: EmissionStyle,
     },
+}
+
+fn default_source_tree_workers() -> usize {
+    1
 }
 
 #[derive(Deserialize)]
@@ -590,12 +599,17 @@ fn execute(
             output_dir,
             copy_resources,
             path_policy,
+            workers,
+            style,
         } => {
             let request = SourceTreeRequest {
                 source_target,
                 environment: *environment,
                 copy_resources,
                 path_policy,
+                workers,
+                class_limits: None,
+                style,
             };
             engine
                 .export_source_tree(slice::from_ref(&snapshot), &request, &output_dir, budget)

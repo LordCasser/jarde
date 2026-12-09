@@ -3348,7 +3348,7 @@
           "status": "complete",
           "usage": {
             "analysis_steps": 0,
-            "archive_entries": 13,
+            "archive_entries": 4,
             "attribute_bytes": 132,
             "class_bytes": 382,
             "class_headers": 0,

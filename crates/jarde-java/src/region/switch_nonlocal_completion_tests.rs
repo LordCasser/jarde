@@ -89,7 +89,7 @@ fn with_method<R>(
         runtime_transformation: RuntimeUncertainty::None,
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {
@@ -166,18 +166,19 @@ fn loop_frame(
         .into_iter()
         .find(|successor| !blocks.contains(successor))
         .expect("the real loop header has a normal exit");
-    let frame = Frame::default().loop_body(
+    let empty = BTreeSet::new();
+    let frame = Frame::default().loop_body(LoopBodyFrameSpec {
         blocks,
+        boundary: header,
         header,
-        header,
-        header,
-        Some(header_exit),
-        Some(header_exit),
-        external.clone(),
+        continue_target: header,
+        exit: Some(header_exit),
+        break_target: Some(header_exit),
+        exits: external.clone(),
         transfer_sources,
-        returns,
-        &BTreeSet::new(),
-    );
+        terminal_returns: returns,
+        terminal_bodies: &empty,
+    });
     (frame, header_exit, external)
 }
 

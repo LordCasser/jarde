@@ -367,8 +367,8 @@ fn deep_nested_try_catch_40_stops_reportably_on_2mib_stack() {
     // whose uncovered handler regions are stated — quality `Fallback`, the
     // `jre_region_uncovered_blocks` fallback kept in both the fallback list and the run's
     // diagnostics, statements in the text, no marker, and a complete class presentation.
-    let method = method_of(&report, &label, b"deep");
-    let recovered = recovered_of(method, &label);
+    let method = method_of(&report, label, b"deep");
+    let recovered = recovered_of(method, label);
     assert!(recovered.stop().is_none(), "{label}: the run did not stop");
     assert!(recovered.produced());
     assert_eq!(recovered.content, RecoveryContent::ContainsStatements);

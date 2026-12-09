@@ -39,6 +39,9 @@ struct Inputs<'a> {
     superclass_field_writes: &'a [SuperclassFieldWriteInput],
     captured_outer_reads: &'a [CapturedOuterReadInput],
     outer_super_calls: &'a [OuterSuperCallInput],
+    record_pattern_targets: &'a [RecordPatternTargetInput],
+    sealed_selectors: &'a [SealedSelectorInput],
+    direct_super_init_calls: &'a [DirectSuperInitCallInput],
 }
 
 /// Member bodies are identified by the physical read, not serialized copies of the decode.
@@ -110,13 +113,16 @@ impl ArtifactConfiguration {
             superclass_field_writes: request.superclass_field_writes,
             captured_outer_reads: request.captured_outer_reads,
             outer_super_calls: request.outer_super_calls,
+            record_pattern_targets: request.record_pattern_targets,
+            sealed_selectors: request.sealed_selectors,
+            direct_super_init_calls: request.direct_super_init_calls,
         };
         let mut writer = DigestWriter {
             hash: blake3::Hasher::new(),
             budget,
             stopped: None,
         };
-        writer.hash.update(b"jarde-recovery-inputs-v11\0");
+        writer.hash.update(b"jarde-recovery-inputs-v13\0");
         if serde_json::to_writer(&mut writer, &inputs).is_err() {
             // Only fixed structs, raw byte arrays, strings and integer fields are serialized. The only fallible
             // operation is our budgeted writer; no JSON value can fail independently.

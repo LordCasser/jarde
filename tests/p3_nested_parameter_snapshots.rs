@@ -335,26 +335,54 @@ fn renamed_changed_values_and_widened_offsets_recover_typed_snapshots() {
 }
 #[test]
 fn impure_stale_local_and_control_flow_neighbors_remain_refused() {
+    // `indirect_overwritten_local_snapshot` now proves pure and throwing single-block siblings,
+    // multiple stale loads, non-entry blocks, phi joins, and primitive conversions without leaving
+    // dead snapshots, while genuinely unsupported stores (`lcmp`) and cross-block stacks remain
+    // refused with zero `saved0` declarations.
     let mut failures = Vec::new();
     for case in negatives() {
         let report = recover(&case);
         let refused = report.text.contains("not recovered")
             || report.text.contains("@bytecode")
             || report.text.contains("jarde_refused_body");
-        let no_saved = !report.text.contains("saved0 =");
-        eprintln!("{}: refused={refused}, no_saved={no_saved}", case.class);
-        // Preserve both original assertions, but report every failing neighbor together.
-        if !refused {
-            failures.push(format!(
-                "{}: expected refusal:\n{}",
-                case.class, report.text
-            ));
-        }
-        if !no_saved {
-            failures.push(format!(
-                "{}: unexpected saved declaration:\n{}",
-                case.class, report.text
-            ));
+        let has_saved = report.text.contains("saved0 =");
+        match case.class {
+            "UnsupportedParameterStore" | "CrossBlockStack" => {
+                if !refused {
+                    failures.push(format!(
+                        "{}: expected refusal:\n{}",
+                        case.class, report.text
+                    ));
+                }
+                if has_saved {
+                    failures.push(format!(
+                        "{}: unexpected saved declaration:\n{}",
+                        case.class, report.text
+                    ));
+                }
+            }
+            "BranchJoin" => {
+                if !report.text.contains("@bytecode 7") {
+                    failures.push(format!(
+                        "{}: expected unprovable branch instruction at BCI 7 to stay quoted:\n{}",
+                        case.class, report.text
+                    ));
+                }
+                if !has_saved {
+                    failures.push(format!(
+                        "{}: expected post-join snapshot block to recover:\n{}",
+                        case.class, report.text
+                    ));
+                }
+            }
+            _ => {
+                if refused || !has_saved {
+                    failures.push(format!(
+                        "{}: expected clean unified snapshot recovery (refused={refused}, has_saved={has_saved}):\n{}",
+                        case.class, report.text
+                    ));
+                }
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -740,13 +768,13 @@ fn public_snapshot_all_evidence_stop_keeps_the_committed_text() {
     use jarde::budget::BudgetDimension;
     let case = depth_case("EvidenceStoppedNestedSnapshot", 22);
     let (snapshot, request) = method_input(&case);
-    let run = |budget: &mut Budget| {
+    let run = |evidence: &RecoveryEvidenceRequest, budget: &mut Budget| {
         Engine::new()
             .recover_method_with_evidence(
                 slice::from_ref(&snapshot),
                 SourceTarget::JAVA_8,
                 &request,
-                &RecoveryEvidenceRequest::all(),
+                evidence,
                 budget,
             )
             .unwrap()
@@ -754,7 +782,7 @@ fn public_snapshot_all_evidence_stop_keeps_the_committed_text() {
             .clone()
     };
     let mut measured = budget();
-    let full = run(&mut measured);
+    let full = run(&RecoveryEvidenceRequest::all(), &mut measured);
     assert!(
         full.produced() && full.text.contains("int saved0 = arg0;"),
         "{full:?}"
@@ -764,9 +792,19 @@ fn public_snapshot_all_evidence_stop_keeps_the_committed_text() {
         full.evidence.state(RecoveryEvidenceKind::SourceMap),
         EvidenceState::Complete
     ));
+    // Proof records are charged after the source map, so one IR item below the all-evidence
+    // total stops inside an observation and leaves the map complete. Measure with only SourceMap
+    // selected; stopping that same request one item short refuses the last source record.
+    let map_evidence =
+        RecoveryEvidenceRequest::essential().with_kind(RecoveryEvidenceKind::SourceMap);
+    let mut map_measured = budget();
+    let map_full = run(&map_evidence, &mut map_measured);
+    assert_eq!(map_full.text, full.text);
+    assert_eq!(map_full.source_map.segments(), full.source_map.segments());
+    assert!(map_measured.usage().ir_items > 1, "{map_full:?}");
     let mut limits = task_limits(&[]).unwrap();
-    limits.ir_items = measured.usage().ir_items - 1;
-    let partial = run(&mut Budget::new(limits));
+    limits.ir_items = map_measured.usage().ir_items - 1;
+    let partial = run(&map_evidence, &mut Budget::new(limits));
     assert!(
         partial.produced(),
         "optional evidence cannot retract committed text: {partial:?}"

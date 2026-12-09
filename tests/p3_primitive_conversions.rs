@@ -72,7 +72,18 @@ fn class_source_of(
     snapshot: &ArtifactSnapshot,
     evidence: RecoveryEvidenceRequest,
 ) -> ClassSourceReport {
-    let request = class_source_request(snapshot);
+    named_class_source(snapshot, "PrimitiveConversions", evidence)
+}
+
+fn named_class_source(
+    snapshot: &ArtifactSnapshot,
+    class_name: &str,
+    evidence: RecoveryEvidenceRequest,
+) -> ClassSourceReport {
+    let mut request = class_source_request(snapshot);
+    request.class = ClassRef::Name {
+        class: ClassNameQuery::internal(class_name),
+    };
     match Engine::new()
         .class_source_with_evidence(
             slice::from_ref(snapshot),
@@ -490,12 +501,27 @@ fn conversion_recovery_budget_stops_and_cancellation_publish_no_partial_cast_bod
         }
     }
 
-    // Source maps have no independent budget dimension. Their replay charges one IrItems per
-    // anchored span after the Java text and earlier evidence are committed. Reducing the complete
-    // run's measured total by one therefore refuses the final replay charge: the full body remains
-    // intact and the map contains only its charged record prefix.
+    // Measure with only SourceMap selected, since all-evidence replay can charge additional
+    // proof records after the source map. One item below this total interrupts the last span.
+    let source_evidence =
+        RecoveryEvidenceRequest::essential().with_kind(RecoveryEvidenceKind::SourceMap);
+    let source_snapshot = open(FIXTURE);
+    let source_identity = method_identity(&source_snapshot, b"longFloatRound", b"(J)J");
+    let source_complete = recover_method_with_budget(
+        &source_snapshot,
+        &source_identity,
+        &source_evidence,
+        &mut budget(),
+    );
+    let source_complete = performed_method(&source_complete);
+    let source_recovery = source_complete.recovered.recovery();
+    assert_eq!(source_recovery.text, complete.recovered.recovery().text);
+    assert_eq!(
+        source_recovery.source_map,
+        complete.recovered.recovery().source_map
+    );
     let mut source_limits = limits();
-    source_limits.ir_items = complete
+    source_limits.ir_items = source_complete
         .usage
         .ir_items
         .checked_sub(1)
@@ -505,7 +531,7 @@ fn conversion_recovery_budget_stops_and_cancellation_publish_no_partial_cast_bod
     match recover_method_with_budget(
         &source_snapshot,
         &source_identity,
-        &RecoveryEvidenceRequest::all(),
+        &source_evidence,
         &mut Budget::new(source_limits),
     ) {
         OperationOutcome::Incomplete(candidates) => panic!(
@@ -711,4 +737,442 @@ fn recovered_complete_class_matches_frozen_original() {
         recovered_output, original_output,
         "complete recovered class output"
     );
+}
+
+// javac folds the expressions this input is meant to test. Write the small straight-line
+// class directly so the constant-pool load, cast, and operation are real JVM instructions.
+fn floating_conversion_class(
+    class: &str,
+    float_bits: u32,
+    double_bits: u64,
+    methods: &[(&str, &str, &[u8])],
+) -> Vec<u8> {
+    fn utf8(bytes: &mut Vec<u8>, text: &str) {
+        bytes.push(1);
+        bytes.extend_from_slice(&u16::try_from(text.len()).unwrap().to_be_bytes());
+        bytes.extend_from_slice(text.as_bytes());
+    }
+
+    let mut bytes = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52];
+    let pool_count = u16::try_from(9 + 2 * methods.len()).unwrap();
+    bytes.extend_from_slice(&pool_count.to_be_bytes());
+    utf8(&mut bytes, class); // #1
+    bytes.extend([7, 0, 1]); // #2 Class
+    utf8(&mut bytes, "java/lang/Object"); // #3
+    bytes.extend([7, 0, 3]); // #4 Class
+    utf8(&mut bytes, "Code"); // #5
+    bytes.push(4); // #6 Float
+    bytes.extend_from_slice(&float_bits.to_be_bytes());
+    bytes.push(6); // #7 Double, with reserved #8
+    bytes.extend_from_slice(&double_bits.to_be_bytes());
+    for (name, descriptor, _) in methods {
+        utf8(&mut bytes, name);
+        utf8(&mut bytes, descriptor);
+    }
+    bytes.extend([0, 0x21, 0, 2, 0, 4, 0, 0, 0, 0]); // flags, class, super, interfaces, fields
+    bytes.extend_from_slice(&u16::try_from(methods.len()).unwrap().to_be_bytes());
+    for (index, (_, _, code)) in methods.iter().enumerate() {
+        let name_index = u16::try_from(9 + 2 * index).unwrap();
+        bytes.extend([0, 9]); // public static
+        bytes.extend_from_slice(&name_index.to_be_bytes());
+        bytes.extend_from_slice(&(name_index + 1).to_be_bytes());
+        bytes.extend([0, 1, 0, 5]); // one Code attribute
+        let code_len = u32::try_from(code.len()).unwrap();
+        bytes.extend_from_slice(&(12 + code_len).to_be_bytes());
+        bytes.extend([0, 6, 0, 2]); // max_stack, max_locals
+        bytes.extend_from_slice(&code_len.to_be_bytes());
+        bytes.extend_from_slice(code);
+        bytes.extend([0, 0, 0, 0]); // handlers, Code attributes
+    }
+    bytes.extend([0, 0]); // class attributes
+    bytes
+}
+
+fn run_floating_conversion_class(dir: &Path, source: Option<&str>) -> String {
+    let mut javac = Command::new("javac");
+    javac.args([
+        "--release",
+        "8",
+        "-g:none",
+        "-cp",
+        ".",
+        "FloatingCastRunner.java",
+    ]);
+    if let Some(source) = source {
+        javac.arg(source);
+    }
+    let output = javac.current_dir(dir).output().expect("start javac");
+    assert!(
+        output.status.success(),
+        "{}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = Command::new("java")
+        .args(["-Xverify:all", "-cp", ".", "FloatingCastRunner"])
+        .current_dir(dir)
+        .output()
+        .expect("start java");
+    assert!(
+        output.status.success(),
+        "{}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("runner writes UTF-8")
+}
+
+#[test]
+#[ignore = "requires JDK: execute verifier-valid bytecode and recompiled Engine source"]
+fn floating_cast_arithmetic_matches_original_raw_bits() {
+    for (class, [widen, narrow, sum, round_trip], load, addend, finite, finite_bits) in [
+        (
+            "FloatingCastProbe",
+            ["widen", "narrow", "sum", "roundTrip"],
+            &[0x12, 6][..],
+            0x04, // iconst_1
+            0x0b, // fconst_0
+            "8000000000000000",
+        ),
+        // Rename the owner and methods, widen ldc to move the cast and its consumers, and
+        // change both a closed sibling and a standalone finite operand in the same variant.
+        (
+            "RenamedCastProbe",
+            ["expanded", "reduced", "total", "round"],
+            &[0x13, 0, 6][..],
+            0x05, // iconst_2
+            0x0c, // fconst_1
+            "bff0000000000000",
+        ),
+    ] {
+        let widening = [load, &[0x8d, 0x77, 0xaf]].concat(); // f2d; dneg; dreturn
+        // f2d; iconst; iconst_1; ishl; i2l; l2d; dadd; dneg; dreturn
+        let adding = [
+            load,
+            &[0x8d, addend, 0x04, 0x78, 0x85, 0x8a, 0x63, 0x77, 0xaf],
+        ]
+        .concat();
+        let via_integer = [load, &[0x8b, 0x87, 0x77, 0xaf]].concat(); // f2i; i2d; dneg; dreturn
+        let bytes = floating_conversion_class(
+            class,
+            0x7fc0_0000,
+            0x7ff8_0000_0000_0000,
+            &[
+                (widen, "()D", &widening),
+                (narrow, "()F", &[0x14, 0, 7, 0x90, 0x76, 0xae]), // ldc2_w; d2f; fneg; freturn
+                (sum, "()D", &adding),
+                (round_trip, "()D", &[0x14, 0, 7, 0x90, 0x8d, 0x77, 0xaf]), // ldc2_w; d2f; f2d; dneg; dreturn
+                ("finite", "()D", &[finite, 0x8d, 0x77, 0xaf]), // fconst; f2d; dneg; dreturn
+                ("runtime", "(D)D", &[0x12, 6, 0x8d, 0x26, 0x63, 0xaf]), // ldc; f2d; dload_0; dadd; dreturn
+                ("viaInteger", "()D", &via_integer),
+            ],
+        );
+        let runner = format!(
+            "public class FloatingCastRunner {{ public static void main(String[] args) {{
+                System.out.printf(\"%016x%n\", Double.doubleToRawLongBits({class}.{widen}()));
+                System.out.printf(\"%08x%n\", Float.floatToRawIntBits({class}.{narrow}()));
+                System.out.printf(\"%016x%n\", Double.doubleToRawLongBits({class}.{sum}()));
+                System.out.printf(\"%016x%n\", Double.doubleToRawLongBits({class}.{round_trip}()));
+                System.out.printf(\"%016x%n\", Double.doubleToRawLongBits({class}.finite()));
+                System.out.printf(\"%016x%n\", Double.doubleToRawLongBits({class}.runtime(2.0)));
+                System.out.printf(\"%016x%n\", Double.doubleToRawLongBits({class}.viaInteger()));
+            }} }}"
+        );
+        let snapshot = open(&bytes);
+        let report = named_class_source(&snapshot, class, RecoveryEvidenceRequest::all());
+        let essential = named_class_source(&snapshot, class, RecoveryEvidenceRequest::essential());
+        assert_eq!(report.text, essential.text);
+        for name in [
+            widen,
+            narrow,
+            sum,
+            round_trip,
+            "finite",
+            "runtime",
+            "viaInteger",
+        ] {
+            let body = recovered(&report, name);
+            assert_eq!(body.quality, Quality::Structured, "{name}: {}", body.text);
+            assert!(recovered(&essential, name).source_map.is_empty());
+        }
+        for name in ["finite", "runtime", "viaInteger"] {
+            let body = recovered(&report, name);
+            assert!(!body.text.contains(" = "), "{name}: {}", body.text);
+        }
+        let conversion_bci = u32::try_from(load.len()).unwrap();
+        let identity = &method(&report, widen).item.identity;
+        let body = recovered(&report, widen);
+        for (bci, text) in [
+            (0, " = "),
+            (conversion_bci, "(double)"),
+            (conversion_bci + 1, "-"),
+        ] {
+            assert!(
+                body.source_map.direct_of_bci(bci).iter().any(|span| {
+                    span.origin().primary().method() == Some(identity)
+                        && span.text(&body.text).contains(text)
+                }),
+                "{class}.{widen} BCI {bci}: {}",
+                body.text
+            );
+        }
+        let committed = recover_method_with_budget(
+            &snapshot,
+            identity,
+            &RecoveryEvidenceRequest::essential(),
+            &mut budget(),
+        );
+        let committed = performed_method(&committed).recovered.recovery();
+        let replay = recover_method_with_budget(
+            &snapshot,
+            identity,
+            &RecoveryEvidenceRequest::all().with_expected_artifact(
+                committed
+                    .artifact
+                    .binding()
+                    .expect("committed Java artifact")
+                    .clone(),
+            ),
+            &mut budget(),
+        );
+        let replay = performed_method(&replay).recovered.recovery();
+        assert_eq!(committed.text, replay.text);
+        assert_eq!(body.source_map, replay.source_map);
+
+        let scratch = Scratch::new();
+        let original = scratch.path().join("original");
+        let recompiled = scratch.path().join("recompiled");
+        for dir in [&original, &recompiled] {
+            fs::create_dir(dir).unwrap();
+            fs::write(dir.join("FloatingCastRunner.java"), &runner).unwrap();
+        }
+        fs::write(original.join(format!("{class}.class")), bytes).unwrap();
+        let source = format!("{class}.java");
+        fs::write(recompiled.join(&source), &report.text).unwrap();
+        let original_output = run_floating_conversion_class(&original, None);
+        assert_eq!(
+            original_output,
+            format!(
+                "fff8000000000000\nffc00000\nfff8000000000000\nfff8000000000000\n{finite_bits}\n7ff8000000000000\n8000000000000000\n"
+            )
+        );
+        let recompiled_output = run_floating_conversion_class(&recompiled, Some(&source));
+        assert_eq!(recompiled_output, original_output, "{}", report.text);
+    }
+}
+
+#[test]
+#[ignore = "requires JDK: execute verifier-valid bytecode and recompiled Engine source"]
+fn finite_literals_that_produce_nan_match_original_raw_bits() {
+    let class = "FiniteOperands";
+    let bytes = floating_conversion_class(
+        class,
+        0x8000_0000,           // -0.0f
+        0x7fef_ffff_ffff_ffff, // Double.MAX_VALUE
+        &[
+            // dconst_0; dconst_0; ddiv; d2f; fneg; freturn
+            ("quotientCast", "()F", &[0x0e, 0x0e, 0x6f, 0x90, 0x76, 0xae]),
+            // fconst_0; fconst_0; fdiv; fneg; freturn
+            ("quotient", "()F", &[0x0b, 0x0b, 0x6e, 0x76, 0xae]),
+            // fconst_0; ldc -0.0f; fdiv; fneg; freturn
+            ("negativeZero", "()F", &[0x0b, 0x12, 6, 0x6e, 0x76, 0xae]),
+            // fconst_0; dup; fdiv; fneg; freturn
+            ("duplicated", "()F", &[0x0b, 0x59, 0x6e, 0x76, 0xae]),
+            // dconst_0; dup2; ddiv; d2f; fneg; freturn
+            (
+                "duplicatedWide",
+                "()F",
+                &[0x0e, 0x5c, 0x6f, 0x90, 0x76, 0xae],
+            ),
+            // (Double.MAX_VALUE + Double.MAX_VALUE) - (Double.MAX_VALUE + Double.MAX_VALUE)
+            // followed by d2f; fneg; freturn. Each infinity occupies its own two slots.
+            (
+                "overflow",
+                "()F",
+                &[
+                    0x14, 0, 7, 0x14, 0, 7, 0x63, 0x14, 0, 7, 0x14, 0, 7, 0x63, 0x67, 0x90, 0x76,
+                    0xae,
+                ],
+            ),
+            // ldc2_w Double.MAX_VALUE; d2f; fconst_0; fmul; fneg; freturn
+            (
+                "narrowOverflow",
+                "()F",
+                &[0x14, 0, 7, 0x90, 0x0b, 0x6a, 0x76, 0xae],
+            ),
+            // Independent NaN-producing branches: -(0.0f / 0.0f) + -(1.0f % 0.0f).
+            (
+                "branches",
+                "()F",
+                &[0x0b, 0x0b, 0x6e, 0x76, 0x0c, 0x0b, 0x72, 0x76, 0x62, 0xae],
+            ),
+            // fconst_1; f2d; dneg; dreturn
+            ("finite", "()D", &[0x0c, 0x8d, 0x77, 0xaf]),
+            // fconst_1; fconst_2; fadd; f2d; dneg; dreturn
+            ("finiteSum", "()D", &[0x0c, 0x0d, 0x62, 0x8d, 0x77, 0xaf]),
+            // fconst_1; fconst_2; fdiv; fneg; freturn
+            ("finiteQuotient", "()F", &[0x0c, 0x0d, 0x6e, 0x76, 0xae]),
+            // fconst_1; dup; fdiv; fneg; freturn
+            ("duplicatedFinite", "()F", &[0x0c, 0x59, 0x6e, 0x76, 0xae]),
+            // dload_0; dconst_0; ddiv; d2f; fneg; freturn
+            ("runtime", "(D)F", &[0x26, 0x0e, 0x6f, 0x90, 0x76, 0xae]),
+        ],
+    );
+    let runner = "public class FloatingCastRunner { public static void main(String[] args) {
+        System.out.printf(\"%08x%n\", Float.floatToRawIntBits(FiniteOperands.quotientCast()));
+        System.out.printf(\"%08x%n\", Float.floatToRawIntBits(FiniteOperands.quotient()));
+        System.out.printf(\"%08x%n\", Float.floatToRawIntBits(FiniteOperands.negativeZero()));
+        System.out.printf(\"%08x%n\", Float.floatToRawIntBits(FiniteOperands.duplicated()));
+        System.out.printf(\"%08x%n\", Float.floatToRawIntBits(FiniteOperands.duplicatedWide()));
+        System.out.printf(\"%08x%n\", Float.floatToRawIntBits(FiniteOperands.overflow()));
+        System.out.printf(\"%08x%n\", Float.floatToRawIntBits(FiniteOperands.narrowOverflow()));
+        System.out.printf(\"%08x%n\", Float.floatToRawIntBits(FiniteOperands.branches()));
+        System.out.printf(\"%016x%n\", Double.doubleToRawLongBits(FiniteOperands.finite()));
+        System.out.printf(\"%016x%n\", Double.doubleToRawLongBits(FiniteOperands.finiteSum()));
+        System.out.printf(\"%08x%n\", Float.floatToRawIntBits(FiniteOperands.finiteQuotient()));
+        System.out.printf(\"%08x%n\", Float.floatToRawIntBits(FiniteOperands.duplicatedFinite()));
+        System.out.printf(\"%08x%n\", Float.floatToRawIntBits(FiniteOperands.runtime(0.0)));
+    } }";
+    let snapshot = open(&bytes);
+    let report = named_class_source(&snapshot, class, RecoveryEvidenceRequest::all());
+    let scratch = Scratch::new();
+    let original = scratch.path().join("original");
+    let recompiled = scratch.path().join("recompiled");
+    for dir in [&original, &recompiled] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("FloatingCastRunner.java"), runner).unwrap();
+    }
+    fs::write(original.join("FiniteOperands.class"), bytes).unwrap();
+    fs::write(recompiled.join("FiniteOperands.java"), &report.text).unwrap();
+    let original_output = run_floating_conversion_class(&original, None);
+    let recompiled_output = run_floating_conversion_class(&recompiled, Some("FiniteOperands.java"));
+    assert_eq!(recompiled_output, original_output, "{}", report.text);
+    for (name, saved_bcis) in [
+        ("quotientCast", &[0][..]),
+        ("quotient", &[0]),
+        ("negativeZero", &[0]),
+        ("duplicated", &[0]),
+        ("duplicatedWide", &[0]),
+        ("overflow", &[6]),
+        ("narrowOverflow", &[3]),
+        ("branches", &[0, 4]),
+        ("finite", &[]),
+        ("finiteSum", &[]),
+        ("finiteQuotient", &[]),
+        ("duplicatedFinite", &[]),
+        ("runtime", &[]),
+    ] {
+        let body = recovered(&report, name);
+        assert_eq!(body.quality, Quality::Structured, "{name}: {}", body.text);
+        assert_eq!(
+            body.text.matches(" = ").count(),
+            saved_bcis.len(),
+            "{name}: {}",
+            body.text
+        );
+        let identity = &method(&report, name).item.identity;
+        for &bci in saved_bcis {
+            assert!(
+                body.source_map.direct_of_bci(bci).iter().any(|span| {
+                    span.origin().primary().method() == Some(identity)
+                        && span.text(&body.text).contains(" = ")
+                }),
+                "{name} BCI {bci}: {}",
+                body.text
+            );
+        }
+    }
+    let identity = &method(&report, "quotientCast").item.identity;
+    let body = recovered(&report, "quotientCast");
+    for (bci, text) in [(2, "/"), (3, "(float)"), (4, "-")] {
+        assert!(body.source_map.direct_of_bci(bci).iter().any(|span| {
+            span.origin().primary().method() == Some(identity)
+                && span.text(&body.text).contains(text)
+        }));
+    }
+    let committed = recover_method_with_budget(
+        &snapshot,
+        identity,
+        &RecoveryEvidenceRequest::essential(),
+        &mut budget(),
+    );
+    let committed = performed_method(&committed).recovered.recovery();
+    assert!(committed.source_map.is_empty());
+    let replay = recover_method_with_budget(
+        &snapshot,
+        identity,
+        &RecoveryEvidenceRequest::all().with_expected_artifact(
+            committed
+                .artifact
+                .binding()
+                .expect("committed Java artifact")
+                .clone(),
+        ),
+        &mut budget(),
+    );
+    let replay = performed_method(&replay).recovered.recovery();
+    assert_eq!(body.text, committed.text);
+    assert_eq!(body.text, replay.text);
+    assert_eq!(body.source_map, replay.source_map);
+}
+
+#[test]
+fn floating_cast_recovery_keeps_depth_boundary() {
+    let chain = |conversions| {
+        let mut code = vec![0x12, 6];
+        code.extend([0x8d, 0x90].into_iter().cycle().take(conversions)); // f2d; d2f
+        if conversions % 2 == 0 {
+            code.extend([0x76, 0xae]); // fneg; freturn
+        } else {
+            code.extend([0x77, 0xaf]); // dneg; dreturn
+        }
+        code
+    };
+    let bytes = floating_conversion_class(
+        "DepthProbe",
+        0x7fc0_0000,
+        0x7ff8_0000_0000_0000,
+        &[("within", "()D", &chain(23)), ("beyond", "()F", &chain(24))],
+    );
+    let report = named_class_source(&open(&bytes), "DepthProbe", RecoveryEvidenceRequest::all());
+    let within = recovered(&report, "within");
+    assert_eq!(within.quality, Quality::Structured, "{}", within.text);
+    assert_eq!(within.text.matches(" = ").count(), 1, "{}", within.text);
+    assert!(!within.text.contains("@bytecode"), "{}", within.text);
+    let beyond = recovered(&report, "beyond");
+    assert_ne!(beyond.quality, Quality::Structured, "{}", beyond.text);
+    assert!(beyond.text.contains("@bytecode"), "{}", beyond.text);
+    assert!(!beyond.text.contains("return -"), "{}", beyond.text);
+}
+
+#[test]
+fn floating_cast_recovery_keeps_nan_admission() {
+    let bytes = floating_conversion_class(
+        "PayloadProbe",
+        0x7fc0_0001,
+        0x7ff8_0000_0000_0001,
+        &[
+            ("widen", "()D", &[0x12, 6, 0x8d, 0x77, 0xaf]),
+            ("narrow", "()F", &[0x14, 0, 7, 0x90, 0x76, 0xae]),
+        ],
+    );
+    let report = named_class_source(
+        &open(&bytes),
+        "PayloadProbe",
+        RecoveryEvidenceRequest::all(),
+    );
+    for (name, bcis) in [("widen", [0, 2, 4]), ("narrow", [0, 3, 5])] {
+        let body = recovered(&report, name);
+        assert_ne!(body.quality, Quality::Structured, "{}", body.text);
+        assert!(body.text.contains("@bytecode"), "{}", body.text);
+        assert!(body.text.contains("NaN sign, payload or signaling pattern"));
+        assert!(!body.text.contains("return -"), "{}", body.text);
+        for bci in bcis {
+            assert!(
+                !body.source_map.of_bci(bci).is_empty(),
+                "{name} BCI {bci}: {}",
+                body.text
+            );
+        }
+    }
 }

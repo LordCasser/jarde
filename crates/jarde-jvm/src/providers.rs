@@ -68,9 +68,9 @@
 //!   inheritance.
 
 use crate::environment::{EnvironmentProblemCode, ResolutionEnvironment};
-use jarde_reader::artifact::{ArtifactKind, ArtifactSnapshot, PhysicalEntry};
+use jarde_reader::artifact::{ArtifactKind, ArtifactSnapshot, EntryReadMode, PhysicalEntry};
 use jarde_reader::budget::{Budget, CountedBudgetDimension};
-use jarde_reader::classfile::{ClassFacts, class_facts};
+use jarde_reader::classfile::{ClassFacts, class_facts, class_facts_shared};
 use jarde_reader::error::{Error, Result};
 use jarde_reader::model::{
     ClassBytesId, ContainerOrigin, Diagnostic, DiagnosticSeverity, Digest, JvmBytes, JvmString,
@@ -345,12 +345,22 @@ pub(crate) fn lookup_class_header(
         environment,
         initiating_loader,
         internal_name,
-        None,
-        &[],
-        &[],
-        false,
+        HeaderSearchCache {
+            known: None,
+            retained: &[],
+            incomplete: &[],
+            capture: false,
+        },
         budget,
     )
+}
+
+#[derive(Clone, Copy)]
+struct HeaderSearchCache<'a> {
+    known: Option<&'a ReadDefinition<'a>>,
+    retained: &'a [MaterializedRead],
+    incomplete: &'a [IncompleteHeader<'a>],
+    capture: bool,
 }
 
 /// One definition the request has already read, with the header those bytes declared.
@@ -434,10 +444,7 @@ fn search_class_header(
     environment: &ResolutionEnvironment,
     initiating_loader: &LoaderId,
     internal_name: &[u8],
-    known: Option<&ReadDefinition<'_>>,
-    retained: &[MaterializedRead],
-    incomplete: &[IncompleteHeader<'_>],
-    capture: bool,
+    cache: HeaderSearchCache<'_>,
     budget: &mut Budget,
 ) -> HeaderSearch {
     let domains = match ordered_domains(environment, initiating_loader) {
@@ -451,10 +458,10 @@ fn search_class_header(
     let mut captured = Vec::new();
     let walked = {
         let mut io = ProbeIo {
-            retained,
+            retained: cache.retained,
             captured: &mut captured,
-            enabled: capture,
-            incomplete,
+            enabled: cache.capture,
+            incomplete: cache.incomplete,
         };
         let mut examined = 0_u32;
         if let Err(error) = budget.poll() {
@@ -466,7 +473,7 @@ fn search_class_header(
                     content,
                     position,
                     internal_name,
-                    known,
+                    cache.known,
                     budget,
                     &mut reads,
                     &mut io,
@@ -711,6 +718,8 @@ pub(crate) struct HeaderClosure<'a> {
     /// long-lived cache: a memo hit enters it (the binding is consulted even though no byte is
     /// read), and [`HeaderClosure::take_support`] hands it back and ends the recording.
     support: Option<Vec<HeaderReadRecord>>,
+    /// Root-entry read mode used when reading a definition's bytes by identity.
+    read_mode: EntryReadMode,
 }
 
 impl<'a> HeaderClosure<'a> {
@@ -733,7 +742,13 @@ impl<'a> HeaderClosure<'a> {
             diagnostics: Vec::new(),
             searched: (0, 0),
             support: None,
+            read_mode: EntryReadMode::Direct,
         }
+    }
+
+    pub(crate) fn with_read_mode(mut self, read_mode: EntryReadMode) -> Self {
+        self.read_mode = read_mode;
+        self
     }
 
     pub(crate) fn with_header(
@@ -945,10 +960,12 @@ impl<'a> HeaderClosure<'a> {
             self.environment,
             initiating_loader,
             name,
-            known.or(shared_read.as_ref()),
-            if capture { &self.materialized } else { &[] },
-            &self.incomplete,
-            capture,
+            HeaderSearchCache {
+                known: known.or(shared_read.as_ref()),
+                retained: if capture { &self.materialized } else { &[] },
+                incomplete: &self.incomplete,
+                capture,
+            },
             budget,
         );
         for location in &search.reads {
@@ -1221,7 +1238,12 @@ impl<'a> HeaderClosure<'a> {
         demand: HeaderDemand,
         budget: &mut Budget,
     ) -> Result<DefinitionContent> {
-        let content = read_definition_content(self.content, definition, budget)?;
+        let content = read_definition_content_with_read_mode(
+            self.content,
+            definition,
+            self.read_mode,
+            budget,
+        )?;
         self.bind_definition(
             defining_loader,
             definition,
@@ -2087,9 +2109,11 @@ fn probe_root(
                 .map_err(|error| at_origin(error, &label))?;
             let candidates = candidates_at(snapshot, origin, &expected, &label, budget)?;
             decide(
-                snapshot,
-                position,
-                internal_name,
+                ProbeTarget {
+                    snapshot,
+                    position,
+                    internal_name,
+                },
                 candidates,
                 known,
                 budget,
@@ -2194,16 +2218,26 @@ fn candidates_at(
 /// from those facts: the position holds exactly that definition, so nothing is read and nothing
 /// is charged for it. An ambiguous position is decided by its own candidates — the request's
 /// earlier read of one of them does not order the rest.
+#[derive(Clone, Copy)]
+struct ProbeTarget<'a> {
+    snapshot: &'a ArtifactSnapshot,
+    position: &'a SearchPosition<'a>,
+    internal_name: &'a [u8],
+}
+
 fn decide(
-    snapshot: &ArtifactSnapshot,
-    position: &SearchPosition<'_>,
-    internal_name: &[u8],
+    target: ProbeTarget<'_>,
     candidates: Vec<PhysicalEntry>,
     known: Option<&ReadDefinition<'_>>,
     budget: &mut Budget,
     reads: &mut Vec<HeaderLocation>,
     io: &mut ProbeIo<'_>,
 ) -> Result<Option<HeaderLookup>> {
+    let ProbeTarget {
+        snapshot,
+        position,
+        internal_name,
+    } = target;
     match candidates.as_slice() {
         [] => Ok(None),
         [entry] => {
@@ -2232,10 +2266,8 @@ fn decide(
                 )));
             }
             let content = read_candidate(snapshot, position, entry, budget)?;
-            let facts = Arc::new(
-                class_facts(&content.bytes, budget)
-                    .map_err(|error| at_origin(error, &content.origin))?,
-            );
+            let facts = class_facts_shared(&content.bytes, budget)
+                .map_err(|error| at_origin(error, &content.origin))?;
             reads.push(content.location.clone());
             capture_read(io, &content.location, &facts, &content.bytes);
             require_candidate_name(&facts.this_class.raw().0, internal_name, &content.origin)?;
@@ -2301,7 +2333,7 @@ fn read_candidate(
     let origin = format!("{} {}", position_label(position), entry_label(&entry.id));
     charge_header_attempt(budget)?;
     let materialized = snapshot
-        .read_entry_for_analysis(entry, budget)
+        .read_retained_entry_for_analysis(entry, budget)
         .map_err(|error| at_origin(error, &origin))?;
     let length = u64::try_from(materialized.bytes.len()).map_err(|_| {
         Error::invalid_input("class_size_overflow", "class length does not fit u64")
@@ -2482,12 +2514,13 @@ fn capture_read(
 /// prove an entry absent, and the bytes at the definition's own location must be the bytes the
 /// definition names (a definition whose content changed under the same coordinate would
 /// otherwise be measured against a class the request never named).
-pub(crate) fn read_definition_content(
+pub(crate) fn read_definition_content_with_read_mode(
     content: &[ArtifactSnapshot],
     definition: &PhysicalDefinitionId,
+    read_mode: EntryReadMode,
     budget: &mut Budget,
 ) -> Result<DefinitionContent> {
-    let read = read_definition_class(content, definition, budget)?;
+    let read = read_definition_class_with_read_mode(content, definition, read_mode, budget)?;
     let label = definition_label(definition);
     let facts = class_facts(read.bytes(), budget).map_err(|error| at_origin(error, &label))?;
     Ok(DefinitionContent {
@@ -2498,41 +2531,20 @@ pub(crate) fn read_definition_content(
     })
 }
 
-/// The bytes of one definition, read by identity as a **class task's** read
-/// (`add-demand-driven-core-results` tasks 3.1/3.3).
-///
-/// This is the read [`read_definition_content`] performs — the same snapshot lookup, the same
-/// header attempt charge, the same directed entry access, the same bytes-identity check and the
-/// same error values, in the same order — stated as the reader's own once-read class value
-/// ([`PreparedClassRead`]) instead of as a buffer. That is what lets one request **prepare** this
-/// class and share the preparation with every consumer of it (the analysis run, the callee read of
-/// the same class, the presentation) rather than reading the definition once per consumer.
-///
-/// The class's parsed facts are deliberately *not* part of this read: a consumer that needs them
-/// performs that parse itself ([`read_definition_content`] for a direct driver read), and a
-/// consumer that prepares the class reads the structure its own way. The read carries **no**
-/// container handle: its consumer performs one loader binding query over the container the class
-/// came out of, and that query reaches the container by origin exactly as the direct read's own
-/// query does — one directory read for the query, not a second one taken on the read's way to it.
-/// An operation whose class has many consumers (a class-source presentation, whose every member
-/// runs such a query) reaches the container once for the whole operation instead
-/// ([`ArtifactSnapshot::prepared_read_of`] with [`ContainerHandover::Keep`]).
-///
-/// # The read the request's store may answer
-///
-/// The entry read is the one read of a definition this request selected, and the request's store
-/// answers it when an earlier request of the same snapshot already performed exactly it (change
-/// `reuse-selected-class-read`). A hit changes nothing about the read: the bytes and the identity
-/// that travels with them are the ones that earlier read established, the entry is still located in
-/// the container's verified directory, the definition's own declared identity is still checked
-/// against them, and the read is marked ([`PreparedClassRead::retained`]) so a caller that counts the
-/// reads *this* request performed does not count it. What a hit removes is the entry access itself —
-/// the locating scan, the byte read, the CRC/size verification and the digest computation — and
-/// nothing else. A definition of another snapshot, another origin, another ordinal, another digest,
-/// another length or another variant misses and is read here, exactly as it is with no store at all.
+#[cfg(test)]
 pub(crate) fn read_definition_class(
     content: &[ArtifactSnapshot],
     definition: &PhysicalDefinitionId,
+    budget: &mut Budget,
+) -> Result<PreparedClassRead> {
+    read_definition_class_with_read_mode(content, definition, EntryReadMode::Direct, budget)
+}
+
+/// The bytes of one definition, read by identity with an explicit root-entry [`EntryReadMode`].
+pub(crate) fn read_definition_class_with_read_mode(
+    content: &[ArtifactSnapshot],
+    definition: &PhysicalDefinitionId,
+    read_mode: EntryReadMode,
     budget: &mut Budget,
 ) -> Result<PreparedClassRead> {
     let label = definition_label(definition);
@@ -2563,9 +2575,14 @@ pub(crate) fn read_definition_class(
                     ((*bytes).clone(), class_bytes.digest)
                 }
                 None => {
-                    let materialized = snapshot
-                        .read_entry_for_analysis(&listed, budget)
-                        .map_err(|error| at_origin(error, &label))?;
+                    let materialized = match read_mode {
+                        EntryReadMode::Direct => snapshot
+                            .read_entry_for_analysis(&listed, budget)
+                            .map_err(|error| at_origin(error, &label))?,
+                        EntryReadMode::RetainedRoot => snapshot
+                            .read_retained_entry_for_analysis(&listed, budget)
+                            .map_err(|error| at_origin(error, &label))?,
+                    };
                     snapshot.remember_definition_read(
                         definition,
                         &materialized.bytes,

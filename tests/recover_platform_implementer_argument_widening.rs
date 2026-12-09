@@ -20,14 +20,18 @@
 //!   members are the zero-drift control the change pins byte for byte.
 //!
 //! `CSX.sealBuilder` is now proved from the actual platform `StringBuilder` header and its selected
-//! user header; `javax.swing.text.Segment` at a `CharSequence` slot remains refused. `COX` keeps
-//! `java.math.BigInteger` at a `Comparable` slot refused, and `ENX` keeps a platform enum
-//! (`java.lang.Thread$State`, in no snapshot header and in no table) refused.
+//! user header; `javax.swing.text.Segment` at a `CharSequence` slot remains refused. `COX.big`
+//! (`java.math.BigInteger -> Comparable`) is now proved from the verified core JDK direct-parent
+//! table, while an out-of-table `Comparable` implementer (`java.util.UUID`) stays refused, and
+//! `ENX` keeps a platform enum (`java.lang.Thread$State`, in no snapshot header and in no table)
+//! refused.
 //!
 //! The ignored replay strips the presentations the way the patrols' own stripped sources were made
 //! (comment lines dropped), compiles each anchor's family with the installed `javac --release 8`
 //! and, when a real javac 8 is present, with that one too, runs both under `-Xverify:all` and
 //! compares every answer with the fixture's own class files.
+
+mod common;
 
 use jarde::*;
 use rawzip::{CompressionMethod, ZipArchiveWriter, path::EntryPath};
@@ -351,9 +355,9 @@ const CO_MAIN: &str = "    public static void main(java.lang.String[] arg0) {\n 
 /// cast plus `compareTo`, unchanged by the table.
 const CO_INTNODE_CMP: &str = "    // jarde: generic Signature projection refused for `cmp(LCO$Node;)I`: unsupported (generic_source_shape_unproved): class name has no unambiguous Java source spelling\n    int cmp(CO$Node arg1) {\n        // @method cmp(LCO$Node;)I\n        // @declaration an instance method of `CO$IntNode`, member flags 0x0000\n        // jarde: declared types Missing\n        // recovered from bytecode; presentation is not claimed to compile\n        return ((java.lang.Integer) this.val).compareTo((java.lang.Integer) arg1.val);\n    }\n";
 
-/// `COX.big`: `java.math.BigInteger` implements `Comparable` in fact, and the change's table is the
-/// `java.lang` set — the spec's own non-goal, kept refused.
-const COX_BIG: &str = "    static java.lang.Comparable big(java.math.BigInteger arg0, java.math.BigInteger arg1) {\n        // jarde: not recovered: the recovery run for `big(Ljava/math/BigInteger;Ljava/math/BigInteger;)Ljava/lang/Comparable;` produced no statement (explanation only); the artifact's own comment lines are below\n        // @method big(Ljava/math/BigInteger;Ljava/math/BigInteger;)Ljava/lang/Comparable;\n        // @declaration a static method of `COX`, member flags 0x0008\n        // recovered from bytecode; presentation is not claimed to compile\n        // @bytecode 5 2 0 1\n        // the parameter 0 of the invocation at BCI 2 is declared `java.lang.Comparable` presents `java.math.BigInteger` but the invocation requires `java.lang.Comparable` and this layer has no safe reference conversion evidence\n    }\n";
+/// `COX.big`: `java.math.BigInteger` is now proved from the verified core JDK direct-parent table
+/// (`java/math/BigInteger -> [java/lang/Number, java/lang/Comparable]`).
+const COX_BIG_RECOVERED: &str = "    static java.lang.Comparable big(java.math.BigInteger arg0, java.math.BigInteger arg1) {\n        // @method big(Ljava/math/BigInteger;Ljava/math/BigInteger;)Ljava/lang/Comparable;\n        // @declaration a static method of `COX`, member flags 0x0008\n        // recovered from bytecode; presentation is not claimed to compile\n        return pick((java.lang.Comparable) arg0, (java.lang.Comparable) arg1);\n    }\n";
 
 /// `EN.flags`: the enum change's main anchor — the patrol's `OB.flags` shape over a top-level enum.
 const EN_FLAGS: &str = "    // jarde: generic Signature projection refused for `flags(Ljava/util/EnumSet;)Ljava/lang/String;`: unsupported (ordinary_generic_source_unproved): same-run Program/SSA cannot prove the body under parameterized types\n    static java.lang.String flags(java.util.EnumSet arg0) {\n        // @method flags(Ljava/util/EnumSet;)Ljava/lang/String;\n        // @declaration a static method of `EN`, member flags 0x0008\n        // jarde: declared types Missing\n        // recovered from bytecode; presentation is not claimed to compile\n        java.util.EnumSet local1 = java.util.EnumSet.of((java.lang.Enum) ENT.A, (java.lang.Enum) ENT.C);\n        local1.retainAll((java.util.Collection) arg0);\n        return local1.contains((java.lang.Object) ENT.A) ? \"hasA\" : \"no\";\n    }\n";
@@ -534,22 +538,76 @@ fn the_comparable_positions_are_presented() {
     }
 }
 
-/// The comparable change's negative: the `java.math` implementer the spec kept out of the table.
+/// `COX.big` (`BigInteger -> Comparable`) is now proved from the verified core JDK direct-parent
+/// table; a genuinely out-of-table `Comparable` implementer (`java.util.UUID`) stays refused with
+/// `relation: Some(Missing)`.
 #[test]
-fn the_out_of_package_comparable_implementer_still_refuses() {
+fn biginteger_recovers_while_out_of_table_comparable_implementer_still_refuses() {
     for leg in LEGS {
         let snapshot = open(&leg.fixture("COX", &[]));
         let report = class_source_of(&snapshot, "COX");
-        let expected = with_missing_relation(COX_BIG, "COX.big");
-        assert_eq!(text_of(&report, "big"), expected, "{}", leg.label);
+        assert_eq!(text_of(&report, "big"), COX_BIG_RECOVERED, "{}", leg.label);
+        let big = method_of(&report, "big");
+        assert!(big.markers.is_empty(), "{}", leg.label);
+        let ClassSourceOutcome::Recovered { report: body, .. } = &big.outcome else {
+            panic!("COX.big is a recovered method on {}", leg.label);
+        };
+        assert_eq!(
+            body.quality,
+            jarde_jvm::ir::Quality::Structured,
+            "{}",
+            leg.label
+        );
+        assert!(
+            !body.text.contains("@bytecode"),
+            "{}: {}",
+            leg.label,
+            body.text
+        );
         assert_eq!(
             report.text.matches(REFUSAL).count(),
-            1,
-            "only the out-of-table pair stays refused on `{}`:\n{}",
+            0,
+            "COX keeps no reference-conversion refusal on `{}`:\n{}",
             leg.label,
             report.text
         );
     }
+
+    // Out-of-table negative control: `java.util.UUID` implements `Comparable`, but is deliberately
+    // outside the verified platform direct-parent table and must stay refused as `Missing`.
+    const UUID_NEGATIVE_SOURCE: &str = r#"
+public class CoxUuidNegative {
+    static <T extends Comparable<T>> T pick(T a, T b) {
+        return a.compareTo(b) >= 0 ? a : b;
+    }
+
+    static java.lang.Comparable pickUuid(java.util.UUID a, java.util.UUID b) {
+        return pick(a, b);
+    }
+}
+"#;
+    let class_bytes = common::compile_single_class(
+        "cox-uuid-negative",
+        "CoxUuidNegative.java",
+        UUID_NEGATIVE_SOURCE,
+        "CoxUuidNegative.class",
+    );
+    let snapshot = open(&zip_of(&[(b"CoxUuidNegative.class", &class_bytes)]));
+    let report = class_source_of(&snapshot, "CoxUuidNegative");
+    let pick_uuid = text_of(&report, "pickUuid");
+    assert!(
+        pick_uuid.contains("@bytecode")
+            && pick_uuid.contains(
+                "presents `java.util.UUID` but the invocation requires `java.lang.Comparable` and this layer has no safe reference conversion evidence (relation: Some(Missing))"
+            ),
+        "out-of-table UUID -> Comparable must stay refused with Missing:\n{pick_uuid}"
+    );
+    assert_eq!(
+        report.text.matches(REFUSAL).count(),
+        1,
+        "only the out-of-table UUID pair stays refused:\n{}",
+        report.text
+    );
 }
 
 /// The enum change: the `EnumSet` positions over a top-level enum, the varargs shape, the

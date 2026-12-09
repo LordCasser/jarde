@@ -11,9 +11,11 @@ use jarde_reader::ledger::{
 use std::cell::RefCell;
 use std::sync::Arc;
 
+type AssertEntrySnapshot = (Vec<ClassSourceMethod>, UsageSnapshot, Option<[u64; 6]>);
+
 thread_local! {
     static CONTROL: RefCell<Option<&'static str>> = const { RefCell::new(None) };
-    static ENTRY: RefCell<Option<(Vec<ClassSourceMethod>, UsageSnapshot, Option<[u64; 6]>)>> = const { RefCell::new(None) };
+    static ENTRY: RefCell<Option<AssertEntrySnapshot>> = const { RefCell::new(None) };
 }
 
 fn ir_starts() -> Option<[u64; 6]> {
@@ -233,22 +235,30 @@ fn sample() -> (
     .unwrap() else {
         panic!("fixed class binds uniquely")
     };
-    let (mut report, _, asts, _, nesting, _, _, _) = engine
-        .prepare_physical_class_source(
-            std::slice::from_ref(&snapshot),
-            &request,
-            &RecoveryEvidenceRequest::all(),
-            &environment,
-            &snapshot,
+    let jarde_java::class_unit::driver::PreparedClassUnit {
+        mut report,
+        method_asts: asts,
+        nesting,
+        ..
+    } = prepare_physical_class_source_for_test(
+        PreparePhysicalClassTestInput {
+            content: std::slice::from_ref(&snapshot),
+            request: &request,
+            evidence: &RecoveryEvidenceRequest::all(),
+            environment: &environment,
+            snapshot: &snapshot,
             view,
-            MethodOperation::Recovery.stages().to_vec(),
-            *bound,
+            stages: MethodOperation::Recovery.stages().to_vec(),
+            bound: *bound,
             execution,
             diagnostics,
-            true,
-            &mut budget,
-        )
-        .unwrap();
+            capture_anonymous_child_asts: true,
+            is_root: true,
+            ctx: ClassSourceContext::DIRECT,
+        },
+        &mut budget,
+    )
+    .unwrap();
     let mut uses = Vec::new();
     for method in &mut report.methods {
         let Some((_, ast, _, _)) = asts
@@ -258,7 +268,8 @@ fn sample() -> (
             continue;
         };
         let body =
-            jarde_java::report::class_source_assert_member_current(ast, &mut budget).unwrap();
+            jarde_java::class_unit::sidecars::class_source_assert_member_current(ast, &mut budget)
+                .unwrap();
         method.text = method.assert_projection_text(&body).unwrap();
         let analyzed = jarde_jvm::analyze_method_ir(
             std::slice::from_ref(&snapshot),

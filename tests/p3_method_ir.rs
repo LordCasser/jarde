@@ -710,6 +710,120 @@ fn the_payload_carries_the_tables_of_one_real_run() {
 }
 
 #[test]
+fn region_fallback_excludes_published_unreachable_canonical_nodes() {
+    let original = include_bytes!("fixtures/p3-switch-jsr-clones/v49/SwitchLoopJsrClone.class");
+    let mut budget = Budget::new(limits());
+    let header = class_facts(original, &mut budget).expect("the original class is readable");
+    let method = header
+        .methods
+        .iter()
+        .find(|member| member.name.raw().0 == b"run" && member.descriptor.raw().0 == b"(I)I")
+        .expect("run(I)I is declared");
+    let code_attr = method
+        .attributes
+        .iter()
+        .find(|attribute| attribute.name.raw().0 == b"Code")
+        .expect("run(I)I has Code");
+    let code = method_code_facts(original, method, &mut budget).expect("the original Code decodes");
+    assert!(code.stopped_at.is_none());
+    assert_eq!(code.code_span.length, 71);
+    let expected: Vec<_> = code.instructions.iter().map(|insn| insn.bci).collect();
+    assert_eq!(expected.len(), 24);
+
+    // 71: jsr 76; 74: iconst_0; 75: ireturn; 76: astore_1; 77: ret 1
+    let tail = [0xa8, 0x00, 0x05, 0x03, 0xac, 0x4c, 0xa9, 0x01];
+    let extra = u32::try_from(tail.len()).unwrap();
+    let attr_length = usize::try_from(code_attr.span.start).unwrap() + 2;
+    let code_length = usize::try_from(code_attr.content_span.start).unwrap() + 4;
+    let code_end = usize::try_from(code.code_span.start + code.code_span.length).unwrap();
+    let mut variant = original.to_vec();
+    variant[attr_length..attr_length + 4].copy_from_slice(
+        &(u32::try_from(code_attr.content_span.length).unwrap() + extra).to_be_bytes(),
+    );
+    variant[code_length..code_length + 4]
+        .copy_from_slice(&(u32::try_from(code.code_span.length).unwrap() + extra).to_be_bytes());
+    variant.splice(code_end..code_end, tail);
+
+    let fixture = fixture_of(&variant, b"run", b"(I)I");
+    let content = slice::from_ref(&fixture.snapshot);
+    let request = request(&fixture, AnalysisStage::ALL.to_vec());
+    let analysis = analyze_method_ir(content, &request, &mut Budget::new(limits()))
+        .expect("the variant is analyzed");
+    let canonical = analysis
+        .ir()
+        .canonical()
+        .expect("published canonical graph");
+    assert!(canonical.completeness().is_complete());
+    let unreachable: BTreeSet<_> = canonical
+        .unreachable()
+        .iter()
+        .map(|id| {
+            assert!(canonical.blocks().iter().any(|block| block.id() == id));
+            (id.bci(), id.path())
+        })
+        .collect();
+    assert_eq!(
+        unreachable,
+        BTreeSet::from([(71, &[][..]), (74, &[][..]), (76, &[71][..])])
+    );
+    let mut decoded = decoded_body(&variant, &fixture).instruction_starts;
+    assert_eq!(decoded.split_off(&71), BTreeSet::from([71, 74, 75, 76, 77]));
+    assert_eq!(decoded.into_iter().collect::<Vec<_>>(), expected);
+
+    let engine = Engine::new();
+    let default = engine
+        .recover_method(
+            content,
+            SourceTarget::JAVA_8,
+            &request,
+            &mut Budget::new(limits()),
+        )
+        .expect("default recovery answers");
+    let all = engine
+        .recover_method_with_evidence(
+            content,
+            SourceTarget::JAVA_8,
+            &request,
+            &RecoveryEvidenceRequest::all(),
+            &mut Budget::new(limits()),
+        )
+        .expect("full recovery answers");
+    let default = default.recovery();
+    let full = all.recovery();
+    assert_eq!(default.text, full.text);
+    assert_eq!(default.fallbacks, full.fallbacks);
+    assert!(default.source_map.is_empty());
+    assert_eq!(full.content, RecoveryContent::ExplanationOnly);
+    assert_eq!(full.fallbacks, ["jre_region_irreducible"]);
+    assert_eq!(
+        full.evidence.state(RecoveryEvidenceKind::SourceMap),
+        EvidenceState::Complete
+    );
+
+    let quoted: Vec<u32> = full
+        .text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("// @bytecode "))
+        .flat_map(|line| line.split_whitespace())
+        .map(|bci| bci.parse().expect("a quoted BCI is a number"))
+        .collect();
+    assert_eq!(quoted, expected);
+    let segments = full.source_map.segments();
+    assert_eq!(segments.len(), 1);
+    assert!(segments[0].text(&full.text).contains("// @bytecode "));
+    let origin = segments[0].origin();
+    let mut anchored: Vec<_> = std::iter::once(origin.primary())
+        .chain(origin.derived())
+        .map(|anchor| {
+            assert_eq!(anchor.method(), Some(&fixture.method));
+            anchor.bci()
+        })
+        .collect();
+    anchored.sort_unstable();
+    assert_eq!(anchored, expected);
+}
+
+#[test]
 fn a_request_that_publishes_only_the_graph_hands_over_only_that_table() {
     let fixture = fixture_of(V45, b"finallyPath", b"(I)I");
     let stages = vec![AnalysisStage::CanonicalCfg];

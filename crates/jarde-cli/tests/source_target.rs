@@ -58,10 +58,10 @@ fn environment(snapshot: &ArtifactSnapshot) -> EnvironmentRequest {
     }
 }
 #[test]
-fn friendly_method_and_class_commands_match_library_for_both_targets() {
+fn friendly_method_and_class_commands_match_library_for_every_registered_target() {
     let input = fixture();
     let path = input.to_str().unwrap();
-    for release in [7, 8] {
+    for release in [7, 8, 17, 21] {
         let target = SourceTarget::new(release).unwrap();
         let spelling = release.to_string();
         let mut budget = task_budget(&[]).unwrap();
@@ -105,7 +105,7 @@ fn friendly_method_and_class_commands_match_library_for_both_targets() {
         assert_eq!(cli["source_target"], json!({"java_release":release}));
         assert_eq!(cli["runtime_profile"]["java_release"], 8);
         let text = cli["text"].as_str().unwrap();
-        assert_eq!(text.contains("->") || text.contains("::"), release == 8);
+        assert_eq!(text.contains("->") || text.contains("::"), release >= 8);
         let mut budget = task_budget(&[]).unwrap();
         let snapshot = engine
             .open(ArtifactInput::Path(input.clone()), &mut budget)
@@ -179,7 +179,7 @@ fn json_transport_declares_source_target_independently_of_runtime_and_keeps_pure
     else {
         panic!("unique fixture")
     };
-    for release in [7, 8] {
+    for release in [7, 8, 17, 21] {
         let wire = json!({"input_path":input,"limits":task_limits(&[]).unwrap(),"operation":{"kind":"recover_method", "source_target":{"java_release":release}, "environment":request.environment.build(slice::from_ref(&snapshot)).unwrap(),"method":analyzed.method,"stages":MethodOperation::Recovery.stages()}});
         let mut child = Command::new(BIN)
             .args(["--request", "-"])

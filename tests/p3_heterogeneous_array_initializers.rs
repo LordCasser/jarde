@@ -431,7 +431,15 @@ const DIRECT_SITE_PRESENTATIONS: &[(&str, &[DirectPresentedSite])] = &[
     ),
 ];
 
-const DIRECT_GRID_FACTS: &[(&str, &[u32], &[u32], &[u32], &[&str])] = &[
+type DirectGridFact = (
+    &'static str,
+    &'static [u32],
+    &'static [u32],
+    &'static [u32],
+    &'static [&'static str],
+);
+
+const DIRECT_GRID_FACTS: &[DirectGridFact] = &[
     (
         "numberGridDirect",
         &[1, 7, 24],

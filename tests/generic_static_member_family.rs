@@ -379,22 +379,49 @@ fn unicode_owner_class_map_keeps_the_scalar_whole() {
         !derived.is_empty(),
         "Projected.derived is empty; no ranges were invented"
     );
-    let derived_are_slices = derived
-        .iter()
-        .all(|entry| entry.start <= entry.end && report.text.get(entry.start..entry.end).is_some());
-    if derived_are_slices {
-        assert_eq!(
-            report.class_map.records().len(),
-            derived.len(),
-            "class_map dropped live derived spans"
+    for entry in derived {
+        assert!(
+            entry.start <= entry.end && report.text.get(entry.start..entry.end).is_some(),
+            "derived span is not a text slice: {}..{}",
+            entry.start,
+            entry.end
         );
-        for (record, entry) in report.class_map.records().iter().zip(derived.iter()) {
-            assert_eq!(record.kind, entry.kind);
-            assert_eq!(record.start, entry.start);
-            assert_eq!(record.end, entry.end);
-            assert_eq!(record.anchors, entry.anchors);
-        }
+        assert_eq!(
+            report
+                .class_map
+                .records()
+                .iter()
+                .filter(|record| {
+                    record.kind == entry.kind
+                        && record.start == entry.start
+                        && record.end == entry.end
+                        && record.anchors == entry.anchors
+                })
+                .count(),
+            1,
+            "class_map must contain each derived identity exactly once: {entry:?}"
+        );
     }
+    assert!(
+        report.class_map.records().iter().any(|record| {
+            record.kind == MemberFamilyDerivedKind::MethodBodyOrigin
+                && record.anchors.iter().any(|anchor| {
+                    matches!(
+                        anchor,
+                        MemberFamilyPhysicalAnchor::MethodPoint { method, .. }
+                            if method.name.0 == b"<init>" && method.descriptor.0 == b"()V"
+                    )
+                })
+                && !derived.iter().any(|entry| {
+                    record.kind == entry.kind
+                        && record.start == entry.start
+                        && record.end == entry.end
+                        && record.anchors == entry.anchors
+                })
+                && report.text.get(record.start..record.end).is_some()
+        }),
+        "class_map has no valid whole-class initializer source distinct from derived entries"
+    );
 }
 
 #[test]

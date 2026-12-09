@@ -248,19 +248,19 @@ fn assert_tight_ir_boundary(bytes: &[u8], name: &[u8], descriptor: &[u8]) {
         (RecoveryEvidenceRequest::essential(), false),
         (RecoveryEvidenceRequest::all(), true),
     ] {
-        let run = |budget: &mut Budget| {
+        let run = |evidence: &RecoveryEvidenceRequest, budget: &mut Budget| {
             Engine::new()
                 .recover_method_with_evidence(
                     slice::from_ref(&snapshot),
                     SourceTarget::JAVA_8,
                     &request,
-                    &evidence,
+                    evidence,
                     budget,
                 )
                 .expect("the valid method request is answered")
         };
         let mut complete_budget = budget();
-        let complete = run(&mut complete_budget);
+        let complete = run(&evidence, &mut complete_budget);
         let body = complete.recovery();
         assert!(body.produced(), "{:?}", body.stop());
         assert!(matches!(body.execution, ExecutionReport::Complete { .. }));
@@ -272,7 +272,7 @@ fn assert_tight_ir_boundary(bytes: &[u8], name: &[u8], descriptor: &[u8]) {
             ir_items: needed,
             ..task_limits(&[]).unwrap()
         });
-        let at_limit = run(&mut exact);
+        let at_limit = run(&evidence, &mut exact);
         assert!(at_limit.recovery().produced());
         assert_eq!(exact.usage().ir_items, needed);
         assert_eq!(at_limit.recovery().text, body.text);
@@ -280,6 +280,27 @@ fn assert_tight_ir_boundary(bytes: &[u8], name: &[u8], descriptor: &[u8]) {
             at_limit.recovery().source_map.segments(),
             body.source_map.segments()
         );
+        // Proof records are charged after the source map, so one IR item below the
+        // all-evidence total stops inside an observation and leaves the map complete.
+        // Measure with only SourceMap selected and stop that same request one item short:
+        // the refused charge is the last source record, never a change to the body.
+        let (evidence, needed) = if with_map {
+            let map_evidence =
+                RecoveryEvidenceRequest::essential().with_kind(RecoveryEvidenceKind::SourceMap);
+            let mut map_budget = budget();
+            let map_complete = run(&map_evidence, &mut map_budget);
+            let map_complete = map_complete.recovery();
+            assert_eq!(map_complete.text, body.text);
+            assert_eq!(
+                map_complete.source_map.segments(),
+                body.source_map.segments()
+            );
+            let map_needed = map_budget.usage().ir_items;
+            assert!(map_needed > 1, "the body and source records charge IR");
+            (map_evidence, map_needed)
+        } else {
+            (evidence, needed)
+        };
         if with_map {
             assert_eq!(
                 body.evidence.state(RecoveryEvidenceKind::SourceMap),
@@ -297,7 +318,7 @@ fn assert_tight_ir_boundary(bytes: &[u8], name: &[u8], descriptor: &[u8]) {
             ir_items: needed - 1,
             ..task_limits(&[]).unwrap()
         });
-        let stopped = run(&mut short);
+        let stopped = run(&evidence, &mut short);
         let stopped = stopped.recovery();
         if with_map {
             assert!(

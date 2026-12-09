@@ -233,12 +233,11 @@ pub(crate) fn prove(
             let Some(Operation::Push(ConstantValue::Int(key))) = ops.get(bcis[cursor + 4]) else {
                 return Ok(None);
             };
-            // `decode::constant` currently uses a lossy Modified UTF-8 conversion. U+FFFD
-            // therefore cannot distinguish an actual replacement character from a malformed
-            // or isolated UTF-16 surrogate; neither hash nor Java literal text is safe to claim.
+            let Some(literal) = literal.to_unicode().ok() else {
+                return Ok(None);
+            };
             if !matches!(ops.get(bcis[cursor + 5]), Some(Operation::Store { slot }) if slot == discriminator_slot)
-                || literal.contains('\u{fffd}')
-                || java_hash(literal) != *hash as i32
+                || java_hash(&literal) != *hash as i32
                 || !seen_literals.insert(literal.clone())
                 || !seen_discriminators.insert(*key)
                 || !final_cases.iter().any(|(final_key, _)| final_key == key)
@@ -720,7 +719,9 @@ mod tests {
             .collect();
         assert_eq!(matches.len(), 1);
         replacement_literal[matches[0] + 2..matches[0] + 4].copy_from_slice(&[0xff, 0xfd]);
-        assert!(certificate(&replacement_literal, "StringSwitchUnicode", 11, 84).is_none());
+        let proof = certificate(&replacement_literal, "StringSwitchUnicode", 11, 84)
+            .expect("a genuine U+FFFD scalar remains a valid String switch label");
+        assert!(proof.labels.iter().any(|(literal, _)| literal == "�"));
     }
 
     #[test]

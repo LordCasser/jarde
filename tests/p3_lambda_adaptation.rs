@@ -1014,6 +1014,210 @@ fn run_capture_runner(dir: &Path) -> String {
 }
 
 #[test]
+#[ignore = "requires JDK: compile and execute the static qualifier and name collision variants"]
+fn lambda_parameter_collisions_keep_static_qualifiers_and_charge_at_the_site() {
+    use jarde_reader::ledger::{
+        LedgerEntryTiming, LedgerObserver, LedgerSite, OperationLedger, UsageOwner,
+    };
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct CancelAtIrItems {
+        ledger: OperationLedger,
+        token: CancellationToken,
+        ir_items: u64,
+    }
+
+    impl LedgerObserver for CancelAtIrItems {
+        fn entry(&self, site: LedgerSite, _: Option<LedgerEntryTiming>) {
+            if matches!(site, LedgerSite::Charge(_))
+                && self.ledger.usage().ir_items == self.ir_items
+            {
+                self.token.cancel();
+            }
+        }
+
+        fn refusal(&self, _: LedgerSite, _: Option<BudgetDimension>) {}
+    }
+
+    const CLASS: &str = "QualifierLambdaProbe";
+    const PROBE: &str = r#"
+public class QualifierLambdaProbe {
+    public static java.util.function.ToIntFunction<String> adapted(int p0__) {
+        p0.touch(p0__);
+        p0_.touch();
+        return p0::pick;
+    }
+}
+"#;
+    const SUPPORT: &str = r#"
+class p0 {
+    static void touch(int value) { System.out.println(value); }
+    static int pick(String value) { return value.length(); }
+}
+class p0_ {
+    static void touch() { System.out.println("touch"); }
+}
+class QualifierLambdaRunner {
+    public static void main(String[] args) {
+        System.out.println(QualifierLambdaProbe.adapted(7).applyAsInt("hello"));
+    }
+}
+"#;
+    let scratch = Scratch::new();
+    let compile = |label: &str, source: &str| {
+        let dir = scratch.path().join(label);
+        fs::create_dir(&dir).expect("create the variant directory");
+        fs::write(dir.join("QualifierLambdaProbe.java"), source).expect("write the variant");
+        let output = std::process::Command::new("javac")
+            .args(["--release", "8", "-g:vars", "QualifierLambdaProbe.java"])
+            .current_dir(&dir)
+            .output()
+            .expect("compile the qualifier variant");
+        assert!(
+            output.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        dir
+    };
+    let run = |dir: &Path| {
+        let output = std::process::Command::new("java")
+            .args(["-Xverify:all", "-cp", ".", "QualifierLambdaRunner"])
+            .current_dir(dir)
+            .output()
+            .expect("execute the qualifier variant");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("the qualifier runner writes UTF-8")
+    };
+
+    let verify =
+        |label: &str, probe: &str, support: &str, parameter: &str, cancel_at: Option<u64>| {
+            let original = compile(label, &format!("{probe}{support}"));
+            let bytes = fs::read(original.join("QualifierLambdaProbe.class"))
+                .expect("read the compiled qualifier probe");
+            let snapshot = open(&bytes);
+            let report = class_source_of_named(&snapshot, RecoveryEvidenceRequest::all(), CLASS);
+            let selected = method(&report, "adapted");
+            let evidence = RecoveryEvidenceRequest::essential();
+            let recover = |budget: &mut Budget| {
+                recover_method_result_named(&snapshot, selected, &evidence, budget, CLASS)
+            };
+            let mut complete = budget();
+            let essential = recover(&mut complete).expect("the selected method is recoverable");
+            let method_all = recover_method_result_named(
+                &snapshot,
+                selected,
+                &RecoveryEvidenceRequest::all(),
+                &mut budget(),
+                CLASS,
+            )
+            .expect("the selected method is recoverable with all evidence");
+            let all = method_all.recovery();
+            assert_eq!(essential.recovery().text, all.text);
+            let [site] = all.lambdas.as_slice() else {
+                panic!("{label} must recover one lambda site: {:?}", all.lambdas);
+            };
+            assert_eq!(site.form, Some(LambdaForm::Lambda));
+            assert!(site.use_site > 0);
+            let call = format!("p0.pick((java.lang.String) {parameter})");
+            assert!(
+                all.text
+                    .contains(&format!("(java.lang.Object {parameter}) ->")),
+                "{}",
+                all.text
+            );
+            assert!(
+                all.source_map.segments().iter().any(|segment| {
+                    let origin = segment.origin().primary();
+                    origin.bci() == site.use_site
+                        && origin.cp() == Some(site.site_cp)
+                        && origin.method() == Some(&selected.item.identity)
+                        && segment.text(&all.text).contains(&call)
+                }),
+                "{}",
+                all.text
+            );
+
+            let complete_usage = complete.usage().ir_items;
+            let mut stops = Vec::new();
+            for limit in 1..complete_usage {
+                let mut limited = task_budget(&[BudgetOverride::IrItems { limit }]).unwrap();
+                let Ok(result) = recover(&mut limited) else {
+                    continue;
+                };
+                let recovery = result.recovery();
+                if matches!(recovery.outcome, RecoveryOutcome::Stopped(StopReason::Budget {
+                dimension: BudgetDimension::IrItems,
+                at: Some(at),
+                consumed,
+                requested: 1,
+                written: 0,
+                ..
+            }) if at == site.use_site && consumed == limit)
+                {
+                    assert!(recovery.text.is_empty() && recovery.source_map.is_empty());
+                    stops.push(limit);
+                }
+            }
+            if let Some(ir_items) = cancel_at {
+                let mut cancelled = budget();
+                let ledger = OperationLedger::new(&cancelled);
+                let observer = Arc::new(CancelAtIrItems {
+                    ledger: ledger.clone(),
+                    token: cancelled.cancellation_token(),
+                    ir_items,
+                });
+                cancelled.with_ledger(ledger.with_observer(observer), UsageOwner::Methods);
+                let result = recover(&mut cancelled).expect("the site reports its cancellation");
+                let recovery = result.recovery();
+                assert_eq!(
+                    recovery.stop(),
+                    Some(&StopReason::Cancelled {
+                        at: Some(site.use_site)
+                    })
+                );
+                assert_eq!(cancelled.usage().ir_items, ir_items);
+                assert!(recovery.text.is_empty() && recovery.source_map.is_empty());
+            }
+
+            let generated = compile(
+                &format!("{label}-recovered"),
+                &format!("{}{support}", report.text),
+            );
+            let original_output = run(&original);
+            assert_eq!(original_output, "7\ntouch\n5\n");
+            assert_eq!(run(&generated), original_output);
+            ((site.use_site, site.site_cp), complete_usage, stops)
+        };
+    let (control_site, control_usage, control_stops) = verify(
+        "control",
+        &PROBE.replace("p0_", "q0_"),
+        &SUPPORT.replace("p0_", "q0_"),
+        "p0_",
+        None,
+    );
+    let last = *control_stops
+        .last()
+        .expect("the control has a paid step at invokedynamic");
+    let (collision_site, collision_usage, collision_stops) =
+        verify("collisions", PROBE, SUPPORT, "p0___", Some(last + 1));
+    assert_eq!(collision_site, control_site);
+    // `p0` is reserved in both variants. The second static qualifier and the local parameter
+    // each add a collision. The public outcome identifies the site, and comparing the two
+    // variants exposes the extra one-item budget boundaries at that site.
+    assert_eq!(collision_usage, control_usage + 2);
+    assert_eq!(
+        collision_stops.strip_prefix(control_stops.as_slice()),
+        Some(&[last + 1, last + 2][..])
+    );
+}
+
+#[test]
 #[ignore = "requires JDK: compile and execute original and recovered captured-lambda classes"]
 fn recovered_captured_lambda_matches_original_runtime_with_bound_null_control() {
     let report = class_source_of_named(

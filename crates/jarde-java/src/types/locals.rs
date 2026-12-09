@@ -355,7 +355,8 @@ pub(crate) fn declarations(
     declared_types: Option<&crate::report::DeclaredGenericTypes>,
     budget: &mut Budget,
 ) -> Result<Declarations, StopReason> {
-    let paths = region_paths(regions);
+    let mut paths = region_paths(regions);
+    populate_structured_finally_instruction_paths(regions, ssa, &mut paths);
     let mut elided_cleanup_bcis = Vec::new();
     for region in regions {
         region.elided_cleanup_bcis(&mut elided_cleanup_bcis);
@@ -414,13 +415,15 @@ pub(crate) fn declarations(
         debug_locals,
         &uses,
         &decided,
-        code,
-        ssa,
-        operations,
-        reuse,
-        names,
-        canonical,
-        sites,
+        DebugGenericLocalContext {
+            code,
+            ssa,
+            operations,
+            reuse,
+            names,
+            canonical,
+            sites,
+        },
         budget,
     )?;
     if let Some(types) = declared_types {
@@ -585,6 +588,31 @@ pub(crate) fn declarations(
             .all(|use_| monitor_machinery.contains(&use_.bci))
         {
             continue;
+        }
+        match prove_disjoint_catch_slot_reuse(
+            *variable,
+            variable_uses,
+            &paths,
+            ssa,
+            names,
+            reuse,
+            budget,
+        )? {
+            DisjointCatchSlotReuse::Disjoint => {
+                continue;
+            }
+            DisjointCatchSlotReuse::Refused { reason } => {
+                let owner = common_owner(variable_uses).unwrap_or_default();
+                plan.placements.insert(
+                    *variable,
+                    DeclarationPlacement::Incomplete {
+                        owner: owner.clone(),
+                    },
+                );
+                plan.incomplete.entry(owner).or_insert(reason);
+                continue;
+            }
+            DisjointCatchSlotReuse::NotApplicable => {}
         }
         let mut escaping_catch = None;
         for (path, (slot, handler)) in &paths.catch_parameters {
@@ -940,6 +968,7 @@ pub(crate) fn declarations(
                         operations,
                         variable_uses,
                         &paths,
+                        &elided_cleanup,
                         budget,
                     )?))
         {
@@ -1823,21 +1852,35 @@ pub(crate) fn generic_result_consumers_have_physical_cast(
     Ok(true)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DebugGenericLocalContext<'a> {
+    pub(crate) code: &'a MethodCodeFacts,
+    pub(crate) ssa: &'a SsaTable,
+    pub(crate) operations: &'a Operations,
+    pub(crate) reuse: &'a reuse::Plan,
+    pub(crate) names: &'a NameTable,
+    pub(crate) canonical: &'a CanonicalCfg,
+    pub(crate) sites: &'a init::Sites,
+}
+
 /// Proves the existing LVTT allocation projection before declaration and allocation AST emission.
 /// It remains until the declared-type path covers its valid source/diamond contract together.
 pub(crate) fn prove_debug_generic_locals(
     debug_locals: &[DebugLocal],
     uses: &BTreeMap<LocalVariable, Vec<SlotUse>>,
     decided: &BTreeMap<LocalVariable, Decided>,
-    code: &MethodCodeFacts,
-    ssa: &SsaTable,
-    operations: &Operations,
-    reuse: &reuse::Plan,
-    names: &NameTable,
-    canonical: &CanonicalCfg,
-    sites: &init::Sites,
+    ctx: DebugGenericLocalContext<'_>,
     budget: &mut Budget,
 ) -> Result<BTreeMap<LocalVariable, GenericLocalProjection>, StopReason> {
+    let DebugGenericLocalContext {
+        code,
+        ssa,
+        operations,
+        reuse,
+        names,
+        canonical,
+        sites,
+    } = ctx;
     let mut projections = BTreeMap::new();
     if code.stopped_at.is_some()
         || !code.exception_handlers.is_empty()
@@ -2279,23 +2322,29 @@ pub(crate) fn short_circuit_local_booleans(
                 pending.extend(catches.iter().map(|clause| clause.body()));
             }
             Region::Guard {
-                body: Some(body),
+                body,
                 finally_body,
+                enclosing_catch,
                 ..
             } => {
-                pending.push(body);
+                if let Some(body) = body {
+                    pending.push(body);
+                }
                 if let Some(cleanup) = finally_body {
                     pending.push(cleanup);
+                }
+                if let Some(clause) = enclosing_catch {
+                    pending.push(clause.body());
                 }
             }
             Region::Straight { .. }
             | Region::TwoExitReturn { .. }
             | Region::SharedTailEarlyReturn { .. }
             | Region::Fallback { .. }
-            | Region::Guard { body: None, .. }
             | Region::LoopBreak { .. }
             | Region::LoopContinue { .. }
             | Region::SwitchBreak { .. }
+            | Region::GuardedTypeSwitch { .. }
             | Region::EntrySplitLoop { .. } => {}
         }
     }
@@ -2870,8 +2919,7 @@ pub(crate) fn decide_types(
     // from SlotUse (for example, a cleanup access). Keep each reuse owner, including None, so a
     // candidate with ambiguous attribution fails conservatively. Reuse the census for later
     // locals instead of rescanning the instruction stream for each candidate.
-    let mut physical_object_write_cache: Option<BTreeMap<u16, Vec<(u32, Option<LocalVariable>)>>> =
-        None;
+    let mut physical_object_write_cache: PhysicalObjectWriteCache = None;
     // The decision every consumer reads: the descriptor's boolean for a parameter, the propagated
     // boolean for a variable a read proved one, and otherwise the frame's own type for the value
     // the first write stores.
@@ -3098,7 +3146,16 @@ pub(crate) fn decide_types(
                     // touching the SSA block table. Only its first instruction can bind the slot.
                     if !catch_parameters.is_empty()
                         && let Some(path) = use_.path.as_ref()
-                        && let Some((slot, handler)) = catch_parameters.get(path)
+                        && let Some((slot, handler)) = catch_parameters.get(path).or_else(|| {
+                            catch_parameters
+                                .iter()
+                                .find(|(clause_path, (slot, handler))| {
+                                    path.starts_with(clause_path)
+                                        && *slot == variable.slot()
+                                        && use_.bci == handler.bci()
+                                })
+                                .map(|(_, entry)| entry)
+                        })
                         && *slot == variable.slot()
                         && use_.bci == handler.bci()
                         && matches!(operations.get(use_.bci), Some(Operation::Store { slot: operation_slot }) if operation_slot == slot)
@@ -3672,6 +3729,8 @@ pub(crate) fn legalize_reference_locals(
 /// actual local read has exactly one direct `return Object` consumer. The same-slot enumeration
 /// is checked against `SlotUse` as a multiset because that earlier index omits cleanup instructions
 /// and accesses whose reuse identity is unresolved.
+pub(crate) type PhysicalObjectWriteCache = Option<BTreeMap<u16, Vec<(u32, Option<LocalVariable>)>>>;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn local_reference_write_compatibility(
     variable: LocalVariable,
@@ -3681,7 +3740,7 @@ pub(crate) fn local_reference_write_compatibility(
     resource_slots: &BTreeSet<u16>,
     has_exception_handlers: bool,
     parameters: u16,
-    physical_object_write_cache: &mut Option<BTreeMap<u16, Vec<(u32, Option<LocalVariable>)>>>,
+    physical_object_write_cache: &mut PhysicalObjectWriteCache,
     ssa: &SsaTable,
     operations: &Operations,
     reuse: &reuse::Plan,
@@ -4703,13 +4762,19 @@ pub(crate) fn collect_guards(region: &Region, visit: &mut impl FnMut(&Region)) {
             }
         }
         Region::Guard {
-            body: Some(body),
+            body,
             finally_body,
+            enclosing_catch,
             ..
         } => {
-            collect_guards(body, visit);
+            if let Some(body) = body {
+                collect_guards(body, visit);
+            }
             if let Some(cleanup) = finally_body {
                 collect_guards(cleanup, visit);
+            }
+            if let Some(clause) = enclosing_catch {
+                collect_guards(clause.body(), visit);
             }
         }
         Region::ShortCircuitValue { tail, .. } => {
@@ -4718,12 +4783,12 @@ pub(crate) fn collect_guards(region: &Region, visit: &mut impl FnMut(&Region)) {
             }
         }
         Region::TwoExitReturn { .. } | Region::SharedTailEarlyReturn { .. } => {}
-        Region::Guard { body: None, .. }
-        | Region::Straight { .. }
+        Region::Straight { .. }
         | Region::Fallback { .. }
         | Region::LoopBreak { .. }
         | Region::LoopContinue { .. }
         | Region::SwitchBreak { .. }
+        | Region::GuardedTypeSwitch { .. }
         | Region::EntrySplitLoop { .. } => {}
     }
 }
@@ -4748,6 +4813,7 @@ pub(crate) fn guard_return_ownership(
                 plan,
                 body,
                 finally_body,
+                enclosing_catch,
                 ..
             } => {
                 if let guard::Shape::Monitor {
@@ -4797,6 +4863,9 @@ pub(crate) fn guard_return_ownership(
                 if let Some(cleanup) = finally_body {
                     pending.push(cleanup);
                 }
+                if let Some(clause) = enclosing_catch {
+                    pending.push(clause.body());
+                }
             }
             Region::Sequence { regions } | Region::Loop { body: regions, .. } => {
                 pending.extend(regions.iter().rev());
@@ -4827,6 +4896,7 @@ pub(crate) fn guard_return_ownership(
             | Region::LoopBreak { .. }
             | Region::LoopContinue { .. }
             | Region::SwitchBreak { .. }
+            | Region::GuardedTypeSwitch { .. }
             | Region::EntrySplitLoop { .. } => {}
             Region::ShortCircuitValue { tail, .. } => pending.extend(tail),
         }
@@ -4922,6 +4992,237 @@ pub(crate) fn resolved_value(mut value: ValueId, ssa: &SsaTable) -> ValueId {
     value
 }
 
+/// Outcome of checking whether an unsplit non-parameter local slot is reused exclusively across
+/// multiple disjoint catch clauses.
+pub(crate) enum DisjointCatchSlotReuse {
+    /// Fewer than two catch clauses matched, or at least one use sits outside the matched catch
+    /// clauses: fall through to existing single-catch / hoisting checks.
+    NotApplicable,
+    /// Every access lies in pairwise non-nesting catch clauses and each clause's SSA dataflow is
+    /// strictly isolated to writes inside that clause, so each catch header declares its own
+    /// parameter without hoisting an enclosing local.
+    Disjoint,
+    /// Multiple catch clauses share the slot, but either two clauses nest (JLS §6.4 shadowing) or
+    /// SSA isolation failed (cross-clause value flow or missing handler entry store).
+    Refused { reason: String },
+}
+
+/// Proves whether an unsplit non-parameter local slot is reused exclusively across multiple
+/// pairwise non-nesting, SSA-isolated catch clauses.
+pub(crate) fn prove_disjoint_catch_slot_reuse(
+    variable: LocalVariable,
+    variable_uses: &[SlotUse],
+    paths: &RegionPaths,
+    ssa: &SsaTable,
+    names: &NameTable,
+    reuse: &reuse::Plan,
+    budget: &mut Budget,
+) -> Result<DisjointCatchSlotReuse, StopReason> {
+    let slot = variable.slot();
+    if variable != LocalVariable::whole(slot)
+        || names.whole(slot).is_none()
+        || matches!(
+            reuse.evidence().get(usize::from(slot)),
+            Some(crate::names::SlotEvidence::Split(vars)) if vars.len() > 1
+        )
+    {
+        return Ok(DisjointCatchSlotReuse::NotApplicable);
+    }
+
+    let mut matched = Vec::new();
+    let mut inline_guard_same_slot = Vec::new();
+    for (clause_path, (catch_slot, handler)) in &paths.catch_parameters {
+        poll(budget, Some(handler.bci()))?;
+        charge(
+            budget,
+            CountedBudgetDimension::AnalysisSteps,
+            1,
+            Some(handler.bci()),
+        )?;
+        if *catch_slot != slot {
+            continue;
+        }
+        if paths.inline_guard_catches.contains(clause_path) {
+            inline_guard_same_slot.push(clause_path);
+            continue;
+        }
+        if variable_uses.iter().any(|use_| {
+            use_.path
+                .as_ref()
+                .is_some_and(|use_path| use_path.starts_with(clause_path))
+        }) {
+            matched.push((clause_path, handler));
+        }
+    }
+    if matched.len() < 2 {
+        return Ok(DisjointCatchSlotReuse::NotApplicable);
+    }
+
+    // JLS §6.4 forbids nested catch clauses from reusing the same parameter name/slot, including
+    // any inline guard catch sharing this slot that nests with a matched catch clause.
+    for (i, (p1, _)) in matched.iter().enumerate() {
+        for (p2, _) in &matched[i + 1..] {
+            charge(budget, CountedBudgetDimension::AnalysisSteps, 1, None)?;
+            if p1.starts_with(p2) || p2.starts_with(p1) {
+                return Ok(DisjointCatchSlotReuse::Refused {
+                    reason: format!(
+                        "local {slot} is reused by nested catch parameters at regions {p1:?} and {p2:?}, violating JLS §6.4 shadowing"
+                    ),
+                });
+            }
+        }
+        for inline_path in &inline_guard_same_slot {
+            charge(budget, CountedBudgetDimension::AnalysisSteps, 1, None)?;
+            if p1.starts_with(inline_path) || inline_path.starts_with(p1) {
+                return Ok(DisjointCatchSlotReuse::Refused {
+                    reason: format!(
+                        "local {slot} is reused by nested inline guard catch at region {inline_path:?} and catch parameter at region {p1:?}, violating JLS §6.4 shadowing"
+                    ),
+                });
+            }
+        }
+    }
+
+    // Every use must lie inside one of the matched catch clauses; because the matched clauses are
+    // pairwise non-nesting, each use belongs to a unique clause.
+    let mut writes_by_clause: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); matched.len()];
+    let mut reads_by_clause: Vec<Vec<(u32, ValueId)>> = vec![Vec::new(); matched.len()];
+    for use_ in variable_uses {
+        poll(budget, Some(use_.bci))?;
+        charge(
+            budget,
+            CountedBudgetDimension::AnalysisSteps,
+            1,
+            Some(use_.bci),
+        )?;
+        let Some(use_path) = use_.path.as_ref() else {
+            return Ok(DisjointCatchSlotReuse::NotApplicable);
+        };
+        let Some(clause_index) = matched
+            .iter()
+            .position(|(clause_path, _)| use_path.starts_with(clause_path))
+        else {
+            return Ok(DisjointCatchSlotReuse::NotApplicable);
+        };
+        if let Some(written) = use_.written {
+            writes_by_clause[clause_index].insert(written);
+        }
+        if let Some(read) = use_.read {
+            reads_by_clause[clause_index].push((use_.bci, read));
+        }
+    }
+
+    let mut phis = BTreeMap::new();
+    for phi in ssa.phis() {
+        poll(budget, Some(phi.block().bci()))?;
+        charge(
+            budget,
+            CountedBudgetDimension::AnalysisSteps,
+            1,
+            Some(phi.block().bci()),
+        )?;
+        phis.insert(phi.value(), phi.inputs());
+    }
+
+    for (clause_index, (clause_path, handler)) in matched.iter().enumerate() {
+        poll(budget, Some(handler.bci()))?;
+        charge(
+            budget,
+            CountedBudgetDimension::AnalysisSteps,
+            u64::try_from(ssa.blocks().len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1),
+            Some(handler.bci()),
+        )?;
+        let Some(entry) = ssa.block(handler).and_then(|block| {
+            block
+                .instructions()
+                .iter()
+                .find(|instruction| instruction.bci() == handler.bci())
+                .and_then(|instruction| {
+                    instruction
+                        .writes()
+                        .iter()
+                        .find_map(|(written_slot, value)| {
+                            (written_slot == &Slot::Local(slot)).then_some(*value)
+                        })
+                })
+        }) else {
+            return Ok(DisjointCatchSlotReuse::Refused {
+                reason: format!(
+                    "local {slot} at catch region {clause_path:?} has no proved handler entry store"
+                ),
+            });
+        };
+        let writes_in_clause = &writes_by_clause[clause_index];
+        if !writes_in_clause.contains(&entry) {
+            return Ok(DisjointCatchSlotReuse::Refused {
+                reason: format!(
+                    "local {slot} at catch region {clause_path:?} does not own its handler entry store"
+                ),
+            });
+        }
+        for &(read_bci, read) in &reads_by_clause[clause_index] {
+            let mut pending = vec![read];
+            let mut visited = BTreeSet::new();
+            while let Some(value) = pending.pop() {
+                poll(budget, Some(read_bci))?;
+                charge(
+                    budget,
+                    CountedBudgetDimension::AnalysisSteps,
+                    1,
+                    Some(read_bci),
+                )?;
+                if !visited.insert(value) {
+                    continue;
+                }
+                if writes_in_clause.contains(&value) {
+                    continue;
+                }
+                let named = ssa.value(value);
+                if let Some(replacement) = named.replaced_by() {
+                    pending.push(replacement);
+                } else if let Definition::Phi { .. } = named.def() {
+                    let Some(inputs) = phis.get(&value) else {
+                        return Ok(DisjointCatchSlotReuse::Refused {
+                            reason: format!(
+                                "local {slot} escapes catch parameter scope at region {clause_path:?}; its catch header cannot declare a method-visible local"
+                            ),
+                        });
+                    };
+                    if inputs.is_empty() {
+                        return Ok(DisjointCatchSlotReuse::Refused {
+                            reason: format!(
+                                "local {slot} escapes catch parameter scope at region {clause_path:?}; its catch header cannot declare a method-visible local"
+                            ),
+                        });
+                    }
+                    for input in *inputs {
+                        match input {
+                            PhiInput::Value(next) => pending.push(*next),
+                            PhiInput::Itself => {
+                                return Ok(DisjointCatchSlotReuse::Refused {
+                                    reason: format!(
+                                        "local {slot} escapes catch parameter scope at region {clause_path:?}; its catch header cannot declare a method-visible local"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    return Ok(DisjointCatchSlotReuse::Refused {
+                        reason: format!(
+                            "local {slot} escapes catch parameter scope at region {clause_path:?}; its catch header cannot declare a method-visible local"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(DisjointCatchSlotReuse::Disjoint)
+}
+
 /// A catch header owns its entry store. Reusing its slot in another clause is harmless only when
 /// the SSA value written by that entry cannot reach a read outside this clause. Unknown phi inputs
 /// keep the old refusal; bytecode order or a matching slot alone is not a binding proof.
@@ -4960,13 +5261,19 @@ pub(crate) fn catch_parameter_stays_in_clause(
         )?;
         phis.insert(phi.value(), phi.inputs());
     }
+    let try_owner = (clause.len() > 1).then_some(&clause[..clause.len() - 1]);
     for use_ in uses {
-        if use_
-            .path
-            .as_ref()
-            .is_some_and(|path| path.starts_with(clause))
-        {
-            continue;
+        if let Some(path) = use_.path.as_ref() {
+            if path.starts_with(clause) {
+                continue;
+            }
+            // Per JLS §6.4, a catch parameter cannot shadow a local declared in an enclosing scope.
+            // Sibling clauses inside the same `try`/`catch` (e.g. the protected `try` body) can
+            // hold disjoint block-scoped declarations, whereas any use outside `try_owner` would
+            // hoist the local above `try`/`catch` and must keep the catch-scope refusal.
+            if try_owner.is_some_and(|owner| !path.starts_with(owner)) {
+                return Ok(false);
+            }
         }
         let Some(read) = use_.read else { continue };
         let mut pending = vec![read];
@@ -5023,19 +5330,14 @@ pub(crate) fn catch_parameter_stays_in_clause(
                         };
                         pending.push(*loaded);
                     }
-                    // A fresh value cannot carry the caught local unless it flows through one
-                    // of the invocation's SSA inputs. Follow those inputs before declaring the
-                    // slot reuse independent of the catch parameter.
+                    // Any SSA instruction can only transmit the catch parameter if one of its
+                    // explicit SSA reads transitively depends on `entry`. Walk all instruction
+                    // reads instead of whitelisting a single method signature.
                     Some(Operation::Push(_)) => {}
-                    Some(Operation::Invoke(call))
-                        if call.kind() == crate::facts::InvokeKind::Interface
-                            && call.owner() == "java/util/List"
-                            && call.name() == "iterator"
-                            && call.descriptor() == "()Ljava/util/Iterator;" =>
-                    {
+                    Some(_) => {
                         pending.extend(instruction.reads().iter().map(|(_, value)| *value));
                     }
-                    _ => return Ok(false),
+                    None => return Ok(false),
                 }
             }
         }
@@ -5096,6 +5398,7 @@ pub(crate) fn all_reads_reach_source_writes(
     operations: &Operations,
     uses: &[SlotUse],
     paths: &RegionPaths,
+    elided_cleanup: &BTreeSet<u32>,
     budget: &mut Budget,
 ) -> Result<bool, StopReason> {
     // Declaration placement proves assignment on the SSA paths. The actual builder owns RHS
@@ -5115,8 +5418,12 @@ pub(crate) fn all_reads_reach_source_writes(
         let Definition::Instruction { block, bci } = ssa.value(written).def() else {
             return Ok(false);
         };
+        let effective_path = paths
+            .instruction_paths
+            .get(bci)
+            .or_else(|| paths.paths.get(block));
         if *bci != write.bci
-            || paths.paths.get(block).is_none_or(|path| {
+            || effective_path.is_none_or(|path| {
                 paths.fallbacks.contains(path) || write.path.as_ref() != Some(path)
             })
         {
@@ -5193,6 +5500,23 @@ pub(crate) fn all_reads_reach_source_writes(
             match named.def() {
                 Definition::Instruction { bci, .. } if writes.contains(bci) => {
                     reached_write = true;
+                }
+                Definition::Instruction { bci, .. } if elided_cleanup.contains(bci) => {
+                    let Some(step) = instruction_at(ssa, *bci) else {
+                        return Ok(false);
+                    };
+                    match operations.get(*bci) {
+                        Some(Operation::Increment { slot, .. })
+                            if step.reads().len() == 1
+                                && step.reads()[0].0 == Slot::Local(*slot) =>
+                        {
+                            pending.push(step.reads()[0].1);
+                        }
+                        Some(Operation::Store { .. }) => {
+                            reached_write = true;
+                        }
+                        _ => return Ok(false),
+                    }
                 }
                 Definition::Phi { .. } => {
                     let Some(inputs) = phis.get(&value) else {
@@ -5511,34 +5835,49 @@ pub(crate) fn child_region_at(region: &Region, index: usize) -> Option<&Region> 
             _ => catches.get(index - 1).map(CatchClause::body),
         },
         Region::Guard {
-            body, finally_body, ..
+            body,
+            finally_body,
+            enclosing_catch,
+            ..
         } => match index {
             0 => body.as_deref(),
             1 => finally_body.as_deref(),
+            2 => enclosing_catch.as_deref().map(CatchClause::body),
             _ => None,
         },
         _ => None,
     }
 }
 
-/// Whether `path` descends through the protected-body child of exactly one named single-type
-/// catch whose handler entry physically stores the caught value into `slot`.
+/// Whether `path` descends through the protected-body child of exactly one named catch
+/// (single-type or multi-catch, optionally enclosed as child `0` of a `Region::Guard` wrapping
+/// that `Region::Try`) whose handler entry physically stores the caught value into `slot`.
 ///
-/// This is the narrow declaration-plan exception for an initialized iterator row that shares a
-/// local slot reserved by its own ordinary try's catch header. The region tree supplies the typed
-/// handler association; the method's operations and SSA supply the exact `astore` fact. A catch
-/// in a sibling try, a catch-all/multi-catch, a different slot, or a path through a catch body does
-/// not certify the ordinary protected-body declaration.
+#[derive(Clone, Copy)]
+pub(crate) struct CatchSlotLookup<'a> {
+    pub(crate) operations: &'a Operations,
+    pub(crate) instructions: &'a BTreeMap<u32, &'a SsaInstruction>,
+    pub(crate) ssa: &'a SsaTable,
+}
+
+/// This is the narrow declaration-plan exception for an initialized local/iterator row that shares
+/// a local slot reserved by its own try's catch header. The region tree supplies the typed handler
+/// association; the method's operations and SSA supply the exact `astore` fact. A catch in a
+/// sibling try, a catch-all, a non-try guard, a different slot, or a path through a catch body
+/// does not certify the ordinary protected-body declaration.
 pub(crate) fn named_catch_slot_for_protected_path(
     regions: &[Region],
     path: &[u32],
     slot: u16,
-    operations: &Operations,
-    instructions: &BTreeMap<u32, &SsaInstruction>,
-    ssa: &SsaTable,
+    lookup: CatchSlotLookup<'_>,
     budget: &mut Budget,
     at: u32,
 ) -> Result<bool, StopReason> {
+    let CatchSlotLookup {
+        operations,
+        instructions,
+        ssa,
+    } = lookup;
     let Some((&root_index, remaining)) = path.split_first() else {
         return Ok(false);
     };
@@ -5550,8 +5889,13 @@ pub(crate) fn named_catch_slot_for_protected_path(
     for depth in 0..path.len() {
         poll(budget, Some(at))?;
         charge(budget, CountedBudgetDimension::AnalysisSteps, 1, Some(at))?;
-        if matches!(region, Region::Guard { .. }) {
-            return Ok(false);
+        if let Region::Guard { body, .. } = region {
+            let Some(&child_index) = remaining.get(depth) else {
+                return Ok(false);
+            };
+            if child_index != 0 || !matches!(body.as_deref(), Some(Region::Try { .. })) {
+                return Ok(false);
+            }
         }
         let Some(&child_index) = remaining.get(depth) else {
             break;
@@ -5581,7 +5925,7 @@ pub(crate) fn named_catch_slot_for_protected_path(
                     Some(handler_bci),
                 )?;
                 if clause.parameter() != slot
-                    || !matches!(clause.types(), crate::guard::CatchTypes::Named(types) if types.len() == 1)
+                    || !matches!(clause.types(), crate::guard::CatchTypes::Named(types) if !types.is_empty())
                 {
                     continue;
                 }
@@ -5659,6 +6003,9 @@ pub(crate) struct RegionPaths {
     /// the parameter slot and clause path lets the declaration plan reject a reused identity that
     /// escapes that lexical owner.
     pub(crate) catch_parameters: BTreeMap<RegionPath, (u16, CanonicalBlockId)>,
+    /// Inline guard enclosing catches share the guard's own region path rather than a dedicated
+    /// child catch path, so their prefix also covers the guard's protected body.
+    pub(crate) inline_guard_catches: BTreeSet<RegionPath>,
 }
 
 /// The region tree as paths, for the slots whose declaration has to be moved.
@@ -5670,6 +6017,7 @@ pub(crate) fn region_paths(regions: &[Region]) -> RegionPaths {
         tries: BTreeSet::new(),
         multi_return_guards: BTreeSet::new(),
         catch_parameters: BTreeMap::new(),
+        inline_guard_catches: BTreeSet::new(),
     };
     for (index, region) in regions.iter().enumerate() {
         collect_paths(
@@ -5679,6 +6027,161 @@ pub(crate) fn region_paths(regions: &[Region]) -> RegionPaths {
         );
     }
     paths
+}
+
+/// Splits per-instruction paths on a canonical block shared between a structured `finally`'s lead,
+/// protected `try` body, and `finally` entry so declarations in each clause keep exact lexical paths.
+fn populate_structured_finally_instruction_paths(
+    regions: &[Region],
+    ssa: &SsaTable,
+    out: &mut RegionPaths,
+) {
+    fn visit(region: &Region, path: &RegionPath, ssa: &SsaTable, out: &mut RegionPaths) {
+        match region {
+            Region::Sequence { regions } => {
+                for (index, part) in regions.iter().enumerate() {
+                    visit(
+                        part,
+                        &child(path, u32::try_from(index).unwrap_or(u32::MAX)),
+                        ssa,
+                        out,
+                    );
+                }
+            }
+            Region::If {
+                then_arm, else_arm, ..
+            }
+            | Region::CompoundIf {
+                then_arm, else_arm, ..
+            } => {
+                visit(then_arm, &child(path, 0), ssa, out);
+                visit(else_arm, &child(path, 1), ssa, out);
+            }
+            Region::Switch { groups, .. } | Region::StringSwitch { groups, .. } => {
+                for (index, group) in groups.iter().enumerate() {
+                    visit(
+                        &group.arm,
+                        &child(path, u32::try_from(index).unwrap_or(u32::MAX)),
+                        ssa,
+                        out,
+                    );
+                }
+            }
+            Region::Loop { body, .. } => {
+                for (index, part) in body.iter().enumerate() {
+                    visit(
+                        part,
+                        &child(path, u32::try_from(index).unwrap_or(u32::MAX)),
+                        ssa,
+                        out,
+                    );
+                }
+            }
+            Region::Try { body, catches, .. } => {
+                visit(body, &child(path, 0), ssa, out);
+                for (index, clause) in catches.iter().enumerate() {
+                    visit(
+                        clause.body(),
+                        &child(path, u32::try_from(index + 1).unwrap_or(u32::MAX)),
+                        ssa,
+                        out,
+                    );
+                }
+            }
+            Region::Guard {
+                plan,
+                body,
+                finally_body,
+                enclosing_catch,
+                ..
+            } => {
+                if let Some(sf) = plan.structured_finally()
+                    && let guard::Shape::Finally { cleanup, .. } = plan.shape()
+                {
+                    let lead = plan.lead();
+                    let body_span = plan.body();
+                    if let Some(block) = ssa.block(&sf.entry) {
+                        for insn in block.instructions() {
+                            let bci = insn.bci();
+                            if lead.0 <= bci && bci < lead.1 {
+                                out.instruction_paths.insert(bci, path.clone());
+                            } else if body_span.0 <= bci && bci < body_span.1 {
+                                out.instruction_paths.insert(bci, child(path, 0));
+                            } else if cleanup.0 <= bci && bci < cleanup.1 {
+                                out.instruction_paths.insert(bci, child(path, 1));
+                            }
+                        }
+                    }
+                    if lead.0 < lead.1
+                        && let Some(lead_block) = plan.owned().iter().find(|b| b.bci() == lead.0)
+                        && let Some(block) = ssa.block(lead_block)
+                    {
+                        for insn in block.instructions() {
+                            let bci = insn.bci();
+                            if lead.0 <= bci && bci < lead.1 {
+                                out.instruction_paths.insert(bci, path.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(frag) = plan.fragmented_shared_finally()
+                    && let guard::Shape::SharedFinally { normal_cleanup, .. } = plan.shape()
+                {
+                    let lead = plan.lead();
+                    if lead.0 < lead.1
+                        && let Some(lead_block) = plan.owned().iter().find(|b| b.bci() == lead.0)
+                        && let Some(block) = ssa.block(lead_block)
+                    {
+                        for insn in block.instructions() {
+                            let bci = insn.bci();
+                            if lead.0 <= bci && bci < lead.1 {
+                                out.instruction_paths.insert(bci, path.clone());
+                            }
+                        }
+                    }
+                    // When the rendered `finally` copy is fused onto the tail of a protected block,
+                    // anchor its instructions at the `Region::Guard` path rather than the inner body.
+                    if let Some(stub) = frag
+                        .try_stubs
+                        .iter()
+                        .chain(frag.catch_stubs.iter())
+                        .find(|stub| !stub.standalone && stub.cleanup_span == *normal_cleanup)
+                        && let Some(block) = ssa.block(&stub.block)
+                    {
+                        for insn in block.instructions() {
+                            let bci = insn.bci();
+                            if normal_cleanup.0 <= bci && bci < normal_cleanup.1 {
+                                out.instruction_paths.insert(bci, path.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(body) = body {
+                    visit(body, &child(path, 0), ssa, out);
+                }
+                if let Some(cleanup) = finally_body {
+                    visit(cleanup, &child(path, 1), ssa, out);
+                }
+                if let Some(clause) = enclosing_catch {
+                    visit(clause.body(), &child(path, 2), ssa, out);
+                }
+            }
+            Region::ShortCircuitValue { tail, .. } => {
+                for part in tail {
+                    visit(part, path, ssa, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (index, region) in regions.iter().enumerate() {
+        visit(
+            region,
+            &child(&[], u32::try_from(index).unwrap_or(u32::MAX)),
+            ssa,
+            out,
+        );
+    }
 }
 
 /// Fills the path of every block one region claims, innermost region first.
@@ -5737,17 +6240,34 @@ pub(crate) fn collect_paths(region: &Region, path: &RegionPath, out: &mut Region
         }
         Region::Guard {
             plan,
-            body: Some(body),
+            body,
             finally_body,
+            enclosing_catch,
             ..
         } => {
-            out.tries.insert(path.clone());
-            if matches!(plan.shape(), guard::Shape::MultiReturnLoopFinally { .. }) {
-                out.multi_return_guards.insert(path.clone());
+            if body.is_some() || finally_body.is_some() || enclosing_catch.is_some() {
+                out.tries.insert(path.clone());
+                if matches!(plan.shape(), guard::Shape::MultiReturnLoopFinally { .. }) {
+                    out.multi_return_guards.insert(path.clone());
+                }
             }
-            collect_paths(body, &child(path, 0), out);
+            if let Some(body) = body {
+                collect_paths(body, &child(path, 0), out);
+            }
             if let Some(cleanup) = finally_body {
                 collect_paths(cleanup, &child(path, 1), out);
+            }
+            if let Some(clause) = enclosing_catch {
+                let clause_path = child(path, 2);
+                out.catch_parameters.insert(
+                    clause_path.clone(),
+                    (clause.parameter(), clause.handler().clone()),
+                );
+                collect_paths(clause.body(), &clause_path, out);
+            } else if let Some(clause) = plan.enclosing() {
+                out.catch_parameters
+                    .insert(path.clone(), (clause.parameter(), clause.handler().clone()));
+                out.inline_guard_catches.insert(path.clone());
             }
         }
         Region::Sequence { regions } => {
@@ -5763,10 +6283,10 @@ pub(crate) fn collect_paths(region: &Region, path: &RegionPath, out: &mut Region
         | Region::TwoExitReturn { .. }
         | Region::SharedTailEarlyReturn { .. }
         | Region::Fallback { .. }
-        | Region::Guard { body: None, .. }
         | Region::LoopBreak { .. }
         | Region::LoopContinue { .. }
         | Region::SwitchBreak { .. }
+        | Region::GuardedTypeSwitch { .. }
         | Region::EntrySplitLoop { .. } => {}
         // A composed continuation is this region's own statement sequence, so its blocks stand
         // at the same lexical path: the declaration the store consumer anchors and the reads the
@@ -5850,7 +6370,7 @@ pub(crate) fn dead_uncovered_quote(
 /// The blocks a region writes the statements of, as opposed to the ones its nested regions own.
 pub(crate) fn own_blocks(region: &Region) -> Vec<CanonicalBlockId> {
     match region {
-        Region::Straight { blocks } => blocks.clone(),
+        Region::Straight { blocks } | Region::GuardedTypeSwitch { blocks, .. } => blocks.clone(),
         Region::Sequence { .. } => Vec::new(),
         Region::If { prefix, branch, .. } => {
             let mut blocks = prefix.clone();
@@ -5990,13 +6510,19 @@ pub(crate) fn unaccounted_region_bcis(region: &Region) -> Vec<u32> {
             }
         }
         Region::Guard {
-            body: Some(body),
+            body,
             finally_body,
+            enclosing_catch,
             ..
         } => {
-            bcis.extend(unaccounted_region_bcis(body));
+            if let Some(body) = body {
+                bcis.extend(unaccounted_region_bcis(body));
+            }
             if let Some(cleanup) = finally_body {
                 bcis.extend(unaccounted_region_bcis(cleanup));
+            }
+            if let Some(clause) = enclosing_catch {
+                bcis.extend(unaccounted_region_bcis(clause.body()));
             }
         }
         Region::Fallback { reason, .. } => bcis.extend_from_slice(reason.unaccounted()),
@@ -6007,10 +6533,10 @@ pub(crate) fn unaccounted_region_bcis(region: &Region) -> Vec<u32> {
         }
         Region::TwoExitReturn { .. } | Region::SharedTailEarlyReturn { .. } => {}
         Region::Straight { .. }
-        | Region::Guard { body: None, .. }
         | Region::LoopBreak { .. }
         | Region::LoopContinue { .. }
         | Region::SwitchBreak { .. }
+        | Region::GuardedTypeSwitch { .. }
         | Region::EntrySplitLoop { .. } => {}
     }
     bcis

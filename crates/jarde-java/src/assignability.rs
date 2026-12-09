@@ -64,12 +64,11 @@ pub(crate) fn reference_constraints(
                         | Operation::ArrayElementLoad { .. }
                         | Operation::ArrayStore { .. }
                 )
-            ) {
-                if let Some((_, array)) = stack.first() {
-                    for origin in bounds.local_sources(*array, budget)? {
-                        budget.charge(CountedBudgetDimension::IrItems, 1)?;
-                        array_uses.insert(origin);
-                    }
+            ) && let Some((_, array)) = stack.first()
+            {
+                for origin in bounds.local_sources(*array, budget)? {
+                    budget.charge(CountedBudgetDimension::IrItems, 1)?;
+                    array_uses.insert(origin);
                 }
             }
             let mut require = |ordinal: usize, ty: crate::ast::Type| {
@@ -82,10 +81,10 @@ pub(crate) fn reference_constraints(
             match operations.get(bci) {
                 Some(Operation::Invoke(target)) => {
                     let receiver = usize::from(target.kind() != InvokeKind::Static);
-                    if matches!(target.kind(), InvokeKind::Virtual | InvokeKind::Interface) {
-                        if let Some(owner) = crate::build::spell_class_operand(target.raw_owner()) {
-                            require(0, crate::ast::Type::Reference(owner));
-                        }
+                    if matches!(target.kind(), InvokeKind::Virtual | InvokeKind::Interface)
+                        && let Some(owner) = crate::build::spell_class_operand(target.raw_owner())
+                    {
+                        require(0, crate::ast::Type::Reference(owner));
                     }
                     if let Ok(facts) = jarde_reader::classfile::descriptor_facts(
                         &target.raw_descriptor().0,
@@ -137,19 +136,16 @@ pub(crate) fn reference_constraints(
                     descriptor,
                     ..
                 }) => {
-                    if !is_static {
-                        if let Some(owner) = crate::names::source_class_name(owner) {
-                            require(0, crate::ast::Type::Reference(owner));
-                        }
+                    if !is_static && let Some(owner) = crate::names::source_class_name(owner) {
+                        require(0, crate::ast::Type::Reference(owner));
                     }
-                    if *access == FieldAccess::Write {
-                        if let Some(ty) =
+                    if *access == FieldAccess::Write
+                        && let Some(ty) =
                             crate::source_proof::generic_call_reference_type_from_descriptor(
                                 &descriptor.0,
                             )
-                        {
-                            require(usize::from(!is_static), ty);
-                        }
+                    {
+                        require(usize::from(!is_static), ty);
                     }
                 }
                 Some(Operation::Store { slot }) if stack.len() == 1 => {
@@ -191,10 +187,40 @@ pub(crate) fn reference_constraints(
             requirements.entry((slot, load)).or_default().insert(target);
         }
     }
-    // A copy can constrain both ends. The queue contains physical slots only once at a time;
-    // each successful insertion is charged before allocating the new domain cell.
-    let mut adjacent = BTreeMap::<u16, BTreeSet<usize>>::new();
+    // A copy can constrain both ends. Partition slots into undirected connected components and
+    // verify potential consistency (`p[from] == p[to] + proj`) before choosing exact bidirectional
+    // closure vs. bounded 3-phase propagation for inconsistent (nonzero-cycle) components.
     let copies: Vec<_> = copies.into_iter().collect();
+    propagate_copy_domains(&copies, &mut domains, budget)?;
+    Ok(ReferenceConstraints {
+        bounds,
+        domains,
+        requirements,
+        consumers,
+        stores,
+        array_uses,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ComponentConsistency {
+    Consistent,
+    Inconsistent,
+}
+
+fn strip_array_dimensions(mut name: &str, projection: u8) -> Option<&str> {
+    for _ in 0..projection {
+        name = name.strip_suffix("[]")?;
+    }
+    Some(name)
+}
+
+fn propagate_copy_domains(
+    copies: &[(u16, u32, u8, u16, u32)],
+    domains: &mut BTreeMap<u16, BTreeSet<String>>,
+    budget: &mut Budget,
+) -> Result<()> {
+    let mut adjacent = BTreeMap::<u16, BTreeSet<usize>>::new();
     for (index, (source, _, _, target, _)) in copies.iter().enumerate() {
         budget.poll()?;
         budget.charge(CountedBudgetDimension::IrEdges, 2)?;
@@ -202,8 +228,158 @@ pub(crate) fn reference_constraints(
         adjacent.entry(*target).or_default().insert(index);
     }
     budget.charge(CountedBudgetDimension::IrItems, domains.len() as u64 * 2)?;
-    let mut queue: VecDeque<_> = domains.keys().copied().collect();
-    let mut queued: BTreeSet<_> = domains.keys().copied().collect();
+
+    let mut visited = BTreeSet::new();
+    for &root in adjacent.keys() {
+        budget.poll()?;
+        budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+        if !visited.insert(root) {
+            continue;
+        }
+        // Step 1: Partition undirected connected component and verify potential consistency.
+        // Every edge `(from, _, proj, to, _)` constrains `p[from] == p[to] + proj`.
+        let mut component_slots = BTreeSet::new();
+        let mut component_edges = BTreeSet::new();
+        let mut potential = BTreeMap::<u16, i64>::new();
+        budget.charge(CountedBudgetDimension::IrItems, 1)?;
+        potential.insert(root, 0);
+        let mut bfs = VecDeque::from([root]);
+        let mut consistency = ComponentConsistency::Consistent;
+
+        while let Some(slot) = bfs.pop_front() {
+            budget.poll()?;
+            budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+            component_slots.insert(slot);
+            let slot_potential = potential[&slot];
+            for &edge_idx in adjacent.get(&slot).into_iter().flatten() {
+                budget.poll()?;
+                budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                component_edges.insert(edge_idx);
+                let (from, _, projection, to, _) = copies[edge_idx];
+                let proj = i64::from(projection);
+                let (neighbor, expected_potential) = if from == slot {
+                    (to, slot_potential - proj)
+                } else {
+                    (from, slot_potential + proj)
+                };
+                match potential.get(&neighbor) {
+                    Some(&existing) => {
+                        if existing != expected_potential {
+                            consistency = ComponentConsistency::Inconsistent;
+                        }
+                    }
+                    None => {
+                        budget.charge(CountedBudgetDimension::IrItems, 1)?;
+                        potential.insert(neighbor, expected_potential);
+                        visited.insert(neighbor);
+                        bfs.push_back(neighbor);
+                    }
+                }
+            }
+        }
+
+        match consistency {
+            ComponentConsistency::Consistent => {
+                // Step 2A: All undirected cycles have net weight 0, so `rank(slot) - p[slot]`
+                // is invariant and full bidirectional propagation is exact and terminating.
+                propagate_component_bidirectional(
+                    &component_slots,
+                    &adjacent,
+                    copies,
+                    domains,
+                    budget,
+                )?;
+            }
+            ComponentConsistency::Inconsistent => {
+                // Step 2B: Nonzero-weight undirected cycle (e.g. slot reuse with both array and
+                // element copies). Run 3 bounded monotone phases so array ranks cannot diverge.
+                // Phase 1: rank-non-increasing closure (proj == 0 bidirectional, proj > 0 forward).
+                propagate_component_non_increasing(
+                    &component_slots,
+                    &adjacent,
+                    copies,
+                    domains,
+                    budget,
+                )?;
+
+                // Phase 2: single-hop backward lift from the frozen Phase-1 snapshot.
+                let mut lifted_targets = BTreeSet::new();
+                for &edge_idx in &component_edges {
+                    budget.poll()?;
+                    budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                    let (_, _, projection, to, _) = copies[edge_idx];
+                    if projection > 0 {
+                        lifted_targets.insert(to);
+                    }
+                }
+                let mut phase1_snapshot = BTreeMap::<u16, BTreeSet<String>>::new();
+                for slot in lifted_targets {
+                    budget.poll()?;
+                    budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                    if let Some(set) = domains.get(&slot) {
+                        budget.charge(CountedBudgetDimension::AnalysisSteps, set.len() as u64)?;
+                        phase1_snapshot.insert(slot, set.clone());
+                    }
+                }
+                for &edge_idx in &component_edges {
+                    budget.poll()?;
+                    budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                    let (from, _, projection, to, _) = copies[edge_idx];
+                    if projection == 0 {
+                        continue;
+                    }
+                    let Some(target_domain) = phase1_snapshot.get(&to) else {
+                        continue;
+                    };
+                    let suffixes = "[]".repeat(usize::from(projection));
+                    for name in target_domain {
+                        budget.poll()?;
+                        budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                        if crate::names::peel_array_brackets(name).1 + usize::from(projection) > 255
+                        {
+                            continue;
+                        }
+                        let candidate = format!("{name}{suffixes}");
+                        let domain = domains.entry(from).or_default();
+                        if !domain.contains(&candidate) {
+                            budget.charge(CountedBudgetDimension::IrItems, 1)?;
+                            domain.insert(candidate);
+                        }
+                    }
+                }
+
+                // Phase 3: rank-non-increasing closure so Phase-2 lifts propagate along
+                // proj == 0 fan-outs and downstream forward peels without re-entering lifts.
+                propagate_component_non_increasing(
+                    &component_slots,
+                    &adjacent,
+                    copies,
+                    domains,
+                    budget,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn propagate_component_bidirectional(
+    component_slots: &BTreeSet<u16>,
+    adjacent: &BTreeMap<u16, BTreeSet<usize>>,
+    copies: &[(u16, u32, u8, u16, u32)],
+    domains: &mut BTreeMap<u16, BTreeSet<String>>,
+    budget: &mut Budget,
+) -> Result<()> {
+    let mut queue = VecDeque::new();
+    let mut queued = BTreeSet::new();
+    for &slot in component_slots {
+        budget.poll()?;
+        budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+        if domains.get(&slot).is_some_and(|set| !set.is_empty()) {
+            queue.push_back(slot);
+            queued.insert(slot);
+        }
+    }
     while let Some(slot) = queue.pop_front() {
         queued.remove(&slot);
         budget.poll()?;
@@ -215,37 +391,87 @@ pub(crate) fn reference_constraints(
             budget.poll()?;
             budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
             let (from, _, projection, to, _) = &copies[*index];
+            let suffixes = (*from != slot).then(|| "[]".repeat(usize::from(*projection)));
             for name in &source {
                 budget.poll()?;
                 budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
-                let (destination, candidate) = if *from == slot {
-                    let mut candidate = name.as_str();
-                    let mut valid = true;
-                    for _ in 0..*projection {
-                        if let Some(component) = candidate.strip_suffix("[]") {
-                            candidate = component;
-                        } else {
-                            valid = false;
-                            break;
+                if *from == slot {
+                    let Some(candidate) = strip_array_dimensions(name.as_str(), *projection) else {
+                        continue;
+                    };
+                    let domain = domains.entry(*to).or_default();
+                    if !domain.contains(candidate) {
+                        budget.charge(CountedBudgetDimension::IrItems, 1)?;
+                        domain.insert(candidate.to_owned());
+                        if queued.insert(*to) {
+                            queue.push_back(*to);
                         }
                     }
-                    if !valid {
-                        continue;
-                    }
-                    (*to, candidate.to_owned())
                 } else {
-                    if name.matches("[]").count() + usize::from(*projection) > 255 {
+                    if crate::names::peel_array_brackets(name).1 + usize::from(*projection) > 255 {
                         continue;
                     }
-                    (
-                        *from,
-                        format!("{name}{}", "[]".repeat(usize::from(*projection))),
-                    )
+                    let candidate = format!("{name}{}", suffixes.as_deref().unwrap_or_default());
+                    let domain = domains.entry(*from).or_default();
+                    if !domain.contains(&candidate) {
+                        budget.charge(CountedBudgetDimension::IrItems, 1)?;
+                        domain.insert(candidate);
+                        if queued.insert(*from) {
+                            queue.push_back(*from);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn propagate_component_non_increasing(
+    component_slots: &BTreeSet<u16>,
+    adjacent: &BTreeMap<u16, BTreeSet<usize>>,
+    copies: &[(u16, u32, u8, u16, u32)],
+    domains: &mut BTreeMap<u16, BTreeSet<String>>,
+    budget: &mut Budget,
+) -> Result<()> {
+    let mut queue = VecDeque::new();
+    let mut queued = BTreeSet::new();
+    for &slot in component_slots {
+        budget.poll()?;
+        budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+        if domains.get(&slot).is_some_and(|set| !set.is_empty()) {
+            queue.push_back(slot);
+            queued.insert(slot);
+        }
+    }
+    while let Some(slot) = queue.pop_front() {
+        queued.remove(&slot);
+        budget.poll()?;
+        budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+        let count = domains.get(&slot).map_or(0, BTreeSet::len);
+        budget.charge(CountedBudgetDimension::AnalysisSteps, count as u64)?;
+        let source = domains.get(&slot).cloned().unwrap_or_default();
+        for index in adjacent.get(&slot).into_iter().flatten() {
+            budget.poll()?;
+            budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+            let (from, _, projection, to, _) = &copies[*index];
+            let destination = if *from == slot {
+                *to
+            } else if *projection == 0 {
+                *from
+            } else {
+                continue;
+            };
+            for name in &source {
+                budget.poll()?;
+                budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                let Some(candidate) = strip_array_dimensions(name.as_str(), *projection) else {
+                    continue;
                 };
                 let domain = domains.entry(destination).or_default();
-                if !domain.contains(&candidate) {
+                if !domain.contains(candidate) {
                     budget.charge(CountedBudgetDimension::IrItems, 1)?;
-                    domain.insert(candidate);
+                    domain.insert(candidate.to_owned());
                     if queued.insert(destination) {
                         queue.push_back(destination);
                     }
@@ -253,14 +479,7 @@ pub(crate) fn reference_constraints(
             }
         }
     }
-    Ok(ReferenceConstraints {
-        bounds,
-        domains,
-        requirements,
-        consumers,
-        stores,
-        array_uses,
-    })
+    Ok(())
 }
 
 /// Complete reference producer bounds for this SSA table. Types are interned once; propagation
@@ -324,31 +543,64 @@ impl ReferenceBounds {
         value: ValueId,
         budget: &mut Budget,
     ) -> Result<BTreeSet<(u16, u32, u8)>> {
-        let mut pending = vec![(value, 0_u8)];
-        let mut seen = BTreeSet::new();
-        let mut result = BTreeSet::new();
-        while let Some((value, projection)) = pending.pop() {
-            budget.poll()?;
-            budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
-            if !seen.insert((value, projection)) {
-                continue;
+        collect_local_sources(value, &self.reads, &self.flows, budget)
+    }
+}
+
+fn collect_local_sources<V: Copy + Ord>(
+    start: V,
+    reads: &BTreeMap<V, (u16, u32)>,
+    flows: &BTreeMap<V, Vec<(V, u8)>>,
+    budget: &mut Budget,
+) -> Result<BTreeSet<(u16, u32, u8)>> {
+    enum Frame<V> {
+        Enter(V, u8),
+        Exit(V),
+    }
+
+    let mut pending = vec![Frame::Enter(start, 0_u8)];
+    let mut active_path = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut result = BTreeSet::new();
+    while let Some(frame) = pending.pop() {
+        match frame {
+            Frame::Exit(value) => {
+                active_path.remove(&value);
             }
-            if let Some((slot, at)) = self.reads.get(&value) {
-                result.insert((*slot, *at, projection));
-                continue;
-            }
-            for (parent, peel) in self.flows.get(&value).into_iter().flatten() {
+            Frame::Enter(value, projection) => {
                 budget.poll()?;
                 budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
-                // An array has at most 255 dimensions. A cycle requiring more cannot describe
-                // a source reference-array type; it provides no additional load origin.
-                if let Some(projection) = projection.checked_add(*peel) {
-                    pending.push((*parent, projection));
+                // Cut back-edges on the active DFS path so positive-weight cycles on the
+                // operand stack terminate immediately instead of spinning to 255, while `seen`
+                // keeps diamond phi chains strictly polynomial.
+                if active_path.contains(&value) || !seen.insert((value, projection)) {
+                    continue;
+                }
+                if let Some((slot, at)) = reads.get(&value) {
+                    result.insert((*slot, *at, projection));
+                    continue;
+                }
+                let Some(parents) = flows.get(&value) else {
+                    continue;
+                };
+                if parents.is_empty() {
+                    continue;
+                }
+                active_path.insert(value);
+                pending.push(Frame::Exit(value));
+                for (parent, peel) in parents {
+                    budget.poll()?;
+                    budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                    // An array has at most 255 dimensions. A cycle requiring more cannot describe
+                    // a source reference-array type; it provides no additional load origin.
+                    if let Some(projection) = projection.checked_add(*peel) {
+                        pending.push(Frame::Enter(*parent, projection));
+                    }
                 }
             }
         }
-        Ok(result)
     }
+    Ok(result)
 }
 
 /// Solve copies and reference phis with a bounded work queue. Every incoming dependency is
@@ -543,21 +795,20 @@ pub(crate) fn reference_bounds(
                     _ => {}
                 }
             }
-        } else if let Definition::Phi { .. } = value.def() {
-            if parents.is_empty() {
-                if let Some(phi) = phis.get(&id) {
-                    for input in phi.inputs() {
-                        budget.poll()?;
-                        budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
-                        parents.push((
-                            match input {
-                                PhiInput::Value(source) => *source,
-                                PhiInput::Itself => id,
-                            },
-                            0,
-                        ));
-                    }
-                }
+        } else if let Definition::Phi { .. } = value.def()
+            && parents.is_empty()
+            && let Some(phi) = phis.get(&id)
+        {
+            for input in phi.inputs() {
+                budget.poll()?;
+                budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
+                parents.push((
+                    match input {
+                        PhiInput::Value(source) => *source,
+                        PhiInput::Itself => id,
+                    },
+                    0,
+                ));
             }
         }
         if let Definition::Instruction { block, bci } = value.def()
@@ -1419,15 +1670,144 @@ pub(crate) fn platform_interface_argument_widens(
 // Each node is consulted only after the environment establishes clean absence.
 const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
     (
+        "java/io/BufferedInputStream",
+        &["java/io/FilterInputStream"],
+    ),
+    (
+        "java/io/BufferedOutputStream",
+        &["java/io/FilterOutputStream"],
+    ),
+    ("java/io/BufferedReader", &["java/io/Reader"]),
+    ("java/io/BufferedWriter", &["java/io/Writer"]),
+    ("java/io/ByteArrayInputStream", &["java/io/InputStream"]),
+    ("java/io/ByteArrayOutputStream", &["java/io/OutputStream"]),
+    ("java/io/CharArrayReader", &["java/io/Reader"]),
+    ("java/io/CharArrayWriter", &["java/io/Writer"]),
+    ("java/io/CharConversionException", &["java/io/IOException"]),
+    (
         "java/io/Closeable",
         &["java/lang/Object", "java/lang/AutoCloseable"],
     ),
+    ("java/io/DataInput", &["java/lang/Object"]),
+    (
+        "java/io/DataInputStream",
+        &["java/io/FilterInputStream", "java/io/DataInput"],
+    ),
+    ("java/io/DataOutput", &["java/lang/Object"]),
+    (
+        "java/io/DataOutputStream",
+        &["java/io/FilterOutputStream", "java/io/DataOutput"],
+    ),
+    ("java/io/EOFException", &["java/io/IOException"]),
+    (
+        "java/io/Externalizable",
+        &["java/lang/Object", "java/io/Serializable"],
+    ),
+    (
+        "java/io/File",
+        &[
+            "java/lang/Object",
+            "java/io/Serializable",
+            "java/lang/Comparable",
+        ],
+    ),
     ("java/io/FileInputStream", &["java/io/InputStream"]),
+    ("java/io/FileNotFoundException", &["java/io/IOException"]),
+    ("java/io/FileOutputStream", &["java/io/OutputStream"]),
+    ("java/io/FileReader", &["java/io/InputStreamReader"]),
+    ("java/io/FileWriter", &["java/io/OutputStreamWriter"]),
+    ("java/io/FilterInputStream", &["java/io/InputStream"]),
+    ("java/io/FilterOutputStream", &["java/io/OutputStream"]),
+    ("java/io/FilterReader", &["java/io/Reader"]),
+    ("java/io/FilterWriter", &["java/io/Writer"]),
+    ("java/io/Flushable", &["java/lang/Object"]),
+    ("java/io/IOError", &["java/lang/Error"]),
+    ("java/io/IOException", &["java/lang/Exception"]),
     (
         "java/io/InputStream",
         &["java/lang/Object", "java/io/Closeable"],
     ),
     ("java/io/InputStreamReader", &["java/io/Reader"]),
+    ("java/io/InterruptedIOException", &["java/io/IOException"]),
+    (
+        "java/io/InvalidClassException",
+        &["java/io/ObjectStreamException"],
+    ),
+    (
+        "java/io/InvalidObjectException",
+        &["java/io/ObjectStreamException"],
+    ),
+    ("java/io/LineNumberReader", &["java/io/BufferedReader"]),
+    (
+        "java/io/NotSerializableException",
+        &["java/io/ObjectStreamException"],
+    ),
+    (
+        "java/io/ObjectInput",
+        &[
+            "java/lang/Object",
+            "java/io/DataInput",
+            "java/lang/AutoCloseable",
+        ],
+    ),
+    (
+        "java/io/ObjectInputStream",
+        &[
+            "java/io/InputStream",
+            "java/io/ObjectInput",
+            "java/io/ObjectStreamConstants",
+        ],
+    ),
+    (
+        "java/io/ObjectOutput",
+        &[
+            "java/lang/Object",
+            "java/io/DataOutput",
+            "java/lang/AutoCloseable",
+        ],
+    ),
+    (
+        "java/io/ObjectOutputStream",
+        &[
+            "java/io/OutputStream",
+            "java/io/ObjectOutput",
+            "java/io/ObjectStreamConstants",
+        ],
+    ),
+    ("java/io/ObjectStreamConstants", &["java/lang/Object"]),
+    ("java/io/ObjectStreamException", &["java/io/IOException"]),
+    (
+        "java/io/OutputStream",
+        &["java/lang/Object", "java/io/Closeable", "java/io/Flushable"],
+    ),
+    ("java/io/OutputStreamWriter", &["java/io/Writer"]),
+    ("java/io/PipedInputStream", &["java/io/InputStream"]),
+    ("java/io/PipedOutputStream", &["java/io/OutputStream"]),
+    ("java/io/PipedReader", &["java/io/Reader"]),
+    ("java/io/PipedWriter", &["java/io/Writer"]),
+    (
+        "java/io/PrintStream",
+        &[
+            "java/io/FilterOutputStream",
+            "java/lang/Appendable",
+            "java/io/Closeable",
+        ],
+    ),
+    ("java/io/PrintWriter", &["java/io/Writer"]),
+    (
+        "java/io/PushbackInputStream",
+        &["java/io/FilterInputStream"],
+    ),
+    ("java/io/PushbackReader", &["java/io/FilterReader"]),
+    (
+        "java/io/RandomAccessFile",
+        &[
+            "java/lang/Object",
+            "java/io/DataOutput",
+            "java/io/DataInput",
+            "java/io/Closeable",
+        ],
+    ),
     (
         "java/io/Reader",
         &[
@@ -1436,7 +1816,33 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
             "java/io/Closeable",
         ],
     ),
+    ("java/io/SequenceInputStream", &["java/io/InputStream"]),
     ("java/io/Serializable", &["java/lang/Object"]),
+    (
+        "java/io/StreamCorruptedException",
+        &["java/io/ObjectStreamException"],
+    ),
+    ("java/io/StringReader", &["java/io/Reader"]),
+    ("java/io/StringWriter", &["java/io/Writer"]),
+    ("java/io/SyncFailedException", &["java/io/IOException"]),
+    ("java/io/UTFDataFormatException", &["java/io/IOException"]),
+    (
+        "java/io/UncheckedIOException",
+        &["java/lang/RuntimeException"],
+    ),
+    (
+        "java/io/UnsupportedEncodingException",
+        &["java/io/IOException"],
+    ),
+    (
+        "java/io/Writer",
+        &[
+            "java/lang/Object",
+            "java/lang/Appendable",
+            "java/io/Closeable",
+            "java/io/Flushable",
+        ],
+    ),
     (
         "java/lang/AbstractMethodError",
         &["java/lang/IncompatibleClassChangeError"],
@@ -1490,6 +1896,16 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "java/lang/Class",
+        &[
+            "java/lang/Object",
+            "java/io/Serializable",
+            "java/lang/reflect/GenericDeclaration",
+            "java/lang/reflect/Type",
+            "java/lang/reflect/AnnotatedElement",
+        ],
+    ),
+    (
         "java/lang/ClassCastException",
         &["java/lang/RuntimeException"],
     ),
@@ -1539,6 +1955,10 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         &["java/lang/IncompatibleClassChangeError"],
     ),
     (
+        "java/lang/IllegalAccessException",
+        &["java/lang/ReflectiveOperationException"],
+    ),
+    (
         "java/lang/IllegalArgumentException",
         &["java/lang/RuntimeException"],
     ),
@@ -1565,6 +1985,10 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
     (
         "java/lang/InstantiationError",
         &["java/lang/IncompatibleClassChangeError"],
+    ),
+    (
+        "java/lang/InstantiationException",
+        &["java/lang/ReflectiveOperationException"],
     ),
     (
         "java/lang/Integer",
@@ -1594,8 +2018,16 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         &["java/lang/IncompatibleClassChangeError"],
     ),
     (
+        "java/lang/NoSuchFieldException",
+        &["java/lang/ReflectiveOperationException"],
+    ),
+    (
         "java/lang/NoSuchMethodError",
         &["java/lang/IncompatibleClassChangeError"],
+    ),
+    (
+        "java/lang/NoSuchMethodException",
+        &["java/lang/ReflectiveOperationException"],
     ),
     (
         "java/lang/NullPointerException",
@@ -1662,6 +2094,10 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         "java/lang/StringIndexOutOfBoundsException",
         &["java/lang/IndexOutOfBoundsException"],
     ),
+    (
+        "java/lang/Thread",
+        &["java/lang/Object", "java/lang/Runnable"],
+    ),
     ("java/lang/ThreadDeath", &["java/lang/Error"]),
     (
         "java/lang/Throwable",
@@ -1682,11 +2118,89 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
     ),
     ("java/lang/VerifyError", &["java/lang/LinkageError"]),
     ("java/lang/VirtualMachineError", &["java/lang/Error"]),
+    ("java/lang/reflect/AnnotatedElement", &["java/lang/Object"]),
+    (
+        "java/lang/reflect/GenericDeclaration",
+        &["java/lang/Object", "java/lang/reflect/AnnotatedElement"],
+    ),
+    (
+        "java/lang/reflect/InvocationTargetException",
+        &["java/lang/ReflectiveOperationException"],
+    ),
+    (
+        "java/lang/reflect/MalformedParameterizedTypeException",
+        &["java/lang/RuntimeException"],
+    ),
+    ("java/lang/reflect/Type", &["java/lang/Object"]),
+    (
+        "java/lang/reflect/UndeclaredThrowableException",
+        &["java/lang/RuntimeException"],
+    ),
     (
         "java/math/BigDecimal",
         &["java/lang/Number", "java/lang/Comparable"],
     ),
+    (
+        "java/math/BigInteger",
+        &["java/lang/Number", "java/lang/Comparable"],
+    ),
+    ("java/net/BindException", &["java/net/SocketException"]),
+    ("java/net/ConnectException", &["java/net/SocketException"]),
+    ("java/net/HttpURLConnection", &["java/net/URLConnection"]),
+    ("java/net/Inet4Address", &["java/net/InetAddress"]),
+    ("java/net/Inet6Address", &["java/net/InetAddress"]),
+    (
+        "java/net/InetAddress",
+        &["java/lang/Object", "java/io/Serializable"],
+    ),
+    ("java/net/MalformedURLException", &["java/io/IOException"]),
+    (
+        "java/net/NoRouteToHostException",
+        &["java/net/SocketException"],
+    ),
+    ("java/net/ProtocolException", &["java/io/IOException"]),
+    (
+        "java/net/ServerSocket",
+        &["java/lang/Object", "java/io/Closeable"],
+    ),
+    (
+        "java/net/Socket",
+        &["java/lang/Object", "java/io/Closeable"],
+    ),
+    ("java/net/SocketException", &["java/io/IOException"]),
+    (
+        "java/net/SocketTimeoutException",
+        &["java/io/InterruptedIOException"],
+    ),
+    (
+        "java/net/URI",
+        &[
+            "java/lang/Object",
+            "java/lang/Comparable",
+            "java/io/Serializable",
+        ],
+    ),
+    ("java/net/URISyntaxException", &["java/lang/Exception"]),
+    (
+        "java/net/URL",
+        &["java/lang/Object", "java/io/Serializable"],
+    ),
+    ("java/net/URLConnection", &["java/lang/Object"]),
+    ("java/net/UnknownHostException", &["java/io/IOException"]),
+    ("java/net/UnknownServiceException", &["java/io/IOException"]),
     ("java/nio/Buffer", &["java/lang/Object"]),
+    (
+        "java/nio/BufferOverflowException",
+        &["java/lang/RuntimeException"],
+    ),
+    (
+        "java/nio/BufferUnderflowException",
+        &["java/lang/RuntimeException"],
+    ),
+    (
+        "java/nio/ByteBuffer",
+        &["java/nio/Buffer", "java/lang/Comparable"],
+    ),
     (
         "java/nio/CharBuffer",
         &[
@@ -1695,6 +2209,186 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
             "java/lang/Appendable",
             "java/lang/CharSequence",
             "java/lang/Readable",
+        ],
+    ),
+    (
+        "java/nio/DoubleBuffer",
+        &["java/nio/Buffer", "java/lang/Comparable"],
+    ),
+    (
+        "java/nio/FloatBuffer",
+        &["java/nio/Buffer", "java/lang/Comparable"],
+    ),
+    (
+        "java/nio/IntBuffer",
+        &["java/nio/Buffer", "java/lang/Comparable"],
+    ),
+    (
+        "java/nio/LongBuffer",
+        &["java/nio/Buffer", "java/lang/Comparable"],
+    ),
+    ("java/nio/MappedByteBuffer", &["java/nio/ByteBuffer"]),
+    (
+        "java/nio/ShortBuffer",
+        &["java/nio/Buffer", "java/lang/Comparable"],
+    ),
+    (
+        "java/nio/channels/ByteChannel",
+        &[
+            "java/lang/Object",
+            "java/nio/channels/ReadableByteChannel",
+            "java/nio/channels/WritableByteChannel",
+        ],
+    ),
+    (
+        "java/nio/channels/Channel",
+        &["java/lang/Object", "java/io/Closeable"],
+    ),
+    (
+        "java/nio/channels/ClosedChannelException",
+        &["java/io/IOException"],
+    ),
+    (
+        "java/nio/channels/FileChannel",
+        &[
+            "java/nio/channels/spi/AbstractInterruptibleChannel",
+            "java/nio/channels/SeekableByteChannel",
+            "java/nio/channels/GatheringByteChannel",
+            "java/nio/channels/ScatteringByteChannel",
+        ],
+    ),
+    (
+        "java/nio/channels/GatheringByteChannel",
+        &["java/lang/Object", "java/nio/channels/WritableByteChannel"],
+    ),
+    (
+        "java/nio/channels/InterruptibleChannel",
+        &["java/lang/Object", "java/nio/channels/Channel"],
+    ),
+    (
+        "java/nio/channels/ReadableByteChannel",
+        &["java/lang/Object", "java/nio/channels/Channel"],
+    ),
+    (
+        "java/nio/channels/ScatteringByteChannel",
+        &["java/lang/Object", "java/nio/channels/ReadableByteChannel"],
+    ),
+    (
+        "java/nio/channels/SeekableByteChannel",
+        &["java/lang/Object", "java/nio/channels/ByteChannel"],
+    ),
+    (
+        "java/nio/channels/WritableByteChannel",
+        &["java/lang/Object", "java/nio/channels/Channel"],
+    ),
+    (
+        "java/nio/channels/spi/AbstractInterruptibleChannel",
+        &[
+            "java/lang/Object",
+            "java/nio/channels/Channel",
+            "java/nio/channels/InterruptibleChannel",
+        ],
+    ),
+    (
+        "java/nio/charset/CharacterCodingException",
+        &["java/io/IOException"],
+    ),
+    (
+        "java/nio/charset/MalformedInputException",
+        &["java/nio/charset/CharacterCodingException"],
+    ),
+    (
+        "java/nio/charset/UnmappableCharacterException",
+        &["java/nio/charset/CharacterCodingException"],
+    ),
+    (
+        "java/nio/charset/UnsupportedCharsetException",
+        &["java/lang/IllegalArgumentException"],
+    ),
+    (
+        "java/nio/file/AccessDeniedException",
+        &["java/nio/file/FileSystemException"],
+    ),
+    (
+        "java/nio/file/DirectoryNotEmptyException",
+        &["java/nio/file/FileSystemException"],
+    ),
+    (
+        "java/nio/file/FileAlreadyExistsException",
+        &["java/nio/file/FileSystemException"],
+    ),
+    (
+        "java/nio/file/FileSystemException",
+        &["java/io/IOException"],
+    ),
+    (
+        "java/nio/file/InvalidPathException",
+        &["java/lang/IllegalArgumentException"],
+    ),
+    (
+        "java/nio/file/NoSuchFileException",
+        &["java/nio/file/FileSystemException"],
+    ),
+    (
+        "java/nio/file/NotDirectoryException",
+        &["java/nio/file/FileSystemException"],
+    ),
+    (
+        "java/nio/file/Path",
+        &[
+            "java/lang/Object",
+            "java/lang/Comparable",
+            "java/lang/Iterable",
+            "java/nio/file/Watchable",
+        ],
+    ),
+    ("java/nio/file/Watchable", &["java/lang/Object"]),
+    (
+        "java/security/GeneralSecurityException",
+        &["java/lang/Exception"],
+    ),
+    (
+        "java/security/InvalidKeyException",
+        &["java/security/KeyException"],
+    ),
+    (
+        "java/security/KeyException",
+        &["java/security/GeneralSecurityException"],
+    ),
+    (
+        "java/security/NoSuchAlgorithmException",
+        &["java/security/GeneralSecurityException"],
+    ),
+    (
+        "java/security/SignatureException",
+        &["java/security/GeneralSecurityException"],
+    ),
+    (
+        "java/security/cert/CertificateException",
+        &["java/security/GeneralSecurityException"],
+    ),
+    ("java/sql/BatchUpdateException", &["java/sql/SQLException"]),
+    (
+        "java/sql/SQLException",
+        &["java/lang/Exception", "java/lang/Iterable"],
+    ),
+    (
+        "java/sql/SQLNonTransientException",
+        &["java/sql/SQLException"],
+    ),
+    (
+        "java/sql/SQLTimeoutException",
+        &["java/sql/SQLTransientException"],
+    ),
+    ("java/sql/SQLTransientException", &["java/sql/SQLException"]),
+    ("java/text/ParseException", &["java/lang/Exception"]),
+    (
+        "java/time/Duration",
+        &[
+            "java/lang/Object",
+            "java/time/temporal/TemporalAmount",
+            "java/lang/Comparable",
+            "java/io/Serializable",
         ],
     ),
     (
@@ -1758,6 +2452,28 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "java/time/Period",
+        &[
+            "java/lang/Object",
+            "java/time/chrono/ChronoPeriod",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/time/ZoneId",
+        &["java/lang/Object", "java/io/Serializable"],
+    ),
+    (
+        "java/time/ZoneOffset",
+        &[
+            "java/time/ZoneId",
+            "java/time/temporal/TemporalAccessor",
+            "java/time/temporal/TemporalAdjuster",
+            "java/lang/Comparable",
+            "java/io/Serializable",
+        ],
+    ),
+    (
         "java/time/ZonedDateTime",
         &[
             "java/lang/Object",
@@ -1785,6 +2501,10 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "java/time/chrono/ChronoPeriod",
+        &["java/lang/Object", "java/time/temporal/TemporalAmount"],
+    ),
+    (
         "java/time/chrono/ChronoZonedDateTime",
         &[
             "java/lang/Object",
@@ -1798,6 +2518,7 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
     ),
     ("java/time/temporal/TemporalAccessor", &["java/lang/Object"]),
     ("java/time/temporal/TemporalAdjuster", &["java/lang/Object"]),
+    ("java/time/temporal/TemporalAmount", &["java/lang/Object"]),
     (
         "java/util/AbstractCollection",
         &["java/lang/Object", "java/util/Collection"],
@@ -1809,6 +2530,10 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
     (
         "java/util/AbstractMap",
         &["java/lang/Object", "java/util/Map"],
+    ),
+    (
+        "java/util/AbstractQueue",
+        &["java/util/AbstractCollection", "java/util/Queue"],
     ),
     (
         "java/util/AbstractSequentialList",
@@ -1842,8 +2567,24 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         &["java/lang/Object", "java/lang/Iterable"],
     ),
     ("java/util/Comparator", &["java/lang/Object"]),
+    (
+        "java/util/ConcurrentModificationException",
+        &["java/lang/RuntimeException"],
+    ),
     ("java/util/Deque", &["java/lang/Object", "java/util/Queue"]),
     ("java/util/Dictionary", &["java/lang/Object"]),
+    (
+        "java/util/EmptyStackException",
+        &["java/lang/RuntimeException"],
+    ),
+    (
+        "java/util/EnumMap",
+        &[
+            "java/util/AbstractMap",
+            "java/io/Serializable",
+            "java/lang/Cloneable",
+        ],
+    ),
     (
         "java/util/EnumSet",
         &[
@@ -1852,6 +2593,8 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
             "java/io/Serializable",
         ],
     ),
+    ("java/util/Enumeration", &["java/lang/Object"]),
+    ("java/util/EventListener", &["java/lang/Object"]),
     (
         "java/util/HashMap",
         &[
@@ -1880,6 +2623,20 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "java/util/IdentityHashMap",
+        &[
+            "java/util/AbstractMap",
+            "java/util/Map",
+            "java/io/Serializable",
+            "java/lang/Cloneable",
+        ],
+    ),
+    (
+        "java/util/InputMismatchException",
+        &["java/util/NoSuchElementException"],
+    ),
+    ("java/util/Iterator", &["java/lang/Object"]),
+    (
         "java/util/LinkedHashMap",
         &["java/util/HashMap", "java/util/Map"],
     ),
@@ -1906,7 +2663,15 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         "java/util/List",
         &["java/lang/Object", "java/util/Collection"],
     ),
+    (
+        "java/util/ListIterator",
+        &["java/lang/Object", "java/util/Iterator"],
+    ),
     ("java/util/Map", &["java/lang/Object"]),
+    (
+        "java/util/MissingResourceException",
+        &["java/lang/RuntimeException"],
+    ),
     (
         "java/util/NavigableMap",
         &["java/lang/Object", "java/util/SortedMap"],
@@ -1914,6 +2679,15 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
     (
         "java/util/NavigableSet",
         &["java/lang/Object", "java/util/SortedSet"],
+    ),
+    (
+        "java/util/NoSuchElementException",
+        &["java/lang/RuntimeException"],
+    ),
+    ("java/util/Optional", &["java/lang/Object"]),
+    (
+        "java/util/PriorityQueue",
+        &["java/util/AbstractQueue", "java/io/Serializable"],
     ),
     ("java/util/Properties", &["java/util/Hashtable"]),
     (
@@ -1934,6 +2708,10 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         &["java/lang/Object", "java/util/Set"],
     ),
     ("java/util/Stack", &["java/util/Vector"]),
+    (
+        "java/util/TooManyListenersException",
+        &["java/lang/Exception"],
+    ),
     (
         "java/util/TreeMap",
         &[
@@ -1963,6 +2741,43 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "java/util/WeakHashMap",
+        &["java/util/AbstractMap", "java/util/Map"],
+    ),
+    (
+        "java/util/concurrent/AbstractExecutorService",
+        &["java/lang/Object", "java/util/concurrent/ExecutorService"],
+    ),
+    (
+        "java/util/concurrent/ArrayBlockingQueue",
+        &[
+            "java/util/AbstractQueue",
+            "java/util/concurrent/BlockingQueue",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/concurrent/BlockingDeque",
+        &[
+            "java/lang/Object",
+            "java/util/concurrent/BlockingQueue",
+            "java/util/Deque",
+        ],
+    ),
+    (
+        "java/util/concurrent/BlockingQueue",
+        &["java/lang/Object", "java/util/Queue"],
+    ),
+    (
+        "java/util/concurrent/BrokenBarrierException",
+        &["java/lang/Exception"],
+    ),
+    ("java/util/concurrent/Callable", &["java/lang/Object"]),
+    (
+        "java/util/concurrent/CancellationException",
+        &["java/lang/IllegalStateException"],
+    ),
+    (
         "java/util/concurrent/CompletableFuture",
         &[
             "java/lang/Object",
@@ -1971,23 +2786,348 @@ const JAVA8_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "java/util/concurrent/CompletionException",
+        &["java/lang/RuntimeException"],
+    ),
+    (
         "java/util/concurrent/CompletionStage",
         &["java/lang/Object"],
     ),
+    (
+        "java/util/concurrent/ConcurrentHashMap",
+        &[
+            "java/util/AbstractMap",
+            "java/util/concurrent/ConcurrentMap",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/concurrent/ConcurrentLinkedDeque",
+        &[
+            "java/util/AbstractCollection",
+            "java/util/Deque",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/concurrent/ConcurrentLinkedQueue",
+        &[
+            "java/util/AbstractQueue",
+            "java/util/Queue",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/concurrent/ConcurrentMap",
+        &["java/lang/Object", "java/util/Map"],
+    ),
+    (
+        "java/util/concurrent/ConcurrentNavigableMap",
+        &[
+            "java/lang/Object",
+            "java/util/concurrent/ConcurrentMap",
+            "java/util/NavigableMap",
+        ],
+    ),
+    (
+        "java/util/concurrent/ConcurrentSkipListMap",
+        &[
+            "java/util/AbstractMap",
+            "java/util/concurrent/ConcurrentNavigableMap",
+            "java/lang/Cloneable",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/concurrent/ConcurrentSkipListSet",
+        &[
+            "java/util/AbstractSet",
+            "java/util/NavigableSet",
+            "java/lang/Cloneable",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/concurrent/CopyOnWriteArrayList",
+        &[
+            "java/lang/Object",
+            "java/util/List",
+            "java/util/RandomAccess",
+            "java/lang/Cloneable",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/concurrent/CopyOnWriteArraySet",
+        &["java/util/AbstractSet", "java/io/Serializable"],
+    ),
+    (
+        "java/util/concurrent/Delayed",
+        &["java/lang/Object", "java/lang/Comparable"],
+    ),
+    (
+        "java/util/concurrent/ExecutionException",
+        &["java/lang/Exception"],
+    ),
+    ("java/util/concurrent/Executor", &["java/lang/Object"]),
+    (
+        "java/util/concurrent/ExecutorService",
+        &["java/lang/Object", "java/util/concurrent/Executor"],
+    ),
+    (
+        "java/util/concurrent/ForkJoinPool",
+        &["java/util/concurrent/AbstractExecutorService"],
+    ),
     ("java/util/concurrent/Future", &["java/lang/Object"]),
+    (
+        "java/util/concurrent/FutureTask",
+        &["java/lang/Object", "java/util/concurrent/RunnableFuture"],
+    ),
+    (
+        "java/util/concurrent/LinkedBlockingQueue",
+        &[
+            "java/util/AbstractQueue",
+            "java/util/concurrent/BlockingQueue",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/concurrent/RejectedExecutionException",
+        &["java/lang/RuntimeException"],
+    ),
+    (
+        "java/util/concurrent/RunnableFuture",
+        &[
+            "java/lang/Object",
+            "java/lang/Runnable",
+            "java/util/concurrent/Future",
+        ],
+    ),
+    (
+        "java/util/concurrent/RunnableScheduledFuture",
+        &[
+            "java/lang/Object",
+            "java/util/concurrent/RunnableFuture",
+            "java/util/concurrent/ScheduledFuture",
+        ],
+    ),
+    (
+        "java/util/concurrent/ScheduledExecutorService",
+        &["java/lang/Object", "java/util/concurrent/ExecutorService"],
+    ),
+    (
+        "java/util/concurrent/ScheduledFuture",
+        &[
+            "java/lang/Object",
+            "java/util/concurrent/Delayed",
+            "java/util/concurrent/Future",
+        ],
+    ),
+    (
+        "java/util/concurrent/ScheduledThreadPoolExecutor",
+        &[
+            "java/util/concurrent/ThreadPoolExecutor",
+            "java/util/concurrent/ScheduledExecutorService",
+        ],
+    ),
+    (
+        "java/util/concurrent/ThreadPoolExecutor",
+        &["java/util/concurrent/AbstractExecutorService"],
+    ),
+    (
+        "java/util/concurrent/TimeoutException",
+        &["java/lang/Exception"],
+    ),
+    (
+        "java/util/concurrent/atomic/AtomicBoolean",
+        &["java/lang/Object", "java/io/Serializable"],
+    ),
+    (
+        "java/util/concurrent/atomic/AtomicInteger",
+        &["java/lang/Number", "java/io/Serializable"],
+    ),
+    (
+        "java/util/concurrent/atomic/AtomicLong",
+        &["java/lang/Number", "java/io/Serializable"],
+    ),
+    (
+        "java/util/concurrent/atomic/AtomicReference",
+        &["java/lang/Object", "java/io/Serializable"],
+    ),
+    ("java/util/concurrent/locks/Lock", &["java/lang/Object"]),
+    (
+        "java/util/concurrent/locks/ReadWriteLock",
+        &["java/lang/Object"],
+    ),
+    (
+        "java/util/concurrent/locks/ReentrantLock",
+        &[
+            "java/lang/Object",
+            "java/util/concurrent/locks/Lock",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/concurrent/locks/ReentrantReadWriteLock",
+        &[
+            "java/lang/Object",
+            "java/util/concurrent/locks/ReadWriteLock",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/regex/PatternSyntaxException",
+        &["java/lang/IllegalArgumentException"],
+    ),
+    (
+        "java/util/zip/DataFormatException",
+        &["java/lang/Exception"],
+    ),
+    ("java/util/zip/ZipException", &["java/io/IOException"]),
 ];
 
+// Direct parent facts from OpenJDK 23.0.1 jmods/*.jmod.
+// Each node is consulted only after the environment establishes clean absence.
 const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
+    (
+        "java/io/BufferedInputStream",
+        &["java/io/FilterInputStream"],
+    ),
+    (
+        "java/io/BufferedOutputStream",
+        &["java/io/FilterOutputStream"],
+    ),
+    ("java/io/BufferedReader", &["java/io/Reader"]),
+    ("java/io/BufferedWriter", &["java/io/Writer"]),
+    ("java/io/ByteArrayInputStream", &["java/io/InputStream"]),
+    ("java/io/ByteArrayOutputStream", &["java/io/OutputStream"]),
+    ("java/io/CharArrayReader", &["java/io/Reader"]),
+    ("java/io/CharArrayWriter", &["java/io/Writer"]),
+    ("java/io/CharConversionException", &["java/io/IOException"]),
     (
         "java/io/Closeable",
         &["java/lang/Object", "java/lang/AutoCloseable"],
     ),
+    ("java/io/DataInput", &["java/lang/Object"]),
+    (
+        "java/io/DataInputStream",
+        &["java/io/FilterInputStream", "java/io/DataInput"],
+    ),
+    ("java/io/DataOutput", &["java/lang/Object"]),
+    (
+        "java/io/DataOutputStream",
+        &["java/io/FilterOutputStream", "java/io/DataOutput"],
+    ),
+    ("java/io/EOFException", &["java/io/IOException"]),
+    (
+        "java/io/Externalizable",
+        &["java/lang/Object", "java/io/Serializable"],
+    ),
+    (
+        "java/io/File",
+        &[
+            "java/lang/Object",
+            "java/io/Serializable",
+            "java/lang/Comparable",
+        ],
+    ),
     ("java/io/FileInputStream", &["java/io/InputStream"]),
+    ("java/io/FileNotFoundException", &["java/io/IOException"]),
+    ("java/io/FileOutputStream", &["java/io/OutputStream"]),
+    ("java/io/FileReader", &["java/io/InputStreamReader"]),
+    ("java/io/FileWriter", &["java/io/OutputStreamWriter"]),
+    ("java/io/FilterInputStream", &["java/io/InputStream"]),
+    ("java/io/FilterOutputStream", &["java/io/OutputStream"]),
+    ("java/io/FilterReader", &["java/io/Reader"]),
+    ("java/io/FilterWriter", &["java/io/Writer"]),
+    ("java/io/Flushable", &["java/lang/Object"]),
+    ("java/io/IOError", &["java/lang/Error"]),
+    ("java/io/IOException", &["java/lang/Exception"]),
     (
         "java/io/InputStream",
         &["java/lang/Object", "java/io/Closeable"],
     ),
     ("java/io/InputStreamReader", &["java/io/Reader"]),
+    ("java/io/InterruptedIOException", &["java/io/IOException"]),
+    (
+        "java/io/InvalidClassException",
+        &["java/io/ObjectStreamException"],
+    ),
+    (
+        "java/io/InvalidObjectException",
+        &["java/io/ObjectStreamException"],
+    ),
+    ("java/io/LineNumberReader", &["java/io/BufferedReader"]),
+    (
+        "java/io/NotSerializableException",
+        &["java/io/ObjectStreamException"],
+    ),
+    (
+        "java/io/ObjectInput",
+        &[
+            "java/lang/Object",
+            "java/io/DataInput",
+            "java/lang/AutoCloseable",
+        ],
+    ),
+    (
+        "java/io/ObjectInputStream",
+        &[
+            "java/io/InputStream",
+            "java/io/ObjectInput",
+            "java/io/ObjectStreamConstants",
+        ],
+    ),
+    (
+        "java/io/ObjectOutput",
+        &[
+            "java/lang/Object",
+            "java/io/DataOutput",
+            "java/lang/AutoCloseable",
+        ],
+    ),
+    (
+        "java/io/ObjectOutputStream",
+        &[
+            "java/io/OutputStream",
+            "java/io/ObjectOutput",
+            "java/io/ObjectStreamConstants",
+        ],
+    ),
+    ("java/io/ObjectStreamConstants", &["java/lang/Object"]),
+    ("java/io/ObjectStreamException", &["java/io/IOException"]),
+    (
+        "java/io/OutputStream",
+        &["java/lang/Object", "java/io/Closeable", "java/io/Flushable"],
+    ),
+    ("java/io/OutputStreamWriter", &["java/io/Writer"]),
+    ("java/io/PipedInputStream", &["java/io/InputStream"]),
+    ("java/io/PipedOutputStream", &["java/io/OutputStream"]),
+    ("java/io/PipedReader", &["java/io/Reader"]),
+    ("java/io/PipedWriter", &["java/io/Writer"]),
+    (
+        "java/io/PrintStream",
+        &[
+            "java/io/FilterOutputStream",
+            "java/lang/Appendable",
+            "java/io/Closeable",
+        ],
+    ),
+    ("java/io/PrintWriter", &["java/io/Writer"]),
+    (
+        "java/io/PushbackInputStream",
+        &["java/io/FilterInputStream"],
+    ),
+    ("java/io/PushbackReader", &["java/io/FilterReader"]),
+    (
+        "java/io/RandomAccessFile",
+        &[
+            "java/lang/Object",
+            "java/io/DataOutput",
+            "java/io/DataInput",
+            "java/io/Closeable",
+        ],
+    ),
     (
         "java/io/Reader",
         &[
@@ -1996,7 +3136,33 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
             "java/io/Closeable",
         ],
     ),
+    ("java/io/SequenceInputStream", &["java/io/InputStream"]),
     ("java/io/Serializable", &["java/lang/Object"]),
+    (
+        "java/io/StreamCorruptedException",
+        &["java/io/ObjectStreamException"],
+    ),
+    ("java/io/StringReader", &["java/io/Reader"]),
+    ("java/io/StringWriter", &["java/io/Writer"]),
+    ("java/io/SyncFailedException", &["java/io/IOException"]),
+    ("java/io/UTFDataFormatException", &["java/io/IOException"]),
+    (
+        "java/io/UncheckedIOException",
+        &["java/lang/RuntimeException"],
+    ),
+    (
+        "java/io/UnsupportedEncodingException",
+        &["java/io/IOException"],
+    ),
+    (
+        "java/io/Writer",
+        &[
+            "java/lang/Object",
+            "java/lang/Appendable",
+            "java/io/Closeable",
+            "java/io/Flushable",
+        ],
+    ),
     (
         "java/lang/AbstractMethodError",
         &["java/lang/IncompatibleClassChangeError"],
@@ -2052,6 +3218,18 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
             "java/lang/Object",
             "java/io/Serializable",
             "java/lang/Comparable",
+            "java/lang/constant/Constable",
+        ],
+    ),
+    (
+        "java/lang/Class",
+        &[
+            "java/lang/Object",
+            "java/io/Serializable",
+            "java/lang/reflect/GenericDeclaration",
+            "java/lang/reflect/Type",
+            "java/lang/reflect/AnnotatedElement",
+            "java/lang/invoke/TypeDescriptor$OfField",
             "java/lang/constant/Constable",
         ],
     ),
@@ -2116,6 +3294,10 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         &["java/lang/IncompatibleClassChangeError"],
     ),
     (
+        "java/lang/IllegalAccessException",
+        &["java/lang/ReflectiveOperationException"],
+    ),
+    (
         "java/lang/IllegalArgumentException",
         &["java/lang/RuntimeException"],
     ),
@@ -2142,6 +3324,10 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
     (
         "java/lang/InstantiationError",
         &["java/lang/IncompatibleClassChangeError"],
+    ),
+    (
+        "java/lang/InstantiationException",
+        &["java/lang/ReflectiveOperationException"],
     ),
     (
         "java/lang/Integer",
@@ -2181,8 +3367,16 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         &["java/lang/IncompatibleClassChangeError"],
     ),
     (
+        "java/lang/NoSuchFieldException",
+        &["java/lang/ReflectiveOperationException"],
+    ),
+    (
         "java/lang/NoSuchMethodError",
         &["java/lang/IncompatibleClassChangeError"],
+    ),
+    (
+        "java/lang/NoSuchMethodException",
+        &["java/lang/ReflectiveOperationException"],
     ),
     (
         "java/lang/NullPointerException",
@@ -2259,6 +3453,10 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         "java/lang/StringIndexOutOfBoundsException",
         &["java/lang/IndexOutOfBoundsException"],
     ),
+    (
+        "java/lang/Thread",
+        &["java/lang/Object", "java/lang/Runnable"],
+    ),
     ("java/lang/ThreadDeath", &["java/lang/Error"]),
     (
         "java/lang/Throwable",
@@ -2281,11 +3479,94 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
     ("java/lang/VirtualMachineError", &["java/lang/Error"]),
     ("java/lang/constant/Constable", &["java/lang/Object"]),
     ("java/lang/constant/ConstantDesc", &["java/lang/Object"]),
+    ("java/lang/invoke/TypeDescriptor", &["java/lang/Object"]),
+    (
+        "java/lang/invoke/TypeDescriptor$OfField",
+        &["java/lang/Object", "java/lang/invoke/TypeDescriptor"],
+    ),
+    ("java/lang/reflect/AnnotatedElement", &["java/lang/Object"]),
+    (
+        "java/lang/reflect/GenericDeclaration",
+        &["java/lang/Object", "java/lang/reflect/AnnotatedElement"],
+    ),
+    (
+        "java/lang/reflect/InvocationTargetException",
+        &["java/lang/ReflectiveOperationException"],
+    ),
+    (
+        "java/lang/reflect/MalformedParameterizedTypeException",
+        &["java/lang/RuntimeException"],
+    ),
+    ("java/lang/reflect/Type", &["java/lang/Object"]),
+    (
+        "java/lang/reflect/UndeclaredThrowableException",
+        &["java/lang/RuntimeException"],
+    ),
     (
         "java/math/BigDecimal",
         &["java/lang/Number", "java/lang/Comparable"],
     ),
+    (
+        "java/math/BigInteger",
+        &["java/lang/Number", "java/lang/Comparable"],
+    ),
+    ("java/net/BindException", &["java/net/SocketException"]),
+    ("java/net/ConnectException", &["java/net/SocketException"]),
+    ("java/net/HttpURLConnection", &["java/net/URLConnection"]),
+    ("java/net/Inet4Address", &["java/net/InetAddress"]),
+    ("java/net/Inet6Address", &["java/net/InetAddress"]),
+    (
+        "java/net/InetAddress",
+        &["java/lang/Object", "java/io/Serializable"],
+    ),
+    ("java/net/MalformedURLException", &["java/io/IOException"]),
+    (
+        "java/net/NoRouteToHostException",
+        &["java/net/SocketException"],
+    ),
+    ("java/net/ProtocolException", &["java/io/IOException"]),
+    (
+        "java/net/ServerSocket",
+        &["java/lang/Object", "java/io/Closeable"],
+    ),
+    (
+        "java/net/Socket",
+        &["java/lang/Object", "java/io/Closeable"],
+    ),
+    ("java/net/SocketException", &["java/io/IOException"]),
+    (
+        "java/net/SocketTimeoutException",
+        &["java/io/InterruptedIOException"],
+    ),
+    (
+        "java/net/URI",
+        &[
+            "java/lang/Object",
+            "java/lang/Comparable",
+            "java/io/Serializable",
+        ],
+    ),
+    ("java/net/URISyntaxException", &["java/lang/Exception"]),
+    (
+        "java/net/URL",
+        &["java/lang/Object", "java/io/Serializable"],
+    ),
+    ("java/net/URLConnection", &["java/lang/Object"]),
+    ("java/net/UnknownHostException", &["java/io/IOException"]),
+    ("java/net/UnknownServiceException", &["java/io/IOException"]),
     ("java/nio/Buffer", &["java/lang/Object"]),
+    (
+        "java/nio/BufferOverflowException",
+        &["java/lang/RuntimeException"],
+    ),
+    (
+        "java/nio/BufferUnderflowException",
+        &["java/lang/RuntimeException"],
+    ),
+    (
+        "java/nio/ByteBuffer",
+        &["java/nio/Buffer", "java/lang/Comparable"],
+    ),
     (
         "java/nio/CharBuffer",
         &[
@@ -2294,6 +3575,186 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
             "java/lang/Appendable",
             "java/lang/CharSequence",
             "java/lang/Readable",
+        ],
+    ),
+    (
+        "java/nio/DoubleBuffer",
+        &["java/nio/Buffer", "java/lang/Comparable"],
+    ),
+    (
+        "java/nio/FloatBuffer",
+        &["java/nio/Buffer", "java/lang/Comparable"],
+    ),
+    (
+        "java/nio/IntBuffer",
+        &["java/nio/Buffer", "java/lang/Comparable"],
+    ),
+    (
+        "java/nio/LongBuffer",
+        &["java/nio/Buffer", "java/lang/Comparable"],
+    ),
+    ("java/nio/MappedByteBuffer", &["java/nio/ByteBuffer"]),
+    (
+        "java/nio/ShortBuffer",
+        &["java/nio/Buffer", "java/lang/Comparable"],
+    ),
+    (
+        "java/nio/channels/ByteChannel",
+        &[
+            "java/lang/Object",
+            "java/nio/channels/ReadableByteChannel",
+            "java/nio/channels/WritableByteChannel",
+        ],
+    ),
+    (
+        "java/nio/channels/Channel",
+        &["java/lang/Object", "java/io/Closeable"],
+    ),
+    (
+        "java/nio/channels/ClosedChannelException",
+        &["java/io/IOException"],
+    ),
+    (
+        "java/nio/channels/FileChannel",
+        &[
+            "java/nio/channels/spi/AbstractInterruptibleChannel",
+            "java/nio/channels/SeekableByteChannel",
+            "java/nio/channels/GatheringByteChannel",
+            "java/nio/channels/ScatteringByteChannel",
+        ],
+    ),
+    (
+        "java/nio/channels/GatheringByteChannel",
+        &["java/lang/Object", "java/nio/channels/WritableByteChannel"],
+    ),
+    (
+        "java/nio/channels/InterruptibleChannel",
+        &["java/lang/Object", "java/nio/channels/Channel"],
+    ),
+    (
+        "java/nio/channels/ReadableByteChannel",
+        &["java/lang/Object", "java/nio/channels/Channel"],
+    ),
+    (
+        "java/nio/channels/ScatteringByteChannel",
+        &["java/lang/Object", "java/nio/channels/ReadableByteChannel"],
+    ),
+    (
+        "java/nio/channels/SeekableByteChannel",
+        &["java/lang/Object", "java/nio/channels/ByteChannel"],
+    ),
+    (
+        "java/nio/channels/WritableByteChannel",
+        &["java/lang/Object", "java/nio/channels/Channel"],
+    ),
+    (
+        "java/nio/channels/spi/AbstractInterruptibleChannel",
+        &[
+            "java/lang/Object",
+            "java/nio/channels/Channel",
+            "java/nio/channels/InterruptibleChannel",
+        ],
+    ),
+    (
+        "java/nio/charset/CharacterCodingException",
+        &["java/io/IOException"],
+    ),
+    (
+        "java/nio/charset/MalformedInputException",
+        &["java/nio/charset/CharacterCodingException"],
+    ),
+    (
+        "java/nio/charset/UnmappableCharacterException",
+        &["java/nio/charset/CharacterCodingException"],
+    ),
+    (
+        "java/nio/charset/UnsupportedCharsetException",
+        &["java/lang/IllegalArgumentException"],
+    ),
+    (
+        "java/nio/file/AccessDeniedException",
+        &["java/nio/file/FileSystemException"],
+    ),
+    (
+        "java/nio/file/DirectoryNotEmptyException",
+        &["java/nio/file/FileSystemException"],
+    ),
+    (
+        "java/nio/file/FileAlreadyExistsException",
+        &["java/nio/file/FileSystemException"],
+    ),
+    (
+        "java/nio/file/FileSystemException",
+        &["java/io/IOException"],
+    ),
+    (
+        "java/nio/file/InvalidPathException",
+        &["java/lang/IllegalArgumentException"],
+    ),
+    (
+        "java/nio/file/NoSuchFileException",
+        &["java/nio/file/FileSystemException"],
+    ),
+    (
+        "java/nio/file/NotDirectoryException",
+        &["java/nio/file/FileSystemException"],
+    ),
+    (
+        "java/nio/file/Path",
+        &[
+            "java/lang/Object",
+            "java/lang/Comparable",
+            "java/lang/Iterable",
+            "java/nio/file/Watchable",
+        ],
+    ),
+    ("java/nio/file/Watchable", &["java/lang/Object"]),
+    (
+        "java/security/GeneralSecurityException",
+        &["java/lang/Exception"],
+    ),
+    (
+        "java/security/InvalidKeyException",
+        &["java/security/KeyException"],
+    ),
+    (
+        "java/security/KeyException",
+        &["java/security/GeneralSecurityException"],
+    ),
+    (
+        "java/security/NoSuchAlgorithmException",
+        &["java/security/GeneralSecurityException"],
+    ),
+    (
+        "java/security/SignatureException",
+        &["java/security/GeneralSecurityException"],
+    ),
+    (
+        "java/security/cert/CertificateException",
+        &["java/security/GeneralSecurityException"],
+    ),
+    ("java/sql/BatchUpdateException", &["java/sql/SQLException"]),
+    (
+        "java/sql/SQLException",
+        &["java/lang/Exception", "java/lang/Iterable"],
+    ),
+    (
+        "java/sql/SQLNonTransientException",
+        &["java/sql/SQLException"],
+    ),
+    (
+        "java/sql/SQLTimeoutException",
+        &["java/sql/SQLTransientException"],
+    ),
+    ("java/sql/SQLTransientException", &["java/sql/SQLException"]),
+    ("java/text/ParseException", &["java/lang/Exception"]),
+    (
+        "java/time/Duration",
+        &[
+            "java/lang/Object",
+            "java/time/temporal/TemporalAmount",
+            "java/lang/Comparable",
+            "java/io/Serializable",
         ],
     ),
     (
@@ -2357,6 +3818,28 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "java/time/Period",
+        &[
+            "java/lang/Object",
+            "java/time/chrono/ChronoPeriod",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/time/ZoneId",
+        &["java/lang/Object", "java/io/Serializable"],
+    ),
+    (
+        "java/time/ZoneOffset",
+        &[
+            "java/time/ZoneId",
+            "java/time/temporal/TemporalAccessor",
+            "java/time/temporal/TemporalAdjuster",
+            "java/lang/Comparable",
+            "java/io/Serializable",
+        ],
+    ),
+    (
         "java/time/ZonedDateTime",
         &[
             "java/lang/Object",
@@ -2384,6 +3867,10 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "java/time/chrono/ChronoPeriod",
+        &["java/lang/Object", "java/time/temporal/TemporalAmount"],
+    ),
+    (
         "java/time/chrono/ChronoZonedDateTime",
         &[
             "java/lang/Object",
@@ -2397,6 +3884,7 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
     ),
     ("java/time/temporal/TemporalAccessor", &["java/lang/Object"]),
     ("java/time/temporal/TemporalAdjuster", &["java/lang/Object"]),
+    ("java/time/temporal/TemporalAmount", &["java/lang/Object"]),
     (
         "java/util/AbstractCollection",
         &["java/lang/Object", "java/util/Collection"],
@@ -2408,6 +3896,10 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
     (
         "java/util/AbstractMap",
         &["java/lang/Object", "java/util/Map"],
+    ),
+    (
+        "java/util/AbstractQueue",
+        &["java/util/AbstractCollection", "java/util/Queue"],
     ),
     (
         "java/util/AbstractSequentialList",
@@ -2442,6 +3934,10 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
     ),
     ("java/util/Comparator", &["java/lang/Object"]),
     (
+        "java/util/ConcurrentModificationException",
+        &["java/lang/RuntimeException"],
+    ),
+    (
         "java/util/Deque",
         &[
             "java/lang/Object",
@@ -2451,6 +3947,18 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
     ),
     ("java/util/Dictionary", &["java/lang/Object"]),
     (
+        "java/util/EmptyStackException",
+        &["java/lang/RuntimeException"],
+    ),
+    (
+        "java/util/EnumMap",
+        &[
+            "java/util/AbstractMap",
+            "java/io/Serializable",
+            "java/lang/Cloneable",
+        ],
+    ),
+    (
         "java/util/EnumSet",
         &[
             "java/util/AbstractSet",
@@ -2458,6 +3966,8 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
             "java/io/Serializable",
         ],
     ),
+    ("java/util/Enumeration", &["java/lang/Object"]),
+    ("java/util/EventListener", &["java/lang/Object"]),
     (
         "java/util/HashMap",
         &[
@@ -2486,6 +3996,20 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "java/util/IdentityHashMap",
+        &[
+            "java/util/AbstractMap",
+            "java/util/Map",
+            "java/io/Serializable",
+            "java/lang/Cloneable",
+        ],
+    ),
+    (
+        "java/util/InputMismatchException",
+        &["java/util/NoSuchElementException"],
+    ),
+    ("java/util/Iterator", &["java/lang/Object"]),
+    (
         "java/util/LinkedHashMap",
         &["java/util/HashMap", "java/util/SequencedMap"],
     ),
@@ -2512,7 +4036,15 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         "java/util/List",
         &["java/lang/Object", "java/util/SequencedCollection"],
     ),
+    (
+        "java/util/ListIterator",
+        &["java/lang/Object", "java/util/Iterator"],
+    ),
     ("java/util/Map", &["java/lang/Object"]),
+    (
+        "java/util/MissingResourceException",
+        &["java/lang/RuntimeException"],
+    ),
     (
         "java/util/NavigableMap",
         &["java/lang/Object", "java/util/SortedMap"],
@@ -2520,6 +4052,15 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
     (
         "java/util/NavigableSet",
         &["java/lang/Object", "java/util/SortedSet"],
+    ),
+    (
+        "java/util/NoSuchElementException",
+        &["java/lang/RuntimeException"],
+    ),
+    ("java/util/Optional", &["java/lang/Object"]),
+    (
+        "java/util/PriorityQueue",
+        &["java/util/AbstractQueue", "java/io/Serializable"],
     ),
     ("java/util/Properties", &["java/util/Hashtable"]),
     (
@@ -2561,6 +4102,10 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
     ),
     ("java/util/Stack", &["java/util/Vector"]),
     (
+        "java/util/TooManyListenersException",
+        &["java/lang/Exception"],
+    ),
+    (
         "java/util/TreeMap",
         &[
             "java/util/AbstractMap",
@@ -2589,6 +4134,43 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "java/util/WeakHashMap",
+        &["java/util/AbstractMap", "java/util/Map"],
+    ),
+    (
+        "java/util/concurrent/AbstractExecutorService",
+        &["java/lang/Object", "java/util/concurrent/ExecutorService"],
+    ),
+    (
+        "java/util/concurrent/ArrayBlockingQueue",
+        &[
+            "java/util/AbstractQueue",
+            "java/util/concurrent/BlockingQueue",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/concurrent/BlockingDeque",
+        &[
+            "java/lang/Object",
+            "java/util/concurrent/BlockingQueue",
+            "java/util/Deque",
+        ],
+    ),
+    (
+        "java/util/concurrent/BlockingQueue",
+        &["java/lang/Object", "java/util/Queue"],
+    ),
+    (
+        "java/util/concurrent/BrokenBarrierException",
+        &["java/lang/Exception"],
+    ),
+    ("java/util/concurrent/Callable", &["java/lang/Object"]),
+    (
+        "java/util/concurrent/CancellationException",
+        &["java/lang/IllegalStateException"],
+    ),
+    (
         "java/util/concurrent/CompletableFuture",
         &[
             "java/lang/Object",
@@ -2597,10 +4179,208 @@ const JAVA23_DIRECT_PARENTS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "java/util/concurrent/CompletionException",
+        &["java/lang/RuntimeException"],
+    ),
+    (
         "java/util/concurrent/CompletionStage",
         &["java/lang/Object"],
     ),
+    (
+        "java/util/concurrent/ConcurrentHashMap",
+        &[
+            "java/util/AbstractMap",
+            "java/util/concurrent/ConcurrentMap",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/concurrent/ConcurrentLinkedDeque",
+        &[
+            "java/util/AbstractCollection",
+            "java/util/Deque",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/concurrent/ConcurrentLinkedQueue",
+        &[
+            "java/util/AbstractQueue",
+            "java/util/Queue",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/concurrent/ConcurrentMap",
+        &["java/lang/Object", "java/util/Map"],
+    ),
+    (
+        "java/util/concurrent/ConcurrentNavigableMap",
+        &[
+            "java/lang/Object",
+            "java/util/concurrent/ConcurrentMap",
+            "java/util/NavigableMap",
+        ],
+    ),
+    (
+        "java/util/concurrent/ConcurrentSkipListMap",
+        &[
+            "java/util/AbstractMap",
+            "java/util/concurrent/ConcurrentNavigableMap",
+            "java/lang/Cloneable",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/concurrent/ConcurrentSkipListSet",
+        &[
+            "java/util/AbstractSet",
+            "java/util/NavigableSet",
+            "java/lang/Cloneable",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/concurrent/CopyOnWriteArrayList",
+        &[
+            "java/lang/Object",
+            "java/util/List",
+            "java/util/RandomAccess",
+            "java/lang/Cloneable",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/concurrent/CopyOnWriteArraySet",
+        &["java/util/AbstractSet", "java/io/Serializable"],
+    ),
+    (
+        "java/util/concurrent/Delayed",
+        &["java/lang/Object", "java/lang/Comparable"],
+    ),
+    (
+        "java/util/concurrent/ExecutionException",
+        &["java/lang/Exception"],
+    ),
+    ("java/util/concurrent/Executor", &["java/lang/Object"]),
+    (
+        "java/util/concurrent/ExecutorService",
+        &[
+            "java/lang/Object",
+            "java/util/concurrent/Executor",
+            "java/lang/AutoCloseable",
+        ],
+    ),
+    (
+        "java/util/concurrent/ForkJoinPool",
+        &["java/util/concurrent/AbstractExecutorService"],
+    ),
     ("java/util/concurrent/Future", &["java/lang/Object"]),
+    (
+        "java/util/concurrent/FutureTask",
+        &["java/lang/Object", "java/util/concurrent/RunnableFuture"],
+    ),
+    (
+        "java/util/concurrent/LinkedBlockingQueue",
+        &[
+            "java/util/AbstractQueue",
+            "java/util/concurrent/BlockingQueue",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/concurrent/RejectedExecutionException",
+        &["java/lang/RuntimeException"],
+    ),
+    (
+        "java/util/concurrent/RunnableFuture",
+        &[
+            "java/lang/Object",
+            "java/lang/Runnable",
+            "java/util/concurrent/Future",
+        ],
+    ),
+    (
+        "java/util/concurrent/RunnableScheduledFuture",
+        &[
+            "java/lang/Object",
+            "java/util/concurrent/RunnableFuture",
+            "java/util/concurrent/ScheduledFuture",
+        ],
+    ),
+    (
+        "java/util/concurrent/ScheduledExecutorService",
+        &["java/lang/Object", "java/util/concurrent/ExecutorService"],
+    ),
+    (
+        "java/util/concurrent/ScheduledFuture",
+        &[
+            "java/lang/Object",
+            "java/util/concurrent/Delayed",
+            "java/util/concurrent/Future",
+        ],
+    ),
+    (
+        "java/util/concurrent/ScheduledThreadPoolExecutor",
+        &[
+            "java/util/concurrent/ThreadPoolExecutor",
+            "java/util/concurrent/ScheduledExecutorService",
+        ],
+    ),
+    (
+        "java/util/concurrent/ThreadPoolExecutor",
+        &["java/util/concurrent/AbstractExecutorService"],
+    ),
+    (
+        "java/util/concurrent/TimeoutException",
+        &["java/lang/Exception"],
+    ),
+    (
+        "java/util/concurrent/atomic/AtomicBoolean",
+        &["java/lang/Object", "java/io/Serializable"],
+    ),
+    (
+        "java/util/concurrent/atomic/AtomicInteger",
+        &["java/lang/Number", "java/io/Serializable"],
+    ),
+    (
+        "java/util/concurrent/atomic/AtomicLong",
+        &["java/lang/Number", "java/io/Serializable"],
+    ),
+    (
+        "java/util/concurrent/atomic/AtomicReference",
+        &["java/lang/Object", "java/io/Serializable"],
+    ),
+    ("java/util/concurrent/locks/Lock", &["java/lang/Object"]),
+    (
+        "java/util/concurrent/locks/ReadWriteLock",
+        &["java/lang/Object"],
+    ),
+    (
+        "java/util/concurrent/locks/ReentrantLock",
+        &[
+            "java/lang/Object",
+            "java/util/concurrent/locks/Lock",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/concurrent/locks/ReentrantReadWriteLock",
+        &[
+            "java/lang/Object",
+            "java/util/concurrent/locks/ReadWriteLock",
+            "java/io/Serializable",
+        ],
+    ),
+    (
+        "java/util/regex/PatternSyntaxException",
+        &["java/lang/IllegalArgumentException"],
+    ),
+    (
+        "java/util/zip/DataFormatException",
+        &["java/lang/Exception"],
+    ),
+    ("java/util/zip/ZipException", &["java/io/IOException"]),
 ];
 
 pub(crate) fn platform_parents(java_release: u16, name: &[u8]) -> Option<&'static [&'static str]> {
@@ -2706,5 +4486,537 @@ mod relation_ordering_tests {
             3,
             &[]
         ));
+    }
+
+    #[test]
+    fn platform_parent_tables_are_strictly_sorted_and_resolve_throwables() {
+        for table in [super::JAVA8_DIRECT_PARENTS, super::JAVA23_DIRECT_PARENTS] {
+            for pair in table.windows(2) {
+                assert!(
+                    pair[0].0.as_bytes() < pair[1].0.as_bytes(),
+                    "platform parent table out of order: {:?} >= {:?}",
+                    pair[0].0,
+                    pair[1].0
+                );
+            }
+        }
+        for release in [8_u16, 23] {
+            assert_eq!(
+                super::platform_parents(release, b"java/io/IOException"),
+                Some(&["java/lang/Exception"][..])
+            );
+            assert_eq!(
+                super::platform_parents(release, b"java/io/FileNotFoundException"),
+                Some(&["java/io/IOException"][..])
+            );
+            assert_eq!(
+                super::platform_parents(release, b"java/nio/file/FileSystemException"),
+                Some(&["java/io/IOException"][..])
+            );
+            assert_eq!(
+                super::platform_parents(release, b"java/sql/SQLException"),
+                Some(&["java/lang/Exception", "java/lang/Iterable"][..])
+            );
+            assert_eq!(
+                super::platform_parents(release, b"java/text/ParseException"),
+                Some(&["java/lang/Exception"][..])
+            );
+        }
+    }
+
+    #[test]
+    fn platform_parent_tables_satisfy_closure_dag_depth_purity_and_release_isolation() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        const FORBIDDEN_PREFIXES: &[&str] = &["sun/", "com/sun/", "jdk/"];
+
+        fn dfs_max_depth<'a>(
+            node: &'a str,
+            graph: &BTreeMap<&'a str, &'a [&'a str]>,
+            visiting: &mut BTreeSet<&'a str>,
+            memo: &mut BTreeMap<&'a str, usize>,
+        ) -> usize {
+            if let Some(&depth) = memo.get(node) {
+                return depth;
+            }
+            assert!(
+                visiting.insert(node),
+                "cycle detected in platform parent table involving `{node}`"
+            );
+            let parents = graph
+                .get(node)
+                .copied()
+                .unwrap_or_else(|| panic!("parent `{node}` missing from table"));
+            let depth = if node == "java/lang/Object" {
+                assert!(
+                    parents.is_empty(),
+                    "`java/lang/Object` must declare empty direct parents, got {parents:?}"
+                );
+                0
+            } else {
+                assert!(
+                    !parents.is_empty(),
+                    "non-Object node `{node}` must declare at least one direct parent"
+                );
+                parents
+                    .iter()
+                    .map(|parent| 1 + dfs_max_depth(parent, graph, visiting, memo))
+                    .max()
+                    .expect("non-empty parents")
+            };
+            visiting.remove(node);
+            memo.insert(node, depth);
+            depth
+        }
+
+        for (release, table) in [
+            (8_u16, super::JAVA8_DIRECT_PARENTS),
+            (23_u16, super::JAVA23_DIRECT_PARENTS),
+        ] {
+            // 1. Strictly sorted by raw UTF-8 bytes and duplicate-free.
+            for pair in table.windows(2) {
+                assert!(
+                    pair[0].0.as_bytes() < pair[1].0.as_bytes(),
+                    "JDK {release} table out of byte order or duplicate: {:?} >= {:?}",
+                    pair[0].0,
+                    pair[1].0
+                );
+            }
+
+            // 2. Build lookup map, verify binary search, no forbidden internal prefixes,
+            //    and no duplicate parents in a row.
+            let mut graph = BTreeMap::new();
+            for &(class, parents) in table {
+                assert!(
+                    !FORBIDDEN_PREFIXES
+                        .iter()
+                        .any(|prefix| class.starts_with(prefix)),
+                    "JDK {release} table contains forbidden internal class `{class}`"
+                );
+                assert_eq!(
+                    super::platform_parents(release, class.as_bytes()),
+                    Some(parents),
+                    "binary search failed for JDK {release} entry `{class}`"
+                );
+                let mut row_seen = BTreeSet::new();
+                for &parent in parents {
+                    assert!(
+                        !FORBIDDEN_PREFIXES
+                            .iter()
+                            .any(|prefix| parent.starts_with(prefix)),
+                        "JDK {release} row `{class}` references forbidden internal parent `{parent}`"
+                    );
+                    assert!(
+                        row_seen.insert(parent),
+                        "JDK {release} row `{class}` repeats direct parent `{parent}`"
+                    );
+                }
+                assert!(
+                    graph.insert(class, parents).is_none(),
+                    "JDK {release} table duplicates key `{class}`"
+                );
+            }
+
+            // 3. Total closure to `java/lang/Object => &[]`, DAG acyclicity, and max depth <= 7
+            //    strictly below `SNAPSHOT_HIERARCHY_WALK_DEPTH`.
+            assert_eq!(
+                graph.get("java/lang/Object").copied(),
+                Some(&[][..]),
+                "JDK {release} table must terminate at `java/lang/Object => &[]`"
+            );
+            for (&class, &parents) in &graph {
+                for &parent in parents {
+                    assert!(
+                        graph.contains_key(parent),
+                        "JDK {release} row `{class}` references parent `{parent}` absent from table"
+                    );
+                }
+            }
+            let mut visiting = BTreeSet::new();
+            let mut memo = BTreeMap::new();
+            let mut max_depth = 0;
+            for &class in graph.keys() {
+                let depth = dfs_max_depth(class, &graph, &mut visiting, &mut memo);
+                max_depth = max_depth.max(depth);
+            }
+            assert!(
+                max_depth <= 7
+                    && (max_depth as u64) < crate::source_proof::SNAPSHOT_HIERARCHY_WALK_DEPTH,
+                "JDK {release} table max path depth {max_depth} must be <= 7 and < SNAPSHOT_HIERARCHY_WALK_DEPTH ({})",
+                crate::source_proof::SNAPSHOT_HIERARCHY_WALK_DEPTH
+            );
+        }
+
+        // 4. Shared core rows present in both JDK 8 and JDK 23.
+        for release in [8_u16, 23] {
+            assert_eq!(
+                super::platform_parents(release, b"java/io/StringReader"),
+                Some(&["java/io/Reader"][..])
+            );
+            assert_eq!(
+                super::platform_parents(release, b"java/io/StringWriter"),
+                Some(&["java/io/Writer"][..])
+            );
+            assert_eq!(
+                super::platform_parents(release, b"java/io/ByteArrayInputStream"),
+                Some(&["java/io/InputStream"][..])
+            );
+            assert_eq!(
+                super::platform_parents(release, b"java/math/BigInteger"),
+                Some(&["java/lang/Number", "java/lang/Comparable"][..])
+            );
+            assert_eq!(
+                super::platform_parents(release, b"java/util/concurrent/atomic/AtomicInteger"),
+                Some(&["java/lang/Number", "java/io/Serializable"][..])
+            );
+            // Out-of-table controls remain absent in both releases.
+            for absent in [
+                b"java/util/Date".as_slice(),
+                b"java/util/UUID",
+                b"java/util/concurrent/atomic/DoubleAdder",
+                b"java/lang/Thread$State",
+                b"javax/swing/text/Segment",
+            ] {
+                assert_eq!(
+                    super::platform_parents(release, absent),
+                    None,
+                    "JDK {release} should not synthesize out-of-table class `{}`",
+                    String::from_utf8_lossy(absent)
+                );
+            }
+        }
+
+        // 5. Release 8 vs Release 23 version isolation (no cross-version bleed).
+        for jdk23_only in [
+            b"java/util/SequencedCollection".as_slice(),
+            b"java/util/SequencedSet",
+            b"java/util/SequencedMap",
+            b"java/lang/invoke/TypeDescriptor",
+            b"java/lang/invoke/TypeDescriptor$OfField",
+            b"java/lang/constant/Constable",
+            b"java/lang/constant/ConstantDesc",
+        ] {
+            assert_eq!(
+                super::platform_parents(8, jdk23_only),
+                None,
+                "JDK 23-only type `{}` must not appear in JDK 8 table",
+                String::from_utf8_lossy(jdk23_only)
+            );
+            assert!(
+                super::platform_parents(23, jdk23_only).is_some(),
+                "JDK 23 type `{}` must appear in JDK 23 table",
+                String::from_utf8_lossy(jdk23_only)
+            );
+        }
+        assert_eq!(
+            super::platform_parents(8, b"java/util/List"),
+            Some(&["java/lang/Object", "java/util/Collection"][..])
+        );
+        assert_eq!(
+            super::platform_parents(23, b"java/util/List"),
+            Some(&["java/lang/Object", "java/util/SequencedCollection"][..])
+        );
+        assert!(
+            !super::platform_parents(8, b"java/lang/Class")
+                .unwrap()
+                .contains(&"java/lang/invoke/TypeDescriptor$OfField")
+        );
+        assert!(
+            super::platform_parents(23, b"java/lang/Class")
+                .unwrap()
+                .contains(&"java/lang/invoke/TypeDescriptor$OfField")
+        );
+        assert!(
+            !super::platform_parents(8, b"java/util/concurrent/ExecutorService")
+                .unwrap()
+                .contains(&"java/lang/AutoCloseable")
+        );
+        assert!(
+            super::platform_parents(23, b"java/util/concurrent/ExecutorService")
+                .unwrap()
+                .contains(&"java/lang/AutoCloseable")
+        );
+
+        // Unpinned intermediate releases remain unserved by platform_parents.
+        for release in [11_u16, 17, 21] {
+            assert_eq!(
+                super::platform_parents(release, b"java/io/StringReader"),
+                None
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod copy_domain_propagation_tests {
+    use super::{collect_local_sources, propagate_copy_domains};
+    use jarde_reader::budget::{Budget, Limits};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn test_budget() -> Budget {
+        Budget::new(Limits {
+            ir_items: 10_000,
+            ir_edges: 10_000,
+            analysis_steps: 50_000,
+            elapsed_millis: 30_000,
+            ..Limits::default()
+        })
+    }
+
+    fn max_array_rank(domain: &BTreeSet<String>) -> usize {
+        domain
+            .iter()
+            .map(|ty| crate::names::peel_array_brackets(ty).1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Regression 1 (Slot-reuse cycle matching `SendMessage#appendHeaders`):
+    /// `(8 --(1)--> 7)` + `(8 --(0)--> 7)` forms a nonzero-weight undirected cycle.
+    /// Propagation must terminate immediately with a tiny bounded domain (max rank <= 2),
+    /// never diverging to 255 array dimensions.
+    #[test]
+    fn slot_reuse_cycle_is_bounded_and_does_not_diverge() {
+        let copies = vec![(8, 158, 1, 7, 164), (8, 348, 0, 7, 364)];
+        let mut domains = BTreeMap::from([
+            (
+                7,
+                BTreeSet::from(["java.lang.Object".to_owned(), "java.lang.String".to_owned()]),
+            ),
+            (
+                8,
+                BTreeSet::from([
+                    "java.lang.Object".to_owned(),
+                    "java.lang.String".to_owned(),
+                    "java.lang.String[]".to_owned(),
+                ]),
+            ),
+        ]);
+        let mut budget = test_budget();
+        propagate_copy_domains(&copies, &mut domains, &mut budget).expect("bounded propagation");
+        for slot in [7, 8] {
+            let domain = &domains[&slot];
+            assert!(
+                max_array_rank(domain) <= 2,
+                "slot {slot} diverged: {domain:?}"
+            );
+            assert!(
+                domain.len() <= 6,
+                "slot {slot} exploded to {} entries: {domain:?}",
+                domain.len()
+            );
+        }
+        assert!(
+            budget.usage().ir_items < 50,
+            "ir_items must stay tiny, got {}",
+            budget.usage().ir_items
+        );
+        assert!(
+            budget.usage().analysis_steps < 500,
+            "analysis_steps must stay tiny, got {}",
+            budget.usage().analysis_steps
+        );
+
+        // Positive-weight self-loop `(8 --(1)--> 8)` must also be classified Inconsistent and
+        // stay bounded instead of diverging to 255 dimensions.
+        let self_loop = vec![(8, 10, 1, 8, 20)];
+        let mut self_domains =
+            BTreeMap::from([(8, BTreeSet::from(["java.lang.String[]".to_owned()]))]);
+        let mut self_budget = test_budget();
+        propagate_copy_domains(&self_loop, &mut self_domains, &mut self_budget)
+            .expect("self-loop propagation terminates");
+        assert!(
+            max_array_rank(&self_domains[&8]) <= 2,
+            "self-loop diverged: {:?}",
+            self_domains[&8]
+        );
+        assert!(self_domains[&8].contains("java.lang.String"));
+        assert!(self_domains[&8].contains("java.lang.String[]"));
+        assert!(self_domains[&8].contains("java.lang.String[][]"));
+    }
+
+    /// Regression 2 (Fan-out on Consistent component):
+    /// `A = null; B = A; C = A[0]; useString(C); return B.length;`
+    /// Edges: `A(1) --(0)--> B(2)` and `A(1) --(1)--> C(3)`.
+    #[test]
+    fn consistent_fan_out_propagates_lifted_array_type_to_sibling() {
+        let copies = vec![(1, 10, 0, 2, 12), (1, 20, 1, 3, 24)];
+        let mut domains = BTreeMap::from([
+            (1, BTreeSet::from(["java.lang.Object".to_owned()])),
+            (2, BTreeSet::from(["java.lang.Object".to_owned()])),
+            (3, BTreeSet::from(["java.lang.String".to_owned()])),
+        ]);
+        let mut budget = test_budget();
+        propagate_copy_domains(&copies, &mut domains, &mut budget).expect("consistent fan-out");
+        assert!(
+            domains[&1].contains("java.lang.String[]"),
+            "slot A missing String[]: {:?}",
+            domains[&1]
+        );
+        assert!(
+            domains[&2].contains("java.lang.String[]"),
+            "slot B missing String[]: {:?}",
+            domains[&2]
+        );
+    }
+
+    /// Regression 3 (Zigzag on Consistent component, plus component isolation):
+    /// `3 <--(1)-- 1 --(0)--> 2 <--(1)-- 4` must lift `"java.lang.String"` at slot 3
+    /// to `"java.lang.String[][]"` at slot 4, even when an unrelated inconsistent slot-reuse
+    /// component exists in the same method.
+    #[test]
+    fn consistent_zigzag_preserves_multi_hop_array_rank_with_component_isolation() {
+        let copies = vec![
+            // Consistent zigzag component: slots {1, 2, 3, 4}
+            (1, 10, 1, 3, 12),
+            (1, 20, 0, 2, 22),
+            (4, 30, 1, 2, 32),
+            // Separate inconsistent slot-reuse component: slots {7, 8}
+            (8, 100, 1, 7, 104),
+            (8, 200, 0, 7, 204),
+        ];
+        let mut domains = BTreeMap::from([
+            (3, BTreeSet::from(["java.lang.String".to_owned()])),
+            (7, BTreeSet::from(["java.lang.String".to_owned()])),
+            (8, BTreeSet::from(["java.lang.String[]".to_owned()])),
+        ]);
+        let mut budget = test_budget();
+        propagate_copy_domains(&copies, &mut domains, &mut budget)
+            .expect("multi-component propagation");
+        assert!(
+            domains[&1].contains("java.lang.String[]"),
+            "slot 1: {:?}",
+            domains.get(&1)
+        );
+        assert!(
+            domains[&2].contains("java.lang.String[]"),
+            "slot 2: {:?}",
+            domains.get(&2)
+        );
+        assert!(
+            domains[&4].contains("java.lang.String[][]"),
+            "slot 4 must receive String[][]: {:?}",
+            domains.get(&4)
+        );
+        assert!(
+            max_array_rank(&domains[&7]) <= 2 && max_array_rank(&domains[&8]) <= 2,
+            "inconsistent component must remain bounded: 7={:?}, 8={:?}",
+            domains[&7],
+            domains[&8]
+        );
+    }
+
+    /// Regression 4 (Inconsistent component with fan-out):
+    /// `(8 --(1)--> 7)` + `(8 --(0)--> 7)` + `(8 --(0)--> 9)` + `(8 --(1)--> 10)`
+    /// Phase 2 lifts `7` into `8`, and Phase 3 propagates lifted types along `8 --(0)--> 9`
+    /// and forward peels without diverging.
+    #[test]
+    fn inconsistent_component_phase3_propagates_lift_to_fan_out_without_diverging() {
+        let copies = vec![
+            (8, 10, 1, 7, 12),
+            (8, 20, 0, 7, 22),
+            (8, 30, 0, 9, 32),
+            (8, 40, 1, 10, 42),
+        ];
+        let mut domains = BTreeMap::from([
+            (7, BTreeSet::from(["java.lang.String".to_owned()])),
+            (8, BTreeSet::from(["java.lang.Object".to_owned()])),
+            (9, BTreeSet::from(["java.lang.Object".to_owned()])),
+        ]);
+        let mut budget = test_budget();
+        propagate_copy_domains(&copies, &mut domains, &mut budget)
+            .expect("inconsistent fan-out propagation");
+        assert!(
+            domains[&9].contains("java.lang.String[]"),
+            "Phase 3 must propagate String[] to fan-out slot 9: {:?}",
+            domains[&9]
+        );
+        assert!(
+            domains[&10].contains("java.lang.String"),
+            "Phase 3 must forward-peel String[] to slot 10: {:?}",
+            domains.get(&10)
+        );
+        for slot in [7, 8, 9, 10] {
+            let domain = &domains[&slot];
+            assert!(
+                max_array_rank(domain) <= 1,
+                "slot {slot} must stay bounded at rank <= 1: {domain:?}"
+            );
+        }
+    }
+
+    /// Regression 5 (`local_sources` active-path positive-cycle guard + polynomial diamond DAG):
+    /// - Positive-weight cycles cut on the first back-edge instead of spinning 0..=255.
+    /// - Deep diamond phi DAGs remain polynomial via `seen`.
+    /// - Acyclic multi-projection DAGs still preserve every distinct simple projection.
+    #[test]
+    fn local_sources_cuts_positive_cycles_and_keeps_diamond_dags_polynomial() {
+        // 5a: Stack-only positive cycle: 1 --(peel=1)--> 2, 2 --(peel=0)--> 1, 2 --(peel=0)--> 3(load)
+        let reads = BTreeMap::from([(3_u32, (7_u16, 10_u32))]);
+        let flows = BTreeMap::from([
+            (1_u32, vec![(2_u32, 1_u8)]),
+            (2_u32, vec![(1_u32, 0), (3_u32, 0)]),
+        ]);
+        let mut budget = test_budget();
+        let origins =
+            collect_local_sources(1_u32, &reads, &flows, &mut budget).expect("cycle terminates");
+        assert_eq!(origins, BTreeSet::from([(7_u16, 10_u32, 1_u8)]));
+        assert!(
+            budget.usage().analysis_steps < 20,
+            "positive cycle must cut immediately, took {} steps",
+            budget.usage().analysis_steps
+        );
+
+        // 5b: Direct positive self-loop: 1 --(peel=1)--> 1 and 1 --(peel=0)--> 2(load)
+        let self_reads = BTreeMap::from([(2_u32, (4_u16, 8_u32))]);
+        let self_flows = BTreeMap::from([(1_u32, vec![(1_u32, 1_u8), (2_u32, 0)])]);
+        let mut self_budget = test_budget();
+        let self_origins = collect_local_sources(1_u32, &self_reads, &self_flows, &mut self_budget)
+            .expect("self-loop terminates");
+        assert_eq!(self_origins, BTreeSet::from([(4_u16, 8_u32, 0_u8)]));
+        assert!(
+            self_budget.usage().analysis_steps < 15,
+            "self-loop must cut immediately, took {} steps",
+            self_budget.usage().analysis_steps
+        );
+
+        // 5c: 40-deep diamond phi DAG (2^40 paths without `seen`): must stay O(N).
+        let mut diamond_flows = BTreeMap::<u32, Vec<(u32, u8)>>::new();
+        let levels = 40_u32;
+        for level in 0..levels {
+            let join = level * 3;
+            let left = join + 1;
+            let right = join + 2;
+            let next_join = (level + 1) * 3;
+            diamond_flows.insert(join, vec![(left, 0), (right, 0)]);
+            diamond_flows.insert(left, vec![(next_join, 0)]);
+            diamond_flows.insert(right, vec![(next_join, 0)]);
+        }
+        let leaf = levels * 3;
+        let diamond_reads = BTreeMap::from([(leaf, (2_u16, 99_u32))]);
+        let mut diamond_budget = test_budget();
+        let diamond_origins =
+            collect_local_sources(0_u32, &diamond_reads, &diamond_flows, &mut diamond_budget)
+                .expect("diamond DAG finishes in polynomial time");
+        assert_eq!(diamond_origins, BTreeSet::from([(2_u16, 99_u32, 0_u8)]));
+        assert!(
+            diamond_budget.usage().analysis_steps < 500,
+            "40-deep diamond DAG must stay polynomial, took {} steps",
+            diamond_budget.usage().analysis_steps
+        );
+
+        // 5d: Acyclic multi-projection DAG preserves both projections after unwinding active_path.
+        let dag_reads = BTreeMap::from([(3_u32, (5_u16, 42_u32))]);
+        let dag_flows = BTreeMap::from([
+            (1_u32, vec![(2_u32, 0_u8), (2_u32, 1_u8)]),
+            (2_u32, vec![(3_u32, 0_u8)]),
+        ]);
+        let mut dag_budget = test_budget();
+        let dag_origins =
+            collect_local_sources(1_u32, &dag_reads, &dag_flows, &mut dag_budget).expect("acyclic");
+        assert_eq!(
+            dag_origins,
+            BTreeSet::from([(5_u16, 42_u32, 0_u8), (5_u16, 42_u32, 1_u8)])
+        );
     }
 }

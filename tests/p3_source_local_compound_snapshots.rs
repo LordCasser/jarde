@@ -350,16 +350,24 @@ fn original_typed_sequence_remains_exact() {
 }
 #[test]
 fn unsupported_siblings_initializers_and_writes_do_not_publish_dead_snapshots() {
+    // `indirect_overwritten_local_snapshot` now proves non-entry blocks, throwing/converted
+    // siblings, reassigned source locals, and unrelated local declarations cleanly, while
+    // cross-block stacks and unproved `lcmp` initializers stay refused with zero dead snapshots.
     for case in negatives() {
         let text = recover(&case).text;
-        assert!(
-            text.contains("not recovered")
-                || text.contains("@bytecode")
-                || text.contains("jarde_refused_body"),
-            "{}: {text}",
-            case.class
-        );
-        assert!(!text.contains("int saved"), "{}: {text}", case.class);
+        let refused = text.contains("not recovered")
+            || text.contains("@bytecode")
+            || text.contains("jarde_refused_body");
+        match case.class {
+            "SourceAcrossStackJoin" | "UnprovedSourceInitializer" => {
+                assert!(refused, "{}: {text}", case.class);
+                assert!(!text.contains("int saved"), "{}: {text}", case.class);
+            }
+            _ => {
+                assert!(!refused, "{}: {text}", case.class);
+                assert!(text.contains("int saved0 ="), "{}: {text}", case.class);
+            }
+        }
     }
 }
 #[test]
@@ -728,13 +736,13 @@ fn public_source_local_snapshot_all_evidence_stop_keeps_the_committed_text() {
     use jarde::budget::BudgetDimension;
     let case = depth_case("EvidenceStoppedSourceLocalSnapshot", 22);
     let (snapshot, request) = method_input(&case);
-    let run = |budget: &mut Budget| {
+    let run = |evidence: &RecoveryEvidenceRequest, budget: &mut Budget| {
         Engine::new()
             .recover_method_with_evidence(
                 slice::from_ref(&snapshot),
                 SourceTarget::JAVA_8,
                 &request,
-                &RecoveryEvidenceRequest::all(),
+                evidence,
                 budget,
             )
             .unwrap()
@@ -742,7 +750,7 @@ fn public_source_local_snapshot_all_evidence_stop_keeps_the_committed_text() {
             .clone()
     };
     let mut measured = budget();
-    let full = run(&mut measured);
+    let full = run(&RecoveryEvidenceRequest::all(), &mut measured);
     assert!(
         full.produced() && full.text.contains("int saved0 = local0;"),
         "{full:?}"
@@ -752,9 +760,19 @@ fn public_source_local_snapshot_all_evidence_stop_keeps_the_committed_text() {
         full.evidence.state(RecoveryEvidenceKind::SourceMap),
         EvidenceState::Complete
     ));
+    // Proof records are charged after the source map, so one IR item below the all-evidence
+    // total stops inside an observation and leaves the map complete. Measure with only SourceMap
+    // selected; stopping that same request one item short refuses the last source record.
+    let map_evidence =
+        RecoveryEvidenceRequest::essential().with_kind(RecoveryEvidenceKind::SourceMap);
+    let mut map_measured = budget();
+    let map_full = run(&map_evidence, &mut map_measured);
+    assert_eq!(map_full.text, full.text);
+    assert_eq!(map_full.source_map.segments(), full.source_map.segments());
+    assert!(map_measured.usage().ir_items > 1, "{map_full:?}");
     let mut limits = task_limits(&[]).unwrap();
-    limits.ir_items = measured.usage().ir_items - 1;
-    let partial = run(&mut Budget::new(limits));
+    limits.ir_items = map_measured.usage().ir_items - 1;
+    let partial = run(&map_evidence, &mut Budget::new(limits));
     assert!(
         partial.produced(),
         "optional evidence cannot retract committed text: {partial:?}"

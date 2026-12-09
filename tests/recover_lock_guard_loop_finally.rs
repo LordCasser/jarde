@@ -304,27 +304,30 @@ fn the_resource_across_finally_probe_presents_under_the_resource_guard() {
 
 #[test]
 fn the_true_two_copy_non_lock_finally_stays_refused() {
-    // `Guarded.fin`/`catchFinally`: two copies of one cleanup and no acquire/release pair at all.
-    // They are the shape the resource-copy certificate refuses, and this slice must leave them
-    // exactly there.
+    // `Guarded.fin` stays refused by the non-lock two-copy gate, while `Guarded.catchFinally`
+    // is now proved by the shared `try`/`catch`/`finally` certificate.
     let snapshot = open(GUARDED);
     let report = report(&snapshot, "Guarded", EnvironmentPolicy::SingleClass);
-    for (name, at, handler) in [
-        ("fin", "// @bytecode 0 3 6", "BCI 9:"),
-        ("catchFinally", "// @bytecode 0 3 6", "BCI 19:"),
-    ] {
-        let method = method_text(&report, name);
-        assert!(
-            method.contains(at)
-                && method.contains(handler)
-                && method.contains("the `finally` copy javac emits for a `finally` clause"),
-            "{name}: the two-copy refusal is the one it was:\n{method}"
-        );
-        assert!(
-            !method.contains("finally {"),
-            "{name}: no `finally` is invented for a copy pair no certificate proves:\n{method}"
-        );
-    }
+
+    let fin = method_text(&report, "fin");
+    assert!(
+        fin.contains("// @bytecode 0 3 6")
+            && fin.contains("BCI 9:")
+            && fin.contains("the `finally` copy javac emits for a `finally` clause"),
+        "fin: the two-copy refusal is the one it was:\n{fin}"
+    );
+    assert!(
+        !fin.contains("finally {"),
+        "fin: no `finally` is invented for a copy pair no certificate proves:\n{fin}"
+    );
+
+    let catch_finally = method_text(&report, "catchFinally");
+    assert!(
+        catch_finally.contains(
+            "try {\n            boom();\n        } catch (java.lang.RuntimeException local0) {\n            tail();\n        } finally {\n            body();\n        }"
+        ) && !catch_finally.contains("@bytecode"),
+        "catchFinally: expected structured try/catch/finally:\n{catch_finally}"
+    );
 }
 
 // -------------------------------------------------------------------------------------------

@@ -284,8 +284,7 @@ impl RecoveryEvidenceRequest {
     }
 
     /// Remove an expectation that an outer read-owning adapter handles itself.
-    #[doc(hidden)]
-    pub fn without_expected_artifact(mut self) -> Self {
+    pub(crate) fn without_expected_artifact(mut self) -> Self {
         self.expected_artifact = None;
         self
     }
@@ -499,8 +498,7 @@ impl RecoveryEvidence {
 
     /// Record the expectation handled by an outer adapter. This only edits report metadata;
     /// it does not validate a binding, change provenance or mark any evidence delivered.
-    #[doc(hidden)]
-    pub fn record_expected_artifact(&mut self, expected: Option<ArtifactBinding>) {
+    pub(crate) fn record_expected_artifact(&mut self, expected: Option<ArtifactBinding>) {
         self.requested.expected_artifact = expected;
     }
 
@@ -676,10 +674,8 @@ impl Publication {
 /// that selected nothing enters no phase at all. The artifact a previous stage committed is not
 /// touched by this phase: what a refusal ends is the *materialization*, not the run's text.
 ///
-/// The categories are materialized in one fixed order, cheapest first — the region records, the rule
-/// records, the name records and then the source map, which replays the whole decided AST. The order
-/// is stated here rather than left to the report because it is what a partial phase means: a prefix
-/// of *this* order.
+/// The report materializes region records, rule records, name records and the source map in order.
+/// Proof-obligation observations come last so selecting them preserves the evidence already funded.
 pub(crate) struct EvidencePhase {
     materialized: u64,
     stop: Option<crate::StopReason>,

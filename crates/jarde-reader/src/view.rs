@@ -3,6 +3,9 @@
 use crate::model::{ArchiveNameBytes, ContainerId, ContainerOrigin, SnapshotId};
 use serde::{Deserialize, Serialize};
 
+/// The name of the root container established by every ZIP/JAR/JMOD snapshot.
+pub const ROOT_CONTAINER: &str = "root";
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PhysicalScope {
@@ -94,6 +97,35 @@ pub enum LoadRoot {
     External {
         id: String,
     },
+}
+
+impl LoadRoot {
+    /// Root container of a JAR/ZIP archive snapshot with an empty entry prefix.
+    pub fn jar_root(snapshot: SnapshotId) -> Self {
+        Self::Container {
+            origin: ContainerOrigin {
+                snapshot,
+                root_container: ContainerId(ROOT_CONTAINER.to_owned()),
+                steps: Vec::new(),
+            },
+            prefix: ArchiveNameBytes(Vec::new()),
+        }
+    }
+
+    /// Standard JDK `.jmod` classes root (`classes/` prefix inside the snapshot's root container).
+    ///
+    /// Note: non-ZIP64 `.jmod` archives (4-byte `JM\x01\x00` preamble followed by ZIP) are
+    /// supported directly by [`crate::artifact::ArtifactSnapshot::open`].
+    pub fn jmod_classes(snapshot: SnapshotId) -> Self {
+        Self::Container {
+            origin: ContainerOrigin {
+                snapshot,
+                root_container: ContainerId(ROOT_CONTAINER.to_owned()),
+                steps: Vec::new(),
+            },
+            prefix: ArchiveNameBytes(b"classes/".to_vec()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]

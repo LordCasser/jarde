@@ -173,16 +173,47 @@ fn assert_probe_invariants(
         .diagnostics
         .iter()
         .any(|d| d.code == "class_projection_conflict");
-    let has_partial_map = matches!(
+    if matches!(
         report.class_map.state(),
-        ClassSourceMapState::Partial { .. }
-    );
+        ClassSourceMapState::Partial {
+            reason,
+            omitted_records: 0
+        } if reason == "projected_method_body_unmapped"
+    ) {
+        let body_gap = report
+            .class_map
+            .gaps()
+            .iter()
+            .find(|gap| gap.kind == ClassSourceMapGapKind::ProjectedMethodBodyUnmapped);
+        let Some(body_gap) = body_gap else {
+            panic!("[{label}] projected method mapping gap is missing");
+        };
+        let Some(MemberFamilyPhysicalAnchor::MethodSignature {
+            method: physical_id,
+        }) = body_gap.anchor.as_ref()
+        else {
+            panic!("[{label}] projected method mapping gap lacks physical method signature anchor");
+        };
+        assert!(
+            report.methods.iter().any(|candidate| {
+                candidate.item.identity == *physical_id
+                    && matches!(
+                        &candidate.outcome,
+                        ClassSourceOutcome::Recovered {
+                            report: recovery,
+                            ..
+                        } if recovery.content == RecoveryContent::ContainsStatements
+                            && !recovery.text.is_empty()
+                    )
+            }),
+            "[{label}] projected method gap does not identify a delivered physical method body"
+        );
+    }
 
     if has_skipped_bodies
         || has_member_stop
         || has_stopped_method
         || has_stop_diag
-        || has_partial_map
         || report.declaration.is_none()
         || (has_conflict_diag && entered_class_projection(report))
     {

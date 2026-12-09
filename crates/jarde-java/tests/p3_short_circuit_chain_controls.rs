@@ -72,7 +72,7 @@ fn refused_chain_report() -> jarde_java::RecoveryReport {
         descriptor: JvmBytes(b"(ZZ)V".to_vec()),
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {

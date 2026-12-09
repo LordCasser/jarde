@@ -373,6 +373,7 @@ fn stated_exits(region: &Region) -> Vec<CanonicalBlockId> {
         | Region::LoopBreak { .. }
         | Region::LoopContinue { .. }
         | Region::SwitchBreak { .. }
+        | Region::GuardedTypeSwitch { .. }
         | Region::EntrySplitLoop { .. }
         | Region::Fallback { .. }
         | Region::Try { .. } => Vec::new(),

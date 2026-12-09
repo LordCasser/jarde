@@ -61,7 +61,7 @@ use crate::pass::{PASSES, SourceTarget};
 /// A binding of another schema is a **mismatch** and never an agreement, exactly as a report of
 /// another schema is refused elsewhere in this workspace. Bumped when a dimension is added, removed
 /// or re-defined, and when [`TEXT_DIGEST`]'s algorithm changes.
-pub const ARTIFACT_SCHEMA: u16 = 14;
+pub const ARTIFACT_SCHEMA: u16 = 15;
 
 /// Recovery contract revision. Package versions, binding schemas and cursor schemas are separate.
 ///
@@ -119,7 +119,51 @@ pub const ARTIFACT_SCHEMA: u16 = 14;
 /// superclass children and inline `<clinit>` `$VALUES` enums prove under both JDK 8 and
 /// JDK 23 `--release 8`; member-inner call and generic-diamond proofs drop literal `make`/`V`/`T`
 /// names.
-pub const RECOVERY_SEMANTICS: u16 = 84;
+/// 84 → 85: a proved whole-method single type switch can emit a Java 21 return expression.
+/// 85 → 86: single-resource primary-exception relay recovery requires the relay to name
+/// `java/lang/Throwable` and the exceptional close's suppression handler to cover every throwable.
+/// 86 → 87: a refused shared `ireturn` quotes its direct integer constants and their transfers.
+/// 87 → 88: a proved sealed class can be projected when a legal package segment is a
+/// Java 17 restricted type name.
+/// 88 → 89: a zero-component record can be projected when its canonical constructor omits
+/// the MethodParameters attribute.
+/// 89 → 90: dynamic string concatenation requires a runtime operand in its Java spelling
+/// to avoid interning the result as a constant expression.
+/// 90 → 91: StringConcatFactory concatenation is refused when its dynamic descriptor exceeds
+/// 200 JVM argument slots, matching the bootstrap linkage limit.
+/// 91 → 92: dynamic string concatenation refuses an earlier object conversion that could run
+/// before a later operand's evaluation, and a change in cached unary boolean/float/double
+/// reference identity when recompilation selects a legacy builder or drops empty operands.
+/// 92 → 93: floating expressions with a special constant or a possible runtime-generated NaN
+/// can require a saved operand to preserve the JVM result bits across arithmetic and casts.
+/// 93 → 94: bounded, proved finally bodies may be structured, and static qualifiers follow the
+/// emitted type path so local names cannot shadow them.
+/// 94 → 95: a two-test shared-false/shared-true boolean static field write with a third
+/// normal entry cited only `putstatic` and omitted the physical BCI. The same input now
+/// recovers a complete local reference, so a binding or cursor published under 94 cannot
+/// explain this evidence.
+/// 95 → 96: when a straight lead precedes a named try in the same physical basic block,
+/// a proved range-end goto source origin is now retained for the try exit. A binding or
+/// cursor published under 95 cannot explain this evidence.
+/// 96 → 97: the existing Java 21 source target now presents an ordered pair of independently
+/// proved primitive-array patterns with integer results. The recovery text and evidence change,
+/// so bindings or cursors published under 96 cannot explain them.
+/// 97 → 98: recovery now presents a proved explicit `null` label with independent type-pattern
+/// and default integer arms. Bindings or cursors published under 97 cannot explain this evidence.
+/// 98 → 99: recovery now presents a proved single guarded type-switch arm. Structured Java,
+/// mappings and statuses change, so bindings or cursors published under 98 cannot explain them.
+/// 99 → 100: direct-superclass parameterized `super(...)` constructor calls can now be proved
+/// without JDK headers from the resolved direct superclass's closed `<init>` inventory and
+/// class/constructor `Signature` proofs, preserving parameterized superclass headers without
+/// erasing descriptor casts. Binding schema bumped 14 → 15 for the new semantic input digest.
+/// 100 → 101: `else if` closing braces now restore full block indentation (`4 * indent`), and
+/// adjacent identical non-generic reference/array `checkcast` expressions collapse to a single
+/// cast while preserving the outer BCI as a derived anchor.
+/// 101 → 102: verified core JDK 8 / JDK 23 direct-parent tables expand coverage across
+/// `java/io`, `java/lang`, `java/math`, `java/nio`, `java/util`, `java/util/concurrent`,
+/// `java/net`, `java/time` and their closed public standard parent interfaces, widening what
+/// clean-absence platform relation proofs admit under `PlainJar`.
+pub const RECOVERY_SEMANTICS: u16 = 102;
 
 /// Actual Java and optional facade implementations participating in this recovery.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -185,15 +229,13 @@ impl ArtifactSubject {
     }
 
     /// The entry implementation that supplied source proofs and projection decisions.
-    #[doc(hidden)]
-    pub fn with_recovery_implementation(mut self, implementation: &str) -> Self {
+    pub(crate) fn with_recovery_implementation(mut self, implementation: &str) -> Self {
         self.recovery_implementation = Some(implementation.into());
         self
     }
 
     /// Selected physical inputs retained by the entry; no class bytes are read here.
-    #[doc(hidden)]
-    pub fn with_dependencies(mut self, dependencies: Vec<ArtifactDependency>) -> Self {
+    pub(crate) fn with_dependencies(mut self, dependencies: Vec<ArtifactDependency>) -> Self {
         self.dependencies = dependencies;
         self
     }
@@ -351,6 +393,13 @@ impl ArtifactBinding {
     /// How many bytes the artifact is.
     pub fn text_bytes(&self) -> u64 {
         self.text_bytes
+    }
+
+    /// Recomputes [`Self::text_digest`] and [`Self::text_bytes`] against a rewritten presentation
+    /// text while leaving all physical identity, environment, and semantic fields unchanged.
+    pub(crate) fn rebind_text(&mut self, text: &str) {
+        self.text_digest = digest_of(text);
+        self.text_bytes = u64::try_from(text.len()).unwrap_or(u64::MAX);
     }
 
     /// Every dimension on which `expected` and this binding disagree, or `None` when they state the
@@ -687,6 +736,14 @@ impl RecoveryArtifact {
     /// Whether the evidence this run selected was attached to the artifact the request named.
     pub fn attaches(&self) -> bool {
         self.agreement.attaches()
+    }
+
+    /// Recomputes `binding`'s `text_bytes` and `text_digest` against a rewritten presentation text
+    /// when this artifact carries a binding.
+    pub(crate) fn rebind_text(&mut self, text: &str) {
+        if let Some(binding) = &mut self.binding {
+            binding.rebind_text(text);
+        }
     }
 }
 

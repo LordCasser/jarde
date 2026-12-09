@@ -225,11 +225,13 @@ fn same_named_class_and_method_t_are_distinct_and_missing_ancestors_stay_incompl
     let mut budget = Budget::new(limits());
     let class_scope = crate::generic_types::bind_declared_parameters(
         &mut types,
-        &bounded,
-        None,
-        &class_signature.type_parameters,
-        &class_proof.type_parameters,
-        &[],
+        crate::generic_types::DeclaredParametersInput {
+            header: &bounded,
+            method: None,
+            parameters: &class_signature.type_parameters,
+            erasures: &class_proof.type_parameters,
+            enclosing: &[],
+        },
         &mut headers,
         &mut budget,
     )
@@ -248,11 +250,13 @@ fn same_named_class_and_method_t_are_distinct_and_missing_ancestors_stay_incompl
     let (method_signature, method_proof) = generic.methods[method_index].as_ref().unwrap();
     let method_scope = crate::generic_types::bind_declared_parameters(
         &mut types,
-        &bounded,
-        Some((b"shadow", b"(Ljava/lang/Object;)Ljava/lang/Object;")),
-        &method_signature.type_parameters,
-        &method_proof.type_parameters,
-        &class_scope,
+        crate::generic_types::DeclaredParametersInput {
+            header: &bounded,
+            method: Some((b"shadow", b"(Ljava/lang/Object;)Ljava/lang/Object;")),
+            parameters: &method_signature.type_parameters,
+            erasures: &method_proof.type_parameters,
+            enclosing: &class_scope,
+        },
         &mut headers,
         &mut budget,
     )

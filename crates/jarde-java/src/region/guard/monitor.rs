@@ -109,7 +109,7 @@ pub(super) fn monitor(
     if nested_enter.is_none() && monitor_exits.len() == 3 {
         return Ok(Some(
             match monitor_branches(facts, start, enter, lock, &monitor_exits)? {
-                Ok(plan) => Verdict::Claimed(plan),
+                Ok(plan) => Verdict::Claimed(Box::new(plan)),
                 Err((unproven, at)) => refuse(unproven, at),
             },
         ));
@@ -356,7 +356,7 @@ pub(super) fn monitor(
         facts_read.push(return_bci);
     }
     facts_read.sort_unstable();
-    Ok(Some(Verdict::Claimed(Plan {
+    Ok(Some(Verdict::Claimed(Box::new(Plan {
         shape: Shape::Monitor {
             enter_bci: enter,
             normal_exit_bci: normal_exit,
@@ -372,7 +372,7 @@ pub(super) fn monitor(
         finally_fallthrough: None,
         nested_finally: None,
         facts: facts_read,
-    })))
+    }))))
 }
 
 /// The inner pair a nested `synchronized` body holds, as the proof read it: the exits and anchors
@@ -1000,7 +1000,7 @@ mod monitor_branch_tests {
             runtime_transformation: RuntimeUncertainty::None,
         };
         let analyzed = analyze_method_ir(
-            &[snapshot.clone()],
+            std::slice::from_ref(&snapshot),
             &MethodAnalysisRequest {
                 environment: ResolutionEnvironment {
                     runtime: RuntimeView {
@@ -1043,6 +1043,7 @@ mod monitor_branch_tests {
                     &view,
                     ssa,
                     &operations,
+                    ir.constant_pool(),
                     &code.exception_handlers,
                     &sites,
                     &crate::pass::JAVA_8,

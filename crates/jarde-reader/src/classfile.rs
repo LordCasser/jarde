@@ -4,7 +4,7 @@ use crate::budget::{Budget, CountedBudgetDimension};
 use crate::error::{Error, Result};
 use crate::model::{
     ByteSpan, Coverage, CoverageDimension, CoverageRange, CoverageState, Diagnostic,
-    DiagnosticSeverity, ExecutionReport, JvmBytes, JvmString, TerminationReason,
+    DiagnosticSeverity, ExecutionReport, JvmBytes, JvmString, TerminationReason, decode_mutf8_cow,
 };
 use crate::release_registry::{
     HIGHEST_REGISTERED_MAJOR, MINIMUM_MAJOR, PREVIEW_MARKER, ReleaseLookup, ReleaseRegistration,
@@ -13,6 +13,8 @@ use crate::release_registry::{
 use noak::reader::attributes::{ArrayType, Code, RawInstruction};
 use noak::reader::{Attribute, Class, Method};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 const ATTRIBUTE_HEADER_LENGTH: usize = 6;
@@ -350,6 +352,44 @@ pub fn method_code_coverage(
                 Error::invalid_input("classfile_coverage_overflow", "instruction prefix overflow")
             })
     })?;
+    method_code_coverage_from_prefix_end(
+        code_length,
+        prefix_end,
+        handlers_returned,
+        handlers_total,
+        execution,
+        stopped_at,
+    )
+}
+
+/// Coverage of one symbolic method disassembly, in the same BCI and handler-ordinal coordinates as
+/// [`method_code_coverage`].
+pub fn method_disassembly_coverage(disassembly: &MethodDisassembly) -> Result<Coverage> {
+    let prefix_end = disassembly.instructions.last().map_or(Ok(0), |insn| {
+        u64::from(insn.bci)
+            .checked_add(u64::from(insn.width))
+            .ok_or_else(|| {
+                Error::invalid_input("classfile_coverage_overflow", "instruction prefix overflow")
+            })
+    })?;
+    method_code_coverage_from_prefix_end(
+        disassembly.code_span.length,
+        prefix_end,
+        disassembly.exception_handlers.len(),
+        disassembly.exception_handler_count,
+        &disassembly.execution,
+        disassembly.stopped_at.as_ref(),
+    )
+}
+
+fn method_code_coverage_from_prefix_end(
+    code_length: u64,
+    prefix_end: u64,
+    handlers_returned: usize,
+    handlers_total: u32,
+    execution: &ExecutionReport,
+    stopped_at: Option<&BytecodeStop>,
+) -> Result<Coverage> {
     if prefix_end > code_length {
         return Err(Error::invalid_input(
             "classfile_coverage_out_of_bounds",
@@ -2459,6 +2499,30 @@ pub struct EnclosingMethodFacts {
     pub method_index: u16,
 }
 
+/// One `Module` `requires` entry (JVMS §4.7.25).
+#[allow(dead_code)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModuleRequiresFacts {
+    /// Required module name, expanded from `CONSTANT_Module`.
+    pub module: JvmBytes,
+    /// `requires_flags` bitmask (`ACC_TRANSITIVE`, `ACC_STATIC_PHASE`, `ACC_SYNTHETIC`, `ACC_MANDATED`).
+    pub flags: u16,
+    /// Optional compiled version string, expanded from `CONSTANT_Utf8` when non-zero.
+    pub version: Option<JvmBytes>,
+}
+
+/// One `Module` `exports` or `opens` directive (JVMS §4.7.25).
+#[allow(dead_code)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModulePackageDirectiveFacts {
+    /// Internal package name (slash-separated), expanded from `CONSTANT_Package`.
+    pub package: JvmBytes,
+    /// Directive flags bitmask (`ACC_SYNTHETIC`, `ACC_MANDATED`).
+    pub flags: u16,
+    /// Qualified target module names (`to ...`), empty when unqualified.
+    pub to: Vec<JvmBytes>,
+}
+
 /// One `Module` `provides` entry.
 #[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2469,11 +2533,22 @@ pub struct ProvidesFacts {
     pub implementations: Vec<JvmBytes>,
 }
 
-/// `Module` uses/provides facts. Requires, exports and opens are skipped as byte
-/// ranges because no P1 consumer reads them.
+/// Complete `Module` attribute facts (JVMS §4.7.25).
 #[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModuleFacts {
+    /// Module name, expanded from `CONSTANT_Module`.
+    pub name: JvmBytes,
+    /// `module_flags` bitmask (`ACC_OPEN`, `ACC_SYNTHETIC`, `ACC_MANDATED`).
+    pub flags: u16,
+    /// Optional module version, expanded from `CONSTANT_Utf8` when non-zero.
+    pub version: Option<JvmBytes>,
+    /// `requires` directives in declaration order.
+    pub requires: Vec<ModuleRequiresFacts>,
+    /// `exports` directives in declaration order.
+    pub exports: Vec<ModulePackageDirectiveFacts>,
+    /// `opens` directives in declaration order.
+    pub opens: Vec<ModulePackageDirectiveFacts>,
     /// Service interfaces declared with `uses`, in declaration order.
     pub uses: Vec<JvmBytes>,
     pub provides: Vec<ProvidesFacts>,
@@ -4334,7 +4409,8 @@ pub struct InstructionOperands {
 /// `MethodHandle`, `MethodType` or dynamic constant keeps its
 /// [`InstructionOperands::constant_pool_index`] for the resolver instead.
 #[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ImmediateValue {
     Int(i32),
     Long(i64),
@@ -5216,6 +5292,139 @@ pub fn method_code_facts(
     decode_method_code(bytes, pool, method, &attribute, budget)
 }
 
+/// One raw `(name, descriptor)` entry in a [`ClassCodeReader`]'s method index.
+enum MethodSlotEntry<'a> {
+    Single(Method<'a>),
+    Ambiguous,
+}
+
+/// Cardinality of `Code` attributes observed while walking one method record.
+enum CodeAttributeMatch<'a> {
+    None,
+    Single(Attribute<'a>),
+    Duplicate,
+}
+
+/// Pre-parsed class reader for decoding multiple method bodies from the same class bytes without
+/// re-parsing `noak::reader::Class` or re-scanning the method table per method.
+///
+/// # Billing and equivalence
+///
+/// [`ClassCodeReader::open`] performs the same structural class parse, trailing-bytes check and
+/// single pass over `class.methods()` as [`method_code_facts`], charging nothing. Each subsequent
+/// [`ClassCodeReader::method_code`] looks up `(raw name, raw descriptor)` in `O(1)` and delegates
+/// to the same single-owner [`decode_method_code`], producing identical [`MethodCodeFacts`],
+/// error codes and counted budget charges (`AttributeBytes`, `CodeBytes`) as [`method_code_facts`].
+pub struct ClassCodeReader<'a> {
+    bytes: &'a [u8],
+    class: Class<'a>,
+    methods: HashMap<(&'a [u8], &'a [u8]), MethodSlotEntry<'a>>,
+}
+
+impl<'a> ClassCodeReader<'a> {
+    /// Parses `bytes` once and indexes its method records by exact raw `(name, descriptor)`.
+    pub fn open(bytes: &'a [u8], budget: &Budget) -> Result<Self> {
+        budget.poll()?;
+        let class = Class::new(bytes).map_err(map_decode_error)?;
+        if class.buffer_size() != bytes.len() {
+            return Err(Error::invalid_input(
+                "classfile_trailing_bytes",
+                "class structure has trailing bytes",
+            ));
+        }
+        let mut methods: HashMap<(&'a [u8], &'a [u8]), MethodSlotEntry<'a>> = HashMap::new();
+        {
+            let pool = class.pool();
+            for entry in class.methods() {
+                budget.poll()?;
+                let entry = entry.map_err(map_decode_error)?;
+                let name = pool
+                    .get(entry.name())
+                    .map_err(map_decode_error)?
+                    .content
+                    .as_bytes();
+                let descriptor = pool
+                    .get(entry.descriptor())
+                    .map_err(map_decode_error)?
+                    .content
+                    .as_bytes();
+                methods
+                    .entry((name, descriptor))
+                    .and_modify(|slot| *slot = MethodSlotEntry::Ambiguous)
+                    .or_insert(MethodSlotEntry::Single(entry));
+            }
+        }
+        Ok(Self {
+            bytes,
+            class,
+            methods,
+        })
+    }
+
+    /// Decodes one method's `Code` attribute using the pre-parsed class structure and method index.
+    pub fn method_code(
+        &self,
+        method: &MemberHeader,
+        budget: &mut Budget,
+    ) -> Result<MethodCodeFacts> {
+        budget.poll()?;
+        let key = (
+            method.name.raw().0.as_slice(),
+            method.descriptor.raw().0.as_slice(),
+        );
+        let candidate = match self.methods.get(&key) {
+            None => {
+                return Err(Error::invalid_input(
+                    "classfile_method_not_found",
+                    "no method exactly matched the raw name and descriptor",
+                ));
+            }
+            Some(MethodSlotEntry::Ambiguous) => {
+                return Err(Error::invalid_input(
+                    "classfile_method_ambiguous",
+                    "multiple methods exactly matched the raw name and descriptor",
+                ));
+            }
+            Some(MethodSlotEntry::Single(candidate)) => candidate,
+        };
+        let pool = self.class.pool();
+        let mut matched = CodeAttributeMatch::None;
+        for attribute in candidate.attributes() {
+            budget.poll()?;
+            let attribute = attribute.map_err(map_decode_error)?;
+            let name = pool
+                .get(attribute.name())
+                .map_err(map_decode_error)?
+                .content
+                .as_bytes();
+            if name == b"Code" {
+                matched = match matched {
+                    CodeAttributeMatch::None => CodeAttributeMatch::Single(attribute),
+                    CodeAttributeMatch::Single(_) | CodeAttributeMatch::Duplicate => {
+                        CodeAttributeMatch::Duplicate
+                    }
+                };
+            }
+        }
+        let attribute = match matched {
+            CodeAttributeMatch::None => {
+                return Err(Error::unsupported(
+                    "classfile_method_has_no_code",
+                    "selected method has no Code attribute",
+                ));
+            }
+            CodeAttributeMatch::Single(attribute) => attribute,
+            CodeAttributeMatch::Duplicate => {
+                return Err(Error::invalid_input(
+                    "classfile_duplicate_code_attribute",
+                    "selected method has multiple Code attributes",
+                ));
+            }
+        };
+        decode_method_code(self.bytes, pool, method, &attribute, budget)
+    }
+}
+
 /// Turns one located `Code` attribute into the facts this crate publishes for a method body.
 ///
 /// This is the **only** body decode in the crate. [`method_code_facts`] reaches it after locating
@@ -5234,28 +5443,44 @@ pub fn method_code_facts(
 /// The charges are the ones the single-method entry point documents: one `AttributeBytes` charge
 /// for the `Code` entry's own shell, one `CodeBytes` charge per decoded instruction width, no
 /// `ClassBytes` (the class read paid it) and no `ResultItems`.
-pub(crate) fn decode_method_code<'a>(
+struct OpenedCodeAttribute<'a> {
+    code: Code<'a>,
+    code_bytes: &'a [u8],
+    code_span: ByteSpan,
+    debug: LocalDebugTable,
+    generic_debug: LocalDebugTypeTable,
+    exception_handler_count: u32,
+}
+
+enum DecodedStepError {
+    Decode(Error),
+    Fatal(Error),
+}
+
+fn open_code_attribute<'a>(
     bytes: &'a [u8],
     pool: &noak::reader::cpool::ConstantPool<'a>,
-    method: &MemberHeader,
     attribute: &Attribute<'a>,
     budget: &mut Budget,
-) -> Result<MethodCodeFacts> {
-    crate::observation::body_decode_started();
+) -> Result<OpenedCodeAttribute<'a>> {
     let content = attribute.content();
     let content_span = span_for_slice(bytes, content)?;
-    if !member_has_code_shell(method, &content_span) {
-        return Err(Error::invalid_input(
-            "classfile_method_header_mismatch",
-            "the Code attribute of this method does not match the member header's shells",
-        ));
-    }
     let shell_length = content_span
         .length
         .checked_add(ATTRIBUTE_HEADER_LENGTH as u64)
         .ok_or_else(|| {
             Error::invalid_input("classfile_span_overflow", "Code shell length overflow")
         })?;
+    let shell_start = content_span
+        .start
+        .checked_sub(ATTRIBUTE_HEADER_LENGTH as u64)
+        .ok_or_else(|| {
+            Error::invalid_input(
+                "classfile_invalid_attribute_span",
+                "Code content begins before its shell",
+            )
+        })?;
+    checked_span(bytes, shell_start, shell_length)?;
     budget.charge(CountedBudgetDimension::AttributeBytes, shell_length)?;
 
     // `Code` content: max_stack(2) max_locals(2) code_length(4) code[] ...
@@ -5291,7 +5516,6 @@ pub(crate) fn decode_method_code<'a>(
     // The body's own LVT and LVTT records come from this same `Code` entry. Malformed debug
     // metadata states no name or generic type; it does not change the instruction read's outcome.
     let (debug, generic_debug) = local_debug_tables(&code, pool);
-
     let exception_handler_count =
         u32::try_from(code.exception_handlers().count()).map_err(|_| {
             Error::invalid_input(
@@ -5299,6 +5523,112 @@ pub(crate) fn decode_method_code<'a>(
                 "handler count does not fit u32",
             )
         })?;
+    Ok(OpenedCodeAttribute {
+        code,
+        code_bytes,
+        code_span,
+        debug,
+        generic_debug,
+        exception_handler_count,
+    })
+}
+
+fn decode_instruction_bounds<'a>(
+    code_bytes: &'a [u8],
+    code_span: &ByteSpan,
+    cursor_bci: u32,
+    index: u32,
+    instruction: &RawInstruction<'a>,
+) -> std::result::Result<(u8, u32, u32, u64, &'a [u8]), DecodedStepError> {
+    if index != cursor_bci {
+        return Err(DecodedStepError::Fatal(Error::invalid_input(
+            "classfile_instruction_cursor_mismatch",
+            format!("noak returned BCI {index} but expected {cursor_bci}"),
+        )));
+    }
+    let start = usize::try_from(cursor_bci).map_err(|_| {
+        DecodedStepError::Fatal(Error::invalid_input(
+            "classfile_code_span_overflow",
+            "BCI does not fit usize",
+        ))
+    })?;
+    let opcode = *code_bytes.get(start).ok_or_else(|| {
+        DecodedStepError::Fatal(Error::invalid_input(
+            "classfile_instruction_out_of_bounds",
+            "instruction opcode is outside code array",
+        ))
+    })?;
+    let width = match instruction_width(opcode, cursor_bci, instruction) {
+        Ok(width) => width,
+        Err(error @ Error::InvalidInput { .. }) => return Err(DecodedStepError::Decode(error)),
+        Err(error) => return Err(DecodedStepError::Fatal(error)),
+    };
+    let end = cursor_bci.checked_add(width).ok_or_else(|| {
+        DecodedStepError::Fatal(Error::invalid_input(
+            "classfile_instruction_width_overflow",
+            "instruction end overflow",
+        ))
+    })?;
+    let code_length_u32 = u32::try_from(code_bytes.len()).map_err(|_| {
+        DecodedStepError::Fatal(Error::invalid_input(
+            "classfile_code_span_overflow",
+            "code length does not fit u32",
+        ))
+    })?;
+    if end > code_length_u32 {
+        return Err(DecodedStepError::Fatal(Error::invalid_input(
+            "classfile_instruction_out_of_bounds",
+            "instruction exceeds code array",
+        )));
+    }
+    let span_start = code_span
+        .start
+        .checked_add(u64::from(cursor_bci))
+        .ok_or_else(|| {
+            DecodedStepError::Fatal(Error::invalid_input(
+                "classfile_code_span_overflow",
+                "instruction span overflow",
+            ))
+        })?;
+    let end_usize = usize::try_from(end).map_err(|_| {
+        DecodedStepError::Fatal(Error::invalid_input(
+            "classfile_code_span_overflow",
+            "instruction end does not fit usize",
+        ))
+    })?;
+    let instruction_bytes = code_bytes.get(start..end_usize).ok_or_else(|| {
+        DecodedStepError::Fatal(Error::invalid_input(
+            "classfile_instruction_out_of_bounds",
+            "instruction slice exceeds code array",
+        ))
+    })?;
+    Ok((opcode, width, end, span_start, instruction_bytes))
+}
+
+pub(crate) fn decode_method_code<'a>(
+    bytes: &'a [u8],
+    pool: &noak::reader::cpool::ConstantPool<'a>,
+    method: &MemberHeader,
+    attribute: &Attribute<'a>,
+    budget: &mut Budget,
+) -> Result<MethodCodeFacts> {
+    crate::observation::body_decode_started();
+    let content = attribute.content();
+    let content_span = span_for_slice(bytes, content)?;
+    if !member_has_code_shell(method, &content_span) {
+        return Err(Error::invalid_input(
+            "classfile_method_header_mismatch",
+            "the Code attribute of this method does not match the member header's shells",
+        ));
+    }
+    let opened = open_code_attribute(bytes, pool, attribute, budget)?;
+    let code = opened.code;
+    let code_bytes = opened.code_bytes;
+    let code_span = opened.code_span;
+    let debug = opened.debug;
+    let generic_debug = opened.generic_debug;
+    let exception_handler_count = opened.exception_handler_count;
+
     let mut handlers = Vec::new();
     for (ordinal, handler) in code.exception_handlers().enumerate() {
         let ordinal = u32::try_from(ordinal).map_err(|_| {
@@ -5359,27 +5689,15 @@ pub(crate) fn decode_method_code<'a>(
                 );
             }
         };
-        if index.as_u32() != cursor_bci {
-            return Err(Error::invalid_input(
-                "classfile_instruction_cursor_mismatch",
-                format!(
-                    "noak returned BCI {} but expected {cursor_bci}",
-                    index.as_u32()
-                ),
-            ));
-        }
-        let start = usize::try_from(cursor_bci).map_err(|_| {
-            Error::invalid_input("classfile_code_span_overflow", "BCI does not fit usize")
-        })?;
-        let opcode = *code_bytes.get(start).ok_or_else(|| {
-            Error::invalid_input(
-                "classfile_instruction_out_of_bounds",
-                "instruction opcode is outside code array",
-            )
-        })?;
-        let width = match instruction_width(opcode, cursor_bci, &instruction) {
-            Ok(width) => width,
-            Err(error) => {
+        let (opcode, width, end, span_start, instruction_bytes) = match decode_instruction_bounds(
+            code_bytes,
+            &code_span,
+            cursor_bci,
+            index.as_u32(),
+            &instruction,
+        ) {
+            Ok(parts) => parts,
+            Err(DecodedStepError::Decode(error)) => {
                 let Error::InvalidInput {
                     code: adapter_code, ..
                 } = &error
@@ -5397,28 +5715,8 @@ pub(crate) fn decode_method_code<'a>(
                     budget,
                 );
             }
+            Err(DecodedStepError::Fatal(error)) => return Err(error),
         };
-        let end = match cursor_bci.checked_add(width) {
-            Some(end) => end,
-            None => {
-                return Err(Error::invalid_input(
-                    "classfile_instruction_width_overflow",
-                    "instruction end overflow",
-                ));
-            }
-        };
-        let code_length_u32 = u32::try_from(code_bytes.len()).map_err(|_| {
-            Error::invalid_input(
-                "classfile_code_span_overflow",
-                "code length does not fit u32",
-            )
-        })?;
-        if end > code_length_u32 {
-            return Err(Error::invalid_input(
-                "classfile_instruction_out_of_bounds",
-                "instruction exceeds code array",
-            ));
-        }
         if let Err(error) = budget.charge(CountedBudgetDimension::CodeBytes, u64::from(width)) {
             return stopped_code_facts(
                 &code,
@@ -5431,24 +5729,6 @@ pub(crate) fn decode_method_code<'a>(
                 budget,
             );
         }
-        let span_start = code_span
-            .start
-            .checked_add(u64::from(cursor_bci))
-            .ok_or_else(|| {
-                Error::invalid_input("classfile_code_span_overflow", "instruction span overflow")
-            })?;
-        let end_usize = usize::try_from(end).map_err(|_| {
-            Error::invalid_input(
-                "classfile_code_span_overflow",
-                "instruction end does not fit usize",
-            )
-        })?;
-        let instruction_bytes = code_bytes.get(start..end_usize).ok_or_else(|| {
-            Error::invalid_input(
-                "classfile_instruction_out_of_bounds",
-                "instruction slice exceeds code array",
-            )
-        })?;
         // Operands come out of the same event and the same slice as the fact below, so
         // the two lists stay in lockstep and share the `CodeBytes` charge above.
         let operands_fact =
@@ -5506,6 +5786,1778 @@ pub(crate) fn decode_method_code<'a>(
         stop_error: None,
         debug,
         generic_debug,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Symbolic method bytecode disassembly (JVMS §6.5, §4.7.13)
+// ---------------------------------------------------------------------------
+
+/// Canonical JVMS §6.5 instruction mnemonics for all legal bytecode opcodes `0x00..=0xc9`.
+const OPCODE_MNEMONICS: [&str; 202] = [
+    // 0x00..=0x0f
+    "nop",
+    "aconst_null",
+    "iconst_m1",
+    "iconst_0",
+    "iconst_1",
+    "iconst_2",
+    "iconst_3",
+    "iconst_4",
+    "iconst_5",
+    "lconst_0",
+    "lconst_1",
+    "fconst_0",
+    "fconst_1",
+    "fconst_2",
+    "dconst_0",
+    "dconst_1",
+    // 0x10..=0x1f
+    "bipush",
+    "sipush",
+    "ldc",
+    "ldc_w",
+    "ldc2_w",
+    "iload",
+    "lload",
+    "fload",
+    "dload",
+    "aload",
+    "iload_0",
+    "iload_1",
+    "iload_2",
+    "iload_3",
+    "lload_0",
+    "lload_1",
+    // 0x20..=0x2f
+    "lload_2",
+    "lload_3",
+    "fload_0",
+    "fload_1",
+    "fload_2",
+    "fload_3",
+    "dload_0",
+    "dload_1",
+    "dload_2",
+    "dload_3",
+    "aload_0",
+    "aload_1",
+    "aload_2",
+    "aload_3",
+    "iaload",
+    "laload",
+    // 0x30..=0x3f
+    "faload",
+    "daload",
+    "aaload",
+    "baload",
+    "caload",
+    "saload",
+    "istore",
+    "lstore",
+    "fstore",
+    "dstore",
+    "astore",
+    "istore_0",
+    "istore_1",
+    "istore_2",
+    "istore_3",
+    "lstore_0",
+    // 0x40..=0x4f
+    "lstore_1",
+    "lstore_2",
+    "lstore_3",
+    "fstore_0",
+    "fstore_1",
+    "fstore_2",
+    "fstore_3",
+    "dstore_0",
+    "dstore_1",
+    "dstore_2",
+    "dstore_3",
+    "astore_0",
+    "astore_1",
+    "astore_2",
+    "astore_3",
+    "iastore",
+    // 0x50..=0x5f
+    "lastore",
+    "fastore",
+    "dastore",
+    "aastore",
+    "bastore",
+    "castore",
+    "sastore",
+    "pop",
+    "pop2",
+    "dup",
+    "dup_x1",
+    "dup_x2",
+    "dup2",
+    "dup2_x1",
+    "dup2_x2",
+    "swap",
+    // 0x60..=0x6f
+    "iadd",
+    "ladd",
+    "fadd",
+    "dadd",
+    "isub",
+    "lsub",
+    "fsub",
+    "dsub",
+    "imul",
+    "lmul",
+    "fmul",
+    "dmul",
+    "idiv",
+    "ldiv",
+    "fdiv",
+    "ddiv",
+    // 0x70..=0x7f
+    "irem",
+    "lrem",
+    "frem",
+    "drem",
+    "ineg",
+    "lneg",
+    "fneg",
+    "dneg",
+    "ishl",
+    "lshl",
+    "ishr",
+    "lshr",
+    "iushr",
+    "lushr",
+    "iand",
+    "land",
+    // 0x80..=0x8f
+    "ior",
+    "lor",
+    "ixor",
+    "lxor",
+    "iinc",
+    "i2l",
+    "i2f",
+    "i2d",
+    "l2i",
+    "l2f",
+    "l2d",
+    "f2i",
+    "f2l",
+    "f2d",
+    "d2i",
+    "d2l",
+    // 0x90..=0x9f
+    "d2f",
+    "i2b",
+    "i2c",
+    "i2s",
+    "lcmp",
+    "fcmpl",
+    "fcmpg",
+    "dcmpl",
+    "dcmpg",
+    "ifeq",
+    "ifne",
+    "iflt",
+    "ifge",
+    "ifgt",
+    "ifle",
+    "if_icmpeq",
+    // 0xa0..=0xaf
+    "if_icmpne",
+    "if_icmplt",
+    "if_icmpge",
+    "if_icmpgt",
+    "if_icmple",
+    "if_acmpeq",
+    "if_acmpne",
+    "goto",
+    "jsr",
+    "ret",
+    "tableswitch",
+    "lookupswitch",
+    "ireturn",
+    "lreturn",
+    "freturn",
+    "dreturn",
+    // 0xb0..=0xbf
+    "areturn",
+    "return",
+    "getstatic",
+    "putstatic",
+    "getfield",
+    "putfield",
+    "invokevirtual",
+    "invokespecial",
+    "invokestatic",
+    "invokeinterface",
+    "invokedynamic",
+    "new",
+    "newarray",
+    "anewarray",
+    "arraylength",
+    "athrow",
+    // 0xc0..=0xc9
+    "checkcast",
+    "instanceof",
+    "monitorenter",
+    "monitorexit",
+    "wide",
+    "multianewarray",
+    "ifnull",
+    "ifnonnull",
+    "goto_w",
+    "jsr_w",
+];
+
+/// Returns the canonical JVMS §6.5 mnemonic for any legal opcode (`0x00..=0xc9`), or `None` for
+/// reserved/unused opcodes (`0xca..=0xff`).
+pub fn opcode_mnemonic(opcode: u8) -> Option<&'static str> {
+    OPCODE_MNEMONICS.get(usize::from(opcode)).copied()
+}
+
+/// Returns the JVMS `newarray` primitive element type name for `atype` in `4..=11`.
+pub fn newarray_type_name(atype: u8) -> Option<&'static str> {
+    match atype {
+        4 => Some("boolean"),
+        5 => Some("char"),
+        6 => Some("float"),
+        7 => Some("double"),
+        8 => Some("byte"),
+        9 => Some("short"),
+        10 => Some("int"),
+        11 => Some("long"),
+        _ => None,
+    }
+}
+
+/// Strictly one-hop non-recursive target resolved for a `CONSTANT_MethodHandle` entry.
+///
+/// Restricting the target vocabulary to member references and `Raw { tag }` guarantees immunity
+/// against self-referential or cyclic `MethodHandle` constant-pool entries.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SymbolicCpTarget {
+    Field {
+        owner: JvmBytes,
+        name: JvmBytes,
+        descriptor: JvmBytes,
+    },
+    Method {
+        owner: JvmBytes,
+        name: JvmBytes,
+        descriptor: JvmBytes,
+    },
+    InterfaceMethod {
+        owner: JvmBytes,
+        name: JvmBytes,
+        descriptor: JvmBytes,
+    },
+    Raw {
+        tag: u8,
+    },
+}
+
+/// Lossless resolved constant-pool reference for symbolic disassembly.
+///
+/// Every raw name, descriptor, and string payload stays [`JvmBytes`] so malformed Modified UTF-8
+/// never fails disassembly or panics.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SymbolicCpRef {
+    Utf8 {
+        bytes: JvmBytes,
+    },
+    Class {
+        name: JvmBytes,
+    },
+    Field {
+        owner: JvmBytes,
+        name: JvmBytes,
+        descriptor: JvmBytes,
+    },
+    Method {
+        owner: JvmBytes,
+        name: JvmBytes,
+        descriptor: JvmBytes,
+    },
+    InterfaceMethod {
+        owner: JvmBytes,
+        name: JvmBytes,
+        descriptor: JvmBytes,
+    },
+    String {
+        value: JvmBytes,
+    },
+    Integer {
+        value: i32,
+    },
+    Float {
+        bits: u32,
+    },
+    Long {
+        value: i64,
+    },
+    Double {
+        bits: u64,
+    },
+    NameAndType {
+        name: JvmBytes,
+        descriptor: JvmBytes,
+    },
+    MethodType {
+        descriptor: JvmBytes,
+    },
+    MethodHandle {
+        reference_kind: u8,
+        reference_index: u16,
+        target: Option<Box<SymbolicCpTarget>>,
+    },
+    Dynamic {
+        bootstrap_method_attr_index: u16,
+        name: JvmBytes,
+        descriptor: JvmBytes,
+    },
+    InvokeDynamic {
+        bootstrap_method_attr_index: u16,
+        name: JvmBytes,
+        descriptor: JvmBytes,
+    },
+    Module {
+        name: JvmBytes,
+    },
+    Package {
+        name: JvmBytes,
+    },
+    Raw {
+        tag: u8,
+    },
+}
+
+/// Deterministic, typed operand of one symbolically disassembled bytecode instruction.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SymbolicOperand {
+    Iinc {
+        index: u16,
+        name: Option<JvmBytes>,
+        increment: i32,
+    },
+    InvokeInterface {
+        cp_index: u16,
+        symbol: Option<SymbolicCpRef>,
+        count: u8,
+    },
+    MultiANewArray {
+        cp_index: u16,
+        class_name: Option<JvmBytes>,
+        dimensions: u8,
+    },
+    NewArray {
+        atype: u8,
+        element_type: Option<String>,
+    },
+    TableSwitch {
+        default_bci: i64,
+        low: i32,
+        high: i32,
+        targets: Vec<i64>,
+    },
+    LookupSwitch {
+        default_bci: i64,
+        pairs: Vec<(i32, i64)>,
+    },
+    Branch {
+        offset: i32,
+        target_bci: i64,
+    },
+    ConstantPool {
+        cp_index: u16,
+        symbol: Option<SymbolicCpRef>,
+    },
+    Local {
+        index: u16,
+        name: Option<JvmBytes>,
+        descriptor: Option<JvmBytes>,
+    },
+    Immediate(ImmediateValue),
+}
+
+/// One symbolically disassembled bytecode instruction.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SymbolicInstruction {
+    pub bci: u32,
+    pub opcode: u8,
+    pub effective_opcode: u8,
+    pub wide: bool,
+    pub width: u32,
+    pub mnemonic: String,
+    pub operand: Option<SymbolicOperand>,
+    pub text: String,
+}
+
+/// One exception-table entry with its resolved catch-type internal name when declared.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SymbolicExceptionHandler {
+    pub ordinal: u32,
+    pub start_bci: u32,
+    pub end_bci: u32,
+    pub handler_bci: u32,
+    pub catch_type_index: Option<u16>,
+    pub catch_type: Option<JvmBytes>,
+}
+
+/// One `LocalVariableTable` entry covering the half-open bytecode interval `[start_bci, end_bci)`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SymbolicLocalVariable {
+    pub start_bci: u32,
+    pub end_bci: u32,
+    pub index: u16,
+    pub name: JvmBytes,
+    pub descriptor: JvmBytes,
+}
+
+/// Bounded symbolic disassembly of one method's `Code` attribute.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MethodDisassembly {
+    pub selector: MethodSelector,
+    pub access_flags: u16,
+    pub max_stack: u16,
+    pub max_locals: u16,
+    pub code_span: ByteSpan,
+    pub instructions: Vec<SymbolicInstruction>,
+    pub exception_handlers: Vec<SymbolicExceptionHandler>,
+    pub exception_handler_count: u32,
+    pub local_variables: Vec<SymbolicLocalVariable>,
+    pub text: String,
+    pub execution: ExecutionReport,
+    pub diagnostics: Vec<Diagnostic>,
+    pub verification: VerificationStatus,
+    pub stopped_at: Option<BytecodeStop>,
+}
+
+/// Symbolically disassembles one exact method body from raw class bytes under `budget`.
+///
+/// Parses the class file once with full structural and constant-pool validation (without enforcing
+/// the strict Java 8 version gate and without charging `AttributeBytes` for unrelated class/member
+/// attributes), decodes only the selected method's `Code` attribute and nested `LocalVariableTable`,
+/// and bills `ClassBytes`, `AttributeBytes`, `CodeBytes`, `ResultItems`, and `OutputBytes`.
+pub fn disassemble_method_bytecode(
+    bytes: &[u8],
+    selector: MethodSelector,
+    budget: &mut Budget,
+) -> Result<MethodDisassembly> {
+    disassemble_method_bytecode_with_charged_class(bytes, selector, false, budget)
+}
+
+/// Like [`disassemble_method_bytecode`], allowing a caller that already charged `ClassBytes` for
+/// `bytes` (for example after binding a class declaration) to avoid charging `ClassBytes` twice.
+pub fn disassemble_method_bytecode_with_charged_class(
+    bytes: &[u8],
+    selector: MethodSelector,
+    already_charged_class_bytes: bool,
+    budget: &mut Budget,
+) -> Result<MethodDisassembly> {
+    disassemble_method_bytecode_with(
+        bytes,
+        selector,
+        already_charged_class_bytes,
+        budget,
+        |_| {},
+        |_| {},
+    )
+}
+
+fn disassemble_method_bytecode_with(
+    bytes: &[u8],
+    selector: MethodSelector,
+    already_charged_class_bytes: bool,
+    budget: &mut Budget,
+    mut before_handler: impl FnMut(u32),
+    mut before_instruction: impl FnMut(u32),
+) -> Result<MethodDisassembly> {
+    budget.poll()?;
+    if !already_charged_class_bytes {
+        budget.charge(CountedBudgetDimension::ClassBytes, to_u64(bytes.len())?)?;
+    }
+    validate_constant_pool_slots(bytes, budget)?;
+    let class = Class::new(bytes).map_err(map_decode_error)?;
+    if class.buffer_size() != bytes.len() {
+        return Err(Error::invalid_input(
+            "classfile_trailing_bytes",
+            "class structure has trailing bytes",
+        ));
+    }
+    let layout = measure_constant_pool(bytes, budget)?;
+    verify_constant_pool_layout(bytes, &layout, &class)?;
+    let constant_pool = resolve_constant_pool(bytes, &layout, budget)?;
+
+    let pool = class.pool();
+    let mut matches = Vec::new();
+    for method in class.methods() {
+        budget.poll()?;
+        let method = method.map_err(map_decode_error)?;
+        let name = pool
+            .get(method.name())
+            .map_err(map_decode_error)?
+            .content
+            .as_bytes();
+        let descriptor = pool
+            .get(method.descriptor())
+            .map_err(map_decode_error)?
+            .content
+            .as_bytes();
+        if name == selector.name.0.as_slice() && descriptor == selector.descriptor.0.as_slice() {
+            matches.push(method);
+        }
+    }
+    let method = match matches.len() {
+        0 => {
+            return Err(Error::invalid_input(
+                "classfile_method_not_found",
+                "no method exactly matched the raw name and descriptor",
+            ));
+        }
+        1 => matches.pop().expect("length checked"),
+        _ => {
+            return Err(Error::invalid_input(
+                "classfile_method_ambiguous",
+                "multiple methods exactly matched the raw name and descriptor",
+            ));
+        }
+    };
+    let access_flags = method.access_flags().bits();
+
+    let mut code_attributes = Vec::new();
+    for attribute in method.attributes() {
+        budget.poll()?;
+        let attribute = attribute.map_err(map_decode_error)?;
+        let name = pool
+            .get(attribute.name())
+            .map_err(map_decode_error)?
+            .content
+            .as_bytes();
+        if name == b"Code" {
+            code_attributes.push(attribute);
+        }
+    }
+    let attribute = match code_attributes.len() {
+        0 => {
+            return Err(Error::unsupported(
+                "classfile_method_has_no_code",
+                "selected method has no Code attribute",
+            ));
+        }
+        1 => code_attributes.pop().expect("length checked"),
+        _ => {
+            return Err(Error::invalid_input(
+                "classfile_duplicate_code_attribute",
+                "selected method has multiple Code attributes",
+            ));
+        }
+    };
+
+    let opened = open_code_attribute(bytes, pool, &attribute, budget)?;
+    let code = opened.code;
+    let code_bytes = opened.code_bytes;
+    let code_span = opened.code_span;
+    let debug = opened.debug;
+    let exception_handler_count = opened.exception_handler_count;
+    let max_stack = code.max_stack();
+    let max_locals = code.max_locals();
+
+    budget.charge(CountedBudgetDimension::ResultItems, 1)?;
+
+    let mut handlers = Vec::new();
+    for (ordinal, handler) in code.exception_handlers().enumerate() {
+        let ordinal = u32::try_from(ordinal).map_err(|_| {
+            Error::invalid_input("classfile_result_overflow", "handler ordinal overflow")
+        })?;
+        before_handler(ordinal);
+        if let Err(error) = budget.poll() {
+            return terminated_disassembly(
+                selector,
+                access_flags,
+                max_stack,
+                max_locals,
+                code_span,
+                Vec::new(),
+                handlers,
+                exception_handler_count,
+                String::new(),
+                BytecodeStopPosition::ExceptionHandler(ordinal),
+                error,
+                budget,
+            );
+        }
+        if let Err(error) = budget.charge(CountedBudgetDimension::ResultItems, 1) {
+            return terminated_disassembly(
+                selector,
+                access_flags,
+                max_stack,
+                max_locals,
+                code_span,
+                Vec::new(),
+                handlers,
+                exception_handler_count,
+                String::new(),
+                BytecodeStopPosition::ExceptionHandler(ordinal),
+                error,
+                budget,
+            );
+        }
+        let catch_type_index = handler.catch_type().map(|index| index.as_u16());
+        let catch_type =
+            catch_type_index.and_then(|index| cp_class_name(&constant_pool, index).ok());
+        handlers.push(SymbolicExceptionHandler {
+            ordinal,
+            start_bci: handler.start().as_u32(),
+            end_bci: handler.end().as_u32(),
+            handler_bci: handler.handler().as_u32(),
+            catch_type_index,
+            catch_type,
+        });
+    }
+
+    let header = format_disassembly_header(
+        &selector,
+        access_flags,
+        max_stack,
+        max_locals,
+        code_span.length,
+    );
+    let header_len = to_u64(header.len())?;
+    if let Err(error) = budget
+        .check(CountedBudgetDimension::OutputBytes, header_len)
+        .and_then(|()| budget.charge(CountedBudgetDimension::OutputBytes, header_len))
+    {
+        return terminated_disassembly(
+            selector,
+            access_flags,
+            max_stack,
+            max_locals,
+            code_span,
+            Vec::new(),
+            handlers,
+            exception_handler_count,
+            String::new(),
+            BytecodeStopPosition::Instruction(0),
+            error,
+            budget,
+        );
+    }
+
+    let mut text = header;
+    let lvt_entries: &[LocalDebugName] = match &debug {
+        LocalDebugTable::Read(entries) => entries.as_slice(),
+        LocalDebugTable::Absent | LocalDebugTable::Unstated => &[],
+    };
+
+    let mut instructions = Vec::new();
+    let mut cursor_bci = 0u32;
+    for item in code.raw_instructions() {
+        before_instruction(cursor_bci);
+        if let Err(error) = budget.poll() {
+            return terminated_disassembly(
+                selector,
+                access_flags,
+                max_stack,
+                max_locals,
+                code_span,
+                instructions,
+                handlers,
+                exception_handler_count,
+                text,
+                BytecodeStopPosition::Instruction(cursor_bci),
+                error,
+                budget,
+            );
+        }
+        let (index, instruction) = match item {
+            Ok(value) => value,
+            Err(error) => {
+                return decode_failed_disassembly(
+                    selector,
+                    access_flags,
+                    max_stack,
+                    max_locals,
+                    code_span,
+                    instructions,
+                    handlers,
+                    exception_handler_count,
+                    text,
+                    cursor_bci,
+                    error,
+                    budget,
+                );
+            }
+        };
+        let (opcode, width, end, _span_start, instruction_bytes) = match decode_instruction_bounds(
+            code_bytes,
+            &code_span,
+            cursor_bci,
+            index.as_u32(),
+            &instruction,
+        ) {
+            Ok(parts) => parts,
+            Err(DecodedStepError::Decode(error)) => {
+                return adapter_failed_disassembly(
+                    selector,
+                    access_flags,
+                    max_stack,
+                    max_locals,
+                    code_span,
+                    instructions,
+                    handlers,
+                    exception_handler_count,
+                    text,
+                    cursor_bci,
+                    error,
+                    budget,
+                );
+            }
+            Err(DecodedStepError::Fatal(error)) => return Err(error),
+        };
+        let operands_fact =
+            match instruction_operands(opcode, cursor_bci, &instruction, instruction_bytes, pool) {
+                Ok(fact) => fact,
+                Err(error @ Error::InvalidInput { .. }) => {
+                    return adapter_failed_disassembly(
+                        selector,
+                        access_flags,
+                        max_stack,
+                        max_locals,
+                        code_span,
+                        instructions,
+                        handlers,
+                        exception_handler_count,
+                        text,
+                        cursor_bci,
+                        error,
+                        budget,
+                    );
+                }
+                Err(error) => return Err(error),
+            };
+        let symbolic = build_symbolic_instruction(
+            cursor_bci,
+            opcode,
+            width,
+            &operands_fact,
+            &constant_pool,
+            lvt_entries,
+        );
+        let line = format!("  {:>4}: {}\n", symbolic.bci, symbolic.text);
+        let line_len = to_u64(line.len())?;
+        if let Err(error) = budget
+            .check(CountedBudgetDimension::CodeBytes, u64::from(width))
+            .and_then(|()| budget.check(CountedBudgetDimension::ResultItems, 1))
+            .and_then(|()| budget.check(CountedBudgetDimension::OutputBytes, line_len))
+            .and_then(|()| budget.charge(CountedBudgetDimension::CodeBytes, u64::from(width)))
+            .and_then(|()| budget.charge(CountedBudgetDimension::ResultItems, 1))
+            .and_then(|()| budget.charge(CountedBudgetDimension::OutputBytes, line_len))
+        {
+            return terminated_disassembly(
+                selector,
+                access_flags,
+                max_stack,
+                max_locals,
+                code_span,
+                instructions,
+                handlers,
+                exception_handler_count,
+                text,
+                BytecodeStopPosition::Instruction(cursor_bci),
+                error,
+                budget,
+            );
+        }
+        text.push_str(&line);
+        instructions.push(symbolic);
+        cursor_bci = end;
+    }
+    if cursor_bci != code_bytes.len() as u32 {
+        return Err(Error::invalid_input(
+            "classfile_instruction_cursor_mismatch",
+            "instruction cursor did not consume the code array",
+        ));
+    }
+
+    let local_variables: Vec<SymbolicLocalVariable> = lvt_entries
+        .iter()
+        .map(|entry| SymbolicLocalVariable {
+            start_bci: entry.start_bci,
+            end_bci: entry.end_bci,
+            index: entry.slot,
+            name: entry.name.clone(),
+            descriptor: entry.descriptor.clone(),
+        })
+        .collect();
+
+    let trailer = format_disassembly_trailer(&handlers, &local_variables);
+    if !trailer.is_empty() {
+        let trailer_len = to_u64(trailer.len())?;
+        if let Err(error) = budget
+            .poll()
+            .and_then(|()| budget.check(CountedBudgetDimension::OutputBytes, trailer_len))
+            .and_then(|()| budget.charge(CountedBudgetDimension::OutputBytes, trailer_len))
+        {
+            return terminated_disassembly(
+                selector,
+                access_flags,
+                max_stack,
+                max_locals,
+                code_span,
+                instructions,
+                handlers,
+                exception_handler_count,
+                text,
+                BytecodeStopPosition::Instruction(cursor_bci),
+                error,
+                budget,
+            );
+        }
+        text.push_str(&trailer);
+    }
+
+    Ok(MethodDisassembly {
+        selector,
+        access_flags,
+        max_stack,
+        max_locals,
+        code_span,
+        instructions,
+        exception_handlers: handlers,
+        exception_handler_count,
+        local_variables,
+        text,
+        execution: ExecutionReport::Complete {
+            usage: budget.usage(),
+        },
+        diagnostics: Vec::new(),
+        verification: VerificationStatus::NotPerformed,
+        stopped_at: None,
+    })
+}
+
+fn cp_entry_tag(kind: &CpEntryKind) -> u8 {
+    match kind {
+        CpEntryKind::Utf8 { .. } => CP_TAG_UTF8,
+        CpEntryKind::Integer { .. } => CP_TAG_INTEGER,
+        CpEntryKind::Float { .. } => CP_TAG_FLOAT,
+        CpEntryKind::Long { .. } => CP_TAG_LONG,
+        CpEntryKind::Double { .. } => CP_TAG_DOUBLE,
+        CpEntryKind::Class { .. } => CP_TAG_CLASS,
+        CpEntryKind::String { .. } => CP_TAG_STRING,
+        CpEntryKind::FieldRef { .. } => CP_TAG_FIELD_REF,
+        CpEntryKind::MethodRef { .. } => CP_TAG_METHOD_REF,
+        CpEntryKind::InterfaceMethodRef { .. } => CP_TAG_INTERFACE_METHOD_REF,
+        CpEntryKind::NameAndType { .. } => CP_TAG_NAME_AND_TYPE,
+        CpEntryKind::MethodHandle { .. } => CP_TAG_METHOD_HANDLE,
+        CpEntryKind::MethodType { .. } => CP_TAG_METHOD_TYPE,
+        CpEntryKind::Dynamic { .. } => CP_TAG_DYNAMIC,
+        CpEntryKind::InvokeDynamic { .. } => CP_TAG_INVOKE_DYNAMIC,
+        CpEntryKind::Module { .. } => CP_TAG_MODULE,
+        CpEntryKind::Package { .. } => CP_TAG_PACKAGE,
+    }
+}
+
+fn resolve_symbolic_cp_target(pool: &[CpEntryFacts], index: u16) -> Option<Box<SymbolicCpTarget>> {
+    let entry = cp_entry(pool, index).ok()?;
+    let target = match &entry.kind {
+        CpEntryKind::FieldRef {
+            owner,
+            name,
+            descriptor,
+            ..
+        } => SymbolicCpTarget::Field {
+            owner: owner.clone(),
+            name: name.clone(),
+            descriptor: descriptor.clone(),
+        },
+        CpEntryKind::MethodRef {
+            owner,
+            name,
+            descriptor,
+            ..
+        } => SymbolicCpTarget::Method {
+            owner: owner.clone(),
+            name: name.clone(),
+            descriptor: descriptor.clone(),
+        },
+        CpEntryKind::InterfaceMethodRef {
+            owner,
+            name,
+            descriptor,
+            ..
+        } => SymbolicCpTarget::InterfaceMethod {
+            owner: owner.clone(),
+            name: name.clone(),
+            descriptor: descriptor.clone(),
+        },
+        other => SymbolicCpTarget::Raw {
+            tag: cp_entry_tag(other),
+        },
+    };
+    Some(Box::new(target))
+}
+
+fn resolve_symbolic_cp_ref(pool: &[CpEntryFacts], index: u16) -> Option<SymbolicCpRef> {
+    let entry = cp_entry(pool, index).ok()?;
+    Some(match &entry.kind {
+        CpEntryKind::Utf8 { bytes } => SymbolicCpRef::Utf8 {
+            bytes: bytes.clone(),
+        },
+        CpEntryKind::Class { name, .. } => SymbolicCpRef::Class { name: name.clone() },
+        CpEntryKind::FieldRef {
+            owner,
+            name,
+            descriptor,
+            ..
+        } => SymbolicCpRef::Field {
+            owner: owner.clone(),
+            name: name.clone(),
+            descriptor: descriptor.clone(),
+        },
+        CpEntryKind::MethodRef {
+            owner,
+            name,
+            descriptor,
+            ..
+        } => SymbolicCpRef::Method {
+            owner: owner.clone(),
+            name: name.clone(),
+            descriptor: descriptor.clone(),
+        },
+        CpEntryKind::InterfaceMethodRef {
+            owner,
+            name,
+            descriptor,
+            ..
+        } => SymbolicCpRef::InterfaceMethod {
+            owner: owner.clone(),
+            name: name.clone(),
+            descriptor: descriptor.clone(),
+        },
+        CpEntryKind::String { value, .. } => SymbolicCpRef::String {
+            value: value.clone(),
+        },
+        CpEntryKind::Integer { value } => SymbolicCpRef::Integer { value: *value },
+        CpEntryKind::Float { bits } => SymbolicCpRef::Float { bits: *bits },
+        CpEntryKind::Long { value } => SymbolicCpRef::Long { value: *value },
+        CpEntryKind::Double { bits } => SymbolicCpRef::Double { bits: *bits },
+        CpEntryKind::NameAndType {
+            name, descriptor, ..
+        } => SymbolicCpRef::NameAndType {
+            name: name.clone(),
+            descriptor: descriptor.clone(),
+        },
+        CpEntryKind::MethodType { descriptor, .. } => SymbolicCpRef::MethodType {
+            descriptor: descriptor.clone(),
+        },
+        CpEntryKind::MethodHandle {
+            reference_kind,
+            reference_index,
+        } => SymbolicCpRef::MethodHandle {
+            reference_kind: *reference_kind,
+            reference_index: *reference_index,
+            target: resolve_symbolic_cp_target(pool, *reference_index),
+        },
+        CpEntryKind::Dynamic {
+            bootstrap_method_attr_index,
+            name,
+            descriptor,
+            ..
+        } => SymbolicCpRef::Dynamic {
+            bootstrap_method_attr_index: *bootstrap_method_attr_index,
+            name: name.clone(),
+            descriptor: descriptor.clone(),
+        },
+        CpEntryKind::InvokeDynamic {
+            bootstrap_method_attr_index,
+            name,
+            descriptor,
+            ..
+        } => SymbolicCpRef::InvokeDynamic {
+            bootstrap_method_attr_index: *bootstrap_method_attr_index,
+            name: name.clone(),
+            descriptor: descriptor.clone(),
+        },
+        CpEntryKind::Module { name, .. } => SymbolicCpRef::Module { name: name.clone() },
+        CpEntryKind::Package { name, .. } => SymbolicCpRef::Package { name: name.clone() },
+    })
+}
+
+/// JVMS §4.7.13 `LocalVariableTable` interval lookup.
+///
+/// For `load`/`iinc`/`ret`, matches `start_bci <= bci < end_bci`. For `store`
+/// (`effective_opcode ∈ 0x36..=0x4e`), tries `start_bci <= bci < end_bci` first and, when no
+/// active record matches, falls back to `start_bci == bci.saturating_add(width)` (the next
+/// instruction where `javac` typically starts the variable's live scope). Multiple conflicting
+/// matches conservatively return `None`.
+fn lookup_lvt_entry(
+    locals: &[LocalDebugName],
+    slot: u16,
+    bci: u32,
+    width: u32,
+    is_store: bool,
+) -> Option<&LocalDebugName> {
+    let mut active_match: Option<&LocalDebugName> = None;
+    let mut active_conflict = false;
+    for entry in locals {
+        if entry.slot == slot && entry.start_bci <= bci && bci < entry.end_bci {
+            if active_match.is_some() {
+                active_conflict = true;
+                break;
+            }
+            active_match = Some(entry);
+        }
+    }
+    if active_conflict {
+        return None;
+    }
+    if active_match.is_some() || !is_store {
+        return active_match;
+    }
+    let next_bci = bci.saturating_add(width);
+    let mut next_match: Option<&LocalDebugName> = None;
+    for entry in locals {
+        if entry.slot == slot && entry.start_bci == next_bci {
+            if next_match.is_some() {
+                return None;
+            }
+            next_match = Some(entry);
+        }
+    }
+    next_match
+}
+
+fn build_symbolic_operand(
+    bci: u32,
+    width: u32,
+    operands: &InstructionOperands,
+    pool: &[CpEntryFacts],
+    locals: &[LocalDebugName],
+) -> Option<SymbolicOperand> {
+    if operands.effective_opcode == 0x84
+        && let (Some(local), Some(increment)) = (operands.local, operands.increment)
+    {
+        let name = lookup_lvt_entry(locals, local.index, bci, width, false)
+            .map(|entry| entry.name.clone());
+        return Some(SymbolicOperand::Iinc {
+            index: local.index,
+            name,
+            increment,
+        });
+    }
+    if operands.effective_opcode == 0xb9
+        && let (Some(cp_index), Some(count)) =
+            (operands.constant_pool_index, operands.interface_count)
+    {
+        return Some(SymbolicOperand::InvokeInterface {
+            cp_index,
+            symbol: resolve_symbolic_cp_ref(pool, cp_index),
+            count,
+        });
+    }
+    if operands.effective_opcode == 0xc5
+        && let (Some(cp_index), Some(dimensions)) =
+            (operands.constant_pool_index, operands.dimensions)
+    {
+        return Some(SymbolicOperand::MultiANewArray {
+            cp_index,
+            class_name: cp_class_name(pool, cp_index).ok(),
+            dimensions,
+        });
+    }
+    if operands.effective_opcode == 0xbc
+        && let Some(atype) = operands.atype
+    {
+        return Some(SymbolicOperand::NewArray {
+            atype,
+            element_type: newarray_type_name(atype).map(str::to_owned),
+        });
+    }
+    if let Some(switch) = &operands.switch {
+        return Some(match switch {
+            SwitchOperands::Table {
+                default_offset,
+                low,
+                high,
+                offsets,
+            } => SymbolicOperand::TableSwitch {
+                default_bci: i64::from(bci) + i64::from(*default_offset),
+                low: *low,
+                high: *high,
+                targets: offsets
+                    .iter()
+                    .map(|offset| i64::from(bci) + i64::from(*offset))
+                    .collect(),
+            },
+            SwitchOperands::Lookup {
+                default_offset,
+                pairs,
+            } => SymbolicOperand::LookupSwitch {
+                default_bci: i64::from(bci) + i64::from(*default_offset),
+                pairs: pairs
+                    .iter()
+                    .map(|(key, offset)| (*key, i64::from(bci) + i64::from(*offset)))
+                    .collect(),
+            },
+        });
+    }
+    if let Some(offset) = operands.branch_offset {
+        return Some(SymbolicOperand::Branch {
+            offset,
+            target_bci: i64::from(bci) + i64::from(offset),
+        });
+    }
+    if let Some(cp_index) = operands.constant_pool_index {
+        return Some(SymbolicOperand::ConstantPool {
+            cp_index,
+            symbol: resolve_symbolic_cp_ref(pool, cp_index),
+        });
+    }
+    if let Some(local) = operands.local {
+        let is_store = matches!(operands.effective_opcode, 0x36..=0x4e);
+        let lvt = lookup_lvt_entry(locals, local.index, bci, width, is_store);
+        return Some(SymbolicOperand::Local {
+            index: local.index,
+            name: lvt.map(|entry| entry.name.clone()),
+            descriptor: lvt.map(|entry| entry.descriptor.clone()),
+        });
+    }
+    if let Some(value) = operands.immediate {
+        return Some(SymbolicOperand::Immediate(value));
+    }
+    None
+}
+
+fn build_symbolic_instruction(
+    bci: u32,
+    opcode: u8,
+    width: u32,
+    operands: &InstructionOperands,
+    pool: &[CpEntryFacts],
+    locals: &[LocalDebugName],
+) -> SymbolicInstruction {
+    let effective_opcode = operands.effective_opcode;
+    let wide = opcode == 0xc4;
+    let mnemonic = opcode_mnemonic(effective_opcode)
+        .map_or_else(|| format!("0x{effective_opcode:02x}"), str::to_owned);
+    let operand = build_symbolic_operand(bci, width, operands, pool, locals);
+    let text = format_symbolic_instruction(effective_opcode, wide, &mnemonic, operand.as_ref());
+    SymbolicInstruction {
+        bci,
+        opcode,
+        effective_opcode,
+        wide,
+        width,
+        mnemonic,
+        operand,
+        text,
+    }
+}
+
+fn format_disassembly_header(
+    selector: &MethodSelector,
+    access_flags: u16,
+    max_stack: u16,
+    max_locals: u16,
+    code_length: u64,
+) -> String {
+    format!(
+        "method {}{} (access=0x{:04x}, max_stack={}, max_locals={}, code_length={})\n",
+        format_jvm_bytes_symbol(&selector.name),
+        format_jvm_bytes_symbol(&selector.descriptor),
+        access_flags,
+        max_stack,
+        max_locals,
+        code_length,
+    )
+}
+
+fn format_disassembly_trailer(
+    handlers: &[SymbolicExceptionHandler],
+    locals: &[SymbolicLocalVariable],
+) -> String {
+    let mut out = String::new();
+    if !handlers.is_empty() {
+        out.push_str("exception_table:\n");
+        for handler in handlers {
+            let _ = write!(
+                out,
+                "  #{}: [{}, {}) -> {} catch ",
+                handler.ordinal, handler.start_bci, handler.end_bci, handler.handler_bci
+            );
+            match (&handler.catch_type, handler.catch_type_index) {
+                (Some(catch_type), _) => {
+                    out.push_str(&format_jvm_bytes_symbol(catch_type));
+                }
+                (None, Some(index)) => {
+                    let _ = write!(out, "#{index}");
+                }
+                (None, None) => {
+                    out.push_str("<any>");
+                }
+            }
+            out.push('\n');
+        }
+    }
+    if !locals.is_empty() {
+        out.push_str("local_variable_table:\n");
+        for local in locals {
+            let _ = writeln!(
+                out,
+                "  slot {} [{}, {}): {} : {}",
+                local.index,
+                local.start_bci,
+                local.end_bci,
+                format_jvm_bytes_symbol(&local.name),
+                format_jvm_bytes_symbol(&local.descriptor),
+            );
+        }
+    }
+    out
+}
+
+fn format_symbolic_instruction(
+    effective_opcode: u8,
+    wide: bool,
+    mnemonic: &str,
+    operand: Option<&SymbolicOperand>,
+) -> String {
+    let mut out = String::new();
+    if wide {
+        out.push_str("wide ");
+    }
+    out.push_str(mnemonic);
+    let Some(operand) = operand else {
+        return out;
+    };
+    match operand {
+        SymbolicOperand::Iinc {
+            index,
+            name,
+            increment,
+        } => {
+            let _ = write!(out, " {index}, {increment}");
+            if let Some(name) = name {
+                let _ = write!(out, " // {}", format_jvm_bytes_symbol(name));
+            }
+        }
+        SymbolicOperand::InvokeInterface {
+            cp_index,
+            symbol,
+            count,
+        } => {
+            let _ = write!(out, " #{cp_index}, {count}");
+            if let Some(symbol) = symbol {
+                let _ = write!(out, " // {}", format_symbolic_cp_ref(symbol));
+            }
+        }
+        SymbolicOperand::MultiANewArray {
+            cp_index,
+            class_name,
+            dimensions,
+        } => {
+            let _ = write!(out, " #{cp_index}, {dimensions}");
+            if let Some(class_name) = class_name {
+                let _ = write!(out, " // {}", format_jvm_bytes_symbol(class_name));
+            }
+        }
+        SymbolicOperand::NewArray {
+            atype,
+            element_type,
+        } => {
+            if let Some(element_type) = element_type {
+                let _ = write!(out, " {element_type}");
+            } else {
+                let _ = write!(out, " {atype}");
+            }
+        }
+        SymbolicOperand::TableSwitch {
+            default_bci,
+            low,
+            high,
+            targets,
+        } => {
+            let _ = write!(out, " {{ {low}..{high}: ");
+            for (idx, target) in targets.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                let key = i64::from(*low) + i64::try_from(idx).unwrap_or(0);
+                let _ = write!(out, "{key}->{target}");
+            }
+            if !targets.is_empty() {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "default->{default_bci} }}");
+        }
+        SymbolicOperand::LookupSwitch { default_bci, pairs } => {
+            out.push_str(" { ");
+            for (idx, (key, target)) in pairs.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{key}->{target}");
+            }
+            if !pairs.is_empty() {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "default->{default_bci} }}");
+        }
+        SymbolicOperand::Branch { offset, target_bci } => {
+            let _ = write!(out, " {target_bci} (offset {offset:+})");
+        }
+        SymbolicOperand::ConstantPool { cp_index, symbol } => {
+            let _ = write!(out, " #{cp_index}");
+            if let Some(symbol) = symbol {
+                let _ = write!(out, " // {}", format_symbolic_cp_ref(symbol));
+            }
+        }
+        SymbolicOperand::Local {
+            index,
+            name,
+            descriptor: _,
+        } => {
+            let implicit = matches!(effective_opcode, 0x1a..=0x2d | 0x3b..=0x4e);
+            if !implicit {
+                let _ = write!(out, " {index}");
+            }
+            if let Some(name) = name {
+                let _ = write!(out, " // {}", format_jvm_bytes_symbol(name));
+            }
+        }
+        SymbolicOperand::Immediate(value) => {
+            let implicit = matches!(effective_opcode, 0x02..=0x0f);
+            if !implicit {
+                match value {
+                    ImmediateValue::Int(v) => {
+                        let _ = write!(out, " {v}");
+                    }
+                    ImmediateValue::Long(v) => {
+                        let _ = write!(out, " {v}L");
+                    }
+                    ImmediateValue::Float(bits) => {
+                        let _ = write!(out, " {}", format_float_bits(*bits));
+                    }
+                    ImmediateValue::Double(bits) => {
+                        let _ = write!(out, " {}", format_double_bits(*bits));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn format_float_bits(bits: u32) -> String {
+    let value = f32::from_bits(bits);
+    if value.is_nan() {
+        format!("NaN(0x{bits:08x})f")
+    } else if value.is_infinite() {
+        if value.is_sign_negative() {
+            "-Infinityf".to_owned()
+        } else {
+            "Infinityf".to_owned()
+        }
+    } else if value == 0.0 && value.is_sign_negative() {
+        "-0.0f".to_owned()
+    } else {
+        format!("{value:?}f")
+    }
+}
+
+fn format_double_bits(bits: u64) -> String {
+    let value = f64::from_bits(bits);
+    if value.is_nan() {
+        format!("NaN(0x{bits:016x})d")
+    } else if value.is_infinite() {
+        if value.is_sign_negative() {
+            "-Infinityd".to_owned()
+        } else {
+            "Infinityd".to_owned()
+        }
+    } else if value == 0.0 && value.is_sign_negative() {
+        "-0.0d".to_owned()
+    } else {
+        format!("{value:?}d")
+    }
+}
+
+fn method_handle_kind_name(kind: u8) -> &'static str {
+    match kind {
+        1 => "REF_getField",
+        2 => "REF_getStatic",
+        3 => "REF_putField",
+        4 => "REF_putStatic",
+        5 => "REF_invokeVirtual",
+        6 => "REF_invokeStatic",
+        7 => "REF_invokeSpecial",
+        8 => "REF_newInvokeSpecial",
+        9 => "REF_invokeInterface",
+        _ => "REF_unknown",
+    }
+}
+
+fn format_symbolic_cp_ref(symbol: &SymbolicCpRef) -> String {
+    match symbol {
+        SymbolicCpRef::Utf8 { bytes } => format!("Utf8 {}", format_jvm_bytes_string_literal(bytes)),
+        SymbolicCpRef::Class { name } => format!("Class {}", format_jvm_bytes_symbol(name)),
+        SymbolicCpRef::Field {
+            owner,
+            name,
+            descriptor,
+        } => format!(
+            "Field {}.{}:{}",
+            format_jvm_bytes_symbol(owner),
+            format_jvm_bytes_symbol(name),
+            format_jvm_bytes_symbol(descriptor),
+        ),
+        SymbolicCpRef::Method {
+            owner,
+            name,
+            descriptor,
+        } => format!(
+            "Method {}.{}:{}",
+            format_jvm_bytes_symbol(owner),
+            format_jvm_bytes_symbol(name),
+            format_jvm_bytes_symbol(descriptor),
+        ),
+        SymbolicCpRef::InterfaceMethod {
+            owner,
+            name,
+            descriptor,
+        } => format!(
+            "InterfaceMethod {}.{}:{}",
+            format_jvm_bytes_symbol(owner),
+            format_jvm_bytes_symbol(name),
+            format_jvm_bytes_symbol(descriptor),
+        ),
+        SymbolicCpRef::String { value } => {
+            format!("String {}", format_jvm_bytes_string_literal(value))
+        }
+        SymbolicCpRef::Integer { value } => format!("int {value}"),
+        SymbolicCpRef::Float { bits } => format!("float {}", format_float_bits(*bits)),
+        SymbolicCpRef::Long { value } => format!("long {value}L"),
+        SymbolicCpRef::Double { bits } => format!("double {}", format_double_bits(*bits)),
+        SymbolicCpRef::NameAndType { name, descriptor } => format!(
+            "NameAndType {}:{}",
+            format_jvm_bytes_symbol(name),
+            format_jvm_bytes_symbol(descriptor),
+        ),
+        SymbolicCpRef::MethodType { descriptor } => {
+            format!("MethodType {}", format_jvm_bytes_symbol(descriptor))
+        }
+        SymbolicCpRef::MethodHandle {
+            reference_kind,
+            reference_index,
+            target,
+        } => {
+            let kind_name = method_handle_kind_name(*reference_kind);
+            match target.as_deref() {
+                Some(SymbolicCpTarget::Field {
+                    owner,
+                    name,
+                    descriptor,
+                }) => format!(
+                    "MethodHandle {kind_name} {}.{}:{}",
+                    format_jvm_bytes_symbol(owner),
+                    format_jvm_bytes_symbol(name),
+                    format_jvm_bytes_symbol(descriptor),
+                ),
+                Some(SymbolicCpTarget::Method {
+                    owner,
+                    name,
+                    descriptor,
+                }) => format!(
+                    "MethodHandle {kind_name} {}.{}:{}",
+                    format_jvm_bytes_symbol(owner),
+                    format_jvm_bytes_symbol(name),
+                    format_jvm_bytes_symbol(descriptor),
+                ),
+                Some(SymbolicCpTarget::InterfaceMethod {
+                    owner,
+                    name,
+                    descriptor,
+                }) => format!(
+                    "MethodHandle {kind_name} {}.{}:{}",
+                    format_jvm_bytes_symbol(owner),
+                    format_jvm_bytes_symbol(name),
+                    format_jvm_bytes_symbol(descriptor),
+                ),
+                Some(SymbolicCpTarget::Raw { tag }) => {
+                    format!("MethodHandle {kind_name} #{reference_index} (raw tag={tag})")
+                }
+                None => format!("MethodHandle {kind_name} #{reference_index}"),
+            }
+        }
+        SymbolicCpRef::Dynamic {
+            bootstrap_method_attr_index,
+            name,
+            descriptor,
+        } => format!(
+            "Dynamic bsm#{bootstrap_method_attr_index}:{}:{}",
+            format_jvm_bytes_symbol(name),
+            format_jvm_bytes_symbol(descriptor),
+        ),
+        SymbolicCpRef::InvokeDynamic {
+            bootstrap_method_attr_index,
+            name,
+            descriptor,
+        } => format!(
+            "InvokeDynamic bsm#{bootstrap_method_attr_index}:{}:{}",
+            format_jvm_bytes_symbol(name),
+            format_jvm_bytes_symbol(descriptor),
+        ),
+        SymbolicCpRef::Module { name } => format!("Module {}", format_jvm_bytes_symbol(name)),
+        SymbolicCpRef::Package { name } => format!("Package {}", format_jvm_bytes_symbol(name)),
+        SymbolicCpRef::Raw { tag } => format!("Raw(tag={tag})"),
+    }
+}
+
+fn append_escaped_char(out: &mut String, ch: char, escape_quotes: bool) {
+    match ch {
+        '\\' if escape_quotes => out.push_str("\\\\"),
+        '"' if escape_quotes => out.push_str("\\\""),
+        '\0' => out.push_str("\\0"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        c if c.is_control() => {
+            let _ = write!(out, "\\u{:04x}", c as u32);
+        }
+        c => out.push(c),
+    }
+}
+
+fn append_escaped_bytes(out: &mut String, bytes: &[u8], escape_quotes: bool) {
+    if let Some(decoded) = decode_mutf8_cow(bytes) {
+        for ch in decoded.chars() {
+            append_escaped_char(out, ch, escape_quotes);
+        }
+        return;
+    }
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                for ch in valid.chars() {
+                    append_escaped_char(out, ch, escape_quotes);
+                }
+                break;
+            }
+            Err(error) => {
+                let (valid, after) = rest.split_at(error.valid_up_to());
+                if let Ok(valid_str) = std::str::from_utf8(valid) {
+                    for ch in valid_str.chars() {
+                        append_escaped_char(out, ch, escape_quotes);
+                    }
+                }
+                let invalid_len = error.error_len().unwrap_or(after.len());
+                for &byte in &after[..invalid_len] {
+                    let _ = write!(out, "\\x{byte:02x}");
+                }
+                rest = &after[invalid_len..];
+            }
+        }
+    }
+}
+
+fn format_jvm_bytes_symbol(raw: &JvmBytes) -> String {
+    if let Some(decoded) = decode_mutf8_cow(&raw.0)
+        && !decoded.chars().any(char::is_control)
+    {
+        return decoded.into_owned();
+    }
+    let mut out = String::with_capacity(raw.0.len());
+    append_escaped_bytes(&mut out, &raw.0, false);
+    out
+}
+
+fn format_jvm_bytes_string_literal(raw: &JvmBytes) -> String {
+    let mut out = String::with_capacity(raw.0.len() + 2);
+    out.push('"');
+    append_escaped_bytes(&mut out, &raw.0, true);
+    out.push('"');
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_failed_disassembly(
+    selector: MethodSelector,
+    access_flags: u16,
+    max_stack: u16,
+    max_locals: u16,
+    code_span: ByteSpan,
+    instructions: Vec<SymbolicInstruction>,
+    handlers: Vec<SymbolicExceptionHandler>,
+    exception_handler_count: u32,
+    text: String,
+    bci: u32,
+    error: noak::error::DecodeError,
+    budget: &Budget,
+) -> Result<MethodDisassembly> {
+    let stable_code = "classfile_instruction_decode";
+    let stopped_at = bytecode_stop(
+        &code_span,
+        BytecodeStopPosition::Instruction(bci),
+        stable_code,
+    )?;
+    Ok(MethodDisassembly {
+        selector,
+        access_flags,
+        max_stack,
+        max_locals,
+        code_span,
+        instructions,
+        exception_handlers: handlers,
+        exception_handler_count,
+        local_variables: Vec::new(),
+        text,
+        execution: ExecutionReport::Partial {
+            reason: TerminationReason::Error {
+                code: stable_code.to_owned(),
+            },
+            usage: budget.usage(),
+        },
+        diagnostics: vec![version_diagnostic(
+            stable_code,
+            DiagnosticSeverity::Error,
+            format!(
+                "noak instruction decode failed: kind={}, context={}, position={}",
+                error.kind(),
+                error.context(),
+                error
+                    .position()
+                    .map_or_else(|| "unknown".to_owned(), |v| v.to_string())
+            ),
+        )],
+        verification: VerificationStatus::NotPerformed,
+        stopped_at: Some(stopped_at),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn adapter_failed_disassembly(
+    selector: MethodSelector,
+    access_flags: u16,
+    max_stack: u16,
+    max_locals: u16,
+    code_span: ByteSpan,
+    instructions: Vec<SymbolicInstruction>,
+    handlers: Vec<SymbolicExceptionHandler>,
+    exception_handler_count: u32,
+    text: String,
+    bci: u32,
+    error: Error,
+    budget: &Budget,
+) -> Result<MethodDisassembly> {
+    let Error::InvalidInput {
+        code: stable_code,
+        message,
+    } = error
+    else {
+        return Err(error);
+    };
+    let stopped_at = bytecode_stop(
+        &code_span,
+        BytecodeStopPosition::Instruction(bci),
+        &stable_code,
+    )?;
+    Ok(MethodDisassembly {
+        selector,
+        access_flags,
+        max_stack,
+        max_locals,
+        code_span,
+        instructions,
+        exception_handlers: handlers,
+        exception_handler_count,
+        local_variables: Vec::new(),
+        text,
+        execution: ExecutionReport::Partial {
+            reason: TerminationReason::Error {
+                code: stable_code.clone(),
+            },
+            usage: budget.usage(),
+        },
+        diagnostics: vec![version_diagnostic(
+            &stable_code,
+            DiagnosticSeverity::Error,
+            message,
+        )],
+        verification: VerificationStatus::NotPerformed,
+        stopped_at: Some(stopped_at),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn terminated_disassembly(
+    selector: MethodSelector,
+    access_flags: u16,
+    max_stack: u16,
+    max_locals: u16,
+    code_span: ByteSpan,
+    instructions: Vec<SymbolicInstruction>,
+    handlers: Vec<SymbolicExceptionHandler>,
+    exception_handler_count: u32,
+    text: String,
+    position: BytecodeStopPosition,
+    error: Error,
+    budget: &Budget,
+) -> Result<MethodDisassembly> {
+    let (execution, stable_code, severity) = match error {
+        Error::Cancelled { .. } => (
+            ExecutionReport::Cancelled {
+                usage: budget.usage(),
+            },
+            "classfile_bytecode_cancelled",
+            DiagnosticSeverity::Warning,
+        ),
+        Error::BudgetExceeded { dimension, .. } => (
+            ExecutionReport::Partial {
+                reason: TerminationReason::BudgetExceeded { dimension },
+                usage: budget.usage(),
+            },
+            "classfile_bytecode_budget_exceeded",
+            DiagnosticSeverity::Warning,
+        ),
+        _ => (
+            ExecutionReport::Partial {
+                reason: TerminationReason::Error {
+                    code: "classfile_bytecode_failed".to_owned(),
+                },
+                usage: budget.usage(),
+            },
+            "classfile_bytecode_failed",
+            DiagnosticSeverity::Error,
+        ),
+    };
+    let stopped_at = bytecode_stop(&code_span, position, stable_code)?;
+    Ok(MethodDisassembly {
+        selector,
+        access_flags,
+        max_stack,
+        max_locals,
+        code_span,
+        instructions,
+        exception_handlers: handlers,
+        exception_handler_count,
+        local_variables: Vec::new(),
+        text,
+        execution,
+        diagnostics: vec![version_diagnostic(
+            stable_code,
+            severity,
+            "bytecode disassembly stopped before completion".to_owned(),
+        )],
+        verification: VerificationStatus::NotPerformed,
+        stopped_at: Some(stopped_at),
     })
 }
 
@@ -5731,6 +7783,24 @@ pub fn cp_class_name(pool: &[CpEntryFacts], index: u16) -> Result<JvmBytes> {
     match &cp_entry(pool, index)?.kind {
         CpEntryKind::Class { name, .. } => Ok(name.clone()),
         _ => Err(cp_fact_tag_mismatch("CONSTANT_Class", index)),
+    }
+}
+
+/// Resolves a `CONSTANT_Module` index to its module-name bytes.
+#[allow(dead_code)]
+pub fn cp_module_name(pool: &[CpEntryFacts], index: u16) -> Result<JvmBytes> {
+    match &cp_entry(pool, index)?.kind {
+        CpEntryKind::Module { name, .. } => Ok(name.clone()),
+        _ => Err(cp_fact_tag_mismatch("CONSTANT_Module", index)),
+    }
+}
+
+/// Resolves a `CONSTANT_Package` index to its internal package-name bytes.
+#[allow(dead_code)]
+pub fn cp_package_name(pool: &[CpEntryFacts], index: u16) -> Result<JvmBytes> {
+    match &cp_entry(pool, index)?.kind {
+        CpEntryKind::Package { name, .. } => Ok(name.clone()),
+        _ => Err(cp_fact_tag_mismatch("CONSTANT_Package", index)),
     }
 }
 
@@ -6270,23 +8340,40 @@ pub(crate) fn read_class_name_list(
     Ok(names)
 }
 
-/// Reads the `Module` attribute up to `uses`/`provides`.
-///
-/// Requires, exports and opens are only measured so that the cursor reaches the
-/// sections P1 consumers read; their content is never retained.
+/// Reads the complete `Module` attribute (JVMS §4.7.25).
 fn read_module_facts(
     reader: &mut AttributeReader<'_>,
     pool: &[CpEntryFacts],
     budget: &Budget,
 ) -> Result<ModuleFacts> {
-    reader.skip(6)?; // module_name_index, module_flags, module_version_index
+    let name = cp_module_name(pool, reader.u16()?)?;
+    let flags = reader.u16()?;
+    let version_index = reader.u16()?;
+    let version = if version_index == 0 {
+        None
+    } else {
+        Some(cp_utf8(pool, version_index)?)
+    };
     let requires_count = reader.u16()?;
+    let mut requires = Vec::new();
     for _ in 0..requires_count {
         budget.poll()?;
-        reader.skip(6)?; // requires_index, requires_flags, requires_version_index
+        let module = cp_module_name(pool, reader.u16()?)?;
+        let req_flags = reader.u16()?;
+        let req_version_index = reader.u16()?;
+        let req_version = if req_version_index == 0 {
+            None
+        } else {
+            Some(cp_utf8(pool, req_version_index)?)
+        };
+        requires.push(ModuleRequiresFacts {
+            module,
+            flags: req_flags,
+            version: req_version,
+        });
     }
-    skip_qualified_module_section(reader, budget)?; // exports
-    skip_qualified_module_section(reader, budget)?; // opens
+    let exports = read_qualified_module_section(reader, pool, budget)?;
+    let opens = read_qualified_module_section(reader, pool, budget)?;
     let uses_count = reader.u16()?;
     let mut uses = Vec::new();
     for _ in 0..uses_count {
@@ -6310,22 +8397,38 @@ fn read_module_facts(
             implementations,
         });
     }
-    Ok(ModuleFacts { uses, provides })
+    Ok(ModuleFacts {
+        name,
+        flags,
+        version,
+        requires,
+        exports,
+        opens,
+        uses,
+        provides,
+    })
 }
 
-fn skip_qualified_module_section(reader: &mut AttributeReader<'_>, budget: &Budget) -> Result<()> {
+fn read_qualified_module_section(
+    reader: &mut AttributeReader<'_>,
+    pool: &[CpEntryFacts],
+    budget: &Budget,
+) -> Result<Vec<ModulePackageDirectiveFacts>> {
     let count = reader.u16()?;
+    let mut entries = Vec::new();
     for _ in 0..count {
         budget.poll()?;
-        reader.skip(4)?; // section index, section flags
-        let to_count = usize::from(reader.u16()?);
-        reader.skip(
-            to_count
-                .checked_mul(2)
-                .ok_or_else(|| span_overflow("module section length"))?,
-        )?;
+        let package = cp_package_name(pool, reader.u16()?)?;
+        let flags = reader.u16()?;
+        let to_count = reader.u16()?;
+        let mut to = Vec::new();
+        for _ in 0..to_count {
+            budget.poll()?;
+            to.push(cp_module_name(pool, reader.u16()?)?);
+        }
+        entries.push(ModulePackageDirectiveFacts { package, flags, to });
     }
-    Ok(())
+    Ok(entries)
 }
 
 #[cfg(test)]
@@ -7516,6 +9619,26 @@ mod reader_facts_tests {
         );
         assert_eq!(class.constant_value, None);
         let module = class.module.expect("module facts");
+        assert_eq!(module.name, JvmBytes(b"pkg/module".to_vec()));
+        assert_eq!(module.flags, 0x0020);
+        assert_eq!(module.version, None);
+        assert_eq!(
+            module.requires,
+            vec![ModuleRequiresFacts {
+                module: JvmBytes(b"pkg/module".to_vec()),
+                flags: 0x0020,
+                version: None,
+            }]
+        );
+        assert_eq!(
+            module.exports,
+            vec![ModulePackageDirectiveFacts {
+                package: JvmBytes(b"pkg".to_vec()),
+                flags: 0,
+                to: vec![JvmBytes(b"pkg/module".to_vec())],
+            }]
+        );
+        assert!(module.opens.is_empty());
         assert_eq!(module.uses, vec![JvmBytes(b"pkg/Service".to_vec())]);
         assert_eq!(
             module.provides,
@@ -7988,7 +10111,7 @@ mod reader_facts_tests {
         let mut limits = unlimited_limits();
         limits.attribute_bytes = bytes.len() as u64;
         let mut exact = Budget::new(limits);
-        let parameters = attribute_facts(&bytes, &[shell.clone()], &pool, &mut exact)
+        let parameters = attribute_facts(&bytes, std::slice::from_ref(&shell), &pool, &mut exact)
             .unwrap()
             .method_parameters
             .unwrap();
@@ -12390,7 +14513,15 @@ mod tests {
             // and 33 branch targets. An independent raw-Code census matches this walk.
             // Plain-finally copy contract derivatives retain <init> and guardIfFirst on both
             // compiler legs: +2 classes, +4 bodies, +4 handlers, +8 targets and no jsr sites.
-            (1900, 8356, 1665, 6733, 18),
+            // simplify-proved-boolean-conditional-returns 1.2: +3 classes, +12 bodies, +14 branch targets.
+            // P3 lambda-direct-alias, latch-test-array-reads, loop-transfer-forms,
+            // nested-try-tail and twr-catch: +13 classes, +51 bodies, +50 handlers,
+            // +92 non-handler targets and no subroutine sites.
+            // recover-divergent-ternary-statement-split: six classes, +32 bodies, +2 handlers,
+            // +30 non-handler targets and no jsr sites.
+            // preserve-named-try-exit-after-straight-lead (`AlignedLedger.class`): +1 class,
+            // +2 bodies, +1 handler, +3 non-handler targets and no jsr sites.
+            (1923, 8453, 1718, 6872, 18),
             "fixture population changed: re-measure these counts"
         );
     }
@@ -12764,5 +14895,1507 @@ mod tests {
         let mut returns = DescriptorCursor::new(&b"V"[..]);
         assert!(returns.return_type().expect("`V`").is_none());
         assert!(returns.expect_end().is_ok());
+    }
+
+    fn strip_elapsed_usage(
+        mut usage: crate::budget::UsageSnapshot,
+    ) -> crate::budget::UsageSnapshot {
+        usage.elapsed_millis = 0;
+        usage
+    }
+
+    fn strip_elapsed_execution(execution: ExecutionReport) -> ExecutionReport {
+        match execution {
+            ExecutionReport::Complete { usage } => ExecutionReport::Complete {
+                usage: strip_elapsed_usage(usage),
+            },
+            ExecutionReport::Partial { reason, usage } => ExecutionReport::Partial {
+                reason,
+                usage: strip_elapsed_usage(usage),
+            },
+            ExecutionReport::Cancelled { usage } => ExecutionReport::Cancelled {
+                usage: strip_elapsed_usage(usage),
+            },
+            ExecutionReport::Failed { reason, usage } => ExecutionReport::Failed {
+                reason,
+                usage: strip_elapsed_usage(usage),
+            },
+        }
+    }
+
+    fn strip_elapsed_code_facts(mut facts: MethodCodeFacts) -> MethodCodeFacts {
+        facts.execution = strip_elapsed_execution(facts.execution);
+        facts
+    }
+
+    fn code_attr_content(code: &[u8], handlers: &[(u16, u16, u16, u16)]) -> Vec<u8> {
+        let mut content = Vec::new();
+        u16_be(&mut content, 4);
+        u16_be(&mut content, 3);
+        u32_be(&mut content, u32::try_from(code.len()).unwrap());
+        content.extend_from_slice(code);
+        u16_be(&mut content, u16::try_from(handlers.len()).unwrap());
+        for &(start, end, handler, catch) in handlers {
+            u16_be(&mut content, start);
+            u16_be(&mut content, end);
+            u16_be(&mut content, handler);
+            u16_be(&mut content, catch);
+        }
+        u16_be(&mut content, 0);
+        content
+    }
+
+    /// Multi-method class mixing concrete overloads, handlers, non-`Code` method attributes,
+    /// an abstract method and a native method.
+    fn multi_method_code_reader_fixture() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0xcafebabe_u32.to_be_bytes());
+        u16_be(&mut bytes, 0);
+        u16_be(&mut bytes, 52);
+        u16_be(&mut bytes, 15);
+        utf8(&mut bytes, b"p/MultiReader"); // 1
+        class_entry(&mut bytes, 1); // 2
+        utf8(&mut bytes, b"java/lang/Object"); // 3
+        class_entry(&mut bytes, 3); // 4
+        utf8(&mut bytes, b"alpha"); // 5
+        utf8(&mut bytes, b"()V"); // 6
+        utf8(&mut bytes, b"(I)I"); // 7
+        utf8(&mut bytes, b"withHandlers"); // 8
+        utf8(&mut bytes, b"abstractMethod"); // 9
+        utf8(&mut bytes, b"nativeMethod"); // 10
+        utf8(&mut bytes, b"(J)V"); // 11
+        utf8(&mut bytes, b"Code"); // 12
+        utf8(&mut bytes, b"Noise"); // 13
+        utf8(&mut bytes, b"java/lang/Throwable"); // 14 (unused utf8)
+        u16_be(&mut bytes, 0x0421); // ACC_PUBLIC | ACC_SUPER | ACC_ABSTRACT
+        u16_be(&mut bytes, 2);
+        u16_be(&mut bytes, 4);
+        u16_be(&mut bytes, 0); // interfaces
+        u16_be(&mut bytes, 0); // fields
+        u16_be(&mut bytes, 5); // methods
+
+        // 0: alpha()V with Noise + Code
+        u16_be(&mut bytes, 0x0009);
+        u16_be(&mut bytes, 5);
+        u16_be(&mut bytes, 6);
+        u16_be(&mut bytes, 2);
+        attribute(&mut bytes, 13, &[0xde, 0xad]);
+        attribute(&mut bytes, 12, &code_attr_content(&[0xb1], &[]));
+
+        // 1: alpha(I)I overloaded concrete method (4 single-byte instructions)
+        u16_be(&mut bytes, 0x0009);
+        u16_be(&mut bytes, 5);
+        u16_be(&mut bytes, 7);
+        u16_be(&mut bytes, 1);
+        attribute(
+            &mut bytes,
+            12,
+            &code_attr_content(&[0x1a, 0x04, 0x60, 0xac], &[]),
+        );
+
+        // 2: withHandlers()V with two exception handlers + trailing Noise attribute
+        u16_be(&mut bytes, 0x0009);
+        u16_be(&mut bytes, 8);
+        u16_be(&mut bytes, 6);
+        u16_be(&mut bytes, 2);
+        attribute(
+            &mut bytes,
+            12,
+            &code_attr_content(&[0x00, 0xb1], &[(0, 1, 1, 0), (0, 2, 1, 4)]),
+        );
+        attribute(&mut bytes, 13, &[0xbe, 0xef]);
+
+        // 3: abstractMethod()V with no attributes
+        u16_be(&mut bytes, 0x0401);
+        u16_be(&mut bytes, 9);
+        u16_be(&mut bytes, 6);
+        u16_be(&mut bytes, 0);
+
+        // 4: nativeMethod(J)V with only a Noise attribute
+        u16_be(&mut bytes, 0x0101);
+        u16_be(&mut bytes, 10);
+        u16_be(&mut bytes, 11);
+        u16_be(&mut bytes, 1);
+        attribute(&mut bytes, 13, &[0x01]);
+
+        u16_be(&mut bytes, 0); // class attributes
+        bytes
+    }
+
+    #[test]
+    fn class_code_reader_matches_method_code_facts_across_multi_method_classes() {
+        let synthetic = multi_method_code_reader_fixture();
+        let historical_path = crate::test_fixtures::fixtures_root()
+            .join("historical/ecj-4.6.1/v52/HistoricalControlFlow.class");
+        let historical = std::fs::read(&historical_path)
+            .unwrap_or_else(|error| panic!("{}: {error}", historical_path.display()));
+
+        for bytes in [synthetic, historical] {
+            let facts = class_facts(&bytes, &mut Budget::new(limits(1 << 20)))
+                .expect("fixture class facts decode");
+            assert!(
+                facts.methods.len() >= 2,
+                "multi-method fixture should declare multiple methods"
+            );
+
+            let mut reader_budget = Budget::new(limits(1 << 20));
+            let mut direct_budget = Budget::new(limits(1 << 20));
+            let reader = ClassCodeReader::open(&bytes, &reader_budget)
+                .expect("ClassCodeReader opens valid class");
+            assert_eq!(
+                strip_elapsed_usage(reader_budget.usage()),
+                strip_elapsed_usage(direct_budget.usage()),
+                "ClassCodeReader::open must not charge any counted budget dimension"
+            );
+
+            for method in &facts.methods {
+                let via_reader = reader
+                    .method_code(method, &mut reader_budget)
+                    .map(strip_elapsed_code_facts);
+                let via_direct = method_code_facts(&bytes, method, &mut direct_budget)
+                    .map(strip_elapsed_code_facts);
+                assert_eq!(via_reader, via_direct);
+                assert_eq!(
+                    strip_elapsed_usage(reader_budget.usage()),
+                    strip_elapsed_usage(direct_budget.usage()),
+                    "counted budget dimensions must match after decoding {}:{}",
+                    method.name.raw().0.escape_ascii(),
+                    method.descriptor.raw().0.escape_ascii()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn class_code_reader_matches_method_code_facts_on_errors_and_cardinality() {
+        // 1. Abstract / no-Code method (`classfile_method_has_no_code`).
+        {
+            let bytes = bytecode_fixture(52, 0, None, &[], false, false);
+            let facts = class_facts(&bytes, &mut Budget::new(limits(1 << 20))).unwrap();
+            let method = &facts.methods[0];
+            let mut reader_budget = Budget::new(limits(1 << 20));
+            let mut direct_budget = Budget::new(limits(1 << 20));
+            let reader = ClassCodeReader::open(&bytes, &reader_budget).unwrap();
+            let via_reader = reader.method_code(method, &mut reader_budget);
+            let via_direct = method_code_facts(&bytes, method, &mut direct_budget);
+            assert!(matches!(
+                &via_reader,
+                Err(Error::Unsupported { code, .. }) if code == "classfile_method_has_no_code"
+            ));
+            assert_eq!(via_reader, via_direct);
+            assert_eq!(
+                strip_elapsed_usage(reader_budget.usage()),
+                strip_elapsed_usage(direct_budget.usage())
+            );
+        }
+
+        // 2. Duplicate method signature (`classfile_method_ambiguous`), including 3x duplicate +
+        //    a distinct sibling method that remains decodable.
+        {
+            let dup_two = bytecode_fixture(52, 0, Some(&[0xb1]), &[], true, false);
+            let facts = class_facts(&dup_two, &mut Budget::new(limits(1 << 20))).unwrap();
+            let method = &facts.methods[0];
+            let mut reader_budget = Budget::new(limits(1 << 20));
+            let mut direct_budget = Budget::new(limits(1 << 20));
+            let reader = ClassCodeReader::open(&dup_two, &reader_budget).unwrap();
+            let via_reader = reader.method_code(method, &mut reader_budget);
+            let via_direct = method_code_facts(&dup_two, method, &mut direct_budget);
+            assert!(matches!(
+                &via_reader,
+                Err(Error::InvalidInput { code, .. }) if code == "classfile_method_ambiguous"
+            ));
+            assert_eq!(via_reader, via_direct);
+            assert_eq!(
+                strip_elapsed_usage(reader_budget.usage()),
+                strip_elapsed_usage(direct_budget.usage())
+            );
+
+            // 3x duplicate `dup()V` alongside a unique `ok()V`.
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&0xcafebabe_u32.to_be_bytes());
+            u16_be(&mut bytes, 0);
+            u16_be(&mut bytes, 52);
+            u16_be(&mut bytes, 9);
+            utf8(&mut bytes, b"p/TripleDup"); // 1
+            class_entry(&mut bytes, 1); // 2
+            utf8(&mut bytes, b"java/lang/Object"); // 3
+            class_entry(&mut bytes, 3); // 4
+            utf8(&mut bytes, b"dup"); // 5
+            utf8(&mut bytes, b"()V"); // 6
+            utf8(&mut bytes, b"ok"); // 7
+            utf8(&mut bytes, b"Code"); // 8
+            u16_be(&mut bytes, 0x0021);
+            u16_be(&mut bytes, 2);
+            u16_be(&mut bytes, 4);
+            u16_be(&mut bytes, 0);
+            u16_be(&mut bytes, 0);
+            u16_be(&mut bytes, 4);
+            for name_idx in [5u16, 5, 5, 7] {
+                u16_be(&mut bytes, 0x0009);
+                u16_be(&mut bytes, name_idx);
+                u16_be(&mut bytes, 6);
+                u16_be(&mut bytes, 1);
+                attribute(&mut bytes, 8, &code_attr_content(&[0xb1], &[]));
+            }
+            u16_be(&mut bytes, 0);
+
+            let facts = class_facts(&bytes, &mut Budget::new(limits(1 << 20))).unwrap();
+            let mut reader_budget = Budget::new(limits(1 << 20));
+            let mut direct_budget = Budget::new(limits(1 << 20));
+            let reader = ClassCodeReader::open(&bytes, &reader_budget).unwrap();
+            for method in &facts.methods {
+                let via_reader = reader
+                    .method_code(method, &mut reader_budget)
+                    .map(strip_elapsed_code_facts);
+                let via_direct = method_code_facts(&bytes, method, &mut direct_budget)
+                    .map(strip_elapsed_code_facts);
+                assert_eq!(via_reader, via_direct);
+                if method.name.raw().0 == b"dup" {
+                    assert!(matches!(
+                        via_reader,
+                        Err(Error::InvalidInput { ref code, .. }) if code == "classfile_method_ambiguous"
+                    ));
+                } else {
+                    assert!(via_reader.is_ok());
+                }
+            }
+            assert_eq!(
+                strip_elapsed_usage(reader_budget.usage()),
+                strip_elapsed_usage(direct_budget.usage())
+            );
+        }
+
+        // 3. Missing method (`classfile_method_not_found`) — missing name and mismatched descriptor.
+        {
+            let bytes = multi_method_code_reader_fixture();
+            let mut reader_budget = Budget::new(limits(1 << 20));
+            let mut direct_budget = Budget::new(limits(1 << 20));
+            let reader = ClassCodeReader::open(&bytes, &reader_budget).unwrap();
+            for (name, desc) in [(&b"missing"[..], &b"()V"[..]), (b"alpha", b"(J)V")] {
+                let missing = MemberHeader {
+                    name: JvmString::from_mutf8(name.to_vec()).unwrap(),
+                    descriptor: JvmString::from_mutf8(desc.to_vec()).unwrap(),
+                    access_flags: 0x0009,
+                    attributes: Vec::new(),
+                };
+                let via_reader = reader.method_code(&missing, &mut reader_budget);
+                let via_direct = method_code_facts(&bytes, &missing, &mut direct_budget);
+                assert!(matches!(
+                    &via_reader,
+                    Err(Error::InvalidInput { code, .. }) if code == "classfile_method_not_found"
+                ));
+                assert_eq!(via_reader, via_direct);
+                assert_eq!(
+                    strip_elapsed_usage(reader_budget.usage()),
+                    strip_elapsed_usage(direct_budget.usage())
+                );
+            }
+        }
+
+        // 4. Duplicate `Code` attribute (`classfile_duplicate_code_attribute`).
+        {
+            let bytes = bytecode_fixture(52, 0, Some(&[0xb1]), &[], false, true);
+            let facts = class_facts(&bytes, &mut Budget::new(limits(1 << 20))).unwrap();
+            let method = &facts.methods[0];
+            let mut reader_budget = Budget::new(limits(1 << 20));
+            let mut direct_budget = Budget::new(limits(1 << 20));
+            let reader = ClassCodeReader::open(&bytes, &reader_budget).unwrap();
+            let via_reader = reader.method_code(method, &mut reader_budget);
+            let via_direct = method_code_facts(&bytes, method, &mut direct_budget);
+            assert!(matches!(
+                &via_reader,
+                Err(Error::InvalidInput { code, .. }) if code == "classfile_duplicate_code_attribute"
+            ));
+            assert_eq!(via_reader, via_direct);
+            assert_eq!(
+                strip_elapsed_usage(reader_budget.usage()),
+                strip_elapsed_usage(direct_budget.usage())
+            );
+        }
+
+        // 5. Trailing bytes (`classfile_trailing_bytes`).
+        {
+            let mut bytes = bytecode_fixture(52, 0, Some(&[0xb1]), &[], false, false);
+            let facts = class_facts(&bytes, &mut Budget::new(limits(1 << 20))).unwrap();
+            let method = &facts.methods[0];
+            bytes.push(0x00);
+
+            let reader_budget = Budget::new(limits(1 << 20));
+            let mut direct_budget = Budget::new(limits(1 << 20));
+            let via_reader = ClassCodeReader::open(&bytes, &reader_budget)
+                .err()
+                .expect("trailing bytes must fail open");
+            let via_direct = method_code_facts(&bytes, method, &mut direct_budget)
+                .expect_err("trailing bytes must fail method_code_facts");
+            assert!(matches!(
+                &via_reader,
+                Error::InvalidInput { code, .. } if code == "classfile_trailing_bytes"
+            ));
+            assert_eq!(via_reader, via_direct);
+            assert_eq!(
+                strip_elapsed_usage(reader_budget.usage()),
+                strip_elapsed_usage(direct_budget.usage())
+            );
+        }
+
+        // 6. Header shell mismatch (`classfile_method_header_mismatch`).
+        {
+            let bytes = bytecode_fixture(52, 0, Some(&[0xb1]), &[], false, false);
+            let other = bytecode_fixture(52, 0, Some(&[0x00, 0xb1]), &[], false, false);
+            let other_facts = class_facts(&other, &mut Budget::new(limits(1 << 20))).unwrap();
+            let mismatched_method = &other_facts.methods[0];
+            let mut reader_budget = Budget::new(limits(1 << 20));
+            let mut direct_budget = Budget::new(limits(1 << 20));
+            let reader = ClassCodeReader::open(&bytes, &reader_budget).unwrap();
+            let via_reader = reader.method_code(mismatched_method, &mut reader_budget);
+            let via_direct = method_code_facts(&bytes, mismatched_method, &mut direct_budget);
+            assert!(matches!(
+                &via_reader,
+                Err(Error::InvalidInput { code, .. }) if code == "classfile_method_header_mismatch"
+            ));
+            assert_eq!(via_reader, via_direct);
+            assert_eq!(
+                strip_elapsed_usage(reader_budget.usage()),
+                strip_elapsed_usage(direct_budget.usage())
+            );
+        }
+    }
+
+    #[test]
+    fn class_code_reader_matches_method_code_facts_on_cancellation_and_tight_budgets() {
+        let bytes = multi_method_code_reader_fixture();
+        let facts = class_facts(&bytes, &mut Budget::new(limits(1 << 20))).unwrap();
+        let method = &facts.methods[1]; // alpha(I)I: 4 single-byte instructions
+
+        // 1. Pre-cancelled token on `open`.
+        {
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let reader_budget = Budget::with_cancellation_token(limits(1 << 20), cancel.clone());
+            let mut direct_budget = Budget::with_cancellation_token(limits(1 << 20), cancel);
+            let via_reader = ClassCodeReader::open(&bytes, &reader_budget)
+                .err()
+                .expect("pre-cancelled open must stop");
+            let via_direct = method_code_facts(&bytes, method, &mut direct_budget)
+                .expect_err("pre-cancelled method_code_facts must stop");
+            assert!(matches!(via_reader, Error::Cancelled { .. }));
+            assert_eq!(via_reader, via_direct);
+            assert_eq!(
+                strip_elapsed_usage(reader_budget.usage()),
+                strip_elapsed_usage(direct_budget.usage())
+            );
+        }
+
+        // 2. Cancelled token before `method_code` (reader opened while uncancelled).
+        {
+            let cancel = CancellationToken::new();
+            let mut reader_budget =
+                Budget::with_cancellation_token(limits(1 << 20), cancel.clone());
+            let reader = ClassCodeReader::open(&bytes, &reader_budget).unwrap();
+            cancel.cancel();
+            let mut direct_budget = Budget::with_cancellation_token(limits(1 << 20), cancel);
+            let via_reader = reader.method_code(method, &mut reader_budget);
+            let via_direct = method_code_facts(&bytes, method, &mut direct_budget);
+            assert!(matches!(via_reader, Err(Error::Cancelled { .. })));
+            assert_eq!(via_reader, via_direct);
+            assert_eq!(
+                strip_elapsed_usage(reader_budget.usage()),
+                strip_elapsed_usage(direct_budget.usage())
+            );
+        }
+
+        // 3. Immediate elapsed deadline (`elapsed_millis == 0`) on `open` and `method_code`.
+        {
+            let expired = Limits {
+                elapsed_millis: 0,
+                ..limits(1 << 20)
+            };
+            let reader_budget = Budget::new(expired.clone());
+            let mut direct_budget = Budget::new(expired.clone());
+            let via_reader = ClassCodeReader::open(&bytes, &reader_budget)
+                .err()
+                .expect("expired open must stop");
+            let via_direct = method_code_facts(&bytes, method, &mut direct_budget)
+                .expect_err("expired method_code_facts must stop");
+            assert!(matches!(
+                via_reader,
+                Error::BudgetExceeded {
+                    dimension: BudgetDimension::ElapsedMillis,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                via_direct,
+                Error::BudgetExceeded {
+                    dimension: BudgetDimension::ElapsedMillis,
+                    ..
+                }
+            ));
+            assert_eq!(
+                strip_elapsed_usage(reader_budget.usage()),
+                strip_elapsed_usage(direct_budget.usage())
+            );
+
+            // Opened under generous budget, then decoded under expired budget.
+            let open_budget = Budget::new(limits(1 << 20));
+            let reader = ClassCodeReader::open(&bytes, &open_budget).unwrap();
+            let mut method_reader_budget = Budget::new(expired.clone());
+            let mut method_direct_budget = Budget::new(expired);
+            let via_reader = reader.method_code(method, &mut method_reader_budget);
+            let via_direct = method_code_facts(&bytes, method, &mut method_direct_budget);
+            assert!(matches!(
+                via_reader,
+                Err(Error::BudgetExceeded {
+                    dimension: BudgetDimension::ElapsedMillis,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                via_direct,
+                Err(Error::BudgetExceeded {
+                    dimension: BudgetDimension::ElapsedMillis,
+                    ..
+                })
+            ));
+            assert_eq!(
+                strip_elapsed_usage(method_reader_budget.usage()),
+                strip_elapsed_usage(method_direct_budget.usage())
+            );
+        }
+
+        // 4. Tight `attribute_bytes` budget (1 byte below the Code attribute shell length).
+        {
+            let code_shell = method
+                .attributes
+                .iter()
+                .find(|shell| shell.name.raw().0 == b"Code")
+                .expect("alpha(I)I has Code shell");
+            let tight = Limits {
+                attribute_bytes: code_shell.span.length - 1,
+                ..limits(1 << 20)
+            };
+            let mut reader_budget = Budget::new(tight.clone());
+            let mut direct_budget = Budget::new(tight);
+            let reader = ClassCodeReader::open(&bytes, &reader_budget).unwrap();
+            let via_reader = reader.method_code(method, &mut reader_budget);
+            let via_direct = method_code_facts(&bytes, method, &mut direct_budget);
+            assert!(matches!(
+                &via_reader,
+                Err(Error::BudgetExceeded {
+                    dimension: BudgetDimension::AttributeBytes,
+                    ..
+                })
+            ));
+            assert_eq!(via_reader, via_direct);
+            assert_eq!(
+                strip_elapsed_usage(reader_budget.usage()),
+                strip_elapsed_usage(direct_budget.usage())
+            );
+        }
+
+        // 5. Tight `code_bytes` budget stopping mid-method (2 bytes out of 4 instruction bytes).
+        {
+            let tight = Limits {
+                code_bytes: 2,
+                ..limits(1 << 20)
+            };
+            let mut reader_budget = Budget::new(tight.clone());
+            let mut direct_budget = Budget::new(tight);
+            let reader = ClassCodeReader::open(&bytes, &reader_budget).unwrap();
+            let via_reader = reader
+                .method_code(method, &mut reader_budget)
+                .map(strip_elapsed_code_facts);
+            let via_direct =
+                method_code_facts(&bytes, method, &mut direct_budget).map(strip_elapsed_code_facts);
+            let decoded = via_reader
+                .as_ref()
+                .expect("mid-method CodeBytes stop returns partial MethodCodeFacts");
+            assert_eq!(decoded.instructions.len(), 2);
+            assert!(matches!(
+                decoded.execution,
+                ExecutionReport::Partial {
+                    reason: TerminationReason::BudgetExceeded {
+                        dimension: BudgetDimension::CodeBytes,
+                    },
+                    ..
+                }
+            ));
+            assert_eq!(via_reader, via_direct);
+            assert_eq!(
+                strip_elapsed_usage(reader_budget.usage()),
+                strip_elapsed_usage(direct_budget.usage())
+            );
+        }
+    }
+
+    #[test]
+    fn opcode_mnemonic_and_newarray_tables_cover_jvms_spec() {
+        let mut seen = std::collections::HashSet::new();
+        for opcode in 0x00u8..=0xc9u8 {
+            let mnemonic = opcode_mnemonic(opcode)
+                .unwrap_or_else(|| panic!("missing mnemonic for opcode 0x{opcode:02x}"));
+            assert!(!mnemonic.is_empty());
+            assert!(
+                seen.insert(mnemonic),
+                "duplicate mnemonic `{mnemonic}` at opcode 0x{opcode:02x}"
+            );
+        }
+        assert_eq!(seen.len(), 202);
+        assert_eq!(opcode_mnemonic(0x00), Some("nop"));
+        assert_eq!(opcode_mnemonic(0x12), Some("ldc"));
+        assert_eq!(opcode_mnemonic(0x84), Some("iinc"));
+        assert_eq!(opcode_mnemonic(0xa8), Some("jsr"));
+        assert_eq!(opcode_mnemonic(0xa9), Some("ret"));
+        assert_eq!(opcode_mnemonic(0xaa), Some("tableswitch"));
+        assert_eq!(opcode_mnemonic(0xab), Some("lookupswitch"));
+        assert_eq!(opcode_mnemonic(0xb9), Some("invokeinterface"));
+        assert_eq!(opcode_mnemonic(0xba), Some("invokedynamic"));
+        assert_eq!(opcode_mnemonic(0xbc), Some("newarray"));
+        assert_eq!(opcode_mnemonic(0xc4), Some("wide"));
+        assert_eq!(opcode_mnemonic(0xc5), Some("multianewarray"));
+        assert_eq!(opcode_mnemonic(0xc8), Some("goto_w"));
+        assert_eq!(opcode_mnemonic(0xc9), Some("jsr_w"));
+        for opcode in 0xcau8..=0xffu8 {
+            assert_eq!(
+                opcode_mnemonic(opcode),
+                None,
+                "reserved opcode 0x{opcode:02x} must map to None"
+            );
+        }
+
+        let expected_types = [
+            (4u8, "boolean"),
+            (5, "char"),
+            (6, "float"),
+            (7, "double"),
+            (8, "byte"),
+            (9, "short"),
+            (10, "int"),
+            (11, "long"),
+        ];
+        for (atype, name) in expected_types {
+            assert_eq!(newarray_type_name(atype), Some(name));
+        }
+        for atype in (0u8..=3).chain(12u8..=255) {
+            assert_eq!(newarray_type_name(atype), None);
+        }
+    }
+
+    #[test]
+    fn symbolic_operand_and_cp_ref_json_roundtrip() {
+        let samples = vec![
+            SymbolicOperand::Iinc {
+                index: 300,
+                name: Some(JvmBytes(b"counter".to_vec())),
+                increment: -500,
+            },
+            SymbolicOperand::InvokeInterface {
+                cp_index: 15,
+                symbol: Some(SymbolicCpRef::InterfaceMethod {
+                    owner: JvmBytes(b"java/lang/Runnable".to_vec()),
+                    name: JvmBytes(b"run".to_vec()),
+                    descriptor: JvmBytes(b"()V".to_vec()),
+                }),
+                count: 1,
+            },
+            SymbolicOperand::MultiANewArray {
+                cp_index: 9,
+                class_name: Some(JvmBytes(b"[[I".to_vec())),
+                dimensions: 2,
+            },
+            SymbolicOperand::NewArray {
+                atype: 10,
+                element_type: Some("int".to_owned()),
+            },
+            SymbolicOperand::TableSwitch {
+                default_bci: 40,
+                low: 0,
+                high: 1,
+                targets: vec![24, 32],
+            },
+            SymbolicOperand::LookupSwitch {
+                default_bci: 50,
+                pairs: vec![(10, 20), (20, 30)],
+            },
+            SymbolicOperand::Branch {
+                offset: -4,
+                target_bci: 6,
+            },
+            SymbolicOperand::ConstantPool {
+                cp_index: 20,
+                symbol: Some(SymbolicCpRef::MethodHandle {
+                    reference_kind: 6,
+                    reference_index: 20,
+                    target: Some(Box::new(SymbolicCpTarget::Raw { tag: 15 })),
+                }),
+            },
+            SymbolicOperand::ConstantPool {
+                cp_index: 99,
+                symbol: None,
+            },
+            SymbolicOperand::Local {
+                index: 1,
+                name: Some(JvmBytes(vec![0xff, 0x00, b'x'])),
+                descriptor: Some(JvmBytes(b"I".to_vec())),
+            },
+            SymbolicOperand::Immediate(ImmediateValue::Int(-42)),
+            SymbolicOperand::Immediate(ImmediateValue::Long(0x1122_3344_5566_7788)),
+            SymbolicOperand::Immediate(ImmediateValue::Float(1.5f32.to_bits())),
+            SymbolicOperand::Immediate(ImmediateValue::Double(2.5f64.to_bits())),
+        ];
+        for sample in samples {
+            let encoded = serde_json::to_string(&sample).expect("serialize SymbolicOperand");
+            let decoded: SymbolicOperand =
+                serde_json::from_str(&encoded).expect("deserialize SymbolicOperand");
+            assert_eq!(decoded, sample, "roundtrip mismatch for {encoded}");
+        }
+    }
+
+    type TestLvtEntry<'a> = (u16, u16, &'a [u8], &'a [u8], u16);
+    type TestMethodCode<'a> = (
+        &'a [u8],
+        u16,
+        u16,
+        &'a [(u16, u16, u16, u16)],
+        &'a [TestLvtEntry<'a>],
+    );
+
+    struct MiniClassBuilder {
+        major: u16,
+        cp: Vec<Vec<u8>>,
+        next_cp_slot: u16,
+        this_class: u16,
+        super_class: u16,
+        methods: Vec<Vec<u8>>,
+        class_attributes: Vec<Vec<u8>>,
+    }
+
+    impl MiniClassBuilder {
+        fn new(major: u16, this_name: &[u8]) -> Self {
+            let mut b = Self {
+                major,
+                cp: Vec::new(),
+                next_cp_slot: 1,
+                this_class: 0,
+                super_class: 0,
+                methods: Vec::new(),
+                class_attributes: Vec::new(),
+            };
+            let this_utf8 = b.add_utf8(this_name);
+            b.this_class = b.add_class(this_utf8);
+            let obj_utf8 = b.add_utf8(b"java/lang/Object");
+            b.super_class = b.add_class(obj_utf8);
+            b
+        }
+
+        fn push_cp(&mut self, entry: Vec<u8>, wide: bool) -> u16 {
+            let index = self.next_cp_slot;
+            self.cp.push(entry);
+            self.next_cp_slot += if wide { 2 } else { 1 };
+            index
+        }
+
+        fn add_utf8(&mut self, bytes: &[u8]) -> u16 {
+            let mut e = Vec::with_capacity(3 + bytes.len());
+            e.push(1);
+            e.extend_from_slice(&u16::try_from(bytes.len()).unwrap().to_be_bytes());
+            e.extend_from_slice(bytes);
+            self.push_cp(e, false)
+        }
+
+        fn add_int(&mut self, value: i32) -> u16 {
+            let mut e = vec![3];
+            e.extend_from_slice(&value.to_be_bytes());
+            self.push_cp(e, false)
+        }
+
+        fn add_long(&mut self, value: i64) -> u16 {
+            let mut e = vec![5];
+            e.extend_from_slice(&value.to_be_bytes());
+            self.push_cp(e, true)
+        }
+
+        fn add_class(&mut self, name_index: u16) -> u16 {
+            let mut e = vec![7];
+            e.extend_from_slice(&name_index.to_be_bytes());
+            self.push_cp(e, false)
+        }
+
+        fn add_string(&mut self, utf8_index: u16) -> u16 {
+            let mut e = vec![8];
+            e.extend_from_slice(&utf8_index.to_be_bytes());
+            self.push_cp(e, false)
+        }
+
+        fn add_nat(&mut self, name_index: u16, desc_index: u16) -> u16 {
+            let mut e = vec![12];
+            e.extend_from_slice(&name_index.to_be_bytes());
+            e.extend_from_slice(&desc_index.to_be_bytes());
+            self.push_cp(e, false)
+        }
+
+        fn add_member_ref(&mut self, tag: u8, class_index: u16, nat_index: u16) -> u16 {
+            let mut e = vec![tag];
+            e.extend_from_slice(&class_index.to_be_bytes());
+            e.extend_from_slice(&nat_index.to_be_bytes());
+            self.push_cp(e, false)
+        }
+
+        fn add_method_handle(&mut self, ref_kind: u8, ref_index: u16) -> u16 {
+            let mut e = vec![15, ref_kind];
+            e.extend_from_slice(&ref_index.to_be_bytes());
+            self.push_cp(e, false)
+        }
+
+        fn add_invoke_dynamic(&mut self, bsm_index: u16, nat_index: u16) -> u16 {
+            let mut e = vec![18];
+            e.extend_from_slice(&bsm_index.to_be_bytes());
+            e.extend_from_slice(&nat_index.to_be_bytes());
+            self.push_cp(e, false)
+        }
+
+        fn add_raw_class_attribute(&mut self, name: &[u8], payload: &[u8]) {
+            let name_idx = self.add_utf8(name);
+            let mut attr = Vec::with_capacity(6 + payload.len());
+            attr.extend_from_slice(&name_idx.to_be_bytes());
+            attr.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+            attr.extend_from_slice(payload);
+            self.class_attributes.push(attr);
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn add_method(
+            &mut self,
+            access_flags: u16,
+            name: &[u8],
+            descriptor: &[u8],
+            code: Option<TestMethodCode<'_>>,
+        ) {
+            let name_idx = self.add_utf8(name);
+            let desc_idx = self.add_utf8(descriptor);
+            let mut attrs = Vec::new();
+            if let Some((code_bytes, max_stack, max_locals, handlers, lvt)) = code {
+                let code_name_idx = self.add_utf8(b"Code");
+                let mut lvt_attr = Vec::new();
+                if !lvt.is_empty() {
+                    let lvt_name_idx = self.add_utf8(b"LocalVariableTable");
+                    let mut lvt_body = Vec::new();
+                    lvt_body.extend_from_slice(&u16::try_from(lvt.len()).unwrap().to_be_bytes());
+                    for &(start_pc, length, var_name, var_desc, slot) in lvt {
+                        let vn = self.add_utf8(var_name);
+                        let vd = self.add_utf8(var_desc);
+                        lvt_body.extend_from_slice(&start_pc.to_be_bytes());
+                        lvt_body.extend_from_slice(&length.to_be_bytes());
+                        lvt_body.extend_from_slice(&vn.to_be_bytes());
+                        lvt_body.extend_from_slice(&vd.to_be_bytes());
+                        lvt_body.extend_from_slice(&slot.to_be_bytes());
+                    }
+                    lvt_attr.extend_from_slice(&lvt_name_idx.to_be_bytes());
+                    lvt_attr
+                        .extend_from_slice(&u32::try_from(lvt_body.len()).unwrap().to_be_bytes());
+                    lvt_attr.extend_from_slice(&lvt_body);
+                }
+
+                let mut code_body = Vec::new();
+                code_body.extend_from_slice(&max_stack.to_be_bytes());
+                code_body.extend_from_slice(&max_locals.to_be_bytes());
+                code_body
+                    .extend_from_slice(&u32::try_from(code_bytes.len()).unwrap().to_be_bytes());
+                code_body.extend_from_slice(code_bytes);
+                code_body.extend_from_slice(&u16::try_from(handlers.len()).unwrap().to_be_bytes());
+                for &(start_pc, end_pc, handler_pc, catch_type) in handlers {
+                    code_body.extend_from_slice(&start_pc.to_be_bytes());
+                    code_body.extend_from_slice(&end_pc.to_be_bytes());
+                    code_body.extend_from_slice(&handler_pc.to_be_bytes());
+                    code_body.extend_from_slice(&catch_type.to_be_bytes());
+                }
+                if lvt_attr.is_empty() {
+                    code_body.extend_from_slice(&0u16.to_be_bytes());
+                } else {
+                    code_body.extend_from_slice(&1u16.to_be_bytes());
+                    code_body.extend_from_slice(&lvt_attr);
+                }
+
+                let mut attr = Vec::new();
+                attr.extend_from_slice(&code_name_idx.to_be_bytes());
+                attr.extend_from_slice(&u32::try_from(code_body.len()).unwrap().to_be_bytes());
+                attr.extend_from_slice(&code_body);
+                attrs.push(attr);
+            }
+            let mut m = Vec::new();
+            m.extend_from_slice(&access_flags.to_be_bytes());
+            m.extend_from_slice(&name_idx.to_be_bytes());
+            m.extend_from_slice(&desc_idx.to_be_bytes());
+            m.extend_from_slice(&u16::try_from(attrs.len()).unwrap().to_be_bytes());
+            for a in attrs {
+                m.extend_from_slice(&a);
+            }
+            self.methods.push(m);
+        }
+
+        fn build(self) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&0xcafebabe_u32.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&self.major.to_be_bytes());
+            out.extend_from_slice(&self.next_cp_slot.to_be_bytes());
+            for entry in self.cp {
+                out.extend_from_slice(&entry);
+            }
+            out.extend_from_slice(&0x0021u16.to_be_bytes());
+            out.extend_from_slice(&self.this_class.to_be_bytes());
+            out.extend_from_slice(&self.super_class.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes()); // interfaces
+            out.extend_from_slice(&0u16.to_be_bytes()); // fields
+            out.extend_from_slice(&u16::try_from(self.methods.len()).unwrap().to_be_bytes());
+            for m in self.methods {
+                out.extend_from_slice(&m);
+            }
+            out.extend_from_slice(
+                &u16::try_from(self.class_attributes.len())
+                    .unwrap()
+                    .to_be_bytes(),
+            );
+            for a in self.class_attributes {
+                out.extend_from_slice(&a);
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn disassemble_resolves_cp_symbols_branches_switches_wide_and_exceptions() {
+        let mut b = MiniClassBuilder::new(52, b"demo/DisasmSample");
+        let int_cp = b.add_int(777);
+        let long_cp = b.add_long(9_876_543_210);
+        let str_utf8 = b.add_utf8(b"hello\nworld");
+        let str_cp = b.add_string(str_utf8);
+        let iface_utf8 = b.add_utf8(b"java/lang/Runnable");
+        let iface_cls = b.add_class(iface_utf8);
+        let run_name = b.add_utf8(b"run");
+        let run_desc = b.add_utf8(b"()V");
+        let run_nat = b.add_nat(run_name, run_desc);
+        let iface_ref = b.add_member_ref(11, iface_cls, run_nat);
+        let arr_utf8 = b.add_utf8(b"[[I");
+        let arr_cls = b.add_class(arr_utf8);
+        let indy_nat = b.add_nat(run_name, run_desc);
+        let indy_cp = b.add_invoke_dynamic(2, indy_nat);
+        let ex_utf8 = b.add_utf8(b"java/lang/RuntimeException");
+        let ex_cls = b.add_class(ex_utf8);
+
+        // Code sequence covering ldc(int), ldc(String), ldc2_w(long), invokeinterface,
+        // multianewarray, newarray(int), invokedynamic, wide iload, wide iinc,
+        // tableswitch, lookupswitch, negative goto, return.
+        let mut code = Vec::new();
+        // 0: ldc #int_cp (2 bytes)
+        code.extend_from_slice(&[0x12, int_cp as u8]);
+        // 2: ldc #str_cp (2 bytes)
+        code.extend_from_slice(&[0x12, str_cp as u8]);
+        // 4: ldc2_w #long_cp (3 bytes)
+        code.push(0x14);
+        code.extend_from_slice(&long_cp.to_be_bytes());
+        // 7: invokeinterface #iface_ref, 1, 0 (5 bytes)
+        code.push(0xb9);
+        code.extend_from_slice(&iface_ref.to_be_bytes());
+        code.extend_from_slice(&[1, 0]);
+        // 12: multianewarray #arr_cls, 2 (4 bytes)
+        code.push(0xc5);
+        code.extend_from_slice(&arr_cls.to_be_bytes());
+        code.push(2);
+        // 16: newarray T_INT(10) (2 bytes)
+        code.extend_from_slice(&[0xbc, 10]);
+        // 18: invokedynamic #indy_cp, 0, 0 (5 bytes)
+        code.push(0xba);
+        code.extend_from_slice(&indy_cp.to_be_bytes());
+        code.extend_from_slice(&[0, 0]);
+        // 23: wide iload 300 (4 bytes)
+        code.extend_from_slice(&[0xc4, 0x15]);
+        code.extend_from_slice(&300u16.to_be_bytes());
+        // 27: wide iinc 300, -500 (6 bytes)
+        code.extend_from_slice(&[0xc4, 0x84]);
+        code.extend_from_slice(&300u16.to_be_bytes());
+        code.extend_from_slice(&(-500i16).to_be_bytes());
+        // 33: tableswitch (bci 33 -> 2 padding bytes so offset 36 is 4-byte aligned)
+        let ts_bci = code.len() as i32;
+        assert_eq!(ts_bci, 33);
+        code.push(0xaa);
+        code.extend_from_slice(&[0, 0]); // padding to 36
+        code.extend_from_slice(&20i32.to_be_bytes()); // default -> 53
+        code.extend_from_slice(&1i32.to_be_bytes()); // low = 1
+        code.extend_from_slice(&2i32.to_be_bytes()); // high = 2
+        code.extend_from_slice(&(-33i32).to_be_bytes()); // case 1 -> 0
+        code.extend_from_slice(&23i32.to_be_bytes()); // case 2 -> 56
+        // 56: lookupswitch (bci 56 -> 3 padding bytes so offset 60 is 4-byte aligned)
+        let ls_bci = code.len() as i32;
+        assert_eq!(ls_bci, 56);
+        code.push(0xab);
+        code.extend_from_slice(&[0, 0, 0]); // padding to 60
+        code.extend_from_slice(&20i32.to_be_bytes()); // default -> 76
+        code.extend_from_slice(&1i32.to_be_bytes()); // npairs = 1
+        code.extend_from_slice(&99i32.to_be_bytes()); // match = 99
+        code.extend_from_slice(&20i32.to_be_bytes()); // offset -> 76
+        // 76: goto -76 (-> 0) (3 bytes)
+        assert_eq!(code.len(), 76);
+        code.push(0xa7);
+        code.extend_from_slice(&(-76i16).to_be_bytes());
+        // 79: return (1 byte)
+        code.push(0xb1);
+
+        let handlers = [
+            (0u16, 23u16, 79u16, ex_cls), // typed catch
+            (0u16, 79u16, 79u16, 0u16),   // finally / catch-all
+        ];
+        b.add_method(
+            0x0009,
+            b"runAll",
+            b"()V",
+            Some((&code, 8, 305, &handlers, &[])),
+        );
+        let bytes = b.build();
+
+        let sel = MethodSelector {
+            name: JvmBytes(b"runAll".to_vec()),
+            descriptor: JvmBytes(b"()V".to_vec()),
+        };
+        let mut budget = Budget::new(limits(1 << 20));
+        let report = disassemble_method_bytecode(&bytes, sel, &mut budget).unwrap();
+        assert!(matches!(report.execution, ExecutionReport::Complete { .. }));
+        assert!(report.stopped_at.is_none());
+        assert_eq!(report.instructions.len(), 13);
+
+        // ldc int stays ConstantPool (preserves cp_index and Integer symbol)
+        assert_eq!(
+            report.instructions[0].operand,
+            Some(SymbolicOperand::ConstantPool {
+                cp_index: int_cp,
+                symbol: Some(SymbolicCpRef::Integer { value: 777 }),
+            })
+        );
+        // ldc String preserves raw bytes and escapes newline in text
+        assert!(report.instructions[1].text.contains("\"hello\\nworld\""));
+        // ldc2_w Long
+        assert_eq!(
+            report.instructions[2].operand,
+            Some(SymbolicOperand::ConstantPool {
+                cp_index: long_cp,
+                symbol: Some(SymbolicCpRef::Long {
+                    value: 9_876_543_210
+                }),
+            })
+        );
+        // invokeinterface
+        assert!(matches!(
+            report.instructions[3].operand,
+            Some(SymbolicOperand::InvokeInterface { count: 1, .. })
+        ));
+        // multianewarray
+        assert_eq!(
+            report.instructions[4].operand,
+            Some(SymbolicOperand::MultiANewArray {
+                cp_index: arr_cls,
+                class_name: Some(JvmBytes(b"[[I".to_vec())),
+                dimensions: 2,
+            })
+        );
+        // newarray
+        assert_eq!(
+            report.instructions[5].operand,
+            Some(SymbolicOperand::NewArray {
+                atype: 10,
+                element_type: Some("int".to_owned()),
+            })
+        );
+        // invokedynamic
+        assert_eq!(
+            report.instructions[6].operand,
+            Some(SymbolicOperand::ConstantPool {
+                cp_index: indy_cp,
+                symbol: Some(SymbolicCpRef::InvokeDynamic {
+                    bootstrap_method_attr_index: 2,
+                    name: JvmBytes(b"run".to_vec()),
+                    descriptor: JvmBytes(b"()V".to_vec()),
+                }),
+            })
+        );
+        // wide iload 300
+        let wide_iload = &report.instructions[7];
+        assert_eq!(wide_iload.opcode, 0xc4);
+        assert_eq!(wide_iload.effective_opcode, 0x15);
+        assert!(wide_iload.wide);
+        assert_eq!(wide_iload.mnemonic, "iload");
+        assert!(wide_iload.text.starts_with("wide iload 300"));
+        // wide iinc 300, -500
+        let wide_iinc = &report.instructions[8];
+        assert_eq!(wide_iinc.opcode, 0xc4);
+        assert_eq!(wide_iinc.effective_opcode, 0x84);
+        assert!(wide_iinc.wide);
+        assert_eq!(wide_iinc.mnemonic, "iinc");
+        assert!(wide_iinc.text.starts_with("wide iinc 300, -500"));
+        // tableswitch targets
+        assert_eq!(
+            report.instructions[9].operand,
+            Some(SymbolicOperand::TableSwitch {
+                default_bci: 53,
+                low: 1,
+                high: 2,
+                targets: vec![0, 56],
+            })
+        );
+        // lookupswitch targets
+        assert_eq!(
+            report.instructions[10].operand,
+            Some(SymbolicOperand::LookupSwitch {
+                default_bci: 76,
+                pairs: vec![(99, 76)],
+            })
+        );
+        // backward goto
+        assert_eq!(
+            report.instructions[11].operand,
+            Some(SymbolicOperand::Branch {
+                offset: -76,
+                target_bci: 0,
+            })
+        );
+        // exception table
+        assert_eq!(report.exception_handlers.len(), 2);
+        assert_eq!(
+            report.exception_handlers[0].catch_type,
+            Some(JvmBytes(b"java/lang/RuntimeException".to_vec()))
+        );
+        assert_eq!(report.exception_handlers[1].catch_type_index, None);
+        assert_eq!(report.exception_handlers[1].catch_type, None);
+        assert!(report.text.contains("exception_table:"));
+        assert!(report.text.contains("catch <any>"));
+        assert_eq!(budget.usage().output_bytes, report.text.len() as u64);
+    }
+
+    #[test]
+    fn disassemble_lvt_matches_jvms_4_7_13_including_store_next_bci_and_conflict() {
+        let mut b = MiniClassBuilder::new(52, b"demo/LvtTest");
+        // Bytecode:
+        // 0: iconst_1 (1)
+        // 1: istore_1 (1) -> next_bci = 2; LVT entry "x" starts at 2..6
+        // 2: iload_1  (1) -> active [2, 6) => "x"
+        // 3: iinc 1, 1 (3) -> active [2, 6) => "x"
+        // 6: iload_1  (1) -> past end_bci (6) => None
+        // 7: iconst_2 (1)
+        // 8: istore_2 (1) -> next_bci = 9; two conflicting entries on slot 2 at [9, 11) => None
+        // 9: iload_2  (1) -> two conflicting active entries on slot 2 at [9, 11) => None
+        // 10: iconst_3 (1)
+        // 11: wide istore 300 (4) -> next_bci = 15; LVT entry "big" starts at 15..19
+        // 15: wide iload 300 (4) -> active [15, 19) => "big"
+        // 19: return (1)
+        let mut code = vec![0x04, 0x3c, 0x1b, 0x84, 1, 1, 0x1b, 0x05, 0x3d, 0x1c, 0x06];
+        code.extend_from_slice(&[0xc4, 0x36]);
+        code.extend_from_slice(&300u16.to_be_bytes());
+        code.extend_from_slice(&[0xc4, 0x15]);
+        code.extend_from_slice(&300u16.to_be_bytes());
+        code.push(0xb1);
+
+        let lvt: &[TestLvtEntry<'_>] = &[
+            (2, 4, b"x", b"I", 1),
+            (9, 2, b"dupA", b"I", 2),
+            (9, 2, b"dupB", b"I", 2),
+            (15, 4, b"big", b"I", 300),
+        ];
+        b.add_method(0x0009, b"lvt", b"()V", Some((&code, 4, 305, &[], lvt)));
+        let bytes = b.build();
+
+        let sel = MethodSelector {
+            name: JvmBytes(b"lvt".to_vec()),
+            descriptor: JvmBytes(b"()V".to_vec()),
+        };
+        let report =
+            disassemble_method_bytecode(&bytes, sel, &mut Budget::new(limits(1 << 20))).unwrap();
+        // bci 1: istore_1 -> next_bci == 2 matches "x"
+        assert_eq!(
+            report.instructions[1].operand,
+            Some(SymbolicOperand::Local {
+                index: 1,
+                name: Some(JvmBytes(b"x".to_vec())),
+                descriptor: Some(JvmBytes(b"I".to_vec())),
+            })
+        );
+        // bci 2: iload_1 -> active [2, 6) matches "x"
+        assert_eq!(
+            report.instructions[2].operand,
+            Some(SymbolicOperand::Local {
+                index: 1,
+                name: Some(JvmBytes(b"x".to_vec())),
+                descriptor: Some(JvmBytes(b"I".to_vec())),
+            })
+        );
+        // bci 3: iinc 1, 1 -> active [2, 6) matches "x"
+        assert_eq!(
+            report.instructions[3].operand,
+            Some(SymbolicOperand::Iinc {
+                index: 1,
+                name: Some(JvmBytes(b"x".to_vec())),
+                increment: 1,
+            })
+        );
+        // bci 6: iload_1 -> bci == end_bci -> None
+        assert_eq!(
+            report.instructions[4].operand,
+            Some(SymbolicOperand::Local {
+                index: 1,
+                name: None,
+                descriptor: None,
+            })
+        );
+        // bci 8: istore_2 -> conflicting next_bci entries -> None
+        assert_eq!(
+            report.instructions[6].operand,
+            Some(SymbolicOperand::Local {
+                index: 2,
+                name: None,
+                descriptor: None,
+            })
+        );
+        // bci 9: iload_2 -> conflicting active entries -> None
+        assert_eq!(
+            report.instructions[7].operand,
+            Some(SymbolicOperand::Local {
+                index: 2,
+                name: None,
+                descriptor: None,
+            })
+        );
+        // bci 11: wide istore 300 (width 4 -> next_bci 15) -> matches "big"
+        assert_eq!(
+            report.instructions[9].operand,
+            Some(SymbolicOperand::Local {
+                index: 300,
+                name: Some(JvmBytes(b"big".to_vec())),
+                descriptor: Some(JvmBytes(b"I".to_vec())),
+            })
+        );
+        // bci 15: wide iload 300 -> active [15, 19) matches "big"
+        assert_eq!(
+            report.instructions[10].operand,
+            Some(SymbolicOperand::Local {
+                index: 300,
+                name: Some(JvmBytes(b"big".to_vec())),
+                descriptor: Some(JvmBytes(b"I".to_vec())),
+            })
+        );
+        assert_eq!(report.local_variables.len(), 4);
+    }
+
+    #[test]
+    fn disassemble_handles_self_referential_method_handle_oob_cp_and_non_utf8_mutf8() {
+        // Major 65 (Java 21) proves strict Java 8 version gate is NOT enforced.
+        let mut b = MiniClassBuilder::new(65, b"demo/EdgeCases");
+        // Self-referential MethodHandle: its own slot index is next_cp_slot.
+        let self_mh_slot = b.next_cp_slot;
+        let actual_self = b.add_method_handle(6, self_mh_slot);
+        assert_eq!(actual_self, self_mh_slot);
+        // Out-of-bounds MethodHandle target
+        let oob_mh_slot = b.add_method_handle(6, 250);
+        // Non-UTF-8 Modified UTF-8: embedded NUL (0xc0 0x80) + unpaired high surrogate U+D800
+        // (0xed 0xa0 0x80) — valid JVMS MUTF-8 that cannot be represented as a Rust UTF-8 String.
+        let non_scalar_mutf8 = vec![0xc0, 0x80, 0xed, 0xa0, 0x80, b'z'];
+        let bad_utf8 = b.add_utf8(&non_scalar_mutf8);
+        let bad_str_cp = b.add_string(bad_utf8);
+        let non_scalar_lvt_name = vec![0xed, 0xa0, 0x80, b'v'];
+        let non_scalar_method_name = vec![b'm', 0xc0, 0x80];
+
+        // Code:
+        // 0: ldc #self_mh_slot
+        // 2: ldc #oob_mh_slot
+        // 4: ldc #bad_str_cp
+        // 6: ldc #250 (out-of-bounds CP index)
+        // 8: iload_0 (matches non-UTF-8 MUTF-8 LVT name)
+        // 9: return
+        let code = [
+            0x12,
+            self_mh_slot as u8,
+            0x12,
+            oob_mh_slot as u8,
+            0x12,
+            bad_str_cp as u8,
+            0x12,
+            250,
+            0x1a,
+            0xb1,
+        ];
+        let lvt: &[TestLvtEntry<'_>] = &[(0, 10, &non_scalar_lvt_name, b"I", 0)];
+        b.add_method(
+            0x0009,
+            &non_scalar_method_name,
+            b"()V",
+            Some((&code, 4, 2, &[], lvt)),
+        );
+        let bytes = b.build();
+
+        let sel = MethodSelector {
+            name: JvmBytes(non_scalar_method_name),
+            descriptor: JvmBytes(b"()V".to_vec()),
+        };
+        let report =
+            disassemble_method_bytecode(&bytes, sel, &mut Budget::new(limits(1 << 20))).unwrap();
+        assert!(matches!(report.execution, ExecutionReport::Complete { .. }));
+        // 1-hop non-recursive resolution on self-referential MethodHandle
+        assert_eq!(
+            report.instructions[0].operand,
+            Some(SymbolicOperand::ConstantPool {
+                cp_index: self_mh_slot,
+                symbol: Some(SymbolicCpRef::MethodHandle {
+                    reference_kind: 6,
+                    reference_index: self_mh_slot,
+                    target: Some(Box::new(SymbolicCpTarget::Raw { tag: 15 })),
+                }),
+            })
+        );
+        // Out-of-bounds MethodHandle target degrades to None without error
+        assert_eq!(
+            report.instructions[1].operand,
+            Some(SymbolicOperand::ConstantPool {
+                cp_index: oob_mh_slot,
+                symbol: Some(SymbolicCpRef::MethodHandle {
+                    reference_kind: 6,
+                    reference_index: 250,
+                    target: None,
+                }),
+            })
+        );
+        // Lossless JvmBytes on non-UTF-8 / unpaired-surrogate MUTF-8 string literal
+        assert_eq!(
+            report.instructions[2].operand,
+            Some(SymbolicOperand::ConstantPool {
+                cp_index: bad_str_cp,
+                symbol: Some(SymbolicCpRef::String {
+                    value: JvmBytes(non_scalar_mutf8),
+                }),
+            })
+        );
+        assert!(
+            report.instructions[2]
+                .text
+                .contains("\\xc0\\x80\\xed\\xa0\\x80z")
+        );
+        // Out-of-bounds instruction CP index degrades cleanly to symbol: None
+        assert_eq!(
+            report.instructions[3].operand,
+            Some(SymbolicOperand::ConstantPool {
+                cp_index: 250,
+                symbol: None,
+            })
+        );
+        // Lossless JvmBytes on unpaired-surrogate LVT variable name
+        assert_eq!(
+            report.instructions[4].operand,
+            Some(SymbolicOperand::Local {
+                index: 0,
+                name: Some(JvmBytes(non_scalar_lvt_name)),
+                descriptor: Some(JvmBytes(b"I".to_vec())),
+            })
+        );
+
+        // Text formatter also never panics on raw invalid MUTF-8 bytes (0xff, 0xfe, bare 0x00).
+        assert_eq!(
+            format_jvm_bytes_string_literal(&JvmBytes(vec![0xff, 0xfe, 0x00, b'a'])),
+            "\"\\xff\\xfe\\0a\""
+        );
+        assert_eq!(
+            format_jvm_bytes_symbol(&JvmBytes(vec![0xff, 0x80, b'v'])),
+            "\\xff\\x80v"
+        );
+
+        // Malformed MUTF-8 in classfile CP fails structurally with `classfile_decode` (no panic).
+        let mut malformed = MiniClassBuilder::new(52, b"demo/MalformedMutf8");
+        let invalid_u = malformed.add_utf8(&[0xff, 0xfe, 0x00]);
+        let invalid_s = malformed.add_string(invalid_u);
+        malformed.add_method(
+            0x0009,
+            b"run",
+            b"()V",
+            Some((&[0x12, invalid_s as u8, 0x57, 0xb1], 2, 1, &[], &[])),
+        );
+        let err = disassemble_method_bytecode(
+            &malformed.build(),
+            MethodSelector {
+                name: JvmBytes(b"run".to_vec()),
+                descriptor: JvmBytes(b"()V".to_vec()),
+            },
+            &mut Budget::new(limits(1 << 20)),
+        )
+        .expect_err("malformed MUTF-8 CP entry is rejected by structural classfile decode");
+        assert!(matches!(
+            err,
+            Error::InvalidInput { ref code, .. } if code == "classfile_decode"
+        ));
+    }
+
+    #[test]
+    fn disassemble_refuses_no_code_and_preserves_prefix_on_unknown_opcode_budget_and_cancel() {
+        let mut b = MiniClassBuilder::new(52, b"demo/Control");
+        // Large unrelated class attribute proves disassemble does NOT bill unrelated AttributeBytes.
+        b.add_raw_class_attribute(b"CustomBlob", &[0xaa; 4096]);
+        // abstract method (no Code)
+        b.add_method(0x0401, b"absMethod", b"()V", None);
+        // native method (no Code)
+        b.add_method(0x0101, b"natMethod", b"()V", None);
+        // method with unknown/reserved opcode 0xfe after 3 valid instructions
+        b.add_method(
+            0x0009,
+            b"badOp",
+            b"()V",
+            Some((&[0x00, 0x03, 0x3b, 0xfe, 0xb1], 2, 2, &[], &[])),
+        );
+        // normal 3-instruction method with 2 exception handlers
+        let handlers = [(0u16, 1, 2, 0), (0, 2, 2, 0)];
+        b.add_method(
+            0x0009,
+            b"normal",
+            b"()V",
+            Some((&[0x00, 0x00, 0xb1], 1, 1, &handlers, &[])),
+        );
+        let bytes = b.build();
+
+        // 1. abstract / native return explicit classfile_method_has_no_code
+        for name in [b"absMethod".as_slice(), b"natMethod".as_slice()] {
+            let sel = MethodSelector {
+                name: JvmBytes(name.to_vec()),
+                descriptor: JvmBytes(b"()V".to_vec()),
+            };
+            let err = disassemble_method_bytecode(&bytes, sel, &mut Budget::new(limits(1 << 20)))
+                .expect_err("no-code method must be refused");
+            assert!(matches!(
+                err,
+                Error::Unsupported { ref code, .. } if code == "classfile_method_has_no_code"
+            ));
+        }
+
+        // 2. Unrelated 4096-byte class attribute is NOT billed to AttributeBytes, and
+        //    already_charged_class_bytes = true bills zero ClassBytes.
+        let normal_sel = MethodSelector {
+            name: JvmBytes(b"normal".to_vec()),
+            descriptor: JvmBytes(b"()V".to_vec()),
+        };
+        let mut tight_attr_budget = Budget::new(Limits {
+            attribute_bytes: 256,
+            ..limits(1 << 20)
+        });
+        let full = disassemble_method_bytecode_with_charged_class(
+            &bytes,
+            normal_sel.clone(),
+            true,
+            &mut tight_attr_budget,
+        )
+        .expect("unrelated 4096-byte class attribute must not exhaust 256-byte AttributeBytes");
+        assert!(matches!(full.execution, ExecutionReport::Complete { .. }));
+        assert_eq!(tight_attr_budget.usage().class_bytes, 0);
+        assert!(tight_attr_budget.usage().attribute_bytes < 256);
+
+        // 3. Unknown opcode 0xfe preserves exact 3-instruction prefix & stopped_at
+        let bad_sel = MethodSelector {
+            name: JvmBytes(b"badOp".to_vec()),
+            descriptor: JvmBytes(b"()V".to_vec()),
+        };
+        let partial_op =
+            disassemble_method_bytecode(&bytes, bad_sel, &mut Budget::new(limits(1 << 20)))
+                .unwrap();
+        assert_eq!(partial_op.instructions.len(), 3);
+        assert_eq!(partial_op.instructions[0].mnemonic, "nop");
+        assert_eq!(partial_op.instructions[1].mnemonic, "iconst_0");
+        assert_eq!(partial_op.instructions[2].mnemonic, "istore_0");
+        assert!(matches!(
+            partial_op.stopped_at,
+            Some(BytecodeStop::Instructions { bci: 3, .. })
+        ));
+        assert!(matches!(
+            partial_op.execution,
+            ExecutionReport::Partial {
+                reason: TerminationReason::Error { ref code },
+                ..
+            } if code == "classfile_instruction_decode"
+        ));
+
+        // 4. Budget exhaustion on CodeBytes preserves prefix without overcharging
+        let mut code_budget = Budget::new(Limits {
+            code_bytes: 2,
+            ..limits(1 << 20)
+        });
+        let partial_code =
+            disassemble_method_bytecode(&bytes, normal_sel.clone(), &mut code_budget).unwrap();
+        assert_eq!(partial_code.instructions.len(), 2);
+        assert_eq!(code_budget.usage().code_bytes, 2);
+        assert!(matches!(
+            partial_code.stopped_at,
+            Some(BytecodeStop::Instructions { bci: 2, .. })
+        ));
+        assert!(matches!(
+            partial_code.execution,
+            ExecutionReport::Partial {
+                reason: TerminationReason::BudgetExceeded {
+                    dimension: BudgetDimension::CodeBytes
+                },
+                ..
+            }
+        ));
+
+        // 5. Budget exhaustion on ResultItems during exception handler phase preserves prefix
+        let mut item_budget = Budget::new(Limits {
+            result_items: 2, // report + first handler
+            ..limits(1 << 20)
+        });
+        let partial_handlers =
+            disassemble_method_bytecode(&bytes, normal_sel.clone(), &mut item_budget).unwrap();
+        assert_eq!(partial_handlers.exception_handlers.len(), 1);
+        assert!(partial_handlers.instructions.is_empty());
+        assert!(matches!(
+            partial_handlers.stopped_at,
+            Some(BytecodeStop::ExceptionHandlers { ordinal: 1, .. })
+        ));
+
+        // 6. Budget exhaustion on OutputBytes preserves exact funded text prefix
+        let mut out_budget = Budget::new(Limits {
+            output_bytes: (full.text.lines().next().unwrap().len() + 1 + 15) as u64,
+            ..limits(1 << 20)
+        });
+        let partial_out =
+            disassemble_method_bytecode(&bytes, normal_sel.clone(), &mut out_budget).unwrap();
+        assert_eq!(partial_out.instructions.len(), 1);
+        assert_eq!(
+            out_budget.usage().output_bytes,
+            partial_out.text.len() as u64
+        );
+        assert!(matches!(
+            partial_out.execution,
+            ExecutionReport::Partial {
+                reason: TerminationReason::BudgetExceeded {
+                    dimension: BudgetDimension::OutputBytes
+                },
+                ..
+            }
+        ));
+
+        // 7. Cancellation mid-instruction preserves reliable prefix
+        let token = CancellationToken::new();
+        let mut cancel_budget = Budget::with_cancellation_token(limits(1 << 20), token.clone());
+        let cancelled = disassemble_method_bytecode_with(
+            &bytes,
+            normal_sel,
+            false,
+            &mut cancel_budget,
+            |_| {},
+            |bci| {
+                if bci == 1 {
+                    token.cancel();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(cancelled.instructions.len(), 1);
+        assert!(matches!(
+            cancelled.stopped_at,
+            Some(BytecodeStop::Instructions { bci: 1, .. })
+        ));
+        assert!(matches!(
+            cancelled.execution,
+            ExecutionReport::Cancelled { .. }
+        ));
     }
 }

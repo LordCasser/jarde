@@ -398,63 +398,62 @@ fn a_try_with_a_catch_beside_it_presents_the_statement_and_its_clause() {
 }
 
 #[test]
-fn a_guarded_body_that_branches_is_refused() {
+fn a_guarded_body_that_branches_is_recovered_as_structured_twr() {
     let engine = Engine::new();
     let fixture = fixture(&engine, SAMPLE);
-    let recovered = refused(&engine, &fixture, "branching", "jre_guard_body");
-    let report = recovered.recovery();
-    assert!(!report.text.contains("try ("), "{}", report.text);
-    let region = report
-        .regions
-        .iter()
-        .find(|region| region.code == Some("jre_guard_body"))
-        .expect("the refusal is a region of its own");
-    assert_eq!(
-        region.rule.as_ref().map(|rule| rule.rule()),
-        Some("twr"),
-        "the rule that examined the shape is stated"
+    let report = presented(&engine, &fixture, "branching");
+    assert!(
+        report
+            .text
+            .contains("try (Res local0 = open(\"r\")) {\n        if (Guarded.FLAG) {\n            body();\n        }\n    }"),
+        "{}",
+        report.text
     );
-    assert!(!region.structured);
+    assert!(
+        report.rules.iter().any(|rule| rule.rule() == "twr"),
+        "{:?}",
+        report.rules
+    );
 }
 
 #[test]
 fn a_finally_copy_is_refused_and_the_refusal_says_which_code_it_copies() {
-    // `finally` is not a region with a handler: javac copies its code onto every exit path, and the
-    // exceptional copy rethrows the exception it stored. Merging the copies into one `finally`
-    // restates the source only if they are provably equal. A private bounded certificate now
-    // checks one slice, but no presentation rule consumes it yet, so the shape is still refused
-    // under a code of its own and **no rule** is blamed for it.
+    // Plain `try { ... } finally { ... }` without a catch still keeps its deferred `finally`-copy
+    // refusal (`jre_guard_finally_copy`), while `catchFinally` now recovers cleanly via the
+    // generalized `SharedFinally` proof.
     let engine = Engine::new();
     let fixture = fixture(&engine, SAMPLE);
-    for name in ["fin", "catchFinally"] {
-        let recovered = refused(&engine, &fixture, name, "jre_guard_finally_copy");
-        let report = recovered.recovery();
-        assert!(!report.text.contains("try {"), "{name}: {}", report.text);
+    let recovered = refused(&engine, &fixture, "fin", "jre_guard_finally_copy");
+    let report = recovered.recovery();
+    assert!(!report.text.contains("try {"), "fin: {}", report.text);
+    assert!(!report.text.contains("} finally"), "fin: {}", report.text);
+    let region = report
+        .regions
+        .iter()
+        .find(|region| region.code == Some("jre_guard_finally_copy"))
+        .expect("the refusal is a region of its own");
+    assert!(
+        region.rule.is_none(),
+        "fin: no rule of this build presents a plain `finally` copy"
+    );
+    let message = region.message.clone().unwrap_or_default();
+    assert!(message.contains("finally"), "fin: {message}");
+    let cited = cited(&report.text);
+    let anchors = anchors(report);
+    for bci in &cited {
         assert!(
-            !report.text.contains("} finally"),
-            "{name}: {}",
-            report.text
+            anchors.contains(bci),
+            "fin: the cited BCI {bci} has no anchor"
         );
-        let region = report
-            .regions
-            .iter()
-            .find(|region| region.code == Some("jre_guard_finally_copy"))
-            .expect("the refusal is a region of its own");
-        assert!(
-            region.rule.is_none(),
-            "{name}: no rule of this build presents a `finally` copy"
-        );
-        let message = region.message.clone().unwrap_or_default();
-        assert!(message.contains("finally"), "{name}: {message}");
-        let cited = cited(&report.text);
-        let anchors = anchors(report);
-        for bci in &cited {
-            assert!(
-                anchors.contains(bci),
-                "{name}: the cited BCI {bci} has no anchor"
-            );
-        }
     }
+    let catch_finally = presented(&engine, &fixture, "catchFinally");
+    assert!(
+        catch_finally.text.contains(
+            "try {\n        boom();\n    } catch (java.lang.RuntimeException local0) {\n        tail();\n    } finally {\n        body();\n    }"
+        ),
+        "catchFinally: {}",
+        catch_finally.text
+    );
 }
 
 #[test]

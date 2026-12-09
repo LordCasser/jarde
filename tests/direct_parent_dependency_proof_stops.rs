@@ -272,7 +272,7 @@ fn dt29_wide_preserves_parent_owner_casts_and_physical_accessor_call() {
 fn assert_parent_owner_casts_and_physical_accessor_call(report: &ClassSourceReport) {
     assert!(matches!(report.execution, ExecutionReport::Complete { .. }));
     assert_eq!(report.methods.len(), 2);
-    let member = physical_set(&report).expect("set(ZZ)V is the actual physical method");
+    let member = physical_set(report).expect("set(ZZ)V is the actual physical method");
     assert_eq!(member.item.index, 1);
     let ClassSourceOutcome::Recovered {
         report: body,

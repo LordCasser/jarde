@@ -1577,6 +1577,35 @@ fn semantic_implementation_domains_refuse_stale_evidence_with_identical_text() {
         assert!(!run.recovery().artifact.attaches());
         assert_eq!(binding_of(&run), binding);
     }
+
+    // The binding published under recovery contract 94, with this run's text unchanged.
+    let mut document = serde_json::to_value(&binding).unwrap();
+    document["engine"]["contract"] = serde_json::json!(94);
+    let expected = serde_json::from_value(document).unwrap();
+    let run = run_with(
+        &engine,
+        &snapshot,
+        environment(&snapshot),
+        &definition,
+        VALUE_MEMBER,
+        &RecoveryEvidenceRequest::all().with_expected_artifact(expected),
+        &mut new_budget(),
+    );
+    assert_eq!(run.recovery().text, first.recovery().text);
+    assert_eq!(
+        mismatch_of(run.recovery()).dimensions(),
+        [ArtifactDimension::Configuration]
+    );
+    assert!(!run.recovery().artifact.attaches());
+    assert_eq!(binding_of(&run), binding);
+    for kind in RecoveryEvidenceKind::SUPPORTED {
+        assert_eq!(
+            run.recovery().evidence.state(kind),
+            EvidenceState::NotPerformed,
+            "the old binding does not receive current-run evidence: {kind:?}"
+        );
+    }
+
     for kind in [
         RecoveryEvidenceRequest::essential(),
         RecoveryEvidenceRequest::all(),

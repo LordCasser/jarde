@@ -4809,10 +4809,10 @@ fn e7_no_legacy_string_splicing_and_closed_jarde_java_modules() {
         );
     }
 
-    // 3. Visibility ratchet: hidden `pub` items in `jarde-java` must never grow past the E7.2c baseline.
+    // 3. Visibility ratchet: hidden `pub` items in `jarde-java` must stay at or below the M5 target.
     assert!(
-        hidden_attr_count <= 113,
-        "crates/jarde-java/src/ #[doc(hidden)] count grew to {hidden_attr_count} (ratchet <= 113)"
+        hidden_attr_count <= 15,
+        "crates/jarde-java/src/ #[doc(hidden)] count grew to {hidden_attr_count} (ratchet <= 15)"
     );
     assert!(
         violations.is_empty(),

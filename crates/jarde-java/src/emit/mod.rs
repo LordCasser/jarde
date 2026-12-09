@@ -52,13 +52,14 @@
 //! annotations); claiming a signature this layer cannot prove would be exactly the guess the rest of
 //! this crate refuses to make.
 
+pub(crate) mod ergonomic;
 pub(crate) mod source_map;
 pub(crate) mod writer;
 
 use jarde_reader::budget::{Budget, CountedBudgetDimension};
 use jarde_reader::model::PhysicalMethodId;
 
-use crate::ast::{BinaryOp, Expr, ExprKind, PostfixDirection, Stmt, StmtKind, Type};
+use crate::ast::{BinaryOp, Expr, ExprKind, LambdaBody, PostfixDirection, Stmt, StmtKind, Type};
 use crate::declaration::Declaration;
 use crate::evidence::{EvidencePhase, Materialized, SegmentPublication};
 use crate::facts::RecoveryFacts;
@@ -129,7 +130,7 @@ pub(crate) fn emit_for_projection(
         .unwrap_or_default();
     let mut emitter = Emitter::commit(budget, member, source_names);
     emitter.declared_types_cause = declared_types_cause;
-    emitter.projection_needles = projection_needles;
+    emitter.projection_needles = ProjectionNeedles::new(projection_needles);
     let void_member = refuses_void_body(facts);
     match emitter
         .envelope(facts, declaration)
@@ -243,33 +244,23 @@ pub(crate) fn replay_class_source_statement_segments(
     }
 }
 
+pub(crate) type EmittedAnonymousReturn = (String, bool, Option<(usize, usize)>);
+
 pub(crate) fn emit_class_source_anonymous_return(
     statements: &[Stmt],
     member: &PhysicalMethodId,
     source_names: crate::names::SourceClassNames<'_>,
     indentation: usize,
-    allocation_bci: u32,
-    allocation_type: &str,
-    source_type: &str,
-    methods: &str,
-    hidden_outer_argument_bci: Option<u32>,
-    closing_indent: &str,
+    anonymous_override: AnonymousOverride<'_>,
     budget: &mut Budget,
-) -> Result<(String, bool, Option<(usize, usize)>), StopReason> {
+) -> Result<EmittedAnonymousReturn, StopReason> {
     let mut emitter = Emitter::commit(budget, Some(member), source_names);
     // A `<clinit>`'s statements are re-emitted under the same return suppression the committed
     // artifact applied ([`emit_class_source_statements`] sets the same flag from the same fact):
     // Java has no spelling for a `return` inside an initializer block (JLS §8.7), and the
     // double-brace allocation point's static-initializer anchor re-emits exactly such a body.
     emitter.initializer = member.name.0 == b"<clinit>";
-    emitter.anonymous_override = Some(AnonymousOverride {
-        allocation_bci,
-        allocation_type,
-        source_type,
-        methods,
-        hidden_outer_argument_bci,
-        closing_indent,
-    });
+    emitter.anonymous_override = Some(anonymous_override);
     match emitter.stmts(statements, indentation) {
         Ok(()) => {
             let matched = emitter.anonymous_override_matched;
@@ -416,13 +407,90 @@ impl From<StopReason> for Halt {
 /// write and discarding the buffer on a refusal; the replay mode writes nothing, verifies every write
 /// against the artifact at its own offset, and records the spans the selection holds — through the
 /// same node, statement and expression methods, so the two passes cannot spell text differently.
+/// Precomputed metadata bound to one borrowed projection-needle slice so `Emitter::put`
+/// charges `AnalysisSteps` in O(1) and skips substring searches whenever length or the
+/// 256-bit leading-byte filter proves no needle can match.
+#[derive(Clone, Copy)]
+struct ProjectionNeedles<'a> {
+    needles: &'a [String],
+    total_needle_bytes: u64,
+    min_needle_len: usize,
+    lead_mask: [u64; 4],
+}
+
+impl<'a> ProjectionNeedles<'a> {
+    const fn empty() -> Self {
+        Self {
+            needles: &[],
+            total_needle_bytes: 0,
+            min_needle_len: usize::MAX,
+            lead_mask: [0; 4],
+        }
+    }
+
+    fn new(needles: &'a [String]) -> Self {
+        if needles.is_empty() {
+            return Self::empty();
+        }
+        let mut total_needle_bytes = 0u64;
+        let mut min_needle_len = usize::MAX;
+        let mut lead_mask = [0u64; 4];
+        for needle in needles {
+            let len = needle.len();
+            total_needle_bytes = total_needle_bytes.saturating_add(len as u64);
+            if len < min_needle_len {
+                min_needle_len = len;
+            }
+            if let Some(&first) = needle.as_bytes().first() {
+                lead_mask[(first >> 6) as usize] |= 1u64 << (first & 63);
+            }
+        }
+        Self {
+            needles,
+            total_needle_bytes,
+            min_needle_len,
+            lead_mask,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.needles.is_empty()
+    }
+
+    fn step_cost(&self, bytes: u64) -> u64 {
+        bytes
+            .saturating_mul(self.needles.len() as u64)
+            .saturating_add(self.total_needle_bytes)
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        if self.min_needle_len == 0 {
+            return true;
+        }
+        let raw = text.as_bytes();
+        if raw.len() < self.min_needle_len {
+            return false;
+        }
+        let window = &raw[..=raw.len() - self.min_needle_len];
+        if !window
+            .iter()
+            .any(|&b| (self.lead_mask[(b >> 6) as usize] & (1u64 << (b & 63))) != 0)
+        {
+            return false;
+        }
+        self.needles
+            .iter()
+            .any(|needle| needle.len() <= text.len() && text.contains(needle.as_str()))
+    }
+}
+
 struct Emitter<'a> {
     budget: &'a mut Budget,
     /// The artifact's text. Empty in a replay: nothing is written a second time.
     text: String,
     /// What a replay writes through, when this emitter is one.
     replay: Option<Replay<'a>>,
-    projection_needles: &'a [String],
+    projection_needles: ProjectionNeedles<'a>,
     projection_hits: u64,
     has_own_origin: bool,
     projection_origins: Vec<Segment>,
@@ -444,6 +512,9 @@ struct Emitter<'a> {
     /// `return` faithfully, and an emission that states no declaration is one of those rather than
     /// a guessed initializer.
     initializer: bool,
+    /// The indentation depth of the statement being written, which a lambda's block body needs:
+    /// expressions are otherwise written on one line.
+    indent: usize,
     anonymous_override: Option<AnonymousOverride<'a>>,
     anonymous_override_matched: bool,
     anonymous_override_range: Option<(usize, usize)>,
@@ -454,13 +525,13 @@ struct Emitter<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct AnonymousOverride<'a> {
-    allocation_bci: u32,
-    allocation_type: &'a str,
-    source_type: &'a str,
-    methods: &'a str,
-    hidden_outer_argument_bci: Option<u32>,
-    closing_indent: &'a str,
+pub(crate) struct AnonymousOverride<'a> {
+    pub(crate) allocation_bci: u32,
+    pub(crate) allocation_type: &'a str,
+    pub(crate) source_type: &'a str,
+    pub(crate) methods: &'a str,
+    pub(crate) hidden_outer_argument_bci: Option<u32>,
+    pub(crate) closing_indent: &'a str,
 }
 
 /// What a source-map replay holds: the artifact it verifies against, the spans it records, and the
@@ -487,7 +558,7 @@ impl<'a> Emitter<'a> {
             budget,
             text: String::new(),
             replay: None,
-            projection_needles: &[],
+            projection_needles: ProjectionNeedles::empty(),
             projection_hits: 0,
             has_own_origin: false,
             projection_origins: Vec::new(),
@@ -497,6 +568,7 @@ impl<'a> Emitter<'a> {
             source_names,
             statements: 0,
             initializer: false,
+            indent: 0,
             anonymous_override: None,
             anonymous_override_matched: false,
             anonymous_override_range: None,
@@ -522,7 +594,7 @@ impl<'a> Emitter<'a> {
                 segments: Vec::new(),
                 phase,
             }),
-            projection_needles: &[],
+            projection_needles: ProjectionNeedles::empty(),
             projection_hits: 0,
             has_own_origin: false,
             projection_origins: Vec::new(),
@@ -532,6 +604,7 @@ impl<'a> Emitter<'a> {
             source_names,
             statements: 0,
             initializer: false,
+            indent: 0,
             anonymous_override: None,
             anonymous_override_matched: false,
             anonymous_override_range: None,
@@ -805,6 +878,7 @@ impl<'a> Emitter<'a> {
         } else {
             String::new()
         };
+        self.indent = indent;
         // What a statement is, stated where statements are written: a fallback writes the reason and
         // the bytecode it could not present, so it is not one. Everything else this emitter spells —
         // a declaration, an assignment, a call, a constructor call, `return`, `throw` and the control-flow
@@ -967,12 +1041,19 @@ impl<'a> Emitter<'a> {
                 then_body,
                 else_body,
             } => {
+                let owned_block_pad;
+                let block_pad: &str = if write_indent {
+                    &pad
+                } else {
+                    owned_block_pad = indent_text(indent);
+                    &owned_block_pad
+                };
                 self.put(&pad, at)?;
                 self.put("if (", at)?;
                 self.expr(cond)?;
                 self.put(") {\n", at)?;
                 self.stmts(then_body, indent + 1)?;
-                self.put(&pad, at)?;
+                self.put(block_pad, at)?;
                 self.put("}", at)?;
                 if else_body.is_empty() {
                     self.put("\n", at)
@@ -990,7 +1071,7 @@ impl<'a> Emitter<'a> {
                 } else {
                     self.put(" else {\n", at)?;
                     self.stmts(else_body, indent + 1)?;
-                    self.put(&pad, at)?;
+                    self.put(block_pad, at)?;
                     self.put("}\n", at)
                 }
             }
@@ -1237,7 +1318,7 @@ impl<'a> Emitter<'a> {
             ExprKind::Long(value) => emitter.put(&format!("{value}L"), at),
             ExprKind::Float(bits) => emitter.put(&spell_float(*bits), at),
             ExprKind::Double(bits) => emitter.put(&spell_double(*bits), at),
-            ExprKind::Str(value) => emitter.put(&format!("\"{}\"", escape_string(value)), at),
+            ExprKind::Str(value) => emitter.put(&jvm_string_literal(value), at),
             ExprKind::Null => emitter.put("null", at),
             ExprKind::ClassLiteral { ty } => {
                 emitter.put_type(ty, at)?;
@@ -1354,7 +1435,27 @@ impl<'a> Emitter<'a> {
                     emitter.put(&param.name, at)?;
                 }
                 emitter.put(") -> ", at)?;
-                emitter.expr(body)
+                match body {
+                    LambdaBody::Expression(body) => emitter.expr(body),
+                    // The block is a lexical boundary of its own: its statements are written like
+                    // any other nested body's, at one depth past the statement holding the lambda,
+                    // and neither the enclosing initializer's `return` suppression nor the
+                    // enclosing body's statement count reaches inside it. A lambda is always written
+                    // inside one statement, so `indent` is that statement's depth here.
+                    LambdaBody::Block(stmts) => {
+                        let (initializer, statements, indent) =
+                            (emitter.initializer, emitter.statements, emitter.indent);
+                        emitter.initializer = false;
+                        emitter.put("{\n", at)?;
+                        let result = emitter.stmts(stmts, indent + 1);
+                        emitter.initializer = initializer;
+                        emitter.statements = statements;
+                        emitter.indent = indent;
+                        result?;
+                        emitter.put(&indent_text(indent), at)?;
+                        emitter.put("}", at)
+                    }
+                }
             }
             ExprKind::MethodReference { qualifier, name } => {
                 // The qualifier position, for the same reason as a call's receiver: `::` is a
@@ -1508,10 +1609,19 @@ impl<'a> Emitter<'a> {
                 emitter.put(") ", at)?;
                 emitter.operand(value, UNARY)
             }
-            ExprKind::InstanceOf { value, ty } => {
+            ExprKind::InstanceOf { value, ty, binding } => {
                 emitter.operand(value, binary_binding(BinaryOp::Less))?;
                 emitter.put(" instanceof ", at)?;
-                emitter.put_type(ty, at)
+                emitter.put_type(ty, at)?;
+                match binding {
+                    // A proved pattern binding: the name follows the type inside the same
+                    // relational expression and reads nothing of its own.
+                    Some(name) => {
+                        emitter.put(" ", at)?;
+                        emitter.put(name, at)
+                    }
+                    None => Ok(()),
+                }
             }
             ExprKind::Not { value } => {
                 // The operand of `!` is at the unary level, so a looser value keeps its own group:
@@ -1527,6 +1637,13 @@ impl<'a> Emitter<'a> {
                 // already signed and needs the same protection.
                 emitter.put("-", at)?;
                 let lexical_group = matches!(&value.kind, ExprKind::Neg { .. })
+                    || matches!(
+                        &value.kind,
+                        ExprKind::PrefixUpdate {
+                            direction: PostfixDirection::Decrement,
+                            ..
+                        }
+                    )
                     || matches!(&value.kind, ExprKind::Integer(value) if *value < 0)
                     || matches!(&value.kind, ExprKind::Long(value) if *value < 0)
                     || matches!(&value.kind, ExprKind::Float(bits) if *bits >> 31 == 1)
@@ -1539,7 +1656,108 @@ impl<'a> Emitter<'a> {
                     emitter.operand(value, UNARY)
                 }
             }
+            // A Java 14+ arrow `switch` expression: each arm's keys in table order, then the
+            // default arm; every child is written through its own node, so its spans and anchors
+            // are the children's own.
+            ExprKind::IntegerSwitch {
+                selector,
+                arms,
+                default,
+            } => {
+                emitter.put("switch (", at)?;
+                emitter.expr(selector)?;
+                emitter.put(") {", at)?;
+                for arm in arms {
+                    emitter.put(" case ", at)?;
+                    for (position, key) in arm.keys.iter().enumerate() {
+                        if position > 0 {
+                            emitter.put(", ", at)?;
+                        }
+                        emitter.put(&key.to_string(), at)?;
+                    }
+                    emitter.put(" -> ", at)?;
+                    emitter.expr(&arm.value)?;
+                    emitter.put(";", at)?;
+                }
+                emitter.put(" default -> ", at)?;
+                emitter.expr(default)?;
+                emitter.put("; }", at)
+            }
+            // A Java 21 pattern `switch` expression: type, record and binding spellings are
+            // supplied by the proof, while every arm result and optional default are written
+            // through own nodes.
+            ExprKind::TypeSwitch {
+                selector,
+                arms,
+                default,
+            } => {
+                emitter.put("switch (", at)?;
+                emitter.expr(selector)?;
+                emitter.put(") {", at)?;
+                for arm in arms {
+                    emitter.put(" case ", at)?;
+                    match &arm.label {
+                        crate::ast::TypeSwitchLabel::Type { ty, binding, guard } => {
+                            emitter.put(ty, at)?;
+                            emitter.put(" ", at)?;
+                            emitter.put(binding, at)?;
+                            if let Some(guard) = guard {
+                                emitter.put(" when ", at)?;
+                                emitter.expr(guard)?;
+                            }
+                        }
+                        crate::ast::TypeSwitchLabel::Record {
+                            ty,
+                            components,
+                            guard,
+                        } => {
+                            emitter.record_pattern(ty, components, at)?;
+                            if let Some(guard) = guard {
+                                emitter.put(" when ", at)?;
+                                emitter.expr(guard)?;
+                            }
+                        }
+                        crate::ast::TypeSwitchLabel::Null => emitter.put("null", at)?,
+                    }
+                    emitter.put(" -> ", at)?;
+                    emitter.expr(&arm.value)?;
+                    emitter.put(";", at)?;
+                }
+                if let Some(default) = default {
+                    emitter.put(" default -> ", at)?;
+                    emitter.expr(default)?;
+                    emitter.put("; }", at)
+                } else {
+                    emitter.put(" }", at)
+                }
+            }
         })
+    }
+
+    fn record_pattern(
+        &mut self,
+        ty: &str,
+        components: &[crate::ast::RecordComponentPattern],
+        at: Option<u32>,
+    ) -> Result<(), Halt> {
+        self.put(ty, at)?;
+        self.put("(", at)?;
+        for (index, component) in components.iter().enumerate() {
+            if index > 0 {
+                self.put(", ", at)?;
+            }
+            match component {
+                crate::ast::RecordComponentPattern::Type { ty, binding } => {
+                    self.put(ty, at)?;
+                    self.put(" ", at)?;
+                    self.put(binding, at)?;
+                }
+                crate::ast::RecordComponentPattern::Record { ty, components } => {
+                    self.record_pattern(ty, components, at)?;
+                }
+            }
+        }
+        self.put(")", at)
     }
 
     /// Appends one operand in a position that accepts only text binding at least as tightly as
@@ -1658,17 +1876,10 @@ impl<'a> Emitter<'a> {
             charge(
                 self.budget,
                 CountedBudgetDimension::AnalysisSteps,
-                self.projection_needles.iter().fold(0u64, |cost, needle| {
-                    cost.saturating_add(bytes)
-                        .saturating_add(needle.len() as u64)
-                }),
+                self.projection_needles.step_cost(bytes),
                 at,
             )?;
-            if self
-                .projection_needles
-                .iter()
-                .any(|needle| text.contains(needle))
-            {
+            if self.projection_needles.matches(text) {
                 self.projection_hits = self.projection_hits.saturating_add(1);
             }
         }
@@ -1836,6 +2047,9 @@ fn expression_binding(kind: &ExprKind) -> u8 {
         // A cast and a `!` are the same level: both are UnaryExpressions (JLS 15.15–15.16), tighter
         // than every binary operator and looser than a primary, so `(int) a + b` is `((int) a) + b`
         // and a cast in a receiver position keeps its own group.
+        // A switch expression is a `UnaryExpressionNotPlusMinus` (JLS 15.7): tighter than every
+        // binary operator, looser than a member access, so a receiver position groups it.
+        ExprKind::IntegerSwitch { .. } | ExprKind::TypeSwitch { .. } => UNARY,
         ExprKind::Not { .. } | ExprKind::Neg { .. } | ExprKind::Cast { .. } => UNARY,
         // A call, `new`, an array creation (`new int[n]`, whose own `[` groups belong to it), a
         // field read, an array read, a `length` read over an array, a literal, a name, a type name:
@@ -1929,15 +2143,22 @@ pub fn escape_string(value: &str) -> String {
     escaped
 }
 
-/// A validated JVM string literal, including valid unpaired UTF-16 surrogates.
-/// Reuse the same delimiter/control table as scalar strings and char literals.
+/// A JVM string literal preserving every UTF-16 code unit. Scalar values, including valid
+/// surrogate pairs, remain readable; isolated surrogates and Java delimiter/control characters
+/// use the same escapes as the other literal writers.
 pub(crate) fn jvm_string_literal(value: &jarde_reader::model::JvmString) -> String {
-    if let Ok(text) = value.to_unicode() {
-        return format!("\"{}\"", escape_string(&text));
-    }
     let mut literal = String::from("\"");
-    for unit in value.utf16() {
-        escape_unit(*unit, '"', &mut literal);
+    for decoded in char::decode_utf16(value.utf16().iter().copied()) {
+        match decoded {
+            Ok(scalar) => {
+                let code = u32::from(scalar);
+                match u16::try_from(code) {
+                    Ok(unit) if needs_escape(unit) => escape_unit(unit, '"', &mut literal),
+                    _ => literal.push(scalar),
+                }
+            }
+            Err(error) => escape_unit(error.unpaired_surrogate(), '"', &mut literal),
+        }
     }
     literal.push('"');
     literal
@@ -2610,7 +2831,10 @@ mod tests {
                 cond: Expr::direct(ExprKind::Boolean(true), 1),
                 then_body: vec![Stmt::new(
                     StmtKind::Throw {
-                        value: Expr::direct(ExprKind::Str("guard".to_string()), 2),
+                        value: Expr::direct(
+                            ExprKind::Str(jarde_reader::model::JvmString::from_unicode("guard")),
+                            2,
+                        ),
                     },
                     OriginSet::new(Origin::direct(2)),
                 )],
@@ -2627,7 +2851,12 @@ mod tests {
                             cond: Expr::direct(ExprKind::Boolean(true), 5),
                             then_body: vec![Stmt::new(
                                 StmtKind::Throw {
-                                    value: Expr::direct(ExprKind::Str("inner".to_string()), 6),
+                                    value: Expr::direct(
+                                        ExprKind::Str(
+                                            jarde_reader::model::JvmString::from_unicode("inner"),
+                                        ),
+                                        6,
+                                    ),
                                 },
                                 OriginSet::new(Origin::direct(6)),
                             )],
@@ -2704,7 +2933,10 @@ mod tests {
                 cond: Expr::direct(ExprKind::Boolean(true), 1),
                 then_body: vec![Stmt::new(
                     StmtKind::Throw {
-                        value: Expr::direct(ExprKind::Str("never".to_string()), 2),
+                        value: Expr::direct(
+                            ExprKind::Str(jarde_reader::model::JvmString::from_unicode("never")),
+                            2,
+                        ),
                     },
                     OriginSet::new(Origin::direct(2)),
                 )],
@@ -2819,6 +3051,71 @@ mod tests {
             map.text_of_bci(&emitted.text, 30)
                 .iter()
                 .any(|text| text.contains("if (third)"))
+        );
+        // Every closing brace in the chain aligns with the outer `if` at indent 1 (4 spaces).
+        assert!(
+            emitted
+                .text
+                .contains("    if (first) {\n        value = 1;\n    } else if (second) {\n        value = 2;\n    } else if (third) {\n        value = 3;\n    } else {\n        value = 4;\n    }\n"),
+            "{}",
+            emitted.text
+        );
+    }
+
+    #[test]
+    fn nested_while_else_if_closing_braces_keep_full_block_indentation() {
+        let loop_stmt = Stmt::new(
+            StmtKind::While {
+                label: None,
+                cond: Expr::new(
+                    ExprKind::Local("running".to_owned()),
+                    OriginSet::new(Origin::direct(5)),
+                ),
+                body: vec![conditional(
+                    "first",
+                    10,
+                    vec![assignment("value", 1, 11)],
+                    vec![conditional(
+                        "second",
+                        20,
+                        vec![assignment("value", 2, 21)],
+                        vec![conditional(
+                            "third",
+                            30,
+                            vec![assignment("value", 3, 31)],
+                            vec![assignment("value", 4, 32)],
+                        )],
+                    )],
+                )],
+            },
+            OriginSet::new(Origin::direct(5)),
+        );
+        let mut budget = budget_with(1 << 20);
+        let (emitted, _map) = artifact(
+            &[loop_stmt],
+            &facts(),
+            None,
+            None,
+            SegmentPublication::Whole,
+            &mut budget,
+        );
+        let expected_loop = concat!(
+            "    while (running) {\n",
+            "        if (first) {\n",
+            "            value = 1;\n",
+            "        } else if (second) {\n",
+            "            value = 2;\n",
+            "        } else if (third) {\n",
+            "            value = 3;\n",
+            "        } else {\n",
+            "            value = 4;\n",
+            "        }\n",
+            "    }\n",
+        );
+        assert!(
+            emitted.text.contains(expected_loop),
+            "expected exact block indentation in while/else-if chain:\n{}",
+            emitted.text
         );
     }
 
@@ -2952,6 +3249,20 @@ mod tests {
             !escape_string("\u{1}").contains('\u{1}'),
             "no raw control byte survives"
         );
+    }
+
+    #[test]
+    fn jvm_string_literals_keep_scalar_pairs_and_escape_only_isolated_surrogates() {
+        let high = jarde_reader::model::JvmString::from_mutf8(vec![0xed, 0xa0, 0x80]).unwrap();
+        let low = jarde_reader::model::JvmString::from_mutf8(vec![0xed, 0xb0, 0x80]).unwrap();
+        let mixed = jarde_reader::model::JvmString::from_unicode("x😀y\0");
+        assert_eq!(jvm_string_literal(&high), "\"\\ud800\"");
+        assert_eq!(jvm_string_literal(&low), "\"\\udc00\"");
+        assert_eq!(jvm_string_literal(&mixed), "\"x😀y\\u0000\"");
+        let paired =
+            jarde_reader::model::JvmString::from_mutf8(vec![0xed, 0xa0, 0x80, 0xed, 0xb0, 0x80])
+                .unwrap();
+        assert_eq!(jvm_string_literal(&paired), "\"𐀀\"");
     }
 
     #[test]
@@ -3893,6 +4204,7 @@ mod tests {
             ExprKind::InstanceOf {
                 value: Box::new(local_at("arg0", 2)),
                 ty: "java.lang.String".to_string(),
+                binding: None,
             },
             3,
         );
@@ -3915,6 +4227,79 @@ mod tests {
             "{}",
             negated.text
         );
+    }
+
+    #[test]
+    fn an_instanceof_pattern_binding_follows_the_type_at_the_same_precedence() {
+        let bound = Expr::direct(
+            ExprKind::InstanceOf {
+                value: Box::new(local_at("arg0", 2)),
+                ty: "java.lang.String".to_string(),
+                binding: Some("text".to_string()),
+            },
+            3,
+        );
+        let (emitted, map) = emitted_value(bound.clone());
+        assert!(
+            emitted
+                .text
+                .contains("arg0 instanceof java.lang.String text;"),
+            "{}",
+            emitted.text
+        );
+        // The test's own anchors are unchanged by the name: the selector and the whole
+        // relational expression, and nothing reads the bound local.
+        assert_eq!(map.text_of_bci(&emitted.text, 2), vec!["arg0"]);
+        assert_eq!(
+            map.text_of_bci(&emitted.text, 3),
+            vec!["arg0 instanceof java.lang.String text"]
+        );
+        // Under `!` the bound form groups exactly like the plain one.
+        let (negated, _) = emitted_value(Expr::direct(
+            ExprKind::Not {
+                value: Box::new(bound),
+            },
+            4,
+        ));
+        assert!(
+            negated
+                .text
+                .contains("!(arg0 instanceof java.lang.String text);"),
+            "{}",
+            negated.text
+        );
+    }
+
+    #[test]
+    fn an_instanceof_pattern_binding_output_stop_discards_the_text() {
+        let bound = Expr::direct(
+            ExprKind::InstanceOf {
+                value: Box::new(local_at("arg0", 2)),
+                ty: "java.lang.String".to_string(),
+                binding: Some("text".to_string()),
+            },
+            3,
+        );
+        let mut ample = budget_with(1 << 16);
+        let mut probe =
+            Emitter::commit(&mut ample, None, crate::names::SourceClassNames::default());
+        probe.expr(&bound).unwrap();
+        let full = probe.text.len() as u64;
+        let mut budget = budget_with(full - 1);
+        let mut emitter =
+            Emitter::commit(&mut budget, None, crate::names::SourceClassNames::default());
+        let halt = emitter.expr(&bound).unwrap_err();
+        assert!(
+            matches!(
+                halt,
+                Halt::Stop(StopReason::Budget {
+                    dimension: jarde_reader::budget::BudgetDimension::OutputBytes,
+                    ..
+                })
+            ),
+            "{halt:?}"
+        );
+        assert!(emitter.text.is_empty(), "stopped output must be discarded");
     }
 
     #[test]
@@ -4031,7 +4416,12 @@ mod tests {
     fn a_concatenation_starts_in_a_string_context_and_keeps_its_parts_groups() {
         let part = |parameter: Type, value: Expr| ConcatPart::new(parameter, value);
         let string = || Type::Reference("java.lang.String".to_string());
-        let bang = || Expr::direct(ExprKind::Str("!".to_string()), 15);
+        let bang = || {
+            Expr::direct(
+                ExprKind::Str(jarde_reader::model::JvmString::from_unicode("!")),
+                15,
+            )
+        };
 
         // Two parts that each need conversion, then a `String` part: the empty string starts the
         // text, so neither part is added to the other as a number.
@@ -4076,7 +4466,13 @@ mod tests {
         let (already, _map) = emitted_value(Expr::direct(
             ExprKind::Concat {
                 parts: vec![
-                    part(string(), Expr::direct(ExprKind::Str("x".to_string()), 7)),
+                    part(
+                        string(),
+                        Expr::direct(
+                            ExprKind::Str(jarde_reader::model::JvmString::from_unicode("x")),
+                            7,
+                        ),
+                    ),
                     part(
                         Type::Int,
                         sum_at(local_at("arg0", 11), local_at("arg1", 12), 13),
@@ -4119,7 +4515,12 @@ mod tests {
                     ty: crate::ast::Type::Reference("java.lang.String".to_string()),
                     name: "p0".to_string(),
                 }],
-                body: Box::new(call_at(Some(local_at("p0", 3)), "trim", vec![], 3)),
+                body: LambdaBody::Expression(Box::new(call_at(
+                    Some(local_at("p0", 3)),
+                    "trim",
+                    vec![],
+                    3,
+                ))),
             },
             2,
         );
@@ -4137,6 +4538,205 @@ mod tests {
              it:\n{}",
             emitted.text
         );
+    }
+
+    /// A lambda's block body is written as the lambda's own `{ … }`: one depth past the statement
+    /// holding it, its statements in order with their own `return`, and its statements counted as
+    /// none of the enclosing body's. The commit's text and the replay's spans are the same walk.
+    #[test]
+    fn a_lambda_block_body_keeps_its_statements_in_order_and_out_of_the_enclosing_count() {
+        let lambda = |body: Vec<Stmt>| {
+            Expr::new(
+                ExprKind::Lambda {
+                    params: vec![crate::ast::LambdaParam {
+                        ty: Type::Int,
+                        name: "p0".to_owned(),
+                    }],
+                    body: crate::ast::LambdaBody::Block(body),
+                },
+                OriginSet::new(Origin::direct(10)),
+            )
+        };
+        let block = || {
+            vec![
+                Stmt::new(
+                    StmtKind::Expr(Expr::direct(
+                        ExprKind::LocalAssign {
+                            name: "p0".to_owned(),
+                            value: Box::new(Expr::direct(ExprKind::Integer(1), 20)),
+                            ty: Type::Int,
+                        },
+                        20,
+                    )),
+                    OriginSet::new(Origin::direct(20)),
+                ),
+                Stmt::new(
+                    StmtKind::Return {
+                        value: Some(local_at("p0", 25)),
+                    },
+                    OriginSet::new(Origin::direct(25)),
+                ),
+            ]
+        };
+        let (declared, map) = emitted_stmt(
+            StmtKind::Declare {
+                ty: Type::Reference("java.util.function.IntUnaryOperator".to_owned()),
+                source_type_name: None,
+                name: "f".to_owned(),
+                value: Some(lambda(block())),
+            },
+            &[3],
+        );
+        let expected = "java.util.function.IntUnaryOperator f = (int p0) -> {\n        p0 = 1;\n        return p0;\n    };\n";
+        assert!(
+            declared.text.contains(expected),
+            "the block is the lambda's own, at one depth past its statement:\n{}",
+            declared.text
+        );
+        assert_eq!(declared.statements, 1, "{}", declared.text);
+        for (bci, text) in [
+            (10, "(int p0) -> {"),
+            (20, "p0 = 1;\n"),
+            (25, "return p0;\n"),
+        ] {
+            assert!(
+                map.text_of_bci(&declared.text, bci)
+                    .iter()
+                    .any(|segment| segment.contains(text)),
+                "BCI {bci} keeps its span over `{text}`: {:?}",
+                map.text_of_bci(&declared.text, bci)
+            );
+        }
+
+        // A block-bodied lambda binds like an expression-bodied one: it keeps its own group where
+        // a suffix follows.
+        let (suffixed, _map) = emitted_value(call_at(
+            Some(lambda(block())),
+            "applyAsInt",
+            vec![local_at("arg0", 5)],
+            6,
+        ));
+        assert!(
+            suffixed.text.contains(
+                "((int p0) -> {\n        p0 = 1;\n        return p0;\n    }).applyAsInt(arg0);"
+            ),
+            "{}",
+            suffixed.text
+        );
+    }
+
+    /// The same BCI in two physical methods: the enclosing body's anchors are stated as the
+    /// presented member, and a block statement the lambda's own member already claimed keeps that
+    /// member through the replay — the same BCI is two segments of two members.
+    #[test]
+    fn a_lambda_block_statement_keeps_its_own_physical_method_through_the_replay() {
+        use jarde_reader::model::{
+            ClassBytesId, Digest, JvmBytes, PhysicalClassLocation, PhysicalDefinitionId,
+            PhysicalMethodId, PhysicalVariant, SnapshotId,
+        };
+        let method = |name: &str| PhysicalMethodId {
+            owner: PhysicalDefinitionId {
+                location: PhysicalClassLocation::StandaloneRoot {
+                    snapshot: SnapshotId("lambda-block-origins".to_owned()),
+                },
+                class_bytes: ClassBytesId {
+                    digest: Digest("lambda-block-origins".to_owned()),
+                    length: 1,
+                },
+                variant: PhysicalVariant::Base,
+            },
+            name: JvmBytes(name.as_bytes().to_vec()),
+            descriptor: JvmBytes(b"()V".to_vec()),
+        };
+        let (caller, implementation) = (method("run"), method("lambda$run$0"));
+        let stmts = vec![Stmt::new(
+            StmtKind::Expr(Expr::new(
+                ExprKind::Lambda {
+                    params: Vec::new(),
+                    body: crate::ast::LambdaBody::Block(vec![Stmt::new(
+                        StmtKind::Expr(call_at(None, "step", vec![], 4)),
+                        OriginSet::new(Origin::direct(4).in_method(&implementation)),
+                    )]),
+                },
+                OriginSet::new(Origin::direct(4)),
+            )),
+            OriginSet::new(Origin::direct(4)),
+        )];
+        let mut budget = budget_with(1 << 20);
+        let (emitted, map) = artifact(
+            &stmts,
+            &facts(),
+            None,
+            Some(&caller),
+            SegmentPublication::Whole,
+            &mut budget,
+        );
+        // The inner `step()` call's anchor names no member, so the enclosing body states it; the
+        // block statement the lambda's member claimed keeps that member, and the enclosing
+        // statement is the presented member's — the same BCI is two segments of two members.
+        let segments = map.of_bci(4);
+        let inner = segments
+            .iter()
+            .find(|segment| segment.text(&emitted.text).contains("step();"))
+            .expect("the block statement has a span");
+        assert_eq!(
+            inner.origin().primary().method(),
+            Some(&implementation),
+            "{}",
+            emitted.text
+        );
+        assert!(
+            segments
+                .iter()
+                .any(|segment| segment.origin().primary().method() == Some(&caller)),
+            "{}",
+            emitted.text
+        );
+    }
+
+    /// A static initializer has no `return` spelling of its own, but a lambda's block is a
+    /// different body: its `return` is written, the initializer's terminator is still projected,
+    /// and the lambda's statements are none of the initializer's.
+    #[test]
+    fn a_lambda_block_return_survives_inside_a_static_initializer() {
+        let stmts = vec![
+            Stmt::new(
+                StmtKind::Expr(Expr::direct(
+                    ExprKind::Lambda {
+                        params: Vec::new(),
+                        body: crate::ast::LambdaBody::Block(vec![Stmt::new(
+                            StmtKind::Return { value: None },
+                            OriginSet::new(Origin::direct(2)),
+                        )]),
+                    },
+                    1,
+                )),
+                OriginSet::new(Origin::direct(1)),
+            ),
+            Stmt::new(
+                StmtKind::Return { value: None },
+                OriginSet::new(Origin::direct(8)),
+            ),
+        ];
+        let mut budget = budget_with(1 << 20);
+        let (emitted, map) = artifact(
+            &stmts,
+            &facts(),
+            Some(&declaration(DeclarationForm::StaticInitializer)),
+            None,
+            SegmentPublication::Whole,
+            &mut budget,
+        );
+        assert!(
+            emitted
+                .text
+                .contains("() -> {\n        return;\n    };\n}\n"),
+            "{}",
+            emitted.text
+        );
+        // The initializer's one statement is the lambda's own; the block's `return` is none of its.
+        assert_eq!(emitted.statements, 1, "{}", emitted.text);
+        assert_eq!(map.text_of_bci(&emitted.text, 8), vec!["}\n"]);
     }
 
     /// The positions that delimit their operand — a call's argument, an array's index, a condition
@@ -4439,7 +5039,11 @@ mod tests {
         let (lambda_body, _map) = emitted_value(Expr::direct(
             ExprKind::Lambda {
                 params: vec![],
-                body: Box::new(sum_at(local_at("arg0", 2), local_at("arg1", 3), 4)),
+                body: LambdaBody::Expression(Box::new(sum_at(
+                    local_at("arg0", 2),
+                    local_at("arg1", 3),
+                    4,
+                ))),
             },
             5,
         ));
@@ -4740,5 +5344,770 @@ mod tests {
                 .any(|span| span.contains("List<String>"))
         );
         assert_eq!(map.text_of_bci(&emitted.text, 2), vec!["arg0"]);
+    }
+
+    fn integer_switch_member() -> PhysicalMethodId {
+        use jarde_reader::model::{
+            ClassBytesId, Digest, JvmBytes, PhysicalClassLocation, PhysicalDefinitionId,
+            PhysicalMethodId, PhysicalVariant, SnapshotId,
+        };
+        PhysicalMethodId {
+            owner: PhysicalDefinitionId {
+                location: PhysicalClassLocation::StandaloneRoot {
+                    snapshot: SnapshotId("emit-integer-switch-test".to_owned()),
+                },
+                class_bytes: ClassBytesId {
+                    digest: Digest("emit-integer-switch-test".to_owned()),
+                    length: 1,
+                },
+                variant: PhysicalVariant::Base,
+            },
+            name: JvmBytes(b"pick".to_vec()),
+            descriptor: JvmBytes(b"(I)I".to_vec()),
+        }
+    }
+
+    /// `switch (mode) { case 1 -> 10; case 2, 3 -> 20; default -> 30; }` as a `return` value,
+    /// every node anchored to its own BCI.
+    fn integer_switch_return() -> Stmt {
+        let local = |name: &str, bci: u32| {
+            Expr::new(
+                ExprKind::Local(name.to_owned()),
+                crate::source_map::OriginSet::new(Origin::direct(bci)),
+            )
+        };
+        let integer = |value: i64, bci: u32| {
+            Expr::new(
+                ExprKind::Integer(value),
+                crate::source_map::OriginSet::new(Origin::direct(bci)),
+            )
+        };
+        let switch = Expr::new(
+            ExprKind::IntegerSwitch {
+                selector: Box::new(local("mode", 1)),
+                arms: vec![
+                    crate::ast::IntegerSwitchArm {
+                        keys: vec![1],
+                        value: integer(10, 4),
+                    },
+                    crate::ast::IntegerSwitchArm {
+                        keys: vec![2, 3],
+                        value: integer(20, 7),
+                    },
+                ],
+                default: Box::new(integer(30, 9)),
+            },
+            crate::source_map::OriginSet::new(Origin::direct(0)),
+        );
+        Stmt::new(
+            StmtKind::Return {
+                value: Some(switch),
+            },
+            crate::source_map::OriginSet::new(Origin::direct(11)),
+        )
+    }
+
+    #[test]
+    fn integer_switch_expression_is_written_in_key_order_with_its_default() {
+        let mut budget = budget_with(1 << 12);
+        let mut emitter =
+            Emitter::commit(&mut budget, None, crate::names::SourceClassNames::default());
+        let StmtKind::Return {
+            value: Some(switch_),
+        } = &integer_switch_return().kind
+        else {
+            unreachable!()
+        };
+        emitter.expr(switch_).unwrap();
+        assert_eq!(
+            emitter.text,
+            "switch (mode) { case 1 -> 10; case 2, 3 -> 20; default -> 30; }"
+        );
+        // selector, two arm values, default: one anchored node each, plus the whole switch.
+        assert_eq!(emitter.anchored, 5);
+    }
+
+    #[test]
+    fn integer_switch_segments_anchor_the_selector_each_value_and_the_whole_switch() {
+        let statements = [integer_switch_return()];
+        let mut budget = budget_with(1 << 16);
+        let member = integer_switch_member();
+        let text = emit_class_source_statements(
+            &statements,
+            &member,
+            crate::names::SourceClassNames::default(),
+            1,
+            &mut budget,
+        )
+        .unwrap();
+        let map = replay_class_source_statement_segments(
+            &statements,
+            &member,
+            crate::names::SourceClassNames::default(),
+            1,
+            &text,
+            &mut budget,
+        )
+        .expect("every anchored node is covered");
+        let emitted = emit_class_source_statements(
+            &statements,
+            &member,
+            crate::names::SourceClassNames::default(),
+            1,
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(
+            emitted,
+            "    return switch (mode) { case 1 -> 10; case 2, 3 -> 20; default -> 30; };\n"
+        );
+        assert_eq!(map.text_of_bci(&emitted, 1), vec!["mode"]);
+        assert_eq!(map.text_of_bci(&emitted, 4), vec!["10"]);
+        assert_eq!(map.text_of_bci(&emitted, 7), vec!["20"]);
+        assert_eq!(map.text_of_bci(&emitted, 9), vec!["30"]);
+        assert_eq!(
+            map.text_of_bci(&emitted, 0),
+            vec!["switch (mode) { case 1 -> 10; case 2, 3 -> 20; default -> 30; }"]
+        );
+        // The statement's own BCI covers the whole `return` line the expression sits in.
+        assert_eq!(map.text_of_bci(&emitted, 11).len(), 1);
+        assert!(
+            map.text_of_bci(&emitted, 11)[0]
+                .trim_start()
+                .starts_with("return switch (mode)")
+        );
+    }
+
+    #[test]
+    fn integer_switch_output_stop_discards_the_whole_expression() {
+        let StmtKind::Return {
+            value: Some(switch_),
+        } = &integer_switch_return().kind
+        else {
+            unreachable!()
+        };
+        let mut ample = budget_with(1 << 16);
+        let mut probe =
+            Emitter::commit(&mut ample, None, crate::names::SourceClassNames::default());
+        probe.expr(switch_).unwrap();
+        let full = probe.text.len() as u64;
+        let mut budget = budget_with(16);
+        let mut emitter =
+            Emitter::commit(&mut budget, None, crate::names::SourceClassNames::default());
+        let halt = emitter.expr(switch_).unwrap_err();
+        assert!(
+            matches!(
+                halt,
+                Halt::Stop(StopReason::Budget {
+                    dimension: jarde_reader::budget::BudgetDimension::OutputBytes,
+                    ..
+                })
+            ),
+            "{halt:?}"
+        );
+        assert!(emitter.text.is_empty(), "stopped output must be discarded");
+        assert!(full > 16, "the fixture must exceed the stop bound");
+    }
+
+    /// `switch (x) { case java.lang.String name -> 4; default -> -1; }` as a `return` value: the
+    /// type and binding are the proof's spellings; the selector, arm result and default carry their own BCIs.
+    fn single_type_switch_return() -> Stmt {
+        let local = |name: &str, bci: u32| {
+            Expr::new(
+                ExprKind::Local(name.to_owned()),
+                crate::source_map::OriginSet::new(Origin::direct(bci)),
+            )
+        };
+        let integer = |value: i64, bci: u32| {
+            Expr::new(
+                ExprKind::Integer(value),
+                crate::source_map::OriginSet::new(Origin::direct(bci)),
+            )
+        };
+        let switch = Expr::new(
+            ExprKind::TypeSwitch {
+                selector: Box::new(local("x", 1)),
+                arms: vec![crate::ast::TypeSwitchArm {
+                    label: crate::ast::TypeSwitchLabel::Type {
+                        ty: "java.lang.String".to_owned(),
+                        binding: "name".to_owned(),
+                        guard: None,
+                    },
+                    value: integer(4, 5),
+                }],
+                default: Some(Box::new(integer(-1, 8))),
+            },
+            crate::source_map::OriginSet::new(Origin::direct(0)),
+        );
+        Stmt::new(
+            StmtKind::Return {
+                value: Some(switch),
+            },
+            crate::source_map::OriginSet::new(Origin::direct(11)),
+        )
+    }
+
+    #[test]
+    fn single_type_switch_expression_is_written_with_one_pattern_arm_then_the_default() {
+        let statements = [single_type_switch_return()];
+        let mut budget = budget_with(1 << 16);
+        let member = integer_switch_member();
+        let text = emit_class_source_statements(
+            &statements,
+            &member,
+            crate::names::SourceClassNames::default(),
+            1,
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(
+            text,
+            "    return switch (x) { case java.lang.String name -> 4; default -> -1; };\n"
+        );
+        // The type and the binding are written at the switch's own BCI; the selector, the
+        // arm result, the default and the whole switch are each one anchored node.
+        let map = replay_class_source_statement_segments(
+            &statements,
+            &member,
+            crate::names::SourceClassNames::default(),
+            1,
+            &text,
+            &mut budget,
+        )
+        .expect("every anchored node is covered");
+        assert_eq!(map.text_of_bci(&text, 1), vec!["x"]);
+        assert_eq!(map.text_of_bci(&text, 5), vec!["4"]);
+        assert_eq!(map.text_of_bci(&text, 8), vec!["-1"]);
+        assert_eq!(
+            map.text_of_bci(&text, 0),
+            vec!["switch (x) { case java.lang.String name -> 4; default -> -1; }"]
+        );
+        assert_eq!(map.text_of_bci(&text, 11).len(), 1);
+    }
+
+    #[test]
+    fn type_switch_emits_ordered_arms_and_keeps_each_result_origin() {
+        let mut statements = vec![single_type_switch_return()];
+        let StmtKind::Return {
+            value:
+                Some(Expr {
+                    kind: ExprKind::TypeSwitch { arms, .. },
+                    ..
+                }),
+        } = &mut statements[0].kind
+        else {
+            unreachable!()
+        };
+        arms.push(crate::ast::TypeSwitchArm {
+            label: crate::ast::TypeSwitchLabel::Type {
+                ty: "long[][]".to_owned(),
+                binding: "matrix".to_owned(),
+                guard: None,
+            },
+            value: Expr::new(
+                ExprKind::Integer(6),
+                crate::source_map::OriginSet::new(Origin::direct(7)),
+            ),
+        });
+
+        let mut budget = budget_with(1 << 16);
+        let member = integer_switch_member();
+        let text = emit_class_source_statements(
+            &statements,
+            &member,
+            crate::names::SourceClassNames::default(),
+            1,
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(
+            text,
+            "    return switch (x) { case java.lang.String name -> 4; case long[][] matrix -> 6; default -> -1; };\n"
+        );
+        let map = replay_class_source_statement_segments(
+            &statements,
+            &member,
+            crate::names::SourceClassNames::default(),
+            1,
+            &text,
+            &mut budget,
+        )
+        .expect("every anchored node is covered");
+        assert_eq!(map.text_of_bci(&text, 5), vec!["4"]);
+        assert_eq!(map.text_of_bci(&text, 7), vec!["6"]);
+    }
+
+    #[test]
+    fn type_switch_emits_null_in_arm_order_with_its_direct_result_origin() {
+        let mut statements = vec![single_type_switch_return()];
+        let StmtKind::Return {
+            value:
+                Some(Expr {
+                    kind: ExprKind::TypeSwitch { arms, .. },
+                    ..
+                }),
+        } = &mut statements[0].kind
+        else {
+            unreachable!()
+        };
+        arms.push(crate::ast::TypeSwitchArm {
+            label: crate::ast::TypeSwitchLabel::Null,
+            value: Expr::new(
+                ExprKind::Integer(9),
+                crate::source_map::OriginSet::new(Origin::direct(9)),
+            ),
+        });
+
+        let mut budget = budget_with(1 << 16);
+        let member = integer_switch_member();
+        let text = emit_class_source_statements(
+            &statements,
+            &member,
+            crate::names::SourceClassNames::default(),
+            1,
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(
+            text,
+            "    return switch (x) { case java.lang.String name -> 4; case null -> 9; default -> -1; };\n"
+        );
+        let map = replay_class_source_statement_segments(
+            &statements,
+            &member,
+            crate::names::SourceClassNames::default(),
+            1,
+            &text,
+            &mut budget,
+        )
+        .expect("every anchored node is covered");
+        assert_eq!(map.text_of_bci(&text, 9), vec!["9"]);
+    }
+
+    #[test]
+    fn type_switch_emits_nested_record_patterns_guards_and_optional_default() {
+        use crate::ast::{RecordComponentPattern, TypeSwitchArm, TypeSwitchLabel};
+        let local = |name: &str, bci: u32| {
+            Expr::new(
+                ExprKind::Local(name.to_owned()),
+                crate::source_map::OriginSet::new(Origin::direct(bci)),
+            )
+        };
+        let int_lit = |value: i64, bci: u32| {
+            Expr::new(
+                ExprKind::Integer(value),
+                crate::source_map::OriginSet::new(Origin::direct(bci)),
+            )
+        };
+        let guard = Expr::new(
+            ExprKind::Binary {
+                op: BinaryOp::Greater,
+                left: Box::new(local("x", 12)),
+                right: Box::new(int_lit(0, 13)),
+            },
+            crate::source_map::OriginSet::new(Origin::direct(14)),
+        );
+        let nested_arm = TypeSwitchArm {
+            label: TypeSwitchLabel::Record {
+                ty: "Box".to_owned(),
+                components: vec![
+                    RecordComponentPattern::Record {
+                        ty: "Pair".to_owned(),
+                        components: vec![
+                            RecordComponentPattern::Type {
+                                ty: "int".to_owned(),
+                                binding: "x".to_owned(),
+                            },
+                            RecordComponentPattern::Type {
+                                ty: "java.lang.String".to_owned(),
+                                binding: "s".to_owned(),
+                            },
+                        ],
+                    },
+                    RecordComponentPattern::Type {
+                        ty: "int".to_owned(),
+                        binding: "k".to_owned(),
+                    },
+                ],
+                guard: Some(Box::new(guard)),
+            },
+            value: int_lit(7, 20),
+        };
+        let unguarded_arm = TypeSwitchArm {
+            label: TypeSwitchLabel::Record {
+                ty: "Pair".to_owned(),
+                components: vec![
+                    RecordComponentPattern::Type {
+                        ty: "int".to_owned(),
+                        binding: "a".to_owned(),
+                    },
+                    RecordComponentPattern::Type {
+                        ty: "java.lang.String".to_owned(),
+                        binding: "b".to_owned(),
+                    },
+                ],
+                guard: None,
+            },
+            value: int_lit(3, 21),
+        };
+
+        let member = integer_switch_member();
+        let mut budget = budget_with(1 << 16);
+
+        // With `Some(default)`.
+        let with_default = [Stmt::new(
+            StmtKind::Return {
+                value: Some(Expr::new(
+                    ExprKind::TypeSwitch {
+                        selector: Box::new(local("o", 1)),
+                        arms: vec![nested_arm.clone(), unguarded_arm.clone()],
+                        default: Some(Box::new(int_lit(0, 22))),
+                    },
+                    crate::source_map::OriginSet::new(Origin::direct(10)),
+                )),
+            },
+            crate::source_map::OriginSet::new(Origin::direct(30)),
+        )];
+        let text_with_default = emit_class_source_statements(
+            &with_default,
+            &member,
+            crate::names::SourceClassNames::default(),
+            1,
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(
+            text_with_default,
+            "    return switch (o) { case Box(Pair(int x, java.lang.String s), int k) when x > 0 -> 7; case Pair(int a, java.lang.String b) -> 3; default -> 0; };\n"
+        );
+        let map_with_default = replay_class_source_statement_segments(
+            &with_default,
+            &member,
+            crate::names::SourceClassNames::default(),
+            1,
+            &text_with_default,
+            &mut budget,
+        )
+        .expect("every anchored node is covered");
+        assert_eq!(
+            map_with_default.text_of_bci(&text_with_default, 14),
+            vec!["x > 0"]
+        );
+        assert_eq!(
+            map_with_default.text_of_bci(&text_with_default, 20),
+            vec!["7"]
+        );
+        assert_eq!(
+            map_with_default.text_of_bci(&text_with_default, 22),
+            vec!["0"]
+        );
+
+        // With `None` default (exhaustive sealed switch).
+        let without_default = [Stmt::new(
+            StmtKind::Return {
+                value: Some(Expr::new(
+                    ExprKind::TypeSwitch {
+                        selector: Box::new(local("o", 1)),
+                        arms: vec![nested_arm, unguarded_arm],
+                        default: None,
+                    },
+                    crate::source_map::OriginSet::new(Origin::direct(10)),
+                )),
+            },
+            crate::source_map::OriginSet::new(Origin::direct(30)),
+        )];
+        let text_without_default = emit_class_source_statements(
+            &without_default,
+            &member,
+            crate::names::SourceClassNames::default(),
+            1,
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(
+            text_without_default,
+            "    return switch (o) { case Box(Pair(int x, java.lang.String s), int k) when x > 0 -> 7; case Pair(int a, java.lang.String b) -> 3; };\n"
+        );
+        let map_without_default = replay_class_source_statement_segments(
+            &without_default,
+            &member,
+            crate::names::SourceClassNames::default(),
+            1,
+            &text_without_default,
+            &mut budget,
+        )
+        .expect("every anchored node is covered without default");
+        assert_eq!(
+            map_without_default.text_of_bci(&text_without_default, 21),
+            vec!["3"]
+        );
+    }
+
+    #[test]
+    fn single_type_switch_output_stop_discards_the_whole_expression() {
+        let StmtKind::Return {
+            value: Some(switch_),
+        } = &single_type_switch_return().kind
+        else {
+            unreachable!()
+        };
+        let mut ample = budget_with(1 << 16);
+        let mut probe =
+            Emitter::commit(&mut ample, None, crate::names::SourceClassNames::default());
+        probe.expr(switch_).unwrap();
+        let full = probe.text.len() as u64;
+        let mut budget = budget_with(16);
+        let mut emitter =
+            Emitter::commit(&mut budget, None, crate::names::SourceClassNames::default());
+        let halt = emitter.expr(switch_).unwrap_err();
+        assert!(
+            matches!(
+                halt,
+                Halt::Stop(StopReason::Budget {
+                    dimension: jarde_reader::budget::BudgetDimension::OutputBytes,
+                    ..
+                })
+            ),
+            "{halt:?}"
+        );
+        assert!(emitter.text.is_empty(), "stopped output must be discarded");
+        assert!(full > 16, "the fixture must exceed the stop bound");
+    }
+
+    #[test]
+    fn projection_needles_match_reference_billing_hits_and_stop_fields() {
+        let reference_cost = |needles: &[String], bytes: u64| -> u64 {
+            needles.iter().fold(0u64, |cost, needle| {
+                cost.saturating_add(bytes)
+                    .saturating_add(needle.len() as u64)
+            })
+        };
+
+        let make_budget = |analysis_steps: u64| -> Budget {
+            Budget::new(Limits {
+                output_bytes: 1 << 16,
+                analysis_steps,
+                ir_items: 1 << 20,
+                elapsed_millis: u64::MAX,
+                ..Limits::default()
+            })
+        };
+
+        let needle_sets: Vec<Vec<String>> = vec![
+            vec![],
+            vec!["".to_owned()],
+            vec!["a".to_owned()],
+            vec!["Alpha".to_owned(), "Apple".to_owned()],
+            vec![
+                "this$0".to_owned(),
+                "Outer$Inner".to_owned(),
+                "x".to_owned(),
+            ],
+            vec!["变量".to_owned()],
+            vec!["𐐀".to_owned()],
+            vec!["变量".to_owned(), "𐐀".to_owned(), "Alpha".to_owned()],
+            vec!["longer".to_owned(), "".to_owned()],
+        ];
+        let texts = [
+            "",
+            " ",
+            "a",
+            "b",
+            "xxxxA",
+            "xxxAp",
+            "xAppl",
+            "Apple",
+            "prefixAppleSuffix",
+            "this$0",
+            "foo(bar, baz);",
+            "变量",
+            "prefix变量suffix",
+            "a变",
+            "𐐀",
+            "p/𐐀$成员",
+            "xxx\u{00e9}",
+        ];
+
+        for needles in &needle_sets {
+            let compiled = ProjectionNeedles::new(needles);
+            for &text in &texts {
+                let bytes = text.len() as u64;
+                let expected_cost = if text.is_empty() || needles.is_empty() {
+                    0
+                } else {
+                    reference_cost(needles, bytes)
+                };
+                let expected_hit = u64::from(
+                    !text.is_empty() && needles.iter().any(|needle| text.contains(needle.as_str())),
+                );
+
+                // 1. Ample budget: exact AnalysisSteps, OutputBytes, and projection_hits.
+                let mut budget = make_budget(1 << 20);
+                let mut emitter =
+                    Emitter::commit(&mut budget, None, crate::names::SourceClassNames::default());
+                emitter.projection_needles = compiled;
+                emitter.put(text, Some(7)).unwrap();
+                assert_eq!(
+                    emitter.projection_hits, expected_hit,
+                    "hits mismatch needles={needles:?} text={text:?}"
+                );
+                assert_eq!(
+                    emitter.written, bytes,
+                    "written mismatch needles={needles:?} text={text:?}"
+                );
+                assert_eq!(
+                    budget.usage().analysis_steps,
+                    expected_cost,
+                    "steps mismatch needles={needles:?} text={text:?}"
+                );
+                assert_eq!(budget.usage().output_bytes, bytes);
+
+                // 2. Tight AnalysisSteps limit (expected_cost - 1): exact BudgetExceeded stop fields
+                //    compared differentially against the reference `fold` charge path.
+                if expected_cost > 0 {
+                    let limit = expected_cost - 1;
+                    let mut ref_budget = make_budget(limit);
+                    charge(
+                        &mut ref_budget,
+                        CountedBudgetDimension::OutputBytes,
+                        bytes,
+                        Some(11),
+                    )
+                    .unwrap();
+                    let ref_stop = charge(
+                        &mut ref_budget,
+                        CountedBudgetDimension::AnalysisSteps,
+                        expected_cost,
+                        Some(11),
+                    )
+                    .unwrap_err();
+
+                    let mut tight_budget = make_budget(limit);
+                    let mut tight_emitter = Emitter::commit(
+                        &mut tight_budget,
+                        None,
+                        crate::names::SourceClassNames::default(),
+                    );
+                    tight_emitter.projection_needles = compiled;
+                    let err = tight_emitter.put(text, Some(11)).unwrap_err();
+                    match err {
+                        Halt::Stop(stop) => assert_eq!(
+                            stop, ref_stop,
+                            "stop mismatch needles={needles:?} text={text:?}"
+                        ),
+                        other => panic!(
+                            "expected Budget stop, got {other:?} for needles={needles:?} text={text:?}"
+                        ),
+                    }
+                }
+            }
+        }
+
+        // 3. Verify empty `text` performs 0 polls (succeeds even on a cancelled budget, 0 hits)
+        //    and empty `needles` skips the `AnalysisSteps` `charge` (preserving cancel-poll count).
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let observer_empty = checkpoint_observer(cancelled.clone(), usize::MAX);
+        let mut budget_cancelled = Budget::with_cancellation_token(
+            Limits {
+                output_bytes: 0,
+                analysis_steps: 0,
+                elapsed_millis: u64::MAX,
+                ..Limits::default()
+            },
+            cancelled,
+        );
+        attach_checkpoint_observer(&mut budget_cancelled, observer_empty.clone());
+        let empty_needle = vec!["".to_owned()];
+        let mut emitter = Emitter::commit(
+            &mut budget_cancelled,
+            None,
+            crate::names::SourceClassNames::default(),
+        );
+        emitter.projection_needles = ProjectionNeedles::new(&empty_needle);
+        emitter.put("", Some(3)).unwrap();
+        assert_eq!(emitter.projection_hits, 0);
+        assert_eq!(observer_empty.checkpoints.load(Ordering::SeqCst), 0);
+
+        let token_no_needles = CancellationToken::new();
+        let observer_no_needles = checkpoint_observer(token_no_needles.clone(), usize::MAX);
+        let mut budget_no_needles = Budget::with_cancellation_token(
+            Limits {
+                output_bytes: 1 << 16,
+                analysis_steps: 0,
+                elapsed_millis: u64::MAX,
+                ..Limits::default()
+            },
+            token_no_needles,
+        );
+        attach_checkpoint_observer(&mut budget_no_needles, observer_no_needles.clone());
+        let mut emitter_no_needles = Emitter::commit(
+            &mut budget_no_needles,
+            None,
+            crate::names::SourceClassNames::default(),
+        );
+        emitter_no_needles.put("hello", Some(4)).unwrap();
+        assert_eq!(emitter_no_needles.projection_hits, 0);
+        assert_eq!(budget_no_needles.usage().analysis_steps, 0);
+        let checkpoints_without_needles = observer_no_needles.checkpoints.load(Ordering::SeqCst);
+
+        let token_with_needles = CancellationToken::new();
+        let observer_with_needles = checkpoint_observer(token_with_needles.clone(), usize::MAX);
+        let mut budget_with_needles = Budget::with_cancellation_token(
+            Limits {
+                output_bytes: 1 << 16,
+                analysis_steps: 1 << 16,
+                elapsed_millis: u64::MAX,
+                ..Limits::default()
+            },
+            token_with_needles,
+        );
+        attach_checkpoint_observer(&mut budget_with_needles, observer_with_needles.clone());
+        let mut emitter_with_needles = Emitter::commit(
+            &mut budget_with_needles,
+            None,
+            crate::names::SourceClassNames::default(),
+        );
+        let one_needle = vec!["world".to_owned()];
+        emitter_with_needles.projection_needles = ProjectionNeedles::new(&one_needle);
+        emitter_with_needles.put("hello", Some(4)).unwrap();
+        assert_eq!(
+            checkpoints_without_needles, 3,
+            "empty needles polls once in put() + check/charge(OutputBytes) without charging AnalysisSteps"
+        );
+        assert_eq!(
+            observer_with_needles.checkpoints.load(Ordering::SeqCst),
+            checkpoints_without_needles + 1,
+            "non-empty needles adds exactly one AnalysisSteps charge checkpoint"
+        );
+
+        // 4. Near-u64::MAX saturation parity against reference fold.
+        let sat_needles = vec!["abc".to_owned(), "defgh".to_owned(), "ij".to_owned()];
+        let compiled_sat = ProjectionNeedles::new(&sat_needles);
+        for bytes in [
+            0u64,
+            1,
+            u64::MAX / 3 - 4,
+            u64::MAX / 3 - 3,
+            u64::MAX / 3,
+            u64::MAX / 2,
+            u64::MAX - 10,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                compiled_sat.step_cost(bytes),
+                reference_cost(&sat_needles, bytes),
+                "saturation mismatch for bytes={bytes}"
+            );
+        }
+        let pre_saturated = ProjectionNeedles {
+            needles: &sat_needles,
+            total_needle_bytes: u64::MAX - 2,
+            min_needle_len: 2,
+            lead_mask: compiled_sat.lead_mask,
+        };
+        assert_eq!(pre_saturated.step_cost(0), u64::MAX - 2);
+        assert_eq!(pre_saturated.step_cost(1), u64::MAX);
     }
 }

@@ -133,6 +133,7 @@ use coordinator::*;
 #[cfg(feature = "test-support")]
 pub use observation::{BulkProbe, BulkProbeReading, LedgerSiteReading, WindowSiteReading};
 use observation::{Observation, WindowSite};
+pub(crate) use worker::run_scoped_wave_bounded;
 use worker::*;
 
 /// The default per-class preparation ceiling of a bulk request, in bytes.
@@ -1196,7 +1197,7 @@ struct PendingMethod {
 enum PreparationState {
     Unprepared,
     Pending {
-        event: ClassPreparedEvent,
+        event: Box<ClassPreparedEvent>,
         methods_produced: u64,
     },
     HandedOff {
@@ -1218,7 +1219,7 @@ impl PreparationState {
                 methods_produced,
             } => {
                 *self = Self::HandedOff { methods_produced };
-                Some(event)
+                Some(*event)
             }
             other => {
                 *self = other;
@@ -1591,7 +1592,7 @@ impl Registry {
             return Ok(false);
         }
         slot.preparation = PreparationState::Pending {
-            event,
+            event: Box::new(event),
             methods_produced: 0,
         };
         let may_continue = state.ending.is_none();

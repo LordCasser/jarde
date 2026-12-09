@@ -2173,6 +2173,41 @@
       "path": "tests/fixtures/historical/ecj-4.6.1/v52/HistoricalControlFlow.class"
     },
     {
+      "blake3": "c68af5b8a01766f458ef0f622c12d7b0fc28dfc57410b017e5c3b405438ce1b1",
+      "bytes": 577,
+      "path": "tests/fixtures/java17-instanceof-binding-source/Bindings.java"
+    },
+    {
+      "blake3": "cbfd0e263ebe5c3b1e2494a038770d251bf168ae65c3e08493bcf98e48a311cb",
+      "bytes": 2068,
+      "path": "tests/fixtures/java17-instanceof-binding-source/Driver.java"
+    },
+    {
+      "blake3": "c032f1a1daa6bb1ae9b58110ce6ff371968f4a23220e356a26d9aeab01b7b52a",
+      "bytes": 367,
+      "path": "tests/fixtures/java17-instanceof-binding-source/Labels.java"
+    },
+    {
+      "blake3": "5ee6567ef80250a89e62b887189d4cdd6ee6001af61db001a72be532dfb684c9",
+      "bytes": 2689,
+      "path": "tests/fixtures/java17-instanceof-binding-source/Patterns.java"
+    },
+    {
+      "blake3": "32626939a912a6d89f53cb60ed682a1d9e2eb41783d3632d23fb5a0c828220cd",
+      "bytes": 1036,
+      "path": "tests/fixtures/java17-integer-switch-source/Consts.java"
+    },
+    {
+      "blake3": "36cb516d8ee27be7d8e42ef185454001de779856ac2d33196871362815266f12",
+      "bytes": 4000,
+      "path": "tests/fixtures/java17-integer-switch-source/Driver.java"
+    },
+    {
+      "blake3": "63bacc7df2784f2170140e52a954e01a231e041acbaa0e47bb747a32a3781e9f",
+      "bytes": 1927,
+      "path": "tests/fixtures/java17-integer-switch-source/Switches.java"
+    },
+    {
       "blake3": "fb6b1d1171f32787eec2b6999838747a9e80c7fa581baf0f614484c2a875eae0",
       "bytes": 11357,
       "path": "tests/fixtures/java8/assignment-condition-widening/JADX-LICENSE"
@@ -2483,13 +2518,13 @@
       "path": "tests/fixtures/p1-golden/metadata.json"
     },
     {
-      "blake3": "2b4f7946ef3db27eeee2ded6705da2583c2008ee39eb012635c20180cc188520",
-      "bytes": 108380,
+      "blake3": "c7473072cea3fd7cfba0c8aa0e39d033d99e36d6c96beee52974b9b77411949f",
+      "bytes": 108379,
       "path": "tests/fixtures/p1-golden/multi-release.json"
     },
     {
-      "blake3": "0d6313d45ebe155b16d5c113fa8b13b706770a37b4ef324916c0cb127c3e45d9",
-      "bytes": 11852,
+      "blake3": "cedd8d323f2c1b1cb81afe30b37cba21ca7b40a0901df95ed43b280c3b585cfb",
+      "bytes": 11849,
       "path": "tests/fixtures/p1-golden/nested.json"
     },
     {
@@ -5833,6 +5868,96 @@
       "path": "tests/fixtures/p3-lambda-adaptation/v8/LambdaAdaptationProbe.class"
     },
     {
+      "blake3": "e49ed8e56117d8ef0628effc1e6f2a6bf0d0078c2ea1190b2f4eed2f2429476d",
+      "bytes": 2104,
+      "path": "tests/fixtures/p3-lambda-block-body/base/probe/Driver.java"
+    },
+    {
+      "blake3": "012d718bcfaf1436d6bc6884aa69d10f3b430aa75694ecaaf4eb9d9d72964f16",
+      "bytes": 66,
+      "path": "tests/fixtures/p3-lambda-block-body/base/probe/IntAction.java"
+    },
+    {
+      "blake3": "12f245bdc9dd945cb27c839bd6bf6f6c0340fe9ae0d8e7e7d05602b914a33d0e",
+      "bytes": 925,
+      "path": "tests/fixtures/p3-lambda-block-body/base/probe/LambdaDonor.java"
+    },
+    {
+      "blake3": "ce96481a1b39b203fe6d2bc74d70cd5a1c2e811157a7cd53e79516061ce802e0",
+      "bytes": 941,
+      "path": "tests/fixtures/p3-lambda-block-body/variant/probe2/DonorProbe.java"
+    },
+    {
+      "blake3": "c5a93ef234645f35d6fe447c096c5d9a48a11e0ef6e0a893f52e10e2c4727f46",
+      "bytes": 1895,
+      "path": "tests/fixtures/p3-lambda-block-body/variant/probe2/Driver.java"
+    },
+    {
+      "blake3": "5b952e33de120aa90cd38c76aae96b1fd3e7d0924b1509c37505a8ccf2237798",
+      "bytes": 61,
+      "path": "tests/fixtures/p3-lambda-block-body/variant/probe2/Op.java"
+    },
+    {
+      "blake3": "f43ee91d16d33d1f46e6b95bb3b96551e4b9e04892ec5cbdf28e3d97d927acab",
+      "bytes": 2379,
+      "path": "tests/fixtures/p3-lambda-direct-alias/Driver.java"
+    },
+    {
+      "blake3": "a8845c25e9f196c9ce2db0c904381a5ee65da37494f9a91ed2949bb099621bb1",
+      "bytes": 60,
+      "path": "tests/fixtures/p3-lambda-direct-alias/Op.java"
+    },
+    {
+      "blake3": "38c8b9384fac4c88dde43a181b99baa119c7b24b95a93116cbc4d27978e0b894",
+      "bytes": 282,
+      "path": "tests/fixtures/p3-lambda-direct-alias/Other.java"
+    },
+    {
+      "blake3": "30588212e895a58eca716928b704144b5701a54470ee63ea119d23e2c560ee48",
+      "bytes": 1509,
+      "path": "tests/fixtures/p3-lambda-direct-alias/Owner.java"
+    },
+    {
+      "blake3": "2f30178fdcf24ac10dc707f1181528f769d9ee2cc9873d916c5471fa193a2aa1",
+      "bytes": 3425,
+      "path": "tests/fixtures/p3-lambda-direct-alias/run.sh"
+    },
+    {
+      "blake3": "ab9f654f207eda4e35e86382d8f647ac8cf1215ff8c32281013402406c6e07e9",
+      "bytes": 115,
+      "path": "tests/fixtures/p3-lambda-direct-alias/v8/probe3/Op.class"
+    },
+    {
+      "blake3": "d37554567255d7d7d06623921150f89a699b487bd8ea24050efefad32a4d006a",
+      "bytes": 380,
+      "path": "tests/fixtures/p3-lambda-direct-alias/v8/probe3/Other.class"
+    },
+    {
+      "blake3": "2d3c7c7cdb51eb25263f73851ef97578d9d135ec9da2e8493e972048f8fee184",
+      "bytes": 1999,
+      "path": "tests/fixtures/p3-lambda-direct-alias/v8/probe3/Owner.class"
+    },
+    {
+      "blake3": "b9571d58e3f9902fef90ce3d1d94bc0096f9cd237a17cf58acb99b58694e725e",
+      "bytes": 879,
+      "path": "tests/fixtures/p3-latch-test-array-reads/LatchTestArrayReadRefusals.java"
+    },
+    {
+      "blake3": "763579f24ef2ad7b8f2eeabc59caa4908a24ef38e3233a88e859c354b30cb121",
+      "bytes": 1380,
+      "path": "tests/fixtures/p3-latch-test-array-reads/LatchTestArrayReads.java"
+    },
+    {
+      "blake3": "32fb3f52a5889580e65a40eaedfe2de6f0235a29f1c85ae06af851f04aac4d65",
+      "bytes": 379,
+      "path": "tests/fixtures/p3-latch-test-array-reads/v8/LatchTestArrayReadRefusals.class"
+    },
+    {
+      "blake3": "f026515deab340e40f7c87281b157ccb8f4d55e9fcf616648048c4154ffba610",
+      "bytes": 623,
+      "path": "tests/fixtures/p3-latch-test-array-reads/v8/LatchTestArrayReads.class"
+    },
+    {
       "blake3": "8ce855de8ca1e70939ebfe96d10d5bf54f2bff45dad3f675eaff9ee5f5283b27",
       "bytes": 137,
       "path": "tests/fixtures/p3-local-postfix-array-elements/DifferentSlotArrayElement.java"
@@ -6216,6 +6341,26 @@
       "blake3": "e678a66dfcaa8d30a07460bc63bb372517f6a5f63b554797bded010d34a4c92f",
       "bytes": 388,
       "path": "tests/fixtures/p3-loop-test-values/v8/LoopTestValues.class"
+    },
+    {
+      "blake3": "1381af4d6b07effd3f9e166eb966f23482fabc88252fbf87a95fea2270a786f3",
+      "bytes": 299,
+      "path": "tests/fixtures/p3-loop-transfer-forms/AlignedLedger.class"
+    },
+    {
+      "blake3": "eb391bf9e36fcdbea0d3351fd706826f476db02c4d4373cc4569e0d30185ac82",
+      "bytes": 401,
+      "path": "tests/fixtures/p3-loop-transfer-forms/AlignedLedger.java"
+    },
+    {
+      "blake3": "797a55fb65fa518bf471a52b7dca2154dc7199bd5976da59ec2a86960712571b",
+      "bytes": 2791,
+      "path": "tests/fixtures/p3-loop-transfer-forms/LoopTransfers.java"
+    },
+    {
+      "blake3": "3d09d901356504a2367054d5f5327e85cb42420dc5e8e6af64946b14ac2bc736",
+      "bytes": 1268,
+      "path": "tests/fixtures/p3-loop-transfer-forms/v8/LoopTransfers.class"
     },
     {
       "blake3": "1bd29e46f4ad106d92b587ebf9d259e4a60b6f2d3f49d9c64623ddafaec4903c",
@@ -6733,6 +6878,36 @@
       "path": "tests/fixtures/p3-nested-parent-projection/v8/NestedExtends.class"
     },
     {
+      "blake3": "b3721962f824b518e8e5ec6cf8fa0ca5008a74573716bdf0bd9a3fe6add49354",
+      "bytes": 775,
+      "path": "tests/fixtures/p3-nested-try-tail/Refused.java"
+    },
+    {
+      "blake3": "500e7f390d11d84e1a98946c74e2e7f7ed8516e4153f619d0feb7f6019acd418",
+      "bytes": 997,
+      "path": "tests/fixtures/p3-nested-try-tail/Tail.java"
+    },
+    {
+      "blake3": "f9a1a5c4f517fdf68d9bdfb5d2a980b6e6cda7de15c66faad68b73d0d690c23c",
+      "bytes": 468,
+      "path": "tests/fixtures/p3-nested-try-tail/TailMain.java"
+    },
+    {
+      "blake3": "65ce771fd28a9f783a4aca5875d02f877240f6418ddbc602e653d2273b379bb6",
+      "bytes": 483,
+      "path": "tests/fixtures/p3-nested-try-tail/v8/Refused.class"
+    },
+    {
+      "blake3": "a57d3939d797c5331f5ad74ebf55aa192a6044e11b77d2a884f671d4f954a243",
+      "bytes": 513,
+      "path": "tests/fixtures/p3-nested-try-tail/v8/Tail.class"
+    },
+    {
+      "blake3": "36f8b19ef12d740c1d2af2451fd89bdc9accc95cf52b6d5b30bb49c9d7e8920f",
+      "bytes": 950,
+      "path": "tests/fixtures/p3-nested-try-tail/v8/TailMain.class"
+    },
+    {
       "blake3": "e7387b7616fd2af41b98b7696ada01b21816d6156337142f655818e1d38c5ce2",
       "bytes": 301,
       "path": "tests/fixtures/p3-nested-try/Nest.java"
@@ -7011,6 +7186,51 @@
       "blake3": "9f5d6c68b386ad0001686da10af734fc88300b6b1d06b37744fe3b39031950c8",
       "bytes": 734,
       "path": "tests/fixtures/p3-protected-prefix-loop-negatives/Negative.java"
+    },
+    {
+      "blake3": "6e9cf886e131bce8163e94033aa81ce6b00be3d46575c04c55801ba832642f95",
+      "bytes": 566,
+      "path": "tests/fixtures/p3-proved-boolean-merge-boundaries/PolarityProbe.java"
+    },
+    {
+      "blake3": "639577869a8056aed9dffa5c53500d97fc0cb25b046cf01509cc73f15758d230",
+      "bytes": 999,
+      "path": "tests/fixtures/p3-proved-boolean-merge-boundaries/Runner.java"
+    },
+    {
+      "blake3": "86f4353eeb0a4dc961769b2b6b24bfc773c753dca7bfef7b82b6b90e34be163d",
+      "bytes": 280,
+      "path": "tests/fixtures/p3-proved-boolean-merge-boundaries/expected-original.txt"
+    },
+    {
+      "blake3": "cc90cf89e764be72032e185c16b5c0daae3469c9b1d0939aa1370845aea4f660",
+      "bytes": 454,
+      "path": "tests/fixtures/p3-proved-boolean-merge-boundaries/rewrites/BooleanMergeControls-extra-consumer.class"
+    },
+    {
+      "blake3": "e975e37a8850ea4d14d3f74e8ca31ae51a49fa09d0a4f65b9457247bd1b002c0",
+      "bytes": 450,
+      "path": "tests/fixtures/p3-proved-boolean-merge-boundaries/rewrites/BooleanMergeControls-non01.class"
+    },
+    {
+      "blake3": "8ca73097930d305fc307a47b979a071b2239518c21358db7cd76ee6379695b28",
+      "bytes": 464,
+      "path": "tests/fixtures/p3-proved-boolean-merge-boundaries/rewrites/BooleanMergeControls-open-entry.class"
+    },
+    {
+      "blake3": "b6088223b9ec3f09630248a6160dbfabc535e11b43db9f62dffb51f0a9de23ee",
+      "bytes": 188,
+      "path": "tests/fixtures/p3-proved-boolean-merge-boundaries/rewrites/expected-extra-consumer.txt"
+    },
+    {
+      "blake3": "f6bfe69260283d0e74e93e30ab6a842f1a701fa8433c0aa6c9899aa259ee69bd",
+      "bytes": 184,
+      "path": "tests/fixtures/p3-proved-boolean-merge-boundaries/rewrites/expected-non01.txt"
+    },
+    {
+      "blake3": "a8b360fc4808cb6adda4229a74f0d10d17cb657f2842236b975f3274d77dc875",
+      "bytes": 189,
+      "path": "tests/fixtures/p3-proved-boolean-merge-boundaries/rewrites/expected-open-entry.txt"
     },
     {
       "blake3": "106f605183cf2d2a10d6d53d65f6d4473825c583db63707b95aea21563df5c63",
@@ -8103,9 +8323,54 @@
       "path": "tests/fixtures/p3-twr-catch/Combo.java"
     },
     {
+      "blake3": "8b3411933bf5537f2714b9a2b15a23d6d18fed42fc4ae8199b4bd6b87957f506",
+      "bytes": 1336,
+      "path": "tests/fixtures/p3-twr-catch/Refused.java"
+    },
+    {
+      "blake3": "cf40eda1a70e1be8455505682d62e71428e629ed3c974e173d71296d9ba1cdac",
+      "bytes": 1537,
+      "path": "tests/fixtures/p3-twr-catch/Shapes.java"
+    },
+    {
+      "blake3": "be7413c6cb39d5bc38e4ecba09314325c1bef381c500a7365ee89b4613abc544",
+      "bytes": 2017,
+      "path": "tests/fixtures/p3-twr-catch/ShapesMain.java"
+    },
+    {
+      "blake3": "d8fa16d78039b6b24150193baa23eb0c48b812ff5db024a0ae7b8b4d14ee0a8d",
+      "bytes": 688,
+      "path": "tests/fixtures/p3-twr-catch/Throwing.java"
+    },
+    {
       "blake3": "482bf5159dadfe49ac419ae7368f1b5245c9b41ba5e58d028362ed868b0ac8ce",
       "bytes": 550,
       "path": "tests/fixtures/p3-twr-catch/v8/Combo.class"
+    },
+    {
+      "blake3": "c1ed2d03d030c55961641541d126ff1bed769623b1e89e68e1d981443294ee81",
+      "bytes": 1262,
+      "path": "tests/fixtures/p3-twr-catch/v8/Refused.class"
+    },
+    {
+      "blake3": "099b5bf1b40464200e00cde619b602fcf378c9905b422474144c5eef9ef9db5f",
+      "bytes": 1322,
+      "path": "tests/fixtures/p3-twr-catch/v8/Shapes.class"
+    },
+    {
+      "blake3": "ceb93762aecd88204515b942472ed57ca66a06526e3ee3b745746a642e4b7a41",
+      "bytes": 1331,
+      "path": "tests/fixtures/p3-twr-catch/v8/ShapesMain.class"
+    },
+    {
+      "blake3": "9dd366fb65e25b47c3291cd30dc89ea3db8dff5c4c9e4c4835b7431b2fae2456",
+      "bytes": 461,
+      "path": "tests/fixtures/p3-twr-catch/v8/Throwing.class"
+    },
+    {
+      "blake3": "7db4301c9808345c7ad2aa12fa857f884a9caccfab1cb5b7634a741aea53be99",
+      "bytes": 483,
+      "path": "tests/fixtures/p3-twr-lead-sequence/single-resource/TR.java"
     },
     {
       "blake3": "aaa35e9111cf8c841b45c61fd5cdb27d0a0ad736384df4bf457c71bed9e04028",
@@ -10961,6 +11226,56 @@
       "blake3": "20d30b6c6184271bb190acb89e974d29942897d9cf2c99dd38261bf3d90475de",
       "bytes": 888,
       "path": "tests/fixtures/recover-covariant-array-store-receiver/v8/UB.class"
+    },
+    {
+      "blake3": "1aeadf590dc42e4df623d15bedc184940df35f755b506a2971d75c52b8d57656",
+      "bytes": 373,
+      "path": "tests/fixtures/recover-divergent-ternary-statement-split/DivergentReturn.java"
+    },
+    {
+      "blake3": "f3fb76f0be615f6a7a344d1fba97616acd8fe24ba91bed4daff10fa605d8e439",
+      "bytes": 915,
+      "path": "tests/fixtures/recover-divergent-ternary-statement-split/Drive.java"
+    },
+    {
+      "blake3": "13026931a0cd8601494219402bd4a69a046fa935d19f8b79c10ae1a506e38b80",
+      "bytes": 721,
+      "path": "tests/fixtures/recover-divergent-ternary-statement-split/RefusedReturn.java"
+    },
+    {
+      "blake3": "4d2e27d83ba80ce2f37147448d9e1b1f269054d6d005bae4a76c59e015f92603",
+      "bytes": 560,
+      "path": "tests/fixtures/recover-divergent-ternary-statement-split/ShiftedReturn.java"
+    },
+    {
+      "blake3": "9b6131bce7c6a4a5f30c3af759dc2e79d5085f18fc479f31689002057a6e7643",
+      "bytes": 443,
+      "path": "tests/fixtures/recover-divergent-ternary-statement-split/modern/DivergentReturn.class"
+    },
+    {
+      "blake3": "85b3153a0b2657b27507cc15daf173233a700c2c6449bebbfa1440a5d3c6662f",
+      "bytes": 1309,
+      "path": "tests/fixtures/recover-divergent-ternary-statement-split/modern/RefusedReturn.class"
+    },
+    {
+      "blake3": "d3fb1cdbab23fac0f22445b8b67a63969f1aadcb64a0890ce513b5ea53183dcc",
+      "bytes": 703,
+      "path": "tests/fixtures/recover-divergent-ternary-statement-split/modern/ShiftedReturn.class"
+    },
+    {
+      "blake3": "e53b459cf627e787b41f915a26e0ee6c0b64c2cad0f58a7d23f467642c7e93ff",
+      "bytes": 446,
+      "path": "tests/fixtures/recover-divergent-ternary-statement-split/native/DivergentReturn.class"
+    },
+    {
+      "blake3": "ff2e852350b56a3653df54e5bc5ae1f0fac88ab37761bc4d9f20f0e4dc843a2c",
+      "bytes": 1315,
+      "path": "tests/fixtures/recover-divergent-ternary-statement-split/native/RefusedReturn.class"
+    },
+    {
+      "blake3": "75c3e7999a788b51a2ce641cb64ebb9b6c8ceefc2d394952806003540162b4d0",
+      "bytes": 706,
+      "path": "tests/fixtures/recover-divergent-ternary-statement-split/native/ShiftedReturn.class"
     },
     {
       "blake3": "29cb957d6998c8560b6567aeab2dfdbbf48bb335886d003395f07fdebadb7797",

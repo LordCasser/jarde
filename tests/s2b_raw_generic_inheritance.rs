@@ -625,8 +625,10 @@ fn assert_typed_middle(report: &ClassSourceReport, chain: &Chain) {
         .find(|field| field.item.name.raw().0 == b"names")
         .unwrap_or_else(|| panic!("the names field remains:\n{}", report.text));
     let read = method(report, "readNames");
+    let ctor = method(report, "<init>");
     for (what, declaration) in [
         ("field", names.declaration.as_deref()),
+        ("constructor", ctor.declaration.as_deref()),
         ("method", read.declaration.as_deref()),
     ] {
         assert!(
@@ -635,6 +637,11 @@ fn assert_typed_middle(report: &ClassSourceReport, chain: &Chain) {
             report.text
         );
     }
+    assert!(
+        ctor.text.contains("super(arg1);") && !ctor.text.contains("(java.lang.Object)"),
+        "the middle's constructor did not consume its parameterized super call:\n{}",
+        ctor.text
+    );
 }
 
 #[test]
@@ -688,5 +695,21 @@ fn raw_middle_erases_the_generic_ancestry_behind_it() {
             &RecoveryEvidenceRequest::essential(),
         );
         assert_typed_middle(&middle, chain);
+        let middle_recompiled = original.recompiled(
+            &format!("{}-recovered", chain.anchor),
+            &[(format!("flow/{}.java", chain.anchor), middle.text.clone())],
+        );
+        assert!(
+            middle_recompiled
+                .classes()
+                .join(format!("flow/{}.class", chain.anchor))
+                .is_file(),
+            "the recovered middle was not written into the isolated class path"
+        );
+        let middle_stdout = java_out(&middle_recompiled.classes(), "flow.Driver");
+        assert_eq!(
+            original_stdout, middle_stdout,
+            "the recompiled middle behaves differently"
+        );
     }
 }

@@ -125,7 +125,7 @@ fn recover_class_method(
         runtime_transformation: RuntimeUncertainty::None,
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {
@@ -319,17 +319,16 @@ fn the_variant_negatives_keep_their_registered_refusals() {
 fn a_quote_a_stripped_body_cannot_compile_through_keeps_its_partial_presentation() {
     // The completion gate of the closure: a quote that holds a `return` while the body without
     // it would NOT compile (the empty `catch` falls off the end of a value-returning method)
-    // keeps the partial presentation it always had. `Patrol2.multiCatch` is that shape — its
-    // try body returns, its clause body and the join the clause's value folds at are quoted,
+    // keeps the partial presentation it always had. `CatchQuotedReturn.compute` is that shape —
+    // its try body returns, its catch clause's three-arm return join at BCI 35 stays quoted,
     // and stripping the quotes leaves a method `javac` rejects for a missing return statement,
-    // so there is no silently-different compilation to refuse.
+    // so there is no silently-different compilation to refuse. (`Patrol2.multiCatch`, the earlier
+    // two-arm fixture, now recovers cleanly via `recover-named-handler-terminal-joins`.)
     let report = recover_class_method(
-        include_bytes!(
-            "../../../tests/fixtures/recovered-inputs/evidence/java-syntax-2026-09-26/Patrol2.class"
-        ),
-        "Patrol2",
-        "multiCatch",
-        "(I)I",
+        include_bytes!("fixtures/p3-do-while-return/CatchQuotedReturn.class"),
+        "CatchQuotedReturn",
+        "compute",
+        "(II)I",
         RecoveryEvidenceRequest::all(),
         None,
     );
@@ -340,8 +339,8 @@ fn a_quote_a_stripped_body_cannot_compile_through_keeps_its_partial_presentation
         report.text
     );
     assert!(
-        report.text.contains("@bytecode 44"),
-        "the join's quote stays:\n{}",
+        report.text.contains("@bytecode") && report.text.contains("35"),
+        "the catch handler's quoted return join stays:\n{}",
         report.text
     );
     assert!(

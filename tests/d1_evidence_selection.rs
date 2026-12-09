@@ -676,11 +676,8 @@ fn a_range_over_a_body_with_no_code_is_refused_as_a_missing_table() {
 /// A selected category the phase stopped inside states the prefix it delivered, keeps the artifact
 /// the run had already committed, and says the run stopped.
 ///
-/// The phase materializes its categories in one fixed order — the region records, the rule records,
-/// the name records, the source map — so the charge a bound of one short refuses is the *last*
-/// category's, and everything before it is complete. That is what the case below reads: the map
-/// reports the prefix of spans it recorded, every other selected category is `Complete`, and not one
-/// byte of the artifact moved.
+/// Select through the source map so its final segment costs the last charge in the measured run.
+/// With one fewer charge, earlier categories complete and the map reports its exact prefix.
 #[test]
 fn a_selected_category_that_stopped_states_its_prefix() {
     let engine = Engine::new();
@@ -737,14 +734,14 @@ fn a_selected_category_that_stopped_states_its_prefix() {
     let request = request(&scope, &definition, &name, &descriptor);
     // A bound that funds the artifact and all but one charge of the phase: measured from the run's
     // own usage, so the prefix is one charge short rather than a guess.
+    let selection = RecoveryEvidenceRequest::essential()
+        .with_kind(RecoveryEvidenceKind::ReadDetails)
+        .with_kind(RecoveryEvidenceKind::RegionDetails)
+        .with_kind(RecoveryEvidenceKind::RuleDetails)
+        .with_kind(RecoveryEvidenceKind::NameDetails)
+        .with_kind(RecoveryEvidenceKind::SourceMap);
     let mut measuring = Budget::new(limits());
-    let complete = recover_with(
-        &engine,
-        &scope,
-        &request,
-        &RecoveryEvidenceRequest::all(),
-        &mut measuring,
-    );
+    let complete = recover_with(&engine, &scope, &request, &selection, &mut measuring);
     assert!(
         complete.recovery().produced(),
         "{:?}",
@@ -755,13 +752,7 @@ fn a_selected_category_that_stopped_states_its_prefix() {
         ir_items: used.ir_items.saturating_sub(1),
         ..limits()
     });
-    let stopped = recover_with(
-        &engine,
-        &scope,
-        &request,
-        &RecoveryEvidenceRequest::all(),
-        &mut tight,
-    );
+    let stopped = recover_with(&engine, &scope, &request, &selection, &mut tight);
     let report = stopped.recovery();
     assert!(
         report.produced(),
@@ -774,7 +765,7 @@ fn a_selected_category_that_stopped_states_its_prefix() {
         "and the phase does not touch one byte of it"
     );
     // The categories the phase finished are complete, and the one the last charge belonged to — the
-    // source map, the last category of the fixed order — states the prefix it recorded.
+    // source map, the last selected category — states the prefix it recorded.
     for kind in [
         RecoveryEvidenceKind::RegionDetails,
         RecoveryEvidenceKind::RuleDetails,

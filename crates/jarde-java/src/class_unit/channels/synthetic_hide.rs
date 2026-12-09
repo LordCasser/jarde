@@ -1,24 +1,81 @@
 //! Whether one synthetic member may leave the class text.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet, VecDeque};
 
 use jarde_jvm::environment::ResolutionEnvironment;
 use jarde_jvm::ir::AnalysisStage;
+use jarde_jvm::method_ir::MethodIr;
 use jarde_jvm::resolver::ReadReason;
-use jarde_reader::budget::Budget;
-use jarde_reader::classfile::{CpEntryFacts, CpEntryKind, DescriptorKind, descriptor_facts};
+use jarde_reader::budget::{Budget, CountedBudgetDimension};
+use jarde_reader::classfile::{
+    CpEntryFacts, CpEntryKind, DescriptorKind, cp_entry, descriptor_facts,
+};
+use jarde_reader::error::Result;
 use jarde_reader::model::{
-    ArchiveNameBytes, ContainerId, ContainerOrigin, JvmBytes, PhysicalDefinitionId,
-    PhysicalMethodId,
+    ArchiveNameBytes, ContainerId, ContainerOrigin, Diagnostic, DiagnosticSeverity,
+    ExecutionReport, JvmBytes, PhysicalDefinitionId, PhysicalMethodId, Provenance,
 };
 use jarde_reader::view::{
     LoadRoot, LoaderId, MultiReleasePolicy, PhysicalScope, RuntimeUncertainty,
 };
 
+use crate::bridge::ClassSourceBridgeProof;
 use crate::generic_source_proof::{
     MemberRefSource, MemberUseScan, SameClassInvokeUse, SameClassMemberRef,
 };
 use crate::port::RecoveryFactPort;
+use crate::report::ClassSourceArrayConstructorCandidate;
+
+pub mod bridge_channel;
+pub mod helper_projections;
+
+pub use bridge_channel::{
+    BridgeAdmissionEnvironment, BridgeHeaderLookup, OuterSuperBridgeClosureInput,
+    OuterSuperSourceBindingInput, StagedBridgeCommit, bridge_admission_reference_header,
+    direct_member_bridge_invocation, prove_outer_super_bridge_use_closure,
+    prove_outer_super_source_binding,
+};
+pub(crate) use bridge_channel::{BridgeEvaluationInput, evaluate_and_stage_class_source_bridges};
+pub(crate) use helper_projections::stage_array_constructor_projections;
+pub use helper_projections::{
+    HelperDraftKind, HelperMethodAst, HelperProjectionInput, HelperProjectionOutput,
+    StagedHelperDraft, stage_lambda_companion_projections,
+};
+
+/// Which proven forwarding form one admitted class-source bridge takes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BridgeForwardKind {
+    /// Same-class covariant or parameter-cast forward (`invokevirtual this.m(...)`).
+    SameClassForward {
+        /// Direct parent/interface owner and, when inherited transitively, its declaring owner.
+        inherited_contract_owners: Vec<JvmBytes>,
+    },
+    /// Package-private direct superclass visibility forward (`invokespecial DirectSuper.m(...)`).
+    VisibilityForward {
+        /// Direct superclass internal name (`facts.super_class`).
+        direct_super_owner: JvmBytes,
+        /// Declaring superclass internal name resolved via `invokespecial`.
+        declaring_super_owner: JvmBytes,
+    },
+}
+
+/// Proof-derived metadata for an admitted bridge consumed by the root facade's closure and census
+/// checks without widening [`ClassSourceBridgeProof`]'s public serialized report shape.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdmittedBridgeDetail {
+    pub kind: BridgeForwardKind,
+    /// Parameter cast target internal names from the bridge candidate.
+    pub parameter_cast_types: Vec<JvmBytes>,
+    /// Internal exception class names declared in the bridge's `Exceptions` attribute.
+    pub bridge_exceptions: Vec<JvmBytes>,
+}
+
+/// One bridge admission outcome paired with its proof-derived detail when admitted.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EvaluatedClassSourceBridge {
+    pub proof: ClassSourceBridgeProof,
+    pub detail: Option<AdmittedBridgeDetail>,
+}
 
 const ROOT_CONTAINER: &str = "root";
 
@@ -337,6 +394,34 @@ pub fn collect_referenced_class_names(
     Some(referenced)
 }
 
+/// Extract every internal class name referenced by one proved bridge: its own descriptor, its
+/// target's descriptor, its parameter cast types, its declared `Exceptions`, and its resolved
+/// inherited contract owner(s).
+///
+/// Returns `None` when either method descriptor fails to parse so callers fail closed instead of
+/// treating an unreadable reference as absent.
+pub fn collect_bridge_referenced_class_names(
+    bridge_descriptor: &[u8],
+    target_descriptor: &[u8],
+    parameter_cast_types: &[&[u8]],
+    bridge_exceptions: &[&[u8]],
+    inherited_contract_owners: &[&[u8]],
+) -> Option<Vec<Vec<u8>>> {
+    let mut referenced = Vec::new();
+    push_descriptor_object_names(bridge_descriptor, DescriptorKind::Method, &mut referenced)?;
+    push_descriptor_object_names(target_descriptor, DescriptorKind::Method, &mut referenced)?;
+    for ty in parameter_cast_types {
+        referenced.push((*ty).to_vec());
+    }
+    for exception in bridge_exceptions {
+        referenced.push((*exception).to_vec());
+    }
+    for owner in inherited_contract_owners {
+        referenced.push((*owner).to_vec());
+    }
+    Some(referenced)
+}
+
 /// `true` when every referenced class is a Java SE 8 platform class, a primitive array, or one
 /// `present` name.
 ///
@@ -381,6 +466,828 @@ pub fn referenced_classes_are_present(
                 .iter()
                 .any(|item| std::str::from_utf8(item.as_ref()).is_ok_and(|text| text == internal))
     })
+}
+
+/// Shared same-class member-use census state cached across array-helper, lambda-companion, and
+/// covariant-bridge omission passes.
+pub enum SameClassMemberUses {
+    Unknown,
+    Ready {
+        scans: Vec<MemberUseScan>,
+        bootstrap_captured: bool,
+    },
+    Incomplete,
+}
+
+/// Result of attempting to collect same-class member-use scans through a fact port.
+pub enum SameClassScanOutcome {
+    Ready {
+        scans: Vec<MemberUseScan>,
+        bootstrap_captured: bool,
+    },
+    Incomplete,
+    Stopped {
+        execution: ExecutionReport,
+        diagnostics: Vec<Diagnostic>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClosedJarReferenceWithhold {
+    Missing,
+    Unreadable,
+}
+
+/// Whether one closed jar holds every class its root's constant pool names.
+pub enum ClosedJarReferenceCheck {
+    Present,
+    Withhold(ClosedJarReferenceWithhold),
+    Stopped {
+        execution: Box<ExecutionReport>,
+        diagnostics: Vec<Diagnostic>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CachedClosedJarReferences {
+    Present,
+    Withhold(ClosedJarReferenceWithhold),
+}
+
+/// Result of enumerating all present class names in a closed JAR snapshot.
+pub enum ClosedJarPresentClasses {
+    Present(Vec<Vec<u8>>),
+    Withhold(ClosedJarReferenceWithhold),
+    Stopped {
+        execution: ExecutionReport,
+        diagnostics: Vec<Diagnostic>,
+    },
+}
+
+/// Check that every class referenced by one proved bridge is either a Java SE 8 platform class,
+/// a primitive array, or present in the closed JAR's class list.
+pub fn closed_jar_bridge_references_present(
+    proof: &ClassSourceBridgeProof,
+    detail: &AdmittedBridgeDetail,
+    present_classes: &[Vec<u8>],
+) -> bool {
+    let Some(target) = proof.target.as_ref() else {
+        return false;
+    };
+    let parameter_cast_types: Vec<&[u8]> = detail
+        .parameter_cast_types
+        .iter()
+        .map(|ty| ty.0.as_slice())
+        .collect();
+    let bridge_exceptions: Vec<&[u8]> = detail
+        .bridge_exceptions
+        .iter()
+        .map(|ex| ex.0.as_slice())
+        .collect();
+    let inherited_contract_owners: Vec<&[u8]> = match &detail.kind {
+        BridgeForwardKind::SameClassForward {
+            inherited_contract_owners,
+        } => inherited_contract_owners
+            .iter()
+            .map(|owner| owner.0.as_slice())
+            .collect(),
+        BridgeForwardKind::VisibilityForward {
+            direct_super_owner,
+            declaring_super_owner,
+        } => {
+            let mut owners = vec![direct_super_owner.0.as_slice()];
+            if declaring_super_owner != direct_super_owner {
+                owners.push(declaring_super_owner.0.as_slice());
+            }
+            owners
+        }
+    };
+    let Some(referenced) = collect_bridge_referenced_class_names(
+        &proof.member.descriptor.0,
+        &target.descriptor.0,
+        &parameter_cast_types,
+        &bridge_exceptions,
+        &inherited_contract_owners,
+    ) else {
+        return false;
+    };
+    referenced_classes_are_present(&referenced, present_classes)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ArrayHelperUseScan {
+    pub complete: bool,
+    pub member: Option<PhysicalMethodId>,
+    pub direct_calls: Vec<RawMethodCall>,
+    pub ldc_handles: Vec<RawMethodReference>,
+    pub bootstrap_rows: Vec<ArrayBootstrapRow>,
+    pub invokedynamic_sites: Vec<(u32, u16, u16)>,
+    pub dynamic_bootstrap_indices: Vec<u16>,
+}
+
+/// One ordinary call instruction of a scanned `Code`: the caller is the scan's own `member`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RawMethodCall {
+    pub bci: u32,
+    pub opcode: u8,
+    pub interface: bool,
+    pub target: RawMethodReference,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RawMethodReference {
+    pub owner: JvmBytes,
+    pub name: JvmBytes,
+    pub descriptor: JvmBytes,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArrayBootstrapRow {
+    pub index: u16,
+    pub bootstrap: Option<RawMethodReference>,
+    pub arguments: Vec<ArrayBootstrapArgument>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ArrayBootstrapArgument {
+    MethodHandle {
+        cp_index: u16,
+        target: RawMethodReference,
+    },
+    Dynamic {
+        bootstrap_index: u16,
+    },
+    Other,
+}
+
+pub fn scan_array_helper_uses(
+    ir: &MethodIr,
+    capture_bootstrap_table: bool,
+    budget: &mut Budget,
+) -> Result<Option<ArrayHelperUseScan>> {
+    use jarde_reader::classfile::CpEntryKind as K;
+
+    let Some(code) = ir.code() else {
+        return Ok(None);
+    };
+    let Some(declaration) = ir.declaration() else {
+        return Ok(Some(ArrayHelperUseScan::default()));
+    };
+    let instruction_cost = u64::try_from(code.instructions.len()).unwrap_or(u64::MAX);
+    let bootstrap_cost = if capture_bootstrap_table {
+        ir.bootstrap_methods().iter().fold(0_u64, |sum, bootstrap| {
+            sum.saturating_add(1 + u64::try_from(bootstrap.arguments.len()).unwrap_or(u64::MAX))
+        })
+    } else {
+        0
+    };
+    budget.charge(
+        CountedBudgetDimension::IrItems,
+        instruction_cost.saturating_add(bootstrap_cost),
+    )?;
+    let pool = ir.constant_pool();
+    let identity = declaration.identity().clone();
+    let mut scan = ArrayHelperUseScan {
+        complete: code.stopped_at.is_none(),
+        member: Some(identity),
+        ..ArrayHelperUseScan::default()
+    };
+    for (instruction, operands) in code.instructions.iter().zip(code.operands()) {
+        let opcode = operands.effective_opcode;
+        let Some(index) = operands.constant_pool_index else {
+            continue;
+        };
+        let entry = match cp_entry(pool, index) {
+            Ok(entry) => entry,
+            Err(_) => {
+                scan.complete = false;
+                continue;
+            }
+        };
+        if (0xb6..=0xb9).contains(&opcode) {
+            match method_reference_kind(pool, index) {
+                Some((interface, target)) => scan.direct_calls.push(RawMethodCall {
+                    bci: instruction.bci,
+                    opcode,
+                    interface,
+                    target,
+                }),
+                None => scan.complete = false,
+            }
+        } else if matches!(opcode, 0x12..=0x14) {
+            match &entry.kind {
+                K::MethodHandle { .. } => {
+                    if let Some(target) = method_handle_identity(pool, index) {
+                        scan.ldc_handles.push(target);
+                    } else {
+                        scan.complete = false;
+                    }
+                }
+                K::Dynamic {
+                    bootstrap_method_attr_index,
+                    ..
+                } => {
+                    scan.dynamic_bootstrap_indices
+                        .push(*bootstrap_method_attr_index);
+                }
+                _ => {}
+            }
+        } else if opcode == 0xba {
+            match &entry.kind {
+                K::InvokeDynamic {
+                    bootstrap_method_attr_index,
+                    ..
+                } => scan.invokedynamic_sites.push((
+                    instruction.bci,
+                    index,
+                    *bootstrap_method_attr_index,
+                )),
+                _ => scan.complete = false,
+            }
+        }
+    }
+    if capture_bootstrap_table {
+        for (bootstrap_index, bootstrap) in ir.bootstrap_methods().iter().enumerate() {
+            let bootstrap_index = u16::try_from(bootstrap_index).unwrap_or(u16::MAX);
+            let bootstrap_handle = method_handle_identity(pool, bootstrap.method_ref);
+            if bootstrap_handle.is_none() {
+                scan.complete = false;
+            }
+            let mut arguments = Vec::with_capacity(bootstrap.arguments.len());
+            for cp_index in bootstrap.arguments.iter().copied() {
+                match cp_entry(pool, cp_index).map(|entry| &entry.kind) {
+                    Ok(K::MethodHandle { .. }) => {
+                        if let Some(target) = method_handle_identity(pool, cp_index) {
+                            arguments
+                                .push(ArrayBootstrapArgument::MethodHandle { cp_index, target });
+                        } else {
+                            scan.complete = false;
+                        }
+                    }
+                    Ok(K::Dynamic {
+                        bootstrap_method_attr_index,
+                        ..
+                    }) => arguments.push(ArrayBootstrapArgument::Dynamic {
+                        bootstrap_index: *bootstrap_method_attr_index,
+                    }),
+                    Ok(_) => arguments.push(ArrayBootstrapArgument::Other),
+                    Err(_) => scan.complete = false,
+                }
+            }
+            scan.bootstrap_rows.push(ArrayBootstrapRow {
+                index: bootstrap_index,
+                bootstrap: bootstrap_handle,
+                arguments,
+            });
+        }
+    }
+    Ok(Some(scan))
+}
+
+fn method_reference_identity(pool: &[CpEntryFacts], index: u16) -> Option<RawMethodReference> {
+    method_reference_kind(pool, index).map(|(_, target)| target)
+}
+
+fn method_reference_kind(pool: &[CpEntryFacts], index: u16) -> Option<(bool, RawMethodReference)> {
+    use jarde_reader::classfile::CpEntryKind as K;
+    let (interface, owner, name, descriptor) = match &cp_entry(pool, index).ok()?.kind {
+        K::MethodRef {
+            owner,
+            name,
+            descriptor,
+            ..
+        } => (false, owner, name, descriptor),
+        K::InterfaceMethodRef {
+            owner,
+            name,
+            descriptor,
+            ..
+        } => (true, owner, name, descriptor),
+        _ => return None,
+    };
+    Some((
+        interface,
+        RawMethodReference {
+            owner: owner.clone(),
+            name: name.clone(),
+            descriptor: descriptor.clone(),
+        },
+    ))
+}
+
+fn method_handle_identity(pool: &[CpEntryFacts], index: u16) -> Option<RawMethodReference> {
+    use jarde_reader::classfile::CpEntryKind as K;
+    let K::MethodHandle {
+        reference_index, ..
+    } = &cp_entry(pool, index).ok()?.kind
+    else {
+        return None;
+    };
+    method_reference_identity(pool, *reference_index)
+}
+
+fn same_raw_method(
+    reference: &RawMethodReference,
+    candidate: &ClassSourceArrayConstructorCandidate,
+) -> bool {
+    same_raw_target(
+        reference,
+        &RawMethodReference {
+            owner: candidate.helper_owner.clone(),
+            name: candidate.helper.name.clone(),
+            descriptor: candidate.helper.descriptor.clone(),
+        },
+    )
+}
+
+pub fn same_raw_target(reference: &RawMethodReference, helper: &RawMethodReference) -> bool {
+    reference.owner == helper.owner
+        && reference.name == helper.name
+        && reference.descriptor == helper.descriptor
+}
+
+pub fn array_helper_has_direct_use(
+    helper: &RawMethodReference,
+    scans: &[ArrayHelperUseScan],
+) -> bool {
+    scans.iter().any(|scan| {
+        scan.direct_calls
+            .iter()
+            .map(|call| &call.target)
+            .chain(&scan.ldc_handles)
+            .any(|reference| same_raw_target(reference, helper))
+    })
+}
+
+pub(crate) fn array_helper_census_refusal(
+    helper: &ClassSourceArrayConstructorCandidate,
+    candidates: &[ClassSourceArrayConstructorCandidate],
+    scans: &[ArrayHelperUseScan],
+    budget: &mut Budget,
+) -> Result<Option<String>> {
+    if candidates.is_empty() || scans.is_empty() {
+        return Ok(Some("the same-run class use census is absent".to_owned()));
+    }
+    let Some(first) = scans.first() else {
+        return Ok(Some("the same-run class use census is absent".to_owned()));
+    };
+    let setup_cost = u64::try_from(scans.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(u64::try_from(first.bootstrap_rows.len()).unwrap_or(u64::MAX))
+        .saturating_add(u64::try_from(candidates.len()).unwrap_or(u64::MAX));
+    budget.charge(CountedBudgetDimension::IrItems, setup_cost)?;
+    let row_count = u64::try_from(first.bootstrap_rows.len()).unwrap_or(u64::MAX);
+    let argument_count = first.bootstrap_rows.iter().fold(0_u64, |sum, row| {
+        sum.saturating_add(u64::try_from(row.arguments.len()).unwrap_or(u64::MAX))
+    });
+    let scan_count = u64::try_from(scans.len()).unwrap_or(u64::MAX);
+    let reference_count = scans.iter().fold(0_u64, |sum, scan| {
+        sum.saturating_add(u64::try_from(scan.direct_calls.len()).unwrap_or(u64::MAX))
+            .saturating_add(u64::try_from(scan.ldc_handles.len()).unwrap_or(u64::MAX))
+    });
+    let indy_count = scans.iter().fold(0_u64, |sum, scan| {
+        sum.saturating_add(u64::try_from(scan.invokedynamic_sites.len()).unwrap_or(u64::MAX))
+    });
+    let dynamic_count = scans.iter().fold(0_u64, |sum, scan| {
+        sum.saturating_add(u64::try_from(scan.dynamic_bootstrap_indices.len()).unwrap_or(u64::MAX))
+    });
+    let candidate_site_count = candidates.iter().fold(0_u64, |sum, candidate| {
+        sum.saturating_add(u64::try_from(candidate.sites.len()).unwrap_or(u64::MAX))
+    });
+    let candidate_count = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
+    let work = row_count
+        .saturating_mul(row_count)
+        .saturating_mul(2)
+        .saturating_add(argument_count)
+        .saturating_add(reference_count)
+        .saturating_add(scan_count.saturating_mul(row_count.saturating_add(argument_count)))
+        .saturating_add(indy_count)
+        .saturating_add(dynamic_count)
+        .saturating_add(
+            candidate_site_count.saturating_mul(
+                scan_count
+                    .saturating_add(indy_count)
+                    .saturating_add(row_count)
+                    .saturating_add(1),
+            ),
+        )
+        .saturating_add(
+            argument_count
+                .saturating_mul(scan_count)
+                .saturating_mul(indy_count)
+                .saturating_mul(candidate_site_count.saturating_add(1)),
+        )
+        .saturating_add(argument_count.saturating_mul(candidate_count))
+        .saturating_add(candidate_count);
+    budget.charge(CountedBudgetDimension::IrItems, work)?;
+
+    let helper_target = RawMethodReference {
+        owner: helper.helper_owner.clone(),
+        name: helper.helper.name.clone(),
+        descriptor: helper.helper.descriptor.clone(),
+    };
+    for scan in scans {
+        budget.poll()?;
+        if !scan.complete || scan.member.is_none() {
+            return Ok(Some(
+                "at least one same-run method Code/use scan is incomplete".to_owned(),
+            ));
+        }
+        if array_helper_has_direct_use(&helper_target, std::slice::from_ref(scan)) {
+            return Ok(Some(
+                "the helper has a direct invocation or ldc MethodHandle use".to_owned(),
+            ));
+        }
+    }
+    for scan in scans {
+        budget.poll()?;
+        if !scan.bootstrap_rows.is_empty() && scan.bootstrap_rows != first.bootstrap_rows {
+            return Ok(Some(
+                "same-run method payloads disagree about the class bootstrap table".to_owned(),
+            ));
+        }
+    }
+
+    let mut reachable = BTreeSet::new();
+    for scan in scans {
+        budget.poll()?;
+        for (_, _, bootstrap_index) in &scan.invokedynamic_sites {
+            budget.poll()?;
+            reachable.insert(*bootstrap_index);
+        }
+        reachable.extend(scan.dynamic_bootstrap_indices.iter().copied());
+    }
+    let mut queue = reachable.iter().copied().collect::<VecDeque<_>>();
+    while let Some(index) = queue.pop_front() {
+        budget.poll()?;
+        if let Some(row) = first.bootstrap_rows.iter().find(|row| row.index == index) {
+            for argument in &row.arguments {
+                budget.poll()?;
+                if let ArrayBootstrapArgument::Dynamic { bootstrap_index } = argument
+                    && reachable.insert(*bootstrap_index)
+                {
+                    queue.push_back(*bootstrap_index);
+                }
+            }
+        }
+    }
+    if reachable
+        .iter()
+        .any(|index| !first.bootstrap_rows.iter().any(|row| row.index == *index))
+    {
+        return Ok(Some(
+            "a reachable dynamic site names a missing bootstrap row".to_owned(),
+        ));
+    }
+
+    let mut accepted = Vec::new();
+    for candidate in candidates {
+        budget.poll()?;
+        if candidate.helper != helper.helper || candidate.helper_owner != helper.helper_owner {
+            return Ok(Some(
+                "the grouped sites do not name one exact physical helper".to_owned(),
+            ));
+        }
+        for site in &candidate.sites {
+            budget.poll()?;
+            let Some(scan) = scans
+                .iter()
+                .find(|scan| scan.member.as_ref() == Some(&candidate.member))
+            else {
+                return Ok(Some(
+                    "a projected site has no complete same-run method scan".to_owned(),
+                ));
+            };
+            if !scan.invokedynamic_sites.contains(&(
+                site.use_site,
+                site.site_cp,
+                candidate.bootstrap_index,
+            )) {
+                return Ok(Some(
+                    "a projected site does not match its exact BCI/CP/bootstrap tuple".to_owned(),
+                ));
+            }
+            let Some(row) = first
+                .bootstrap_rows
+                .iter()
+                .find(|row| row.index == candidate.bootstrap_index)
+            else {
+                return Ok(Some("a projected site has no bootstrap row".to_owned()));
+            };
+            if !matches!(
+                row.arguments.get(1),
+                Some(ArrayBootstrapArgument::MethodHandle { cp_index, target })
+                    if *cp_index == candidate.implementation_index
+                        && same_raw_method(target, helper)
+            ) {
+                return Ok(Some(
+                    "the exact bootstrap implementation argument does not name the helper"
+                        .to_owned(),
+                ));
+            }
+            accepted.push((
+                candidate.member.clone(),
+                site.use_site,
+                site.site_cp,
+                candidate.bootstrap_index,
+                candidate.implementation_index,
+            ));
+        }
+    }
+
+    for bootstrap_index in &reachable {
+        budget.poll()?;
+        let Some(row) = first
+            .bootstrap_rows
+            .iter()
+            .find(|row| row.index == *bootstrap_index)
+        else {
+            return Ok(Some("a reachable bootstrap row is absent".to_owned()));
+        };
+        if row
+            .bootstrap
+            .as_ref()
+            .is_some_and(|reference| same_raw_method(reference, helper))
+        {
+            return Ok(Some(
+                "a reachable bootstrap method handle names the helper".to_owned(),
+            ));
+        }
+        for (argument_index, argument) in row.arguments.iter().enumerate() {
+            budget.poll()?;
+            if let ArrayBootstrapArgument::MethodHandle { cp_index, target } = argument
+                && same_raw_method(target, helper)
+            {
+                if argument_index != 1
+                    || !candidates.iter().any(|candidate| {
+                        candidate.bootstrap_index == *bootstrap_index
+                            && candidate.implementation_index == *cp_index
+                    })
+                {
+                    return Ok(Some(
+                        "a reachable bootstrap row has an additional helper handle use".to_owned(),
+                    ));
+                }
+                for scan in scans {
+                    budget.poll()?;
+                    for (bci, site_cp, site_bootstrap) in &scan.invokedynamic_sites {
+                        budget.poll()?;
+                        let Some(member) = scan.member.clone() else {
+                            return Ok(Some("a method scan has no physical identity".to_owned()));
+                        };
+                        if site_bootstrap == bootstrap_index
+                            && !accepted.contains(&(
+                                member,
+                                *bci,
+                                *site_cp,
+                                *site_bootstrap,
+                                *cp_index,
+                            ))
+                        {
+                            return Ok(Some(
+                                "a bootstrap row also serves an unprojected invokedynamic site"
+                                    .to_owned(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Clone)]
+pub struct LambdaHelperUseSite {
+    pub member: PhysicalMethodId,
+    pub helper: RawMethodReference,
+    pub bootstrap_index: u16,
+    pub implementation_index: u16,
+    pub use_site: u32,
+    pub site_cp: u16,
+}
+
+/// Whether another staged companion is already declared under `alias`: an alias must not merge two
+/// distinct physical names into one source family. Each staged item is the alias it took and the
+/// physical companion it retains.
+pub fn staged_companion_alias_taken<'a>(
+    mut staged: impl Iterator<Item = (&'a str, &'a PhysicalMethodId)>,
+    helper: &PhysicalMethodId,
+    alias: &str,
+) -> bool {
+    staged.any(|(taken, retained)| taken == alias && retained.name != helper.name)
+}
+
+pub fn lambda_helper_census_refusal(
+    candidates: &[LambdaHelperUseSite],
+    scans: &[ArrayHelperUseScan],
+    budget: &mut Budget,
+) -> Result<Option<String>> {
+    let Some(first) = scans.first() else {
+        return Ok(Some("same-run class use census is absent".to_owned()));
+    };
+    let Some(candidate) = candidates.first() else {
+        return Ok(Some("no owned use site".to_owned()));
+    };
+    let target = candidate.helper.clone();
+    let row_count = u64::try_from(first.bootstrap_rows.len()).unwrap_or(u64::MAX);
+    let scan_count = u64::try_from(scans.len()).unwrap_or(u64::MAX);
+    let candidate_count = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
+    let argument_count = first.bootstrap_rows.iter().fold(0_u64, |sum, row| {
+        sum.saturating_add(u64::try_from(row.arguments.len()).unwrap_or(u64::MAX))
+    });
+    let tuple_count = scans.iter().fold(0_u64, |sum, scan| {
+        sum.saturating_add(u64::try_from(scan.invokedynamic_sites.len()).unwrap_or(u64::MAX))
+    });
+    let reference_count = scans.iter().fold(0_u64, |sum, scan| {
+        sum.saturating_add(u64::try_from(scan.direct_calls.len()).unwrap_or(u64::MAX))
+            .saturating_add(u64::try_from(scan.ldc_handles.len()).unwrap_or(u64::MAX))
+    });
+    let work = row_count
+        .saturating_mul(row_count)
+        .saturating_mul(2)
+        .saturating_add(argument_count)
+        .saturating_add(reference_count)
+        .saturating_add(scan_count.saturating_mul(row_count.saturating_add(argument_count)))
+        .saturating_add(tuple_count)
+        .saturating_add(
+            candidate_count.saturating_mul(
+                scan_count
+                    .saturating_add(tuple_count)
+                    .saturating_add(row_count)
+                    .saturating_add(argument_count)
+                    .saturating_add(1),
+            ),
+        )
+        .saturating_add(
+            argument_count.saturating_mul(scan_count).saturating_mul(
+                tuple_count
+                    .saturating_add(candidate_count)
+                    .saturating_add(1),
+            ),
+        );
+    budget.charge(CountedBudgetDimension::IrItems, work)?;
+    for scan in scans {
+        budget.poll()?;
+        if !scan.complete || scan.member.is_none() {
+            return Ok(Some("an all-class Code/use scan is incomplete".to_owned()));
+        }
+        if array_helper_has_direct_use(&target, std::slice::from_ref(scan)) {
+            return Ok(Some(
+                "helper has a direct invocation or ldc MethodHandle use".to_owned(),
+            ));
+        }
+        if !scan.bootstrap_rows.is_empty() && scan.bootstrap_rows != first.bootstrap_rows {
+            return Ok(Some(
+                "same-run payloads disagree about BootstrapMethods".to_owned(),
+            ));
+        }
+    }
+    for owned in candidates {
+        budget.poll()?;
+        let Some(scan) = scans
+            .iter()
+            .find(|scan| scan.member.as_ref() == Some(&owned.member))
+        else {
+            return Ok(Some("owned site has no all-class use scan".to_owned()));
+        };
+        if !scan.invokedynamic_sites.contains(&(
+            owned.use_site,
+            owned.site_cp,
+            owned.bootstrap_index,
+        )) {
+            return Ok(Some(
+                "owned site does not match exact BCI/CP/bootstrap tuple".to_owned(),
+            ));
+        }
+        let Some(row) = first
+            .bootstrap_rows
+            .iter()
+            .find(|row| row.index == owned.bootstrap_index)
+        else {
+            return Ok(Some("owned site has no bootstrap row".to_owned()));
+        };
+        if owned.helper != target
+            || !matches!(row.arguments.get(1), Some(ArrayBootstrapArgument::MethodHandle { cp_index, target: actual }) if *cp_index == owned.implementation_index && same_raw_target(actual, &target))
+        {
+            return Ok(Some(
+                "exact LambdaMetafactory implementation handle differs".to_owned(),
+            ));
+        }
+    }
+    let mut reachable = BTreeSet::new();
+    let mut dynamic_reachable = BTreeSet::new();
+    for scan in scans {
+        for (_, _, index) in &scan.invokedynamic_sites {
+            reachable.insert(*index);
+        }
+        reachable.extend(scan.dynamic_bootstrap_indices.iter().copied());
+        dynamic_reachable.extend(scan.dynamic_bootstrap_indices.iter().copied());
+    }
+    let mut queue = reachable.iter().copied().collect::<VecDeque<_>>();
+    while let Some(index) = queue.pop_front() {
+        budget.poll()?;
+        let Some(row) = first.bootstrap_rows.iter().find(|row| row.index == index) else {
+            return Ok(Some("reachable bootstrap row is missing".to_owned()));
+        };
+        for argument in &row.arguments {
+            budget.poll()?;
+            if let ArrayBootstrapArgument::Dynamic { bootstrap_index } = argument {
+                dynamic_reachable.insert(*bootstrap_index);
+                if reachable.insert(*bootstrap_index) {
+                    queue.push_back(*bootstrap_index);
+                }
+            }
+        }
+    }
+    let mut reachable_sites = Vec::new();
+    for scan in scans {
+        for site in &scan.invokedynamic_sites {
+            budget.poll()?;
+            if reachable.contains(&site.2) {
+                reachable_sites.push((scan.member.clone(), site.0, site.1, site.2));
+            }
+        }
+    }
+    for index in &reachable {
+        budget.poll()?;
+        let Some(row) = first.bootstrap_rows.iter().find(|row| row.index == *index) else {
+            return Ok(Some("reachable bootstrap row is missing".to_owned()));
+        };
+        if row
+            .bootstrap
+            .as_ref()
+            .is_some_and(|reference| same_raw_target(reference, &target))
+        {
+            return Ok(Some(
+                "helper occurs as a reachable bootstrap method".to_owned(),
+            ));
+        }
+        for (argument_index, argument) in row.arguments.iter().enumerate() {
+            budget.poll()?;
+            if let ArrayBootstrapArgument::MethodHandle {
+                cp_index,
+                target: actual,
+            } = argument
+                && same_raw_target(actual, &target)
+            {
+                if dynamic_reachable.contains(index) {
+                    return Ok(Some(
+                        "helper-bearing bootstrap row is also reachable through CONSTANT_Dynamic"
+                            .to_owned(),
+                    ));
+                }
+                if argument_index != 1
+                    || !candidates.iter().any(|candidate| {
+                        candidate.bootstrap_index == *index
+                            && candidate.implementation_index == *cp_index
+                    })
+                {
+                    return Ok(Some(
+                        "reachable bootstrap contains an additional helper handle use".to_owned(),
+                    ));
+                }
+                if !reachable_sites.iter().any(|site| site.3 == *index) {
+                    return Ok(Some(
+                        "reachable helper bootstrap has no owned invokedynamic site".to_owned(),
+                    ));
+                }
+                for (member, bci, cp, bootstrap) in
+                    reachable_sites.iter().filter(|site| site.3 == *index)
+                {
+                    if !candidates.iter().any(|candidate| {
+                        Some(&candidate.member) == member.as_ref()
+                            && candidate.use_site == *bci
+                            && candidate.site_cp == *cp
+                            && candidate.bootstrap_index == *bootstrap
+                            && candidate.implementation_index == *cp_index
+                    }) {
+                        return Ok(Some(
+                            "a reachable helper bootstrap serves an unprojected invokedynamic site"
+                                .to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn lambda_helper_refusal_diagnostic(
+    helper: &str,
+    use_site: Option<u32>,
+    reason: &str,
+    provenance: Option<Provenance>,
+) -> Diagnostic {
+    Diagnostic {
+        code: "lambda_helper_projection_refused".to_owned(),
+        severity: DiagnosticSeverity::Warning,
+        message: format!(
+            "physical helper {helper:?} at invokedynamic {use_site:?} was retained: {reason}"
+        ),
+        provenance,
+    }
 }
 
 #[cfg(test)]
@@ -698,5 +1605,352 @@ mod tests {
             ]
         );
         assert!(collect_referenced_class_names(&[], &[b"Lbad"], &[]).is_none());
+    }
+
+    #[test]
+    fn collect_bridge_referenced_class_names_scopes_to_bridge_types_and_fails_closed() {
+        let extracted = collect_bridge_referenced_class_names(
+            b"(Ljava/lang/Object;)Ljava/lang/Object;",
+            b"(Ljavax/servlet/Filter;)[Lcom/example/Item;",
+            &[b"javax/servlet/Filter"],
+            &[b"javax/servlet/ServletException"],
+            &[b"p/Base", b"p/GrandBase"],
+        )
+        .expect("valid bridge descriptors parse");
+        assert_eq!(
+            extracted,
+            vec![
+                b"java/lang/Object".to_vec(),
+                b"java/lang/Object".to_vec(),
+                b"javax/servlet/Filter".to_vec(),
+                b"com/example/Item".to_vec(),
+                b"javax/servlet/Filter".to_vec(),
+                b"javax/servlet/ServletException".to_vec(),
+                b"p/Base".to_vec(),
+                b"p/GrandBase".to_vec(),
+            ]
+        );
+        assert!(
+            !referenced_classes_are_present(
+                &extracted,
+                &[
+                    b"p/Base".as_slice(),
+                    b"p/GrandBase".as_slice(),
+                    b"com/example/Item".as_slice(),
+                ],
+            ),
+            "missing javax/servlet types referenced by the bridge must block closure"
+        );
+        assert!(
+            referenced_classes_are_present(
+                &extracted,
+                &[
+                    b"p/Base".as_slice(),
+                    b"p/GrandBase".as_slice(),
+                    b"com/example/Item".as_slice(),
+                    b"javax/servlet/Filter".as_slice(),
+                    b"javax/servlet/ServletException".as_slice(),
+                ],
+            ),
+            "present bridge types close cleanly"
+        );
+        assert!(
+            collect_bridge_referenced_class_names(b"(Lbad)V", b"()V", &[], &[], &[]).is_none(),
+            "malformed bridge descriptor must fail closed"
+        );
+        assert!(
+            collect_bridge_referenced_class_names(b"()V", b"()Lbad", &[], &[], &[]).is_none(),
+            "malformed target descriptor must fail closed"
+        );
+    }
+
+    fn raw_ref(owner: &[u8], name: &[u8], descriptor: &[u8]) -> RawMethodReference {
+        RawMethodReference {
+            owner: JvmBytes(owner.to_vec()),
+            name: JvmBytes(name.to_vec()),
+            descriptor: JvmBytes(descriptor.to_vec()),
+        }
+    }
+
+    fn lambda_id(name: &[u8]) -> PhysicalMethodId {
+        PhysicalMethodId {
+            owner: PhysicalDefinitionId {
+                location: PhysicalClassLocation::StandaloneRoot {
+                    snapshot: SnapshotId("lambda-census".to_owned()),
+                },
+                class_bytes: ClassBytesId {
+                    digest: Digest("00".repeat(32)),
+                    length: 1,
+                },
+                variant: PhysicalVariant::Base,
+            },
+            name: JvmBytes(name.to_vec()),
+            descriptor: JvmBytes(b"()Ljava/util/function/IntSupplier;".to_vec()),
+        }
+    }
+
+    fn lambda_target() -> RawMethodReference {
+        raw_ref(b"p/S", b"lambda$x$0", b"()I")
+    }
+
+    fn lambda_candidate(member: PhysicalMethodId) -> LambdaHelperUseSite {
+        LambdaHelperUseSite {
+            member,
+            helper: lambda_target(),
+            bootstrap_index: 0,
+            implementation_index: 21,
+            use_site: 4,
+            site_cp: 17,
+        }
+    }
+
+    fn lambda_method_handle(cp_index: u16) -> ArrayBootstrapArgument {
+        ArrayBootstrapArgument::MethodHandle {
+            cp_index,
+            target: lambda_target(),
+        }
+    }
+
+    fn lambda_scan(
+        member: PhysicalMethodId,
+        rows: Vec<ArrayBootstrapRow>,
+        sites: Vec<(u32, u16, u16)>,
+    ) -> ArrayHelperUseScan {
+        ArrayHelperUseScan {
+            complete: true,
+            member: Some(member),
+            direct_calls: Vec::new(),
+            ldc_handles: Vec::new(),
+            bootstrap_rows: rows,
+            invokedynamic_sites: sites,
+            dynamic_bootstrap_indices: Vec::new(),
+        }
+    }
+
+    fn lambda_row(index: u16, arguments: Vec<ArrayBootstrapArgument>) -> ArrayBootstrapRow {
+        ArrayBootstrapRow {
+            index,
+            bootstrap: None,
+            arguments,
+        }
+    }
+
+    fn census_budget() -> Budget {
+        use jarde_reader::budget::Limits;
+        Budget::new(Limits {
+            input_bytes: u64::MAX,
+            archive_entries: u64::MAX,
+            entry_bytes: u64::MAX,
+            read_bytes: u64::MAX,
+            class_bytes: u64::MAX,
+            attribute_bytes: u64::MAX,
+            code_bytes: u64::MAX,
+            result_items: u64::MAX,
+            output_bytes: u64::MAX,
+            class_headers: u64::MAX,
+            method_bodies: u64::MAX,
+            ir_items: u64::MAX,
+            ir_edges: u64::MAX,
+            analysis_steps: u64::MAX,
+            normalization_clones: u64::MAX,
+            nested_depth: u64::MAX,
+            dependency_depth: u64::MAX,
+            elapsed_millis: u64::MAX,
+        })
+    }
+
+    #[test]
+    fn direct_invocation_and_ldc_handle_refuse_the_exact_physical_helper() {
+        let helper = raw_ref(b"p/Subject", b"lambda$arrayCtor$0", b"(I)[I");
+        let mut scan = ArrayHelperUseScan::default();
+        scan.direct_calls.push(RawMethodCall {
+            bci: 4,
+            opcode: 0xb8,
+            interface: false,
+            target: helper.clone(),
+        });
+        assert!(array_helper_has_direct_use(
+            &helper,
+            std::slice::from_ref(&scan)
+        ));
+
+        scan.direct_calls.clear();
+        scan.ldc_handles.push(helper.clone());
+        assert!(array_helper_has_direct_use(
+            &helper,
+            std::slice::from_ref(&scan)
+        ));
+
+        scan.ldc_handles[0].descriptor = JvmBytes(b"(J)[I".to_vec());
+        assert!(!array_helper_has_direct_use(
+            &helper,
+            std::slice::from_ref(&scan)
+        ));
+    }
+
+    #[test]
+    fn shared_bootstrap_row_rejects_any_unprojected_invokedynamic_site() {
+        let member = lambda_id(b"make");
+        let candidate = lambda_candidate(member.clone());
+        let rows = vec![lambda_row(
+            0,
+            vec![ArrayBootstrapArgument::Other, lambda_method_handle(21)],
+        )];
+        let scans = vec![lambda_scan(
+            member.clone(),
+            rows,
+            vec![(4, 17, 0), (9, 18, 0)],
+        )];
+        assert!(
+            lambda_helper_census_refusal(&[candidate], &scans, &mut census_budget())
+                .unwrap()
+                .unwrap()
+                .contains("unprojected invokedynamic")
+        );
+    }
+
+    #[test]
+    fn nested_dynamic_bootstrap_with_helper_in_non_implementation_argument_is_rejected() {
+        let member = lambda_id(b"make");
+        let candidate = lambda_candidate(member.clone());
+        let rows = vec![
+            lambda_row(
+                0,
+                vec![
+                    ArrayBootstrapArgument::Other,
+                    lambda_method_handle(21),
+                    ArrayBootstrapArgument::Dynamic { bootstrap_index: 1 },
+                ],
+            ),
+            lambda_row(1, vec![lambda_method_handle(21)]),
+        ];
+        let scans = vec![lambda_scan(member, rows, vec![(4, 17, 0)])];
+        assert!(
+            lambda_helper_census_refusal(&[candidate], &scans, &mut census_budget())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn direct_helper_invocation_and_incomplete_scan_both_refuse() {
+        let member = lambda_id(b"make");
+        let candidate = lambda_candidate(member.clone());
+        let rows = vec![lambda_row(
+            0,
+            vec![ArrayBootstrapArgument::Other, lambda_method_handle(21)],
+        )];
+        let mut direct_scan = lambda_scan(member.clone(), rows.clone(), vec![(4, 17, 0)]);
+        direct_scan.direct_calls.push(RawMethodCall {
+            bci: 4,
+            opcode: 0xb8,
+            interface: false,
+            target: lambda_target(),
+        });
+        assert!(
+            lambda_helper_census_refusal(
+                std::slice::from_ref(&candidate),
+                std::slice::from_ref(&direct_scan),
+                &mut census_budget()
+            )
+            .unwrap()
+            .unwrap()
+            .contains("direct invocation")
+        );
+
+        let mut incomplete = lambda_scan(member, rows, vec![(4, 17, 0)]);
+        incomplete.direct_calls.clear();
+        incomplete.complete = false;
+        assert!(
+            lambda_helper_census_refusal(&[candidate], &[incomplete], &mut census_budget())
+                .unwrap()
+                .unwrap()
+                .contains("incomplete")
+        );
+    }
+
+    #[test]
+    fn constant_dynamic_reuse_of_an_owned_lambda_row_refuses_projection() {
+        let member = lambda_id(b"make");
+        let candidate = lambda_candidate(member.clone());
+        let rows = vec![lambda_row(
+            0,
+            vec![ArrayBootstrapArgument::Other, lambda_method_handle(21)],
+        )];
+        let mut scan = lambda_scan(member, rows, vec![(4, 17, 0)]);
+        scan.dynamic_bootstrap_indices.push(0);
+        assert!(
+            lambda_helper_census_refusal(&[candidate], &[scan], &mut census_budget())
+                .unwrap()
+                .unwrap()
+                .contains("CONSTANT_Dynamic")
+        );
+    }
+
+    #[test]
+    fn nested_dynamic_back_edge_to_earlier_owned_row_refuses_independent_of_queue_order() {
+        let member = lambda_id(b"make");
+        let candidate = lambda_candidate(member.clone());
+        let rows = vec![
+            lambda_row(
+                0,
+                vec![ArrayBootstrapArgument::Other, lambda_method_handle(21)],
+            ),
+            lambda_row(
+                1,
+                vec![ArrayBootstrapArgument::Dynamic { bootstrap_index: 0 }],
+            ),
+        ];
+        let mut scan = lambda_scan(member, rows, vec![(4, 17, 0)]);
+        scan.dynamic_bootstrap_indices.push(1);
+        assert!(
+            lambda_helper_census_refusal(&[candidate], &[scan], &mut census_budget())
+                .unwrap()
+                .unwrap()
+                .contains("CONSTANT_Dynamic")
+        );
+    }
+
+    #[test]
+    fn cancellation_stops_class_census_before_publication() {
+        let member = lambda_id(b"make");
+        let candidate = lambda_candidate(member.clone());
+        let rows = vec![lambda_row(
+            0,
+            vec![ArrayBootstrapArgument::Other, lambda_method_handle(21)],
+        )];
+        let scans = vec![lambda_scan(member, rows, vec![(4, 17, 0)])];
+        let mut budget = census_budget();
+        budget.cancellation_token().cancel();
+        assert!(matches!(
+            lambda_helper_census_refusal(&[candidate], &scans, &mut budget),
+            Err(jarde_reader::error::Error::Cancelled { .. })
+        ));
+    }
+
+    #[test]
+    fn staged_alias_conflict_compares_the_alias_name_not_the_declaration() {
+        let first = lambda_id(b"lambda$x$0");
+        let second = lambda_id(b"lambda$x$1");
+        let alias = "lambda$x$0$jarde";
+        let taken = [
+            (alias, &first),
+            ("    private static int lambda$x$1$jarde(int arg0)", &second),
+        ];
+        assert!(staged_companion_alias_taken(
+            taken.into_iter(),
+            &second,
+            alias
+        ));
+        assert!(!staged_companion_alias_taken(
+            taken.into_iter(),
+            &first,
+            alias
+        ));
+        assert!(!staged_companion_alias_taken(
+            [("    private static int lambda$x$1$jarde(int arg0)", &second)].into_iter(),
+            &first,
+            alias
+        ));
     }
 }

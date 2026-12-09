@@ -1084,7 +1084,8 @@ fn s67_facts_cache_four_state_parity_and_backpressure() {
         SourceMap,
     )>;
     let mut method_results: BTreeMap<&str, MethodSignature> = BTreeMap::new();
-    let mut class_results: BTreeMap<&str, Vec<(XrefItem, String, [u8; 32])>> = BTreeMap::new();
+    type ClassResultEntry = (XrefItem, String, [u8; 32]);
+    let mut class_results: BTreeMap<&str, Vec<ClassResultEntry>> = BTreeMap::new();
 
     for state in ["disabled", "cold", "warm", "evicting"] {
         let mut bm = make_budget(state);

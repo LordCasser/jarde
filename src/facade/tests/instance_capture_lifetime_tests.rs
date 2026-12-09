@@ -114,10 +114,10 @@ pub(super) fn after_ir(analysis: &jarde_jvm::method_ir::MethodIrAnalysis, budget
 }
 pub(super) fn point(stage: &str) {
     OBSERVED.with(|x| {
-        if let Some(o) = x.borrow_mut().as_mut() {
-            if o.definition.is_some() {
-                o.snapshots.push(snapshot(stage));
-            }
+        if let Some(o) = x.borrow_mut().as_mut()
+            && o.definition.is_some()
+        {
+            o.snapshots.push(snapshot(stage));
         }
     });
 }

@@ -7,14 +7,7 @@ const LOOP5_NO_DEBUG: &[u8] = include_bytes!(
     "../../../../tests/fixtures/recover-named-catch-loop-return-tails/original/no-debug/classes/jadx/tests/integration/loops/TestBreakInLoop5$TestCls.class",
 );
 
-fn loop5_frozen_parts(
-    canonical: &CanonicalCfg,
-    view: &NormalFlowView,
-    ssa: &SsaTable,
-    operations: &Operations,
-    code: &MethodCodeFacts,
-    budget: &mut Budget,
-) -> (
+type Loop5FrozenParts = (
     CanonicalBlockId,
     crate::guard::Catches,
     Vec<CanonicalBlockId>,
@@ -22,7 +15,17 @@ fn loop5_frozen_parts(
     CanonicalBlockId,
     Vec<CanonicalBlockId>,
     BTreeSet<usize>,
-) {
+);
+
+fn loop5_frozen_parts(
+    canonical: &CanonicalCfg,
+    view: &NormalFlowView,
+    ssa: &SsaTable,
+    operations: &Operations,
+    code: &MethodCodeFacts,
+    pool: &[CpEntryFacts],
+    budget: &mut Budget,
+) -> Loop5FrozenParts {
     let start = canonical
         .blocks()
         .iter()
@@ -35,6 +38,7 @@ fn loop5_frozen_parts(
         view,
         ssa,
         operations,
+        pool,
         &code.exception_handlers,
         None,
         None,
@@ -77,21 +81,37 @@ fn loop5_frozen_parts(
     (start, shape, prefix, loop_blocks, tail, owners, visited)
 }
 
+struct Loop5ReturnTailCase<'a> {
+    start: &'a CanonicalBlockId,
+    shape: &'a crate::guard::Catches,
+    prefix: &'a [CanonicalBlockId],
+    loop_blocks: &'a [CanonicalBlockId],
+    tail: &'a CanonicalBlockId,
+    owners: &'a [CanonicalBlockId],
+    visited: &'a BTreeSet<usize>,
+}
+
 fn run_loop5_return_tail_certificate(
-    canonical: &CanonicalCfg,
-    view: &NormalFlowView,
-    ssa: &SsaTable,
-    operations: &Operations,
-    code: &MethodCodeFacts,
-    start: &CanonicalBlockId,
-    shape: &crate::guard::Catches,
-    prefix: &[CanonicalBlockId],
-    loop_blocks: &[CanonicalBlockId],
-    tail: &CanonicalBlockId,
-    owners: &[CanonicalBlockId],
-    visited: &BTreeSet<usize>,
+    ir: RegionIr<'_>,
+    case: &Loop5ReturnTailCase<'_>,
     budget: &mut Budget,
 ) -> Result<bool, StopReason> {
+    let RegionIr {
+        canonical,
+        view,
+        ssa,
+        operations,
+        code,
+    } = ir;
+    let Loop5ReturnTailCase {
+        start,
+        shape,
+        prefix,
+        loop_blocks,
+        tail,
+        owners,
+        visited,
+    } = *case;
     let chains = crate::concat::Plan::empty();
     let sites = crate::init::Sites::empty();
     let start_node = view.index_of(start).expect("try entry is mapped");
@@ -147,10 +167,12 @@ fn run_loop5_return_tail_certificate(
             .clone(),
         shape,
         &frame,
-        prefix,
-        loop_blocks,
-        owners,
-        &saved_visited,
+        TryReturnTailEvidence {
+            prefix,
+            loop_blocks,
+            owners,
+            saved_visited: &saved_visited,
+        },
     );
     assert_eq!(walker.visited, before_visited);
     assert_eq!(walker.unclosed_tail_at, before_tail);
@@ -194,15 +216,18 @@ fn loop5_return_tail_body(region: &Region) -> bool {
 }
 
 fn run_loop5_try_level(
-    canonical: &CanonicalCfg,
-    view: &NormalFlowView,
-    ssa: &SsaTable,
-    operations: &Operations,
-    code: &MethodCodeFacts,
+    ir: RegionIr<'_>,
     start: &CanonicalBlockId,
     shape: &crate::guard::Catches,
     budget: &mut Budget,
 ) -> (Result<(), StopReason>, Loop5WalkSnapshot, bool) {
+    let RegionIr {
+        canonical,
+        view,
+        ssa,
+        operations,
+        code,
+    } = ir;
     let chains = crate::concat::Plan::empty();
     let sites = crate::init::Sites::empty();
     let node = view.index_of(start).expect("Loop5 try entry is mapped");
@@ -601,14 +626,21 @@ fn loop5_named_break_body_proof_binds_one_row_and_rejects_scope_drift() {
 #[test]
 fn loop5_return_tail_certificate_accepts_the_frozen_boundary_return() {
     for class in [LOOP5_DEBUG, LOOP5_NO_DEBUG] {
-        with_frozen_method_ir(
+        with_frozen_method_pool(
             class,
             b"test",
             b"(Ljava/lang/String;)J",
-            |canonical, view, ssa, operations, code, _recovered| {
+            |canonical, view, ssa, operations, code, _, pool| {
                 let mut shape_budget = ample_budget();
-                let (start, shape, prefix, loop_blocks, tail, owners, visited) =
-                    loop5_frozen_parts(canonical, view, ssa, operations, code, &mut shape_budget);
+                let (start, shape, prefix, loop_blocks, tail, owners, visited) = loop5_frozen_parts(
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                    pool,
+                    &mut shape_budget,
+                );
                 assert_eq!(code.exception_handler_count as usize, 1);
                 assert_eq!(
                     (
@@ -663,18 +695,22 @@ fn loop5_return_tail_certificate_accepts_the_frozen_boundary_return() {
                 let mut budget = ample_budget();
                 assert!(
                     run_loop5_return_tail_certificate(
-                        canonical,
-                        view,
-                        ssa,
-                        operations,
-                        code,
-                        &start,
-                        &shape,
-                        &prefix,
-                        &loop_blocks,
-                        &tail,
-                        &owners,
-                        &visited,
+                        RegionIr {
+                            canonical,
+                            view,
+                            ssa,
+                            operations,
+                            code,
+                        },
+                        &Loop5ReturnTailCase {
+                            start: &start,
+                            shape: &shape,
+                            prefix: &prefix,
+                            loop_blocks: &loop_blocks,
+                            tail: &tail,
+                            owners: &owners,
+                            visited: &visited,
+                        },
                         &mut budget,
                     )
                     .expect("the isolated boundary proof completes")
@@ -688,14 +724,21 @@ fn loop5_return_tail_certificate_accepts_the_frozen_boundary_return() {
 fn loop5_return_tail_certificate_refuses_drift_duplicate_owners_and_stops_cleanly() {
     use jarde_reader::budget::{CancellationToken, Limits};
 
-    with_frozen_method_ir(
+    with_frozen_method_pool(
         LOOP5_DEBUG,
         b"test",
         b"(Ljava/lang/String;)J",
-        |canonical, view, ssa, operations, code, _| {
+        |canonical, view, ssa, operations, code, _, pool| {
             let mut shape_budget = ample_budget();
-            let (start, shape, prefix, loop_blocks, tail, owners, visited) =
-                loop5_frozen_parts(canonical, view, ssa, operations, code, &mut shape_budget);
+            let (start, shape, prefix, loop_blocks, tail, owners, visited) = loop5_frozen_parts(
+                canonical,
+                view,
+                ssa,
+                operations,
+                code,
+                pool,
+                &mut shape_budget,
+            );
             let refuse = |changed_code: &MethodCodeFacts,
                           changed_shape: &crate::guard::Catches,
                           changed_owners: &[CanonicalBlockId],
@@ -703,18 +746,22 @@ fn loop5_return_tail_certificate_refuses_drift_duplicate_owners_and_stops_cleanl
                 let mut budget = ample_budget();
                 assert!(
                     !run_loop5_return_tail_certificate(
-                        canonical,
-                        view,
-                        ssa,
-                        operations,
-                        changed_code,
-                        &start,
-                        changed_shape,
-                        &prefix,
-                        &loop_blocks,
-                        &tail,
-                        changed_owners,
-                        changed_visited,
+                        RegionIr {
+                            canonical,
+                            view,
+                            ssa,
+                            operations,
+                            code: changed_code,
+                        },
+                        &Loop5ReturnTailCase {
+                            start: &start,
+                            shape: changed_shape,
+                            prefix: &prefix,
+                            loop_blocks: &loop_blocks,
+                            tail: &tail,
+                            owners: changed_owners,
+                            visited: changed_visited,
+                        },
                         &mut budget,
                     )
                     .expect("mutated certificate evidence is a bounded refusal")
@@ -761,25 +808,28 @@ fn loop5_return_tail_certificate_refuses_drift_duplicate_owners_and_stops_cleanl
                 ssa,
                 operations,
                 code,
+                pool,
                 &mut baseline_shape_budget,
             );
+            let ir = RegionIr {
+                canonical,
+                view,
+                ssa,
+                operations,
+                code,
+            };
+            let case = Loop5ReturnTailCase {
+                start: &start,
+                shape: &shape,
+                prefix: &prefix,
+                loop_blocks: &loop_blocks,
+                tail: &tail,
+                owners: &owners,
+                visited: &visited,
+            };
             assert!(
-                run_loop5_return_tail_certificate(
-                    canonical,
-                    view,
-                    ssa,
-                    operations,
-                    code,
-                    &start,
-                    &shape,
-                    &prefix,
-                    &loop_blocks,
-                    &tail,
-                    &owners,
-                    &visited,
-                    &mut ample,
-                )
-                .expect("complete isolated proof")
+                run_loop5_return_tail_certificate(ir, &case, &mut ample)
+                    .expect("complete isolated proof")
             );
             let cost = ample.usage().analysis_steps;
             assert!(cost > 0);
@@ -789,21 +839,7 @@ fn loop5_return_tail_certificate_refuses_drift_duplicate_owners_and_stops_cleanl
                 ..ample_limits.clone()
             });
             assert!(matches!(
-                run_loop5_return_tail_certificate(
-                    canonical,
-                    view,
-                    ssa,
-                    operations,
-                    code,
-                    &start,
-                    &shape,
-                    &prefix,
-                    &loop_blocks,
-                    &tail,
-                    &owners,
-                    &visited,
-                    &mut short,
-                ),
+                run_loop5_return_tail_certificate(ir, &case, &mut short),
                 Err(StopReason::Budget {
                     dimension: jarde_reader::budget::BudgetDimension::AnalysisSteps,
                     ..
@@ -813,21 +849,7 @@ fn loop5_return_tail_certificate_refuses_drift_duplicate_owners_and_stops_cleanl
             token.cancel();
             let mut cancelled = Budget::with_cancellation_token(ample_limits, token);
             assert!(matches!(
-                run_loop5_return_tail_certificate(
-                    canonical,
-                    view,
-                    ssa,
-                    operations,
-                    code,
-                    &start,
-                    &shape,
-                    &prefix,
-                    &loop_blocks,
-                    &tail,
-                    &owners,
-                    &visited,
-                    &mut cancelled,
-                ),
+                run_loop5_return_tail_certificate(ir, &case, &mut cancelled),
                 Err(StopReason::Cancelled { .. })
             ));
         },
@@ -839,14 +861,22 @@ fn loop5_return_tail_certificate_refuses_drift_duplicate_owners_and_stops_cleanl
 /// tentative owners before returning to ordinary recovery.
 #[test]
 fn loop5_try_level_candidate_refusal_restores_tentative_owners() {
-    with_frozen_method_ir(
+    with_frozen_method_pool(
         LOOP5_DEBUG,
         b"test",
         b"(Ljava/lang/String;)J",
-        |canonical, view, ssa, operations, code, _| {
+        |canonical, view, ssa, operations, code, _, pool| {
             let mut shape_budget = ample_budget();
             let (start, mut shape, _prefix, _loop_blocks, tail, _owners, _visited) =
-                loop5_frozen_parts(canonical, view, ssa, operations, code, &mut shape_budget);
+                loop5_frozen_parts(
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                    pool,
+                    &mut shape_budget,
+                );
             // This deliberate non-empty join reaches the candidate's conservative return-tail
             // refusal without changing the fixture or the real reader inputs.
             shape.join = Some(tail.clone());
@@ -859,11 +889,13 @@ fn loop5_try_level_candidate_refusal_restores_tentative_owners() {
                 .expect("loop header is mapped");
             let mut budget = ample_budget();
             let (result, snapshot, published) = run_loop5_try_level(
-                canonical,
-                view,
-                ssa,
-                operations,
-                code,
+                RegionIr {
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                },
                 &start,
                 &shape,
                 &mut budget,
@@ -894,27 +926,33 @@ fn loop5_try_level_candidate_refusal_restores_tentative_owners() {
 /// return-tail candidate and restore the exact try_level checkpoint.
 #[test]
 fn loop5_try_level_late_analysis_stop_restores_candidate_checkpoint() {
-    with_frozen_method_ir(
+    with_frozen_method_pool(
         LOOP5_DEBUG,
         b"test",
         b"(Ljava/lang/String;)J",
-        |canonical, view, ssa, operations, code, _| {
+        |canonical, view, ssa, operations, code, _, pool| {
             let mut shape_budget = ample_budget();
-            let (start, shape, prefix, _loop_blocks, _tail, _owners, _visited) =
-                loop5_frozen_parts(canonical, view, ssa, operations, code, &mut shape_budget);
-            let ample = ample_budget();
-            let ample_limits = ample.limits().clone();
-            let mut full_budget = Budget::new(ample_limits.clone());
-            let (full_result, full_snapshot, full_published) = run_loop5_try_level(
+            let (start, shape, prefix, _loop_blocks, _tail, _owners, _visited) = loop5_frozen_parts(
                 canonical,
                 view,
                 ssa,
                 operations,
                 code,
-                &start,
-                &shape,
-                &mut full_budget,
+                pool,
+                &mut shape_budget,
             );
+            let ir = RegionIr {
+                canonical,
+                view,
+                ssa,
+                operations,
+                code,
+            };
+            let ample = ample_budget();
+            let ample_limits = ample.limits().clone();
+            let mut full_budget = Budget::new(ample_limits.clone());
+            let (full_result, full_snapshot, full_published) =
+                run_loop5_try_level(ir, &start, &shape, &mut full_budget);
             full_result.expect("ample try_level completes");
             assert!(
                 full_published,
@@ -935,16 +973,7 @@ fn loop5_try_level_late_analysis_stop_restores_candidate_checkpoint() {
                 let mut limits = ample_limits.clone();
                 limits.analysis_steps = mid;
                 let mut budget = Budget::new(limits);
-                let (_, snapshot, _) = run_loop5_try_level(
-                    canonical,
-                    view,
-                    ssa,
-                    operations,
-                    code,
-                    &start,
-                    &shape,
-                    &mut budget,
-                );
+                let (_, snapshot, _) = run_loop5_try_level(ir, &start, &shape, &mut budget);
                 if snapshot.visited.contains(&loop_node) {
                     high = mid;
                 } else {
@@ -955,9 +984,8 @@ fn loop5_try_level_late_analysis_stop_restores_candidate_checkpoint() {
             let mut limits = ample_limits;
             limits.analysis_steps = low - 1;
             let mut short = Budget::new(limits);
-            let (stopped, snapshot, published) = run_loop5_try_level(
-                canonical, view, ssa, operations, code, &start, &shape, &mut short,
-            );
+            let (stopped, snapshot, published) =
+                run_loop5_try_level(ir, &start, &shape, &mut short);
             assert!(!published);
             assert!(matches!(
                 stopped,

@@ -654,12 +654,58 @@ fn same_name_lvt_sources_split_into_exact_typed_independent_names() {
     }
 }
 
+fn handler_reuse_range(text: &str) -> std::ops::Range<usize> {
+    let signature = "    public static int handlerReuse(boolean arg0) {";
+    let start = text
+        .find(signature)
+        .expect("SlotReuseBoundaries has its frozen handlerReuse signature");
+    let close = text[start..]
+        .find("\n    }\n")
+        .map(|offset| start + offset + "\n    }".len())
+        .expect("handlerReuse has the four-space class-method closing brace");
+    start..close
+}
+
+fn restore_frozen_handler_reuse_method(actual: &str, baseline: &str) -> String {
+    let actual_range = handler_reuse_range(actual);
+    let baseline_range = handler_reuse_range(baseline);
+    format!(
+        "{}{}{}",
+        &actual[..actual_range.start],
+        &baseline[baseline_range],
+        &actual[actual_range.end..]
+    )
+}
+
+fn assert_handler_reuse_presentation(report: &ClassSourceReport) {
+    let method = report
+        .methods
+        .iter()
+        .find(|method| method.item.name.raw().0 == b"handlerReuse")
+        .expect("handlerReuse remains in the class method table");
+    let ClassSourceOutcome::Recovered { report: method, .. } = &method.outcome else {
+        panic!("handlerReuse is recovered as a method body");
+    };
+    let text = &method.text;
+    assert!(
+        !text.contains("@bytecode") && !text.contains("jarde_refused_body"),
+        "handlerReuse cleanly recovers sibling try/catch block-scoped locals:\n{text}"
+    );
+    assert!(text.contains("int[] local2 = new int[]{3};"), "{text}");
+    assert!(
+        text.contains("} catch (java.lang.IllegalStateException local2) {"),
+        "{text}"
+    );
+}
+
 fn assert_negative_case(name: &str, bytes: &[u8], baseline: &str) {
     let report = recover(bytes, name, &RecoveryEvidenceRequest::all());
     if name == "SlotReuseBoundaries" {
         assert_category2_adjacent_presentation(&report);
+        assert_handler_reuse_presentation(&report);
         assert_loop_body_refusal(&report);
         let normalized = restore_frozen_category2_method(&report.text, baseline);
+        let normalized = restore_frozen_handler_reuse_method(&normalized, baseline);
         let actual_range = loop_body_range(&normalized);
         let frozen_range = loop_body_range(baseline);
         let normalized = format!(
@@ -670,7 +716,7 @@ fn assert_negative_case(name: &str, bytes: &[u8], baseline: &str) {
         );
         assert_eq!(
             normalized, baseline,
-            "{name}: every byte outside category2Adjacent and the complete dependent loop refusal stays frozen"
+            "{name}: every byte outside category2Adjacent, handlerReuse, and the complete dependent loop refusal stays frozen"
         );
         return;
     }

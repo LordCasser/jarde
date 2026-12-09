@@ -1479,13 +1479,13 @@ fn runtime_bounds_follow_physical_descriptors_until_original_checkcasts() {
         let ir = analysis.ir();
         let types = fixture.value_types(ir);
         let object = reference_node_for_header(&types, &object_header, &[]);
-        let (list_cast_bci, _) = checkcast_targets(&ir)
+        let (list_cast_bci, _) = checkcast_targets(ir)
             .into_iter()
             .find(|(_, target)| target == b"java/util/List")
             .expect("the inherited generic access keeps its original List checkcast");
-        let before_cast_index = stack_output_index_at_bci(&ir, 1);
+        let before_cast_index = stack_output_index_at_bci(ir, 1);
         assert_eq!(types.runtime_values[before_cast_index], Some(vec![object]));
-        let list_cast_index = stack_output_index_at_bci(&ir, list_cast_bci);
+        let list_cast_index = stack_output_index_at_bci(ir, list_cast_bci);
         let list_target = types
             .casts
             .iter()
@@ -1511,13 +1511,13 @@ fn runtime_bounds_follow_physical_descriptors_until_original_checkcasts() {
             .expect("the original c0List establishes the erased runtime List type")
         );
 
-        let get_bci = invokeinterface_output(&ir).0;
+        let get_bci = invokeinterface_output(ir).0;
         let get_result = generic_get_result(&types, get_bci);
-        let foo_cast_bci = checkcast_targets(&ir)
+        let foo_cast_bci = checkcast_targets(ir)
             .into_iter()
             .find_map(|(bci, target)| (target == b"identity/Foo").then_some(bci))
             .expect("the returned element keeps its original Foo checkcast");
-        let foo_cast_index = stack_output_index_at_bci(&ir, foo_cast_bci);
+        let foo_cast_index = stack_output_index_at_bci(ir, foo_cast_bci);
         assert!(
             proved_runtime_upcast(
                 &types,
@@ -3203,5 +3203,405 @@ fn constructor_witness_retention_obeys_whole_recovery_ir_budget() {
         ));
         assert!(cancelled.candidates.ast.is_none());
         assert!(cancelled.candidates.declared_ast.is_none());
+    }
+}
+
+#[test]
+fn declared_constructor_call_lowers_super_this_casts_checkcast_raw_super_and_excludes_new() {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "jarde-t4-ctor-lower-{}-{nonce}",
+        std::process::id()
+    )));
+    let src_dir = scratch.0.join("src/ctor");
+    let cls_dir = scratch.0.join("classes");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&cls_dir).unwrap();
+
+    let files: &[(&str, &str)] = &[
+        ("Num.java", "package ctor;\npublic class Num {}\n"),
+        (
+            "Dbl.java",
+            "package ctor;\npublic class Dbl extends Num {}\n",
+        ),
+        ("Comp.java", "package ctor;\npublic interface Comp<T> {}\n"),
+        (
+            "Range.java",
+            "package ctor;\npublic class Range<T> {\n    Range(T a, T b, Comp<T> c) {}\n}\n",
+        ),
+        (
+            "NumRange.java",
+            "package ctor;\npublic class NumRange<N extends Num> extends Range<N> {\n    public NumRange(N a, N b, Comp<N> c) { super(a, b, c); }\n}\n",
+        ),
+        (
+            "DblRange.java",
+            "package ctor;\npublic final class DblRange extends NumRange<Dbl> {\n    private DblRange(Dbl number1, Dbl number2) { super(number1, number2, null); }\n    public static DblRange of(Dbl a, Dbl b) { return new DblRange(a, b); }\n}\n",
+        ),
+        (
+            "OverParent.java",
+            "package ctor;\npublic class OverParent<T extends Num> {\n    protected OverParent(T x, Comp<T> c) {}\n}\n",
+        ),
+        (
+            "OverChild.java",
+            "package ctor;\npublic final class OverChild extends OverParent<Dbl> {\n    public OverChild(Dbl x) { super(x, null); }\n}\n",
+        ),
+        (
+            "ThisBox.java",
+            "package ctor;\npublic class ThisBox<T extends Num> {\n    public ThisBox(T x) { this(x, null); }\n    private ThisBox(T x, Comp<T> c) {}\n}\n",
+        ),
+        (
+            "CheckcastChild.java",
+            "package ctor;\npublic final class CheckcastChild extends NumRange<Dbl> {\n    public CheckcastChild(Object raw) { super((Dbl) raw, (Dbl) raw, null); }\n}\n",
+        ),
+        (
+            "RawChild.java",
+            "package ctor;\n@SuppressWarnings(\"rawtypes\")\npublic final class RawChild extends NumRange {\n    public RawChild(Dbl a, Dbl b) { super(a, b, null); }\n}\n",
+        ),
+    ];
+    let mut src_files = Vec::new();
+    for (name, content) in files {
+        let path = src_dir.join(name);
+        fs::write(&path, content).unwrap();
+        src_files.push(path);
+    }
+    let cc = Command::new("javac")
+        .args(["--release", "8", "-g", "-d"])
+        .arg(&cls_dir)
+        .args(&src_files)
+        .output()
+        .expect("javac runs");
+    assert!(
+        cc.status.success(),
+        "javac failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    // Compile a 2-constructor OverParent separately so OverChild's bytecode has bare `aconst_null`
+    // (as produced by ECJ or binary-compatible library evolution) while recovery sees both overloads.
+    let over_src_dir = scratch.0.join("over_src/ctor");
+    let over_cls_dir = scratch.0.join("over_classes");
+    fs::create_dir_all(&over_src_dir).unwrap();
+    fs::create_dir_all(&over_cls_dir).unwrap();
+    fs::write(over_src_dir.join("Num.java"), files[0].1).unwrap();
+    fs::write(over_src_dir.join("Comp.java"), files[2].1).unwrap();
+    fs::write(
+        over_src_dir.join("OverParent.java"),
+        "package ctor;\npublic class OverParent<T extends Num> {\n    protected OverParent(T x, Comp<T> c) {}\n    protected OverParent(T x, String s) {}\n}\n",
+    )
+    .unwrap();
+    let cc_over = Command::new("javac")
+        .args(["--release", "8", "-g", "-d"])
+        .arg(&over_cls_dir)
+        .arg(over_src_dir.join("Num.java"))
+        .arg(over_src_dir.join("Comp.java"))
+        .arg(over_src_dir.join("OverParent.java"))
+        .output()
+        .expect("javac OverParent");
+    assert!(
+        cc_over.status.success(),
+        "javac OverParent failed:\n{}",
+        String::from_utf8_lossy(&cc_over.stderr)
+    );
+    let over_parent_2ctor_bytes = fs::read(over_cls_dir.join("ctor/OverParent.class")).unwrap();
+
+    let class_names = [
+        "ctor/Num",
+        "ctor/Dbl",
+        "ctor/Comp",
+        "ctor/Range",
+        "ctor/NumRange",
+        "ctor/DblRange",
+        "ctor/OverParent",
+        "ctor/OverChild",
+        "ctor/ThisBox",
+        "ctor/CheckcastChild",
+        "ctor/RawChild",
+    ];
+    let compiled: Vec<(String, Vec<u8>)> = class_names
+        .iter()
+        .map(|name| {
+            let bytes = if *name == "ctor/OverParent" {
+                over_parent_2ctor_bytes.clone()
+            } else {
+                fs::read(cls_dir.join(format!("{name}.class"))).unwrap()
+            };
+            ((*name).to_owned(), bytes)
+        })
+        .collect();
+
+    let build_fixture = |target_name: &str| -> Fixture {
+        let target_bytes = &compiled
+            .iter()
+            .find(|(name, _)| name == target_name)
+            .unwrap()
+            .1;
+        let mut fixture = Fixture::with_child_and_base(target_bytes, BASE_BYTES, true);
+        for (name, bytes) in &compiled {
+            let snap = snapshot(bytes);
+            fixture.content.push(snap.clone());
+            fixture.environment.domains[0]
+                .roots
+                .push(LoadRoot::StandaloneClass {
+                    snapshot: snap.id().clone(),
+                });
+            fixture.environment.runtime.load_domain = fixture.environment.domains[0].clone();
+            fixture
+                .headers
+                .insert(CHILD_LOADER, name.as_bytes(), header(bytes, CHILD_LOADER));
+        }
+        fixture
+    };
+
+    let make_super_invoke = |caller: &PhysicalMethodId,
+                             bci: u32,
+                             owner: &[u8],
+                             descriptor: &[u8]|
+     -> crate::generic_source_proof::SameClassInvokeUse {
+        crate::generic_source_proof::SameClassInvokeUse {
+            caller: "<init>".to_owned(),
+            physical_caller: caller.clone(),
+            bci,
+            opcode: 0xb7,
+            owner: owner.to_vec(),
+            name: b"<init>".to_vec(),
+            descriptor: descriptor.to_vec(),
+            argument_values: Vec::new(),
+            receiver_value: None,
+            result_value: None,
+            argument_value_facts: Vec::new(),
+            receiver_value_fact: None,
+            result_value_fact: None,
+            ssa_operands_complete: false,
+            constructor_receiver: Some(
+                crate::generic_source_proof::SameClassConstructorReceiver::UninitializedThis,
+            ),
+        }
+    };
+
+    // 1. DblRange: `super(arg1, arg2, null)` + `DblRange.of` excludes `new DblRange(...)`
+    {
+        let mut fixture = build_fixture("ctor/DblRange");
+        let init_analysis = fixture.analyze("<init>", "(Lctor/Dbl;Lctor/Dbl;)V");
+        let init_ir = init_analysis.ir();
+        let types = fixture.value_types(init_ir);
+        assert_eq!(types.unique_calls.len(), 1);
+        let super_bci = types.unique_calls[0].bci;
+        let recovered =
+            fixture.recover_class_source(init_ir, Some(&types), &mut Budget::new(limits()));
+        let ast = recovered.candidates.declared_ast.as_ref().unwrap();
+        let text = crate::report::emit_class_source_method_ast(ast, 0, &mut Budget::new(limits()))
+            .unwrap();
+        assert!(
+            text.contains("super(arg1, arg2, null);"),
+            "expected clean super(arg1, arg2, null):\n{text}"
+        );
+        assert!(
+            crate::report::class_source_declared_call_consumed(
+                ast,
+                super_bci,
+                &mut Budget::new(limits()),
+            )
+            .unwrap()
+        );
+        let parent_header = fixture
+            .headers
+            .lookup(&LoaderId(CHILD_LOADER.to_owned()), b"ctor/NumRange")
+            .unwrap()
+            .clone();
+        let invoke = make_super_invoke(
+            init_ir.declaration().unwrap().identity(),
+            super_bci,
+            b"ctor/NumRange",
+            b"(Lctor/Num;Lctor/Num;Lctor/Comp;)V",
+        );
+        assert!(
+            crate::report::class_source_declared_header_consumers(
+                ast,
+                &parent_header,
+                b"ctor/DblRange",
+                b"ctor/NumRange",
+                &[invoke],
+                &mut Budget::new(limits()),
+            )
+            .unwrap()
+        );
+
+        // `DblRange.of` uses `new DblRange(a, b)` (Value::Uninitialized { bci }) -> MUST NOT bind!
+        let of_analysis = fixture.analyze("of", "(Lctor/Dbl;Lctor/Dbl;)Lctor/DblRange;");
+        let of_types = fixture.value_types(of_analysis.ir());
+        assert!(
+            of_types.members.is_empty() && of_types.unique_calls.is_empty(),
+            "new Foo(...) must NOT bind in declared_value_types: members={:?} calls={:?}",
+            of_types.members,
+            of_types.unique_calls
+        );
+    }
+
+    // 2. OverChild: overloaded null disambiguation `super(arg1, (ctor.Comp<ctor.Dbl>) null);`
+    {
+        let mut fixture = build_fixture("ctor/OverChild");
+        let analysis = fixture.analyze("<init>", "(Lctor/Dbl;)V");
+        let ir = analysis.ir();
+        let types = fixture.value_types(ir);
+        assert_eq!(types.unique_calls.len(), 1);
+        let super_bci = types.unique_calls[0].bci;
+        let recovered = fixture.recover_class_source(ir, Some(&types), &mut Budget::new(limits()));
+        let ast = recovered.candidates.declared_ast.as_ref().unwrap();
+        let text = crate::report::emit_class_source_method_ast(ast, 0, &mut Budget::new(limits()))
+            .unwrap();
+        assert!(
+            text.contains("super(arg1, (ctor.Comp<ctor.Dbl>) null);"),
+            "expected overloaded null disambiguation cast:\n{text}"
+        );
+        assert!(
+            crate::report::class_source_declared_call_consumed(
+                ast,
+                super_bci,
+                &mut Budget::new(limits()),
+            )
+            .unwrap()
+        );
+    }
+
+    // 3. ThisBox<T>: `this(arg1, null);` delegation in generic class
+    {
+        let mut fixture = build_fixture("ctor/ThisBox");
+        let analysis = fixture.analyze("<init>", "(Lctor/Num;)V");
+        let ir = analysis.ir();
+        let types = fixture.value_types(ir);
+        assert_eq!(types.unique_calls.len(), 1);
+        let this_bci = types.unique_calls[0].bci;
+        let recovered = fixture.recover_class_source(ir, Some(&types), &mut Budget::new(limits()));
+        let ast = recovered.candidates.declared_ast.as_ref().unwrap();
+        let text = crate::report::emit_class_source_method_ast(ast, 0, &mut Budget::new(limits()))
+            .unwrap();
+        assert!(
+            text.contains("this(arg1, null);"),
+            "expected generic this(arg1, null):\n{text}"
+        );
+        assert!(
+            crate::report::class_source_declared_call_consumed(
+                ast,
+                this_bci,
+                &mut Budget::new(limits()),
+            )
+            .unwrap()
+        );
+        let parent_header = fixture
+            .headers
+            .lookup(&LoaderId(BOOT_LOADER.to_owned()), b"java/lang/Object")
+            .unwrap()
+            .clone();
+        let invoke = make_super_invoke(
+            ir.declaration().unwrap().identity(),
+            this_bci,
+            b"ctor/ThisBox",
+            b"(Lctor/Num;Lctor/Comp;)V",
+        );
+        assert!(
+            crate::report::class_source_declared_header_consumers(
+                ast,
+                &parent_header,
+                b"ctor/ThisBox",
+                b"java/lang/Object",
+                &[invoke],
+                &mut Budget::new(limits()),
+            )
+            .unwrap()
+        );
+    }
+
+    // 4. CheckcastChild: physical `checkcast` downcast MUST be preserved!
+    {
+        let mut fixture = build_fixture("ctor/CheckcastChild");
+        let analysis = fixture.analyze("<init>", "(Ljava/lang/Object;)V");
+        let ir = analysis.ir();
+        let types = fixture.value_types(ir);
+        assert_eq!(types.unique_calls.len(), 1);
+        let recovered = fixture.recover_class_source(ir, Some(&types), &mut Budget::new(limits()));
+        let ast = recovered.candidates.declared_ast.as_ref().unwrap();
+        let text = crate::report::emit_class_source_method_ast(ast, 0, &mut Budget::new(limits()))
+            .unwrap();
+        assert!(
+            text.contains("super((ctor.Dbl) arg1, (ctor.Dbl) arg1, null);"),
+            "physical checkcast downcast must never be dropped:\n{text}"
+        );
+        assert!(
+            !text.contains("(ctor.Num)"),
+            "erased superclass cast must not be inserted:\n{text}"
+        );
+    }
+
+    // 5. RawChild: raw superclass retains raw erased casts!
+    {
+        let mut fixture = build_fixture("ctor/RawChild");
+        let analysis = fixture.analyze("<init>", "(Lctor/Dbl;Lctor/Dbl;)V");
+        let ir = analysis.ir();
+        let types = fixture.value_types(ir);
+        let super_bci = types.unique_calls[0].bci;
+        let declaration = ir.declaration().unwrap();
+        let facts = crate::RecoveryFacts::new(
+            crate::MethodFacts::from_raw(
+                declaration.name().clone(),
+                declaration.descriptor().clone(),
+                declaration.parameter_slots(),
+            )
+            .with_access_flags(declaration.access_flags())
+            .with_declaring_class(crate::DeclaringClass::new(
+                "ctor/RawChild".to_owned(),
+                declaration.class_access_flags(),
+            )),
+        );
+        let relations = [crate::report::ReferenceRelationInput {
+            bci: super_bci,
+            source: "ctor.Dbl".to_owned(),
+            target: "ctor.Num".to_owned(),
+            relation: crate::report::ReferenceRelation::SelectedHeaders,
+        }];
+        let request = crate::RecoveryRequest::new(
+            ir,
+            &facts,
+            crate::pass::JAVA_8,
+            fixture.environment.runtime.profile.clone(),
+        )
+        .with_declared_types(&types)
+        .with_reference_relations(&relations);
+        let recovered = crate::report::recover_for_class_source(
+            &request,
+            &mut Budget::new(limits()),
+            crate::report::ClassSourceOptions::default(),
+            None,
+        );
+        let ast = recovered.candidates.declared_ast.as_ref().unwrap();
+        let text = crate::report::emit_class_source_method_ast(ast, 0, &mut Budget::new(limits()))
+            .unwrap();
+        assert!(
+            text.contains("super((ctor.Num) arg1, (ctor.Num) arg2, (ctor.Comp) null);"),
+            "raw superclass must retain erased casts:\n{text}"
+        );
+        // Raw superclass did NOT enter declared_constructor_call, so declared_call stays false.
+        assert!(
+            !crate::report::class_source_declared_call_consumed(
+                ast,
+                super_bci,
+                &mut Budget::new(limits()),
+            )
+            .unwrap()
+        );
     }
 }

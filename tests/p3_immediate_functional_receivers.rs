@@ -2,7 +2,9 @@
 //! receivers and the already-typed local control through the public class-source entry point.
 
 use jarde::*;
+use rawzip::{CompressionMethod, ZipArchiveWriter, path::EntryPath};
 use std::fs;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::slice;
@@ -143,6 +145,10 @@ fn method_handle_kind_offset(bytes: &[u8], target_name: &str) -> usize {
 }
 
 fn lambda_helper_name(bytes: &[u8], source_method: &str) -> String {
+    lambda_helper_declaration(bytes, source_method).0
+}
+
+fn lambda_helper_declaration(bytes: &[u8], source_method: &str) -> (String, String) {
     let (pool, mut cursor) = test_constant_pool(bytes);
     cursor += 6;
     let interface_count = usize::from(u16_at(bytes, cursor));
@@ -166,8 +172,12 @@ fn lambda_helper_name(bytes: &[u8], source_method: &str) -> String {
         let attributes = usize::from(u16_at(bytes, cursor + 6));
         let name = cp_utf8(&pool, name_index);
         if name.starts_with(&prefix) {
+            assert_ne!(u16_at(bytes, cursor) & 0x1000, 0, "the helper is synthetic");
+            let descriptor = cp_utf8(&pool, u16_at(bytes, cursor + 4));
             assert!(
-                helper.replace(name.to_owned()).is_none(),
+                helper
+                    .replace((name.to_owned(), descriptor.to_owned()))
+                    .is_none(),
                 "{source_method} has more than one lambda helper in the fixture"
             );
         }
@@ -308,6 +318,56 @@ fn class_source(
         ),
         OperationOutcome::Incomplete(candidates) => panic!(
             "the bounded fixture request completes, got {} candidates",
+            candidates.candidates.len()
+        ),
+    }
+}
+
+/// The same `.class` bytes as the only stored entry of one plain JAR.
+///
+/// Expression-companion omission needs `PlainJar`'s single ordinary archive root. A
+/// `SingleClass` snapshot is an open domain and cannot prove that closure.
+fn open_plain_jar(class: &str, bytes: &[u8]) -> ArtifactSnapshot {
+    let name = format!("{class}.class");
+    let mut output = Cursor::new(Vec::new());
+    {
+        let mut archive = ZipArchiveWriter::new(&mut output);
+        let (mut entry, config) = archive
+            .new_file(EntryPath::verbatim(name.into_bytes()))
+            .compression_method(CompressionMethod::new(0))
+            .start()
+            .expect("the single class entry starts");
+        let mut writer = config.wrap(&mut entry);
+        writer
+            .write_all(bytes)
+            .expect("the class bytes are stored unchanged");
+        let (_, descriptor) = writer.finish().expect("the class entry closes");
+        entry.finish(descriptor).expect("the class entry finishes");
+        archive.finish().expect("the single-class jar finishes");
+    }
+    Engine::new()
+        .open(ArtifactInput::bytes(output.into_inner()), &mut budget())
+        .expect("the single-class plain jar opens")
+}
+
+fn closed_class_source(
+    snapshot: &ArtifactSnapshot,
+    class: &str,
+    evidence: &RecoveryEvidenceRequest,
+) -> ClassSourceReport {
+    let mut request = request(snapshot, class);
+    request.environment.policy = EnvironmentPolicy::PlainJar;
+    match Engine::new()
+        .class_source_with_evidence(slice::from_ref(snapshot), &request, evidence, &mut budget())
+        .expect("the fixture's closed-jar class-source request is valid")
+    {
+        OperationOutcome::Performed(report) => report,
+        OperationOutcome::Ambiguous(candidates) => panic!(
+            "one plain-jar class selects exactly once, got {} candidates",
+            candidates.candidates.len()
+        ),
+        OperationOutcome::Incomplete(candidates) => panic!(
+            "the bounded closed-jar request completes, got {} candidates",
             candidates.candidates.len()
         ),
     }
@@ -817,6 +877,1744 @@ fn array_constructor_projection_budget_stop_keeps_method_and_helper_together() {
     assert!(array_ctor.text.contains("lambda$arrayCtor$0"));
 }
 
+/// [`open_plain_jar`] with the SAM interface stored beside the subject: the closed-jar omission
+/// proof needs every class the subject's pool names to be present in the same archive.
+fn open_plain_jar_pair(
+    class: &str,
+    subject: &[u8],
+    sam: &str,
+    sam_bytes: &[u8],
+) -> ArtifactSnapshot {
+    plain_jar_classes(&[(class, subject), (sam, sam_bytes)])
+}
+
+fn plain_jar_classes(classes: &[(&str, &[u8])]) -> ArtifactSnapshot {
+    let mut output = Cursor::new(Vec::new());
+    {
+        let mut archive = ZipArchiveWriter::new(&mut output);
+        for (name, bytes) in classes {
+            let (mut entry, config) = archive
+                .new_file(EntryPath::verbatim(format!("{name}.class").into_bytes()))
+                .compression_method(CompressionMethod::new(0))
+                .start()
+                .expect("the class entry starts");
+            let mut writer = config.wrap(&mut entry);
+            writer
+                .write_all(bytes)
+                .expect("the class bytes are stored unchanged");
+            let (_, descriptor) = writer.finish().expect("the class entry closes");
+            entry.finish(descriptor).expect("the class entry finishes");
+        }
+        archive.finish().expect("the two-class jar finishes");
+    }
+    Engine::new()
+        .open(ArtifactInput::bytes(output.into_inner()), &mut budget())
+        .expect("the two-class plain jar opens")
+}
+
+/// One boxed array-maker class whose method shares one javac lambda helper between the direct
+/// returns of its two `if/else` arms: javac names the helper after the method.
+fn compile_shared_array_helper(
+    directory: &Path,
+    class: &str,
+    method: &str,
+    choose_body: &str,
+    sam: &str,
+    element: &str,
+) -> (Vec<u8>, Vec<u8>) {
+    fs::write(
+        directory.join(format!("{sam}.java")),
+        format!("public interface {sam} {{ {element}[] make(Integer n); }}\n"),
+    )
+    .unwrap();
+    fs::write(
+        directory.join(format!("{class}.java")),
+        format!(
+            "public class {class} {{\n  public static {sam} {method}(boolean f) {{ {choose_body} }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    let compile = Command::new("javac")
+        .args(["--release", "8", "-g:none", "-d"])
+        .arg(directory)
+        .arg(directory.join(format!("{sam}.java")))
+        .arg(directory.join(format!("{class}.java")))
+        .output()
+        .expect("JDK javac is available for the shared array-helper fixture");
+    assert!(
+        compile.status.success(),
+        "javac rejected {class}:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    (
+        fs::read(directory.join(format!("{class}.class"))).unwrap(),
+        fs::read(directory.join(format!("{sam}.class"))).unwrap(),
+    )
+}
+
+#[test]
+fn two_branch_direct_returns_of_one_shared_array_helper_project_in_one_emission() {
+    let scratch = Scratch::new();
+    let runner = |class: &str, method: &str, sam: &str| {
+        format!(
+            "public class Runner {{ public static void main(String[] args) throws Exception {{\n\
+             \x20 {sam} t = ({sam}) Class.forName(\"{class}\").getMethod(\"{method}\", boolean.class).invoke(null, true);\n\
+             \x20 {sam} f = ({sam}) Class.forName(\"{class}\").getMethod(\"{method}\", boolean.class).invoke(null, false);\n\
+             \x20 System.out.println(t.make(3).length + \" \" + f.make(5).length);\n\
+             \x20 for ({sam} m : new {sam}[] {{t, f}}) {{\n\
+             \x20   try {{ m.make(null); throw new AssertionError(\"null\"); }} catch (NullPointerException e) {{ System.out.println(\"NPE\"); }}\n\
+             \x20   try {{ m.make(-1); throw new AssertionError(\"negative\"); }} catch (NegativeArraySizeException e) {{ System.out.println(\"NASE\"); }}\n\
+             \x20 }}\n\
+             }}}}\n"
+        )
+    };
+    // A renamed class/method/parameter, a longer condition (both sites shift by one BCI) and a
+    // different element type with swapped arms are all the same structural proof; no site is
+    // chosen by its order in the candidate list.
+    // (class, method, javac condition, recovered condition, SAM, javac element, recovered array
+    // type, physical site BCIs)
+    for (class, method, condition, spelled, sam, element, array_type, bcis) in [
+        (
+            "BoxedMulti",
+            "choose",
+            "f",
+            "arg0",
+            "ArrayMaker",
+            "int",
+            "int",
+            [4, 10],
+        ),
+        (
+            "RenamedPicker",
+            "pick",
+            "f == f",
+            "arg0 == arg0",
+            "ArrayMaker",
+            "int",
+            "int",
+            [5, 11],
+        ),
+        (
+            "SwappedArms",
+            "select",
+            "!f",
+            "!arg0",
+            "WordMaker",
+            "String",
+            "java.lang.String",
+            [4, 10],
+        ),
+    ] {
+        let original = scratch.child(&format!("{class}-original"));
+        let (bytes, maker) = compile_shared_array_helper(
+            &original,
+            class,
+            method,
+            &format!("if ({condition}) return {element}[]::new; else return {element}[]::new;"),
+            sam,
+            element,
+        );
+        let helper = lambda_helper_name(&bytes, method);
+        // An open scope keeps the physical helper beside both ordinary lambdas.
+        let open_scope = class_source(&open(&bytes), class, &RecoveryEvidenceRequest::all());
+        assert!(
+            !open_scope.text.contains("::new") && open_scope.text.contains(&helper),
+            "an open scope keeps the physical helper:\n{}",
+            open_scope.text
+        );
+        let snapshot = open_plain_jar_pair(class, &bytes, sam, &maker);
+        let recovered = closed_class_source(&snapshot, class, &RecoveryEvidenceRequest::all());
+        assert!(
+            recovered
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.severity != model::DiagnosticSeverity::Error),
+            "{class}: {:?}",
+            recovered.diagnostics
+        );
+        // The method report keeps the physical member and the ordinary lambda text, and its two
+        // lambda records share one constant-pool entry and one bootstrap row: only the BCIs
+        // differ, so the pool alone cannot tell the sites apart.
+        let choose = body(&recovered, method);
+        assert!(
+            !choose.text.contains("::new") && choose.text.contains(&helper),
+            "the method report keeps the ordinary lambda text:\n{}",
+            choose.text
+        );
+        let mut sites: Vec<(u32, u16, u16)> = choose
+            .lambdas
+            .iter()
+            .map(|lambda| (lambda.use_site, lambda.site_cp, lambda.bootstrap_index))
+            .collect();
+        sites.sort();
+        assert_eq!(sites.len(), 2, "{class}: {:?}", choose.lambdas);
+        assert_ne!(
+            sites[0].0, sites[1].0,
+            "{class}: the two sites have different BCIs"
+        );
+        assert_eq!(
+            sites[0].1, sites[1].1,
+            "{class}: one shared constant-pool entry"
+        );
+        assert_eq!(sites[0].2, sites[1].2, "{class}: one shared bootstrap row");
+        assert_eq!(
+            sites.iter().map(|site| site.0).collect::<Vec<_>>(),
+            bcis.to_vec(),
+            "{class}: the sites are anchored at their own physical BCIs"
+        );
+        assert!(
+            recovered.text.contains(&format!(
+                "projected 2 array-constructor site(s) at {:?} from exact helper",
+                sites.iter().map(|site| site.0).collect::<Vec<_>>()
+            )) && recovered.text.contains("omitted physical helper"),
+            "{class}:\n{}",
+            recovered.text
+        );
+        let plain = recovered
+            .text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Only the two expressions change: the condition, the branch and both returns stay.
+        assert!(
+            plain.contains(&format!(
+                "if ({spelled}) {{\n            return {array_type}[]::new;\n        }} else {{\n            return {array_type}[]::new;\n        }}\n    }}\n}}"
+            )),
+            "{class}: only the two expressions change:\n{plain}"
+        );
+        assert_eq!(plain.matches("::new").count(), 2, "{class}:\n{plain}");
+        assert!(
+            !plain.contains(&helper) && !plain.contains("->"),
+            "the helper and both lambda calls leave the class source:\n{plain}"
+        );
+        assert!(
+            recovered
+                .methods
+                .iter()
+                .any(|member| member.item.name.raw().0 == helper.as_bytes()
+                    && member.text.contains(&helper)),
+            "{class}: the physical helper stays in the method report:\n{}",
+            recovered.text
+        );
+
+        // Both executions: the original bytecode and the complete recovered text, recompiled as
+        // Java 8 exactly as written (markers are comments).
+        let original_run = scratch.child(&format!("{class}-run-original"));
+        for file in [format!("{class}.class"), format!("{sam}.class")] {
+            fs::copy(original.join(&file), original_run.join(&file)).unwrap();
+        }
+        fs::write(original_run.join("Runner.java"), runner(class, method, sam)).unwrap();
+        let expected = compile_and_run(&original_run, "Runner");
+        assert_eq!(expected, "3 5\nNPE\nNASE\nNPE\nNASE\n", "{class} original");
+        let emitted = scratch.child(&format!("{class}-emitted"));
+        fs::write(emitted.join(format!("{class}.java")), &recovered.text).unwrap();
+        fs::copy(
+            original.join(format!("{sam}.java")),
+            emitted.join(format!("{sam}.java")),
+        )
+        .unwrap();
+        fs::write(emitted.join("Runner.java"), runner(class, method, sam)).unwrap();
+        let compile = Command::new("javac")
+            .args(["--release", "8", "-g:none", "-d"])
+            .arg(&emitted)
+            .arg(emitted.join(format!("{class}.java")))
+            .arg(emitted.join(format!("{sam}.java")))
+            .arg(emitted.join("Runner.java"))
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "{class}: javac rejected the recovered text:\n{}\n{}",
+            recovered.text,
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let run = Command::new("java")
+            .args(["-Xverify:all", "-classpath"])
+            .arg(&emitted)
+            .arg("Runner")
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{class}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            expected,
+            "{class} recovered"
+        );
+    }
+}
+
+/// A third site, an arm that is not one direct return, or a site inside a nested call keeps
+/// the whole group: no site is projected and the helper stays a declared method. The direct
+/// `invokestatic`/`ldc` census refusal is covered by the library's use-census tests.
+#[test]
+fn a_shared_array_helper_group_with_one_unprojectable_site_keeps_every_site_and_the_helper() {
+    let scratch = Scratch::new();
+    for (label, class, choose) in [
+        (
+            "three sites",
+            "ChainThree",
+            "if (f) return int[]::new; else if (!f) return int[]::new; else return int[]::new;",
+        ),
+        (
+            "assignment arm",
+            "AssignArm",
+            "if (f) return int[]::new; else { ArrayMaker g = int[]::new; return g; }",
+        ),
+        (
+            "nested expression",
+            "NestedArm",
+            "if (f) return int[]::new; else return identity(int[]::new);",
+        ),
+    ] {
+        let original = scratch.child(class);
+        fs::write(
+            original.join(format!("{class}.java")),
+            format!(
+                "public class {class} {{\n  static ArrayMaker identity(ArrayMaker m) {{ return m; }}\n  public static ArrayMaker choose(boolean f) {{ {choose} }}\n}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            original.join("ArrayMaker.java"),
+            "public interface ArrayMaker { int[] make(Integer n); }\n",
+        )
+        .unwrap();
+        let compile = Command::new("javac")
+            .args(["--release", "8", "-g:none", "-d"])
+            .arg(&original)
+            .arg(original.join(format!("{class}.java")))
+            .arg(original.join("ArrayMaker.java"))
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let bytes = fs::read(original.join(format!("{class}.class"))).unwrap();
+        let maker = fs::read(original.join("ArrayMaker.class")).unwrap();
+        let helper = lambda_helper_name(&bytes, "choose");
+        let snapshot = open_plain_jar_pair(class, &bytes, "ArrayMaker", &maker);
+        let recovered = closed_class_source(&snapshot, class, &RecoveryEvidenceRequest::all());
+        assert!(
+            !recovered.text.contains("::new")
+                && !recovered.text.contains("omitted physical helper")
+                && !recovered.text.contains("array-constructor site"),
+            "{label}: one unprojectable site must keep the whole group:\n{}",
+            recovered.text
+        );
+        let declared = format!("static int[] {helper}(");
+        assert!(
+            recovered
+                .text
+                .lines()
+                .any(|line| !line.trim_start().starts_with("//") && line.contains(&declared)),
+            "{label}: the helper stays a declared method:\n{}",
+            recovered.text
+        );
+        let choose = body(&recovered, "choose");
+        assert!(
+            choose.text.matches(&helper).count() >= 2,
+            "{label}: every lambda call stays:\n{}",
+            choose.text
+        );
+    }
+}
+
+#[test]
+fn two_site_array_constructor_projection_budget_stop_keeps_both_sites_and_the_helper() {
+    let scratch = Scratch::new();
+    let original = scratch.child("array-maker-budget-original");
+    let (bytes, maker) = compile_shared_array_helper(
+        &original,
+        "BoxedMulti",
+        "choose",
+        "if (f) return int[]::new; else return int[]::new;",
+        "ArrayMaker",
+        "int",
+    );
+    let snapshot = open_plain_jar_pair("BoxedMulti", &bytes, "ArrayMaker", &maker);
+    let complete = closed_class_source(&snapshot, "BoxedMulti", &RecoveryEvidenceRequest::all());
+    assert!(complete.text.contains("int[]::new"), "{}", complete.text);
+    // The first IrItems cut that refuses the projection must refuse it whole: no arm is
+    // rewritten, no marker is written and the helper stays declared.
+    let mut stopped = None;
+    for cut in 1..=complete.usage.ir_items {
+        let mut limits = complete.limits.clone();
+        limits.ir_items = complete.usage.ir_items.saturating_sub(cut);
+        let mut request = request(&snapshot, "BoxedMulti");
+        request.environment.policy = EnvironmentPolicy::PlainJar;
+        let OperationOutcome::Performed(report) = Engine::new()
+            .class_source_with_evidence(
+                slice::from_ref(&snapshot),
+                &request,
+                &RecoveryEvidenceRequest::all(),
+                &mut Budget::new(limits),
+            )
+            .unwrap()
+        else {
+            panic!("the stopped request keeps its report");
+        };
+        if !report.text.contains("::new") {
+            stopped = Some(report);
+            break;
+        }
+    }
+    let report = stopped.expect("some IrItems cut stops the projection");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "budget_exceeded_ir_items"),
+        "the refusal is the IrItems stop: {:?}",
+        report.diagnostics
+    );
+    assert!(
+        !report.text.contains("array-constructor site")
+            && !report.text.contains("omitted physical helper"),
+        "{}",
+        report.text
+    );
+    let choose = body(&report, "choose");
+    assert!(
+        choose.text.matches("lambda$choose$0").count() == 2 && choose.text.contains("} else {"),
+        "{}",
+        choose.text
+    );
+}
+/// One Java 8 compile leg: the default `javac --release 8`, or a native JDK 8 under `home`.
+struct Jdk8 {
+    label: &'static str,
+    home: Option<PathBuf>,
+}
+
+impl Jdk8 {
+    fn modern() -> Self {
+        Self {
+            label: "modern",
+            home: None,
+        }
+    }
+
+    /// An explicitly configured JDK 8, or macOS's standard discovery when available.
+    fn native() -> Option<Self> {
+        let home = if let Some(home) = std::env::var_os("JAVA8_HOME") {
+            let home = PathBuf::from(home);
+            assert!(
+                home.join("bin/javac").is_file() && home.join("bin/java").is_file(),
+                "JAVA8_HOME must name a JDK 8 with bin/javac and bin/java: {}",
+                home.display()
+            );
+            home
+        } else {
+            let output = Command::new("/usr/libexec/java_home")
+                .args(["-v", "1.8"])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            PathBuf::from(String::from_utf8(output.stdout).ok()?.trim())
+        };
+        assert!(
+            home.join("bin/javac").is_file() && home.join("bin/java").is_file(),
+            "native Java 8 discovery did not return a JDK with bin/javac and bin/java: {}",
+            home.display()
+        );
+        Some(Self {
+            label: "native",
+            home: Some(home),
+        })
+    }
+
+    fn tool(&self, name: &str) -> PathBuf {
+        self.home
+            .as_ref()
+            .map_or_else(|| PathBuf::from(name), |home| home.join("bin").join(name))
+    }
+
+    fn compile(&self, directory: &Path, classpath: Option<&Path>, sources: &[PathBuf]) {
+        let mut command = Command::new(self.tool("javac"));
+        match &self.home {
+            None => command.args(["--release", "8", "-g:none", "-Xlint:-options"]),
+            Some(_) => command.args(["-g:none", "-source", "8", "-target", "8", "-Xlint:-options"]),
+        };
+        if let Some(classpath) = classpath {
+            command.arg("-classpath").arg(classpath);
+        }
+        let output = command
+            .arg("-d")
+            .arg(directory)
+            .args(sources)
+            .output()
+            .expect("a JDK 8 javac is available");
+        assert!(
+            output.status.success(),
+            "{} javac rejected {}:\n{}",
+            self.label,
+            directory.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn run(&self, classpath: &Path, main: &str) -> String {
+        let output = Command::new(self.tool("java"))
+            .args(["-Xverify:all", "-classpath"])
+            .arg(classpath)
+            .arg(main)
+            .output()
+            .expect("a JDK 8 java is available");
+        assert!(
+            output.status.success(),
+            "{} java failed {}:\n{}",
+            self.label,
+            main,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("the run's output is UTF-8")
+    }
+}
+
+/// The class source without its `//` comment lines: what javac reads.
+fn plain_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .map(str::trim)
+        .collect()
+}
+
+#[test]
+fn local_declaration_initializer_of_one_array_helper_projects_in_place_and_executes() {
+    let scratch = Scratch::new();
+    // Renamed class/method/parameter, different prints, another element type and one more
+    // statement before the declaration (the site moves from BCI 8 to 16) are the same proof.
+    // (class, method, parameter, SAM, javac element, recovered array type, statements before the
+    // declaration, statements after it, expected output, site BCI)
+    for (class, method, parameter, sam, element, array_type, before, after, expected, site) in [
+        (
+            "DirectAssignment",
+            "length",
+            "Integer",
+            "ArrayMaker",
+            "int",
+            "int",
+            &["System.out.print(\"before|\");"][..],
+            &["System.out.print(\"after|\");"][..],
+            "before|after|5\nbefore|after|java.lang.NegativeArraySizeException\nbefore|after|java.lang.NullPointerException\n",
+            8,
+        ),
+        (
+            "LocalInit",
+            "count",
+            "java.lang.Integer",
+            "TextMaker",
+            "String",
+            "java.lang.String",
+            &["System.out.print(\"enter>\");"][..],
+            &["System.out.print(\"<leave\");", "System.out.print(\"|\");"][..],
+            "enter><leave|5\nenter><leave|java.lang.NegativeArraySizeException\nenter><leave|java.lang.NullPointerException\n",
+            8,
+        ),
+        (
+            "ShiftedInit",
+            "size",
+            "Integer",
+            "ArrayMaker",
+            "int",
+            "int",
+            &["System.out.print(\"one|\");", "System.out.print(\"two|\");"][..],
+            &["System.out.print(\"three|\");"][..],
+            "one|two|three|5\none|two|three|java.lang.NegativeArraySizeException\none|two|three|java.lang.NullPointerException\n",
+            16,
+        ),
+    ] {
+        let mut legs = vec![Jdk8::modern()];
+        legs.extend(Jdk8::native());
+        assert_eq!(legs[0].label, "modern", "modern --release 8 is mandatory");
+        for jdk in &legs {
+            let label = format!("{class}/{}", jdk.label);
+            let original = scratch.child(&format!("{class}-{}-original", jdk.label));
+            let mut statements: Vec<String> = before
+                .iter()
+                .chain(after)
+                .map(|statement| format!("        {statement};\n"))
+                .collect();
+            let declaration = format!("        {sam} saved = {element}[]::new;\n");
+            statements.insert(before.len(), declaration.clone());
+            fs::write(
+                original.join(format!("{sam}.java")),
+                format!("public interface {sam} {{ {element}[] make(Integer n); }}\n"),
+            )
+            .unwrap();
+            fs::write(
+                original.join(format!("{class}.java")),
+                format!(
+                    "public class {class} {{\n    public static int {method}({parameter} size) {{\n{}\n        return saved.make(size).length;\n    }}\n}}\n",
+                    statements.concat(),
+                ),
+            )
+            .unwrap();
+            jdk.compile(
+                &original,
+                None,
+                &[
+                    original.join(format!("{sam}.java")),
+                    original.join(format!("{class}.java")),
+                ],
+            );
+            let bytes = fs::read(original.join(format!("{class}.class"))).unwrap();
+            let maker = fs::read(original.join(format!("{sam}.class"))).unwrap();
+            let (helper, helper_descriptor) = lambda_helper_declaration(&bytes, method);
+            // An open scope keeps the physical helper beside the ordinary inline lambda.
+            let open_scope = class_source(&open(&bytes), class, &RecoveryEvidenceRequest::all());
+            assert!(
+                !open_scope.text.contains("::new") && open_scope.text.contains(&helper),
+                "{label}: an open scope keeps the physical helper:\n{}",
+                open_scope.text
+            );
+            let snapshot = open_plain_jar_pair(class, &bytes, sam, &maker);
+            let recovered = closed_class_source(&snapshot, class, &RecoveryEvidenceRequest::all());
+            assert!(
+                recovered
+                    .diagnostics
+                    .iter()
+                    .all(|diagnostic| diagnostic.severity != model::DiagnosticSeverity::Error),
+                "{label}: {:?}",
+                recovered.diagnostics
+            );
+            // Only the initialiser changes: the declaration keeps its position between the
+            // surrounding effects, and the method's own `int` return is untouched.
+            let lines = plain_lines(&recovered.text);
+            let at = lines
+                .iter()
+                .position(|line| line.ends_with(&format!("= {array_type}[]::new;")))
+                .unwrap_or_else(|| {
+                    panic!("{label}: no projected declaration:\n{}", recovered.text)
+                });
+            assert_eq!(
+                lines[at],
+                format!("{sam} local1 = {array_type}[]::new;"),
+                "{label}"
+            );
+            let spelled = |statements: &[&str]| -> Vec<String> {
+                statements
+                    .iter()
+                    .map(|statement| statement.replace("System.out", "java.lang.System.out"))
+                    .collect()
+            };
+            let mut window = spelled(before);
+            window.push(lines[at].to_owned());
+            window.extend(spelled(after));
+            assert_eq!(
+                &lines[at - before.len()..=at + after.len()],
+                window.as_slice(),
+                "{label}: only the initialiser changes; every effect stays in order"
+            );
+            assert_eq!(
+                recovered.text.matches("::new").count(),
+                1,
+                "{label}: exactly one site:\n{}",
+                recovered.text
+            );
+            assert!(
+                !recovered.text.contains("->") && !recovered.text.contains(&helper),
+                "{label}: the helper and the lambda call leave the class source:\n{}",
+                recovered.text
+            );
+            assert!(
+                recovered.text.contains(&format!(
+                    "projected 1 array-constructor site(s) at [{site}] from exact helper"
+                )) && recovered.text.contains("omitted physical helper"),
+                "{label}:\n{}",
+                recovered.text
+            );
+            // The method-level report and the physical method table keep the ordinary lambda and
+            // the helper; the site's own record names the real `invokedynamic` BCI and CP entry.
+            // The assembled class text publishes no instruction-level map of its own.
+            let method_report = body(&recovered, method);
+            assert!(
+                !method_report.text.contains("::new") && method_report.text.contains(&helper),
+                "{label}: the method report keeps the ordinary lambda text:\n{}",
+                method_report.text
+            );
+            assert_eq!(method_report.lambdas.len(), 1, "{label}");
+            assert_eq!(
+                method_report.lambdas[0].use_site, site,
+                "{label}: the lambda record is anchored at the physical BCI"
+            );
+            assert!(
+                method_report.lambdas[0].site_cp > 0,
+                "{label}: the physical invokedynamic retains its decoded constant-pool index"
+            );
+            let physical = recovered
+                .methods
+                .iter()
+                .find(|member| member.item.name.raw().0 == helper.as_bytes())
+                .unwrap_or_else(|| panic!("{label}: the physical helper stays in the report"));
+            let array_descriptor = if array_type == "int" {
+                "[I".to_owned()
+            } else {
+                format!("[L{};", array_type.replace('.', "/"))
+            };
+            assert_eq!(
+                physical.item.descriptor.raw().0,
+                helper_descriptor.as_bytes(),
+                "{label}"
+            );
+            assert!(
+                matches!(
+                    helper_descriptor.strip_suffix(&array_descriptor),
+                    Some("(I)" | "(Ljava/lang/Integer;)")
+                ),
+                "{label}: {helper_descriptor} must take an int or Integer and return {array_descriptor}"
+            );
+            assert!(physical.text.contains(&helper), "{label}");
+            // The JSON report carries the assembled class text and the physical method table:
+            // the helper stays a reported member beside the projected text.
+            let json = serde_json::to_string(&recovered).unwrap();
+            assert!(
+                json.contains(&helper) && json.contains(&helper_descriptor),
+                "{label}: the JSON report keeps the physical helper"
+            );
+            // Both executions: the original bytecode and the complete recovered text, recompiled
+            // as Java 8 exactly as written (markers are comments).
+            let runner = |class: &str, method: &str| {
+                format!(
+                    "public class Runner {{ public static void main(String[] args) {{\n\
+                     \x20   for (Integer n : new Integer[]{{5, -1, null}}) {{\n\
+                     \x20       try {{ System.out.println({class}.{method}(n)); }} catch (RuntimeException failure) {{ System.out.println(failure.getClass().getName()); }}\n\
+                     \x20   }}\n\
+                     }}}}\n"
+                )
+            };
+            let original_run = scratch.child(&format!("{class}-{}-run-original", jdk.label));
+            for file in [format!("{class}.class"), format!("{sam}.class")] {
+                fs::copy(original.join(&file), original_run.join(&file)).unwrap();
+            }
+            fs::write(original_run.join("Runner.java"), runner(class, method)).unwrap();
+            jdk.compile(
+                &original_run,
+                Some(&original_run),
+                &[original_run.join("Runner.java")],
+            );
+            assert_eq!(
+                jdk.run(&original_run, "Runner"),
+                expected,
+                "{label} original"
+            );
+            let emitted = scratch.child(&format!("{class}-{}-emitted", jdk.label));
+            fs::write(emitted.join(format!("{class}.java")), &recovered.text).unwrap();
+            fs::copy(
+                original.join(format!("{sam}.java")),
+                emitted.join(format!("{sam}.java")),
+            )
+            .unwrap();
+            fs::write(emitted.join("Runner.java"), runner(class, method)).unwrap();
+            jdk.compile(
+                &emitted,
+                None,
+                &[
+                    emitted.join(format!("{class}.java")),
+                    emitted.join(format!("{sam}.java")),
+                    emitted.join("Runner.java"),
+                ],
+            );
+            assert_eq!(jdk.run(&emitted, "Runner"), expected, "{label} recovered");
+        }
+    }
+}
+
+#[test]
+fn local_declaration_array_constructor_projection_budget_stop_keeps_lambda_and_helper() {
+    let scratch = Scratch::new();
+    let jdk = Jdk8::modern();
+    let original = scratch.child("local-initializer-budget-original");
+    fs::write(
+        original.join("ArrayMaker.java"),
+        "public interface ArrayMaker { int[] make(Integer n); }\n",
+    )
+    .unwrap();
+    fs::write(
+        original.join("DirectAssignment.java"),
+        "public class DirectAssignment {\n\
+         \x20   public static int length(Integer size) {\n\
+         \x20       System.out.print(\"before|\");\n\
+         \x20       ArrayMaker saved = int[]::new;\n\
+         \x20       System.out.print(\"after|\");\n\
+         \x20       return saved.make(size).length;\n\
+         \x20   }\n\
+         }\n",
+    )
+    .unwrap();
+    jdk.compile(
+        &original,
+        None,
+        &[
+            original.join("ArrayMaker.java"),
+            original.join("DirectAssignment.java"),
+        ],
+    );
+    let bytes = fs::read(original.join("DirectAssignment.class")).unwrap();
+    let maker = fs::read(original.join("ArrayMaker.class")).unwrap();
+    let snapshot = open_plain_jar_pair("DirectAssignment", &bytes, "ArrayMaker", &maker);
+    let complete = closed_class_source(
+        &snapshot,
+        "DirectAssignment",
+        &RecoveryEvidenceRequest::all(),
+    );
+    assert!(complete.text.contains("int[]::new"), "{}", complete.text);
+    // The first IrItems cut that refuses the projection must refuse it whole: the declaration
+    // keeps the ordinary lambda, no marker is written and the helper is not omitted.
+    let mut stopped = None;
+    for cut in 1..=complete.usage.ir_items {
+        let mut limits = complete.limits.clone();
+        limits.ir_items = complete.usage.ir_items.saturating_sub(cut);
+        let mut request = request(&snapshot, "DirectAssignment");
+        request.environment.policy = EnvironmentPolicy::PlainJar;
+        let OperationOutcome::Performed(report) = Engine::new()
+            .class_source_with_evidence(
+                slice::from_ref(&snapshot),
+                &request,
+                &RecoveryEvidenceRequest::all(),
+                &mut Budget::new(limits),
+            )
+            .unwrap()
+        else {
+            panic!("the stopped request keeps its report");
+        };
+        if !report.text.contains("::new") {
+            stopped = Some(report);
+            break;
+        }
+    }
+    let report = stopped.expect("some IrItems cut stops the projection");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "budget_exceeded_ir_items"),
+        "the refusal is the IrItems stop: {:?}",
+        report.diagnostics
+    );
+    assert!(
+        !report.text.contains("array-constructor site")
+            && !report.text.contains("omitted physical helper"),
+        "{}",
+        report.text
+    );
+    let length = body(&report, "length");
+    assert!(
+        length.text.contains("lambda$length$0") && !length.text.contains("::new"),
+        "{}",
+        length.text
+    );
+}
+
+/// A later top-level write of a declared local: the site's lambda is the whole value of the
+/// assignment, the declaration before it keeps its own initialiser, and every effect stays in
+/// order. Renamed class/method/parameters, other prints and a `String[]` site are the same proof.
+#[test]
+fn later_top_level_assignment_of_one_array_helper_projects_in_place_and_executes() {
+    let scratch = Scratch::new();
+    // (class, SAM, recovered array type, statements between the declaration and the write,
+    // statements after the write, expected output per input, site BCI)
+    let subjects = [
+        (
+            "RenamedLater",
+            "ArrayMaker",
+            "int",
+            &["System.out.print(\"assign|\");"][..],
+            &["System.out.print(\"use|\");"][..],
+            "seed|assign|use|7\nseed|assign|use|0\nseed|assign|use|java.lang.NegativeArraySizeException\nseed|assign|use|java.lang.NegativeArraySizeException\nseed|assign|use|java.lang.NullPointerException\n",
+            13,
+        ),
+        (
+            "TextLater",
+            "TextMaker",
+            "java.lang.String",
+            &["System.out.print(\"three|\");"][..],
+            &["System.out.print(\"four|\");"][..],
+            "one|two|three|four|7\none|two|three|four|0\none|two|three|four|java.lang.NegativeArraySizeException\none|two|three|four|java.lang.NegativeArraySizeException\none|two|three|four|java.lang.NullPointerException\n",
+            26,
+        ),
+        // The tail call of the same class reads the written local: the write is not its argument.
+        (
+            "CallLater",
+            "ArrayMaker",
+            "int",
+            &[][..],
+            &[][..],
+            "call|7\ncall|0\ncall|java.lang.NegativeArraySizeException\ncall|java.lang.NegativeArraySizeException\ncall|java.lang.NullPointerException\n",
+            2,
+        ),
+    ];
+    for jdk in std::iter::once(Jdk8::modern()).chain(Jdk8::native()) {
+        let label = jdk.label;
+        let original = scratch.child(&format!("later-{label}-original"));
+        let maker = original.join("ArrayMaker.java");
+        fs::write(
+            &maker,
+            "public interface ArrayMaker { int[] make(Integer n); }\n",
+        )
+        .unwrap();
+        fs::write(
+            original.join("TextMaker.java"),
+            "public interface TextMaker { String[] make(Integer n); }\n",
+        )
+        .unwrap();
+        fs::write(
+            original.join("RenamedLater.java"),
+            "public class RenamedLater {\n\
+             \x20   static ArrayMaker origin(ArrayMaker maker) { System.out.print(\"seed|\"); return maker; }\n\
+             \x20   public static int tally(ArrayMaker prior, Integer count) {\n\
+             \x20       ArrayMaker kept = origin(prior);\n\
+             \x20       System.out.print(\"assign|\");\n\
+             \x20       kept = int[]::new;\n\
+             \x20       System.out.print(\"use|\");\n\
+             \x20       return kept.make(count).length;\n\
+             \x20   }\n\
+             }\n",
+        )
+        .unwrap();
+        fs::write(
+            original.join("TextLater.java"),
+            "public class TextLater {\n\
+             \x20   public static int tally(Integer count) {\n\
+             \x20       System.out.print(\"one|\");\n\
+             \x20       System.out.print(\"two|\");\n\
+             \x20       TextMaker kept = null;\n\
+             \x20       System.out.print(\"three|\");\n\
+             \x20       kept = java.lang.String[]::new;\n\
+             \x20       System.out.print(\"four|\");\n\
+             \x20       return kept.make(count).length;\n\
+             \x20   }\n\
+             }\n",
+        )
+        .unwrap();
+        fs::write(
+            original.join("CallLater.java"),
+            "public class CallLater {\n\
+             \x20   static int consume(ArrayMaker maker, Integer n) { System.out.print(\"call|\"); return maker.make(n).length; }\n\
+             \x20   public static int tally(Integer count) {\n\
+             \x20       ArrayMaker kept = null;\n\
+             \x20       kept = int[]::new;\n\
+             \x20       return consume(kept, count);\n\
+             \x20   }\n\
+             }\n",
+        )
+        .unwrap();
+        let sources = [
+            maker.clone(),
+            original.join("TextMaker.java"),
+            original.join("RenamedLater.java"),
+            original.join("TextLater.java"),
+            original.join("CallLater.java"),
+        ];
+        jdk.compile(&original, None, &sources);
+        let array_maker = fs::read(original.join("ArrayMaker.class")).unwrap();
+        let text_maker = fs::read(original.join("TextMaker.class")).unwrap();
+        for (class, sam, array_type, between, after, expected, site) in subjects {
+            let label = format!("{class}/{}", jdk.label);
+            let bytes = fs::read(original.join(format!("{class}.class"))).unwrap();
+            let (sam_bytes, companion) = if sam == "ArrayMaker" {
+                (&array_maker, "ArrayMaker")
+            } else {
+                (&text_maker, "TextMaker")
+            };
+            let (helper, helper_descriptor) = lambda_helper_declaration(&bytes, "tally");
+            // An open scope keeps the physical helper beside the ordinary inline lambda.
+            let open_scope = class_source(&open(&bytes), class, &RecoveryEvidenceRequest::all());
+            assert!(
+                !open_scope.text.contains("::new") && open_scope.text.contains(&helper),
+                "{label}: an open scope keeps the physical helper:\n{}",
+                open_scope.text
+            );
+            let snapshot = plain_jar_classes(&[(class, &bytes), (companion, sam_bytes)]);
+            let recovered = closed_class_source(&snapshot, class, &RecoveryEvidenceRequest::all());
+            let lines = plain_lines(&recovered.text);
+            // The first write and the later write stay two statements: the declaration keeps
+            // its own initialiser, the assignment alone takes the array reference, and every
+            // effect stays in order around them.
+            let at = lines
+                .iter()
+                .position(|line| line.ends_with(&format!("= {array_type}[]::new;")))
+                .unwrap_or_else(|| panic!("{label}: no projected assignment:\n{}", recovered.text));
+            let declared = lines[..at]
+                .iter()
+                .rposition(|line| line.starts_with(&format!("{sam} ")) && line.contains(" = "))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{label}: the declaration stays before the write:\n{}",
+                        recovered.text
+                    )
+                });
+            let (declared_name, _) = lines[declared]
+                .trim_start_matches(&format!("{sam} "))
+                .split_once(" = ")
+                .unwrap();
+            assert_ne!(declared, at, "{label}: the write is not the declaration");
+            assert_eq!(
+                lines[at],
+                format!("{declared_name} = {array_type}[]::new;"),
+                "{label}"
+            );
+            assert_eq!(
+                &lines[at - between.len()..at],
+                between
+                    .iter()
+                    .map(|statement| statement.replace("System.out", "java.lang.System.out"))
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                "{label}: the effects between the two writes stay in order"
+            );
+            assert_eq!(
+                &lines[at + 1..=at + after.len()],
+                after
+                    .iter()
+                    .map(|statement| statement.replace("System.out", "java.lang.System.out"))
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                "{label}: the effects after the write stay in order"
+            );
+            assert_eq!(
+                recovered.text.matches("::new").count(),
+                1,
+                "{label}:\n{}",
+                recovered.text
+            );
+            assert!(
+                !recovered.text.contains("->") && !recovered.text.contains(&helper),
+                "{label}: the helper and the lambda call leave the class source:\n{}",
+                recovered.text
+            );
+            assert!(
+                recovered.text.contains(&format!(
+                    "projected 1 array-constructor site(s) at [{site}] from exact helper"
+                )) && recovered.text.contains("omitted physical helper"),
+                "{label}:\n{}",
+                recovered.text
+            );
+            // The method-level report and the physical table keep the ordinary lambda and the
+            // helper beside the projected class text.
+            let method_report = body(&recovered, "tally");
+            assert!(
+                !method_report.text.contains("::new") && method_report.text.contains(&helper),
+                "{label}: the method report keeps the ordinary lambda text:\n{}",
+                method_report.text
+            );
+            assert_eq!(method_report.lambdas.len(), 1, "{label}");
+            assert_eq!(method_report.lambdas[0].use_site, site, "{label}");
+            assert!(method_report.lambdas[0].site_cp > 0, "{label}");
+            let array_descriptor = if array_type == "int" {
+                "[I".to_owned()
+            } else {
+                format!("[L{};", array_type.replace('.', "/"))
+            };
+            assert!(
+                matches!(
+                    helper_descriptor.strip_suffix(&array_descriptor),
+                    Some("(I)" | "(Ljava/lang/Integer;)")
+                ),
+                "{label}: {helper_descriptor}"
+            );
+            let physical = recovered
+                .methods
+                .iter()
+                .find(|member| member.item.name.raw().0 == helper.as_bytes())
+                .unwrap_or_else(|| panic!("{label}: the physical helper stays in the report"));
+            assert_eq!(
+                physical.item.descriptor.raw().0,
+                helper_descriptor.as_bytes(),
+                "{label}"
+            );
+            assert!(physical.text.contains(&helper), "{label}");
+            let json = serde_json::to_string(&recovered).unwrap();
+            assert!(
+                json.contains(&helper) && json.contains(&helper_descriptor),
+                "{label}"
+            );
+            // Both executions: the original bytecode and the complete recovered text, recompiled
+            // as Java 8 exactly as written.
+            let runner = |stale: bool| {
+                let call = if stale {
+                    format!("{class}.tally(stale, n)")
+                } else {
+                    format!("{class}.tally(n)")
+                };
+                let stale_line = "        ArrayMaker stale = ignored -> { throw new AssertionError(\"stale local\"); };\n";
+                format!(
+                    "public class Runner {{ public static void main(String[] args) {{\n\
+                     {stale_line}\x20   for (Integer n : new Integer[]{{7, 0, -1, Integer.MIN_VALUE, null}}) {{\n\
+                     \x20       try {{ System.out.println({call}); }} catch (RuntimeException failure) {{ System.out.println(failure.getClass().getName()); }}\n\
+                     \x20   }}\n\
+                     }}}}\n"
+                )
+            };
+            let original_run = scratch.child(&format!("{class}-{label}-run-original"));
+            let files = [
+                format!("{class}.class"),
+                "ArrayMaker.class".into(),
+                "TextMaker.class".into(),
+            ];
+            for file in files {
+                fs::copy(original.join(&file), original_run.join(&file)).unwrap();
+            }
+            fs::write(
+                original_run.join("Runner.java"),
+                runner(class == "RenamedLater"),
+            )
+            .unwrap();
+            jdk.compile(
+                &original_run,
+                Some(&original_run),
+                &[original_run.join("Runner.java")],
+            );
+            assert_eq!(
+                jdk.run(&original_run, "Runner"),
+                expected,
+                "{label} original"
+            );
+            let emitted = scratch.child(&format!("{class}-{label}-emitted"));
+            fs::write(emitted.join(format!("{class}.java")), &recovered.text).unwrap();
+            let mut projected = vec![emitted.join(format!("{class}.java"))];
+            fs::copy(&maker, emitted.join("ArrayMaker.java")).unwrap();
+            projected.push(emitted.join("ArrayMaker.java"));
+            if class == "TextLater" {
+                fs::copy(
+                    original.join("TextMaker.java"),
+                    emitted.join("TextMaker.java"),
+                )
+                .unwrap();
+                projected.push(emitted.join("TextMaker.java"));
+            }
+            fs::write(emitted.join("Runner.java"), runner(class == "RenamedLater")).unwrap();
+            projected.push(emitted.join("Runner.java"));
+            jdk.compile(&emitted, Some(&emitted), &projected);
+            assert_eq!(jdk.run(&emitted, "Runner"), expected, "{label} recovered");
+        }
+    }
+}
+
+/// The write binds to one physical variable: a slot an `int` held before the reference write, a
+/// parameter no statement declares, and a write inside a branch each keep the ordinary lambda.
+#[test]
+fn later_assignment_requires_one_physical_variable_with_an_initialised_declaration() {
+    let scratch = Scratch::new();
+    let jdk = Jdk8::modern();
+    let original = scratch.child("later-binding-original");
+    fs::write(
+        original.join("ArrayMaker.java"),
+        "public interface ArrayMaker { int[] make(Integer n); }\n",
+    )
+    .unwrap();
+    fs::write(
+        original.join("SlotReuse.java"),
+        "public class SlotReuse {\n\
+         \x20   public static int block(Integer count) {\n\
+         \x20       { int kept = 1; System.out.print(kept); }\n\
+         \x20       ArrayMaker kept;\n\
+         \x20       kept = int[]::new;\n\
+         \x20       return kept.make(count).length;\n\
+         \x20   }\n\
+         \x20   public static int parameter(ArrayMaker kept, Integer count) {\n\
+         \x20       kept = int[]::new;\n\
+         \x20       return kept.make(count).length;\n\
+         \x20   }\n\
+         \x20   public static int nested(Integer count) {\n\
+         \x20       ArrayMaker kept = null;\n\
+         \x20       if (count != null) { kept = int[]::new; }\n\
+         \x20       return kept.make(count).length;\n\
+         \x20   }\n\
+         }\n",
+    )
+    .unwrap();
+    jdk.compile(
+        &original,
+        None,
+        &[
+            original.join("ArrayMaker.java"),
+            original.join("SlotReuse.java"),
+        ],
+    );
+    let bytes = fs::read(original.join("SlotReuse.class")).unwrap();
+    let maker = fs::read(original.join("ArrayMaker.class")).unwrap();
+    // `block` reuses slot 1: the `int` write and the reference write are two physical variables
+    // the reuse plan splits; the lambda's write is the second one's, which no initialiser declared.
+    let javap = Command::new(jdk.tool("javap"))
+        .args(["-c", "-p"])
+        .arg(original.join("SlotReuse.class"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&javap.stdout);
+    let block = text.split("public static int block(").nth(1).unwrap();
+    assert!(
+        block.contains("istore_1") && block.contains("astore_1"),
+        "the fixture reuses slot 1:\n{text}"
+    );
+    let snapshot = plain_jar_classes(&[("SlotReuse", &bytes), ("ArrayMaker", &maker)]);
+    let recovered = closed_class_source(&snapshot, "SlotReuse", &RecoveryEvidenceRequest::all());
+    assert!(
+        !recovered.text.contains("::new") && !recovered.text.contains("array-constructor site"),
+        "{}",
+        recovered.text
+    );
+    let plain = plain_lines(&recovered.text).join("\n");
+    for method in ["block", "parameter", "nested"] {
+        let report = body(&recovered, method);
+        assert!(
+            report.text.contains(" -> ") && report.text.contains("lambda$"),
+            "`{method}` keeps its ordinary lambda:\n{}",
+            report.text
+        );
+    }
+    // Two spellings for the two variables of slot 1: the int's declaration and the lambda's
+    // assignment name different locals.
+    let block_lines: Vec<&str> = plain
+        .split("public static int block(")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .take(6)
+        .collect();
+    let declared = block_lines
+        .iter()
+        .find(|line| line.starts_with("int ") && line.contains(" = 1;"))
+        .unwrap_or_else(|| panic!("{plain}"));
+    let written = block_lines
+        .iter()
+        .find(|line| line.contains(" -> "))
+        .unwrap_or_else(|| panic!("{plain}"));
+    let int_name = declared
+        .trim_start_matches("int ")
+        .split(' ')
+        .next()
+        .unwrap();
+    assert!(
+        !written.starts_with(&format!("{int_name} = ")),
+        "the write names the reference variable, not the int:\n{plain}"
+    );
+}
+
+/// An IrItems cut inside the later-write projection refuses it whole: the assignment keeps the
+/// ordinary lambda, no marker is written and the helper is not omitted.
+#[test]
+fn later_assignment_array_constructor_projection_budget_stop_keeps_lambda_and_helper() {
+    let scratch = Scratch::new();
+    let jdk = Jdk8::modern();
+    let original = scratch.child("later-budget-original");
+    fs::write(
+        original.join("ArrayMaker.java"),
+        "public interface ArrayMaker { int[] make(Integer n); }\n",
+    )
+    .unwrap();
+    fs::write(
+        original.join("BudgetLater.java"),
+        "public class BudgetLater {\n\
+         \x20   public static int tally(Integer count) {\n\
+         \x20       System.out.print(\"before|\");\n\
+         \x20       ArrayMaker kept = null;\n\
+         \x20       kept = int[]::new;\n\
+         \x20       System.out.print(\"after|\");\n\
+         \x20       return kept.make(count).length;\n\
+         \x20   }\n\
+         }\n",
+    )
+    .unwrap();
+    jdk.compile(
+        &original,
+        None,
+        &[
+            original.join("ArrayMaker.java"),
+            original.join("BudgetLater.java"),
+        ],
+    );
+    let bytes = fs::read(original.join("BudgetLater.class")).unwrap();
+    let maker = fs::read(original.join("ArrayMaker.class")).unwrap();
+    let snapshot = plain_jar_classes(&[("BudgetLater", &bytes), ("ArrayMaker", &maker)]);
+    let complete = closed_class_source(&snapshot, "BudgetLater", &RecoveryEvidenceRequest::all());
+    assert!(complete.text.contains("int[]::new"), "{}", complete.text);
+    // The first IrItems cut that refuses the projection must refuse it whole: the assignment
+    // keeps the ordinary lambda, no marker is written and the helper is not omitted.
+    let mut request = request(&snapshot, "BudgetLater");
+    request.environment.policy = EnvironmentPolicy::PlainJar;
+    let mut stopped = None;
+    for cut in 1..=complete.usage.ir_items {
+        let mut limits = complete.limits.clone();
+        limits.ir_items = complete.usage.ir_items.saturating_sub(cut);
+        let OperationOutcome::Performed(report) = Engine::new()
+            .class_source_with_evidence(
+                slice::from_ref(&snapshot),
+                &request,
+                &RecoveryEvidenceRequest::all(),
+                &mut Budget::new(limits),
+            )
+            .unwrap()
+        else {
+            panic!("the stopped request keeps its report");
+        };
+        if !report.text.contains("::new") {
+            stopped = Some(report);
+            break;
+        }
+    }
+    let report = stopped.expect("some IrItems cut stops the projection");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "budget_exceeded_ir_items"),
+        "the refusal is the IrItems stop: {:?}",
+        report.diagnostics
+    );
+    assert!(
+        !report.text.contains("array-constructor site")
+            && !report.text.contains("omitted physical helper"),
+        "{}",
+        report.text
+    );
+    let tally = body(&report, "tally");
+    assert!(
+        tally.text.contains("lambda$tally$0") && !tally.text.contains("::new"),
+        "{}",
+        tally.text
+    );
+}
+
+/// The acceptable declaration and return-call argument share a helper with unproved consumers
+/// on modern javac. Native javac gives those sites independent physical helpers.
+#[test]
+fn shared_helper_keeps_an_acceptable_declaration_beside_unproved_consumers() {
+    let scratch = Scratch::new();
+    let mut legs = vec![Jdk8::modern()];
+    legs.extend(Jdk8::native());
+    assert_eq!(legs[0].label, "modern", "modern --release 8 is mandatory");
+    // The physical report still describes every ordinary lambda, including `nested`.
+    let consumers = [
+        ("nested", "argument of a call"),
+        ("object", "assignment to a declared `Object` local"),
+        // Acceptable on its own (2.3d.2b), and kept because the shared helper has the others.
+        ("declared", "a later write bound to its declaration"),
+        ("both", "declaration and `return` in one method"),
+        ("nestedDecl", "nested inside a declaration's initialiser"),
+        ("<clinit>", "field initialiser"),
+    ];
+    for jdk in &legs {
+        let shared = jdk.home.is_none();
+        let original = scratch.child(&format!("mixed-{}-original", jdk.label));
+        fs::write(
+            original.join("ArrayMaker.java"),
+            "public interface ArrayMaker { int[] make(Integer n); }\n",
+        )
+        .unwrap();
+        fs::write(
+            original.join("MixedProbe.java"),
+            "public class MixedProbe {\n\
+             \x20   public static int length(Integer n) {\n\
+             \x20       ArrayMaker saved = int[]::new;\n\
+             \x20       return saved.make(n).length;\n\
+             \x20   }\n\
+             \x20   public static ArrayMaker nested() { return pass(int[]::new); }\n\
+             \x20   private static ArrayMaker pass(ArrayMaker value) { return value; }\n\
+             \x20   public static Object object(boolean choose) {\n\
+             \x20       Object saved;\n\
+             \x20       if (choose) { saved = (ArrayMaker) int[]::new; } else { saved = \"word\"; }\n\
+             \x20       return saved;\n\
+             \x20   }\n\
+             \x20   public static int declared(Integer n) {\n\
+             \x20       ArrayMaker saved = null;\n\
+             \x20       saved = int[]::new;\n\
+             \x20       return saved.make(n).length;\n\
+             \x20   }\n\
+             \x20   public static ArrayMaker both(Integer n) {\n\
+             \x20       ArrayMaker saved = int[]::new;\n\
+             \x20       if (n == null) return saved;\n\
+             \x20       return int[]::new;\n\
+             \x20   }\n\
+             \x20   public static int nestedDecl(Integer n) {\n\
+             \x20       int size = pass(int[]::new).make(n).length;\n\
+             \x20       return size;\n\
+             \x20   }\n\
+             \x20   public static ArrayMaker fieldHolder = int[]::new;\n\
+             }\n",
+        )
+        .unwrap();
+        jdk.compile(
+            &original,
+            None,
+            &[
+                original.join("ArrayMaker.java"),
+                original.join("MixedProbe.java"),
+            ],
+        );
+        let bytes = fs::read(original.join("MixedProbe.class")).unwrap();
+        let maker = fs::read(original.join("ArrayMaker.class")).unwrap();
+        let (length_helper, descriptor) = lambda_helper_declaration(&bytes, "length");
+        let snapshot = open_plain_jar_pair("MixedProbe", &bytes, "ArrayMaker", &maker);
+        let recovered =
+            closed_class_source(&snapshot, "MixedProbe", &RecoveryEvidenceRequest::all());
+        let plain = plain_lines(&recovered.text).join("\n");
+        // The physical identity of `length`'s helper is reported whatever the verdict.
+        let physical = recovered
+            .methods
+            .iter()
+            .find(|member| member.item.name.raw().0 == length_helper.as_bytes())
+            .unwrap_or_else(|| panic!("{}: {length_helper} stays in the report", jdk.label));
+        assert_eq!(physical.item.descriptor.raw().0, descriptor.as_bytes());
+        let json = serde_json::to_string(&recovered).unwrap();
+        assert!(json.contains(&length_helper), "{}", jdk.label);
+        let length = body(&recovered, "length");
+        assert_eq!(length.lambdas.len(), 1, "{}", jdk.label);
+        assert_eq!(
+            length.lambdas[0].use_site, 0,
+            "{}: the site is anchored at its physical BCI",
+            jdk.label
+        );
+        assert!(
+            length.lambdas[0].site_cp > 0,
+            "{}: the decoded invokedynamic retains its constant-pool index",
+            jdk.label
+        );
+        for (method, consumer) in consumers {
+            let report = body(&recovered, method);
+            assert!(
+                report.text.contains(" -> "),
+                "{}: `{method}` ({consumer}) keeps its ordinary lambda:\n{}",
+                jdk.label,
+                report.text
+            );
+            assert!(
+                shared || !report.text.contains("lambda$length$0"),
+                "{}: `{method}` never touches `length`'s helper:\n{}",
+                jdk.label,
+                report.text
+            );
+        }
+        if shared {
+            // Every site shares `lambda$length$0`: one unproved consumer keeps the whole group,
+            // including the acceptable declaration, and the helper stays a declared method.
+            assert!(
+                !recovered.text.contains("::new")
+                    && !recovered.text.contains("omitted physical helper")
+                    && !recovered.text.contains("array-constructor site"),
+                "{}: the shared group is kept:\n{}",
+                jdk.label,
+                recovered.text
+            );
+            assert!(
+                plain.contains(&format!("int[] {length_helper}(")),
+                "{}: the helper stays declared:\n{plain}",
+                jdk.label
+            );
+            assert!(
+                length.text.contains(&length_helper),
+                "{}: the acceptable declaration keeps its lambda call:\n{}",
+                jdk.label,
+                length.text
+            );
+        } else {
+            // The two declaration sites and the direct argument of `pass` own separate helpers.
+            assert!(
+                plain.contains("ArrayMaker local1 = int[]::new;\nreturn local1"),
+                "{}:\n{plain}",
+                jdk.label
+            );
+            assert!(
+                plain.contains("return pass((ArrayMaker) int[]::new);"),
+                "{plain}"
+            );
+            assert_eq!(plain.matches("::new").count(), 4, "{}:\n{plain}", jdk.label);
+            assert!(
+                plain.contains("ArrayMaker local1 = null;\nlocal1 = int[]::new;\nreturn local1"),
+                "{}: the later write projects beside its declaration:\n{plain}",
+                jdk.label
+            );
+            assert!(
+                plain.contains("int[]::new;\nif (arg0 == null) {\nreturn local1;\n} else {\nreturn (java.lang.Integer p0_) -> MixedProbe.lambda$both$5(p0_);"),
+                "{}: `both` keeps its return-shaped site:\n{plain}",
+                jdk.label
+            );
+            let nested_helper = lambda_helper_name(&bytes, "nested");
+            for omitted in [length_helper.as_str(), &nested_helper, "lambda$both$4"] {
+                assert!(
+                    !plain.contains(&format!(" {omitted}(")),
+                    "{}: {omitted} is omitted:\n{plain}",
+                    jdk.label
+                );
+            }
+            // `both`'s second helper stays a declared method beside its lambda; the remaining
+            // single-use helpers are each an ordinary lambda channel case, inlined and omitted
+            // on their own proof, never an array reference.
+            assert!(
+                plain.contains("int[] lambda$both$5(int")
+                    && !plain.contains("lambda$nestedDecl$6(")
+                    && !plain.contains("lambda$static$7("),
+                "{}: the other helpers keep their own presentation:\n{plain}",
+                jdk.label
+            );
+            assert!(
+                recovered
+                    .text
+                    .matches("projected 1 array-constructor site(s) at [0]")
+                    .count()
+                    == 3
+                    && !recovered.text.contains("site(s) at [12]"),
+                "{}: both declarations and the direct argument project at their own sites:\n{}",
+                jdk.label,
+                recovered.text
+            );
+        }
+    }
+}
+
+#[test]
+fn final_static_call_array_argument_preserves_order_overload_and_physical_report() {
+    let scratch = Scratch::new();
+    for jdk in std::iter::once(Jdk8::modern()).chain(Jdk8::native()) {
+        let original = scratch.child(&format!("argument-{}-original", jdk.label));
+        let emitted = scratch.child(&format!("argument-{}-emitted", jdk.label));
+        let subjects = [
+            (
+                "NestedArrayArgument",
+                r#"
+                private static int before() { System.out.println("before"); return 10; }
+                private static int after() { System.out.println("after"); return 20; }
+                private static int choose(int left, ArrayMaker maker, int right, Integer n) {
+                    System.out.println("choose"); return left + right + maker.make(n).length;
+                }
+                public static int run(Integer n) {
+                    System.out.println("run"); return choose(before(), int[]::new, after(), n);
+                }"#,
+                "return choose(before(), (ArrayMaker) int[]::new, after(), arg0);",
+            ),
+            (
+                "OverloadedArrayArgument",
+                r#"
+                private static int choose(ArrayMaker maker, Integer n) { return maker.make(n).length; }
+                private static int choose(IntMaker maker, Integer n) { return 100 + maker.make(n).length; }
+                public static int run(Integer n) { return choose((ArrayMaker) int[]::new, n); }
+                "#,
+                "return choose((ArrayMaker) int[]::new, arg0);",
+            ),
+        ];
+        let mut sources = Vec::new();
+        for (name, source) in [
+            (
+                "ArrayMaker",
+                "interface ArrayMaker { int[] make(Integer n); }",
+            ),
+            ("IntMaker", "interface IntMaker { int[] make(int n); }"),
+            (
+                "Runner",
+                r#"public class Runner {
+                public static void main(String[] args) {
+                    for (Integer n : new Integer[] {5, null, -1, Integer.MIN_VALUE}) {
+                        try { System.out.println(NestedArrayArgument.run(n)); }
+                        catch (RuntimeException e) { System.out.println(e.getClass().getSimpleName()); }
+                    }
+                    System.out.println(OverloadedArrayArgument.run(5));
+                }
+            }"#,
+            ),
+        ] {
+            let path = original.join(format!("{name}.java"));
+            fs::write(&path, source).unwrap();
+            sources.push(path);
+        }
+        for (name, members, _) in subjects {
+            let path = original.join(format!("{name}.java"));
+            fs::write(&path, format!("public class {name} {{ {members} }}")).unwrap();
+            sources.push(path);
+        }
+        jdk.compile(&original, None, &sources);
+        let original_output = jdk.run(&original, "Runner");
+        let effects = "run\nbefore\nafter\nchoose\n";
+        assert_eq!(
+            original_output,
+            format!(
+                "{effects}35\n{effects}NullPointerException\n{effects}NegativeArraySizeException\n{effects}NegativeArraySizeException\n5\n"
+            )
+        );
+        let maker = fs::read(original.join("ArrayMaker.class")).unwrap();
+        let int_maker = fs::read(original.join("IntMaker.class")).unwrap();
+        let mut projected_sources = Vec::new();
+        for (class, _, expected_call) in subjects {
+            let bytes = fs::read(original.join(format!("{class}.class"))).unwrap();
+            let (helper, descriptor) = lambda_helper_declaration(&bytes, "run");
+            let snapshot = plain_jar_classes(&[
+                (class, &bytes),
+                ("ArrayMaker", &maker),
+                ("IntMaker", &int_maker),
+            ]);
+            let recovered = closed_class_source(&snapshot, class, &RecoveryEvidenceRequest::all());
+            let physical = body(&recovered, "run");
+            let [site] = physical.lambdas.as_slice() else {
+                panic!("expected one physical site")
+            };
+            assert!(physical.text.contains(" -> ") && physical.text.contains(&helper));
+            assert!(!physical.text.contains("::new") && site.site_cp > 0);
+            assert!(
+                recovered
+                    .methods
+                    .iter()
+                    .any(|m| m.item.name.raw().0 == helper.as_bytes()
+                        && m.item.descriptor.raw().0 == descriptor.as_bytes())
+            );
+            assert!(
+                plain_lines(&recovered.text).contains(&expected_call),
+                "{} {class}:\n{}",
+                jdk.label,
+                recovered.text
+            );
+            assert_eq!(recovered.text.matches("::new").count(), 1);
+            assert!(recovered.text.contains(&format!(
+                "projected 1 array-constructor site(s) at [{}]",
+                site.use_site
+            )));
+            assert!(
+                recovered.text.contains("omitted physical helper")
+                    && !plain_lines(&recovered.text)
+                        .iter()
+                        .any(|line| line.contains(&helper))
+            );
+            let path = emitted.join(format!("{class}.java"));
+            fs::write(&path, &recovered.text).unwrap();
+            projected_sources.push(path);
+            if class == "OverloadedArrayArgument" && jdk.home.is_none() {
+                assert_array_argument_projection_budget_stop(&snapshot, class, &recovered, &helper);
+            }
+        }
+        for name in ["ArrayMaker", "IntMaker", "Runner"] {
+            let file = format!("{name}.class");
+            fs::copy(original.join(&file), emitted.join(file)).unwrap();
+        }
+        jdk.compile(&emitted, Some(&emitted), &projected_sources);
+        assert_eq!(
+            jdk.run(&emitted, "Runner"),
+            original_output,
+            "{}",
+            jdk.label
+        );
+    }
+}
+
+fn assert_array_argument_projection_budget_stop(
+    snapshot: &ArtifactSnapshot,
+    class: &str,
+    complete: &ClassSourceReport,
+    helper: &str,
+) {
+    let mut request = request(snapshot, class);
+    request.environment.policy = EnvironmentPolicy::PlainJar;
+    for cut in 1..=complete.usage.ir_items {
+        let mut limits = complete.limits.clone();
+        limits.ir_items = complete.usage.ir_items - cut;
+        let OperationOutcome::Performed(report) = Engine::new()
+            .class_source_with_evidence(
+                slice::from_ref(snapshot),
+                &request,
+                &RecoveryEvidenceRequest::all(),
+                &mut Budget::new(limits),
+            )
+            .unwrap()
+        else {
+            panic!("the stopped request keeps its report")
+        };
+        if report.text.contains("::new") {
+            continue;
+        }
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "budget_exceeded_ir_items")
+        );
+        assert!(
+            !report.text.contains("array-constructor site")
+                && !report.text.contains("omitted physical helper")
+        );
+        assert!(
+            report.text.contains(&format!("int[] {helper}("))
+                && body(&report, "run").text.contains(helper),
+            "{}",
+            report.text
+        );
+        return;
+    }
+    panic!("no IrItems cut stopped the array argument projection");
+}
+
+#[test]
+fn array_argument_requires_direct_same_class_static_call_and_exact_parameter() {
+    let scratch = Scratch::new();
+    let jdk = Jdk8::modern();
+    let original = scratch.child("other-argument-consumers");
+    fs::write(
+        original.join("ArrayMaker.java"),
+        "interface ArrayMaker { int[] make(Integer n); }",
+    )
+    .unwrap();
+    fs::write(
+        original.join("Other.java"),
+        "class Other { static ArrayMaker take(ArrayMaker f) { return f; } }",
+    )
+    .unwrap();
+    let subjects = [
+        (
+            "InstanceArgument",
+            "ArrayMaker take(ArrayMaker f) { return f; }",
+            "return take(int[]::new);",
+        ),
+        ("OtherOwner", "", "return Other.take(int[]::new);"),
+        (
+            "NestedOperand",
+            "static ArrayMaker take(ArrayMaker f) { return f; }",
+            "return take(take(int[]::new));",
+        ),
+        (
+            "OtherParameter",
+            "static Object take(Object o) { return o; }",
+            "return take((ArrayMaker) int[]::new);",
+        ),
+    ];
+    let mut sources = vec![
+        original.join("ArrayMaker.java"),
+        original.join("Other.java"),
+    ];
+    for (class, members, body) in subjects {
+        let path = original.join(format!("{class}.java"));
+        fs::write(
+            &path,
+            format!("class {class} {{ {members} public Object run() {{ {body} }} }}"),
+        )
+        .unwrap();
+        sources.push(path);
+    }
+    jdk.compile(&original, None, &sources);
+    let maker = fs::read(original.join("ArrayMaker.class")).unwrap();
+    let other = fs::read(original.join("Other.class")).unwrap();
+    for (class, _, _) in subjects {
+        let bytes = fs::read(original.join(format!("{class}.class"))).unwrap();
+        let snapshot =
+            plain_jar_classes(&[(class, &bytes), ("ArrayMaker", &maker), ("Other", &other)]);
+        let report = closed_class_source(&snapshot, class, &RecoveryEvidenceRequest::all());
+        assert!(
+            !report.text.contains("::new") && !report.text.contains("array-constructor site"),
+            "{class}:\n{}",
+            report.text
+        );
+        assert!(
+            body(&report, "run").text.contains(" -> "),
+            "{class}:\n{}",
+            report.text
+        );
+    }
+}
+
 #[test]
 fn captured_array_length_stays_a_lambda_call_and_keeps_its_physical_helper() {
     let scratch = Scratch::new();
@@ -974,8 +2772,9 @@ fn no_capture_primitive_lambda_helpers_inline_as_one_class_projection() {
         lambda_helper_name(&bytes, "one"),
         lambda_helper_name(&bytes, "two"),
     ];
-    let snapshot = open(&bytes);
-    let recovered = class_source(&snapshot, "LambdaSubject", &RecoveryEvidenceRequest::all());
+    let snapshot = open_plain_jar("LambdaSubject", &bytes);
+    let recovered =
+        closed_class_source(&snapshot, "LambdaSubject", &RecoveryEvidenceRequest::all());
     for helper in &helpers {
         assert!(
             !recovered.text.contains(&format!("{}(", helper)),
@@ -1053,12 +2852,12 @@ fn direct_int_and_this_plus_int_captures_inline_with_call_time_semantics() {
         String::from_utf8_lossy(&compile.stderr)
     );
     let bytes = fs::read(original.join("CaptureCases.class")).unwrap();
-    let snapshot = open(&bytes);
+    let snapshot = open_plain_jar("CaptureCases", &bytes);
     let helpers = [
         lambda_helper_name(&bytes, "add"),
         lambda_helper_name(&bytes, "bound"),
     ];
-    let recovered = class_source(&snapshot, "CaptureCases", &RecoveryEvidenceRequest::all());
+    let recovered = closed_class_source(&snapshot, "CaptureCases", &RecoveryEvidenceRequest::all());
     assert!(recovered.text.contains("return (int p0) -> p0 + arg1;"));
     assert!(
         recovered
@@ -1140,8 +2939,10 @@ fn effectful_capture_source_inlines_its_local_capture_once_with_call_time_semant
         "{}",
         String::from_utf8_lossy(&compile.stderr)
     );
-    let snapshot = open(&fs::read(original.join("CaptureEffect.class")).unwrap());
-    let recovered = class_source(&snapshot, "CaptureEffect", &RecoveryEvidenceRequest::all());
+    let bytes = fs::read(original.join("CaptureEffect.class")).unwrap();
+    let snapshot = open_plain_jar("CaptureEffect", &bytes);
+    let recovered =
+        closed_class_source(&snapshot, "CaptureEffect", &RecoveryEvidenceRequest::all());
     // The captured local is embedded exactly where the call already read it — once — and the
     // companion's physical method leaves the text.
     assert!(
@@ -1151,10 +2952,7 @@ fn effectful_capture_source_inlines_its_local_capture_once_with_call_time_semant
         "{}",
         recovered.text
     );
-    let helper = lambda_helper_name(
-        &fs::read(original.join("CaptureEffect.class")).unwrap(),
-        "effect",
-    );
+    let helper = lambda_helper_name(&bytes, "effect");
     assert!(
         !recovered.text.contains(&format!("{helper}(")),
         "helper call or declaration leaked: {helper}\n{}",
@@ -1283,9 +3081,9 @@ fn assert_phi_capture_replay(
     );
     let bytes = fs::read(original.join(format!("{class}.class"))).unwrap();
     let helper = lambda_helper_name(&bytes, method);
-    let snapshot = open(&bytes);
-    let recovered = class_source(&snapshot, class, &RecoveryEvidenceRequest::all());
-    let essential = class_source(&snapshot, class, &RecoveryEvidenceRequest::essential());
+    let snapshot = open_plain_jar(class, &bytes);
+    let recovered = closed_class_source(&snapshot, class, &RecoveryEvidenceRequest::all());
+    let essential = closed_class_source(&snapshot, class, &RecoveryEvidenceRequest::essential());
     assert_eq!(recovered.text, essential.text);
     assert!(matches!(
         recovered.execution,
@@ -1549,8 +3347,8 @@ fn captured_int_parameter_precedes_sam_parameter_in_the_helper_mapping() {
         .unwrap();
     assert!(compile.status.success());
     let bytes = fs::read(original.join("CaptureOrder.class")).unwrap();
-    let snapshot = open(&bytes);
-    let recovered = class_source(&snapshot, "CaptureOrder", &RecoveryEvidenceRequest::all());
+    let snapshot = open_plain_jar("CaptureOrder", &bytes);
+    let recovered = closed_class_source(&snapshot, "CaptureOrder", &RecoveryEvidenceRequest::all());
     assert!(recovered.text.contains("return (int p0) -> p0 - arg1;"));
     let helper = lambda_helper_name(&bytes, "subtract");
     assert!(
@@ -1606,8 +3404,9 @@ fn a_branchy_lambda_helper_renames_while_the_straight_one_inlines() {
     let bytes = fs::read(original.join("LambdaNegative.class")).unwrap();
     let simple_helper = lambda_helper_name(&bytes, "simple");
     let branch_helper = lambda_helper_name(&bytes, "branch");
-    let snapshot = open(&bytes);
-    let recovered = class_source(&snapshot, "LambdaNegative", &RecoveryEvidenceRequest::all());
+    let snapshot = open_plain_jar("LambdaNegative", &bytes);
+    let recovered =
+        closed_class_source(&snapshot, "LambdaNegative", &RecoveryEvidenceRequest::all());
     // The straight body inlines and its physical method leaves the text; the conditional body
     // keeps its companion under the `$jarde` name javac never synthesizes, and the call names it.
     assert!(recovered.text.contains("return (int arg0) -> arg0 + 1;"));

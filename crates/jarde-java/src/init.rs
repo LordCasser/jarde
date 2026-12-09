@@ -229,6 +229,16 @@ impl VerifyMeter<'_> {
     }
 }
 
+/// One allocation-to-array-store candidate checked by [`verify_array_store`].
+pub(crate) struct ArrayStoreCandidate<'a> {
+    pub(crate) block: &'a [SsaInstruction],
+    pub(crate) head: u32,
+    pub(crate) index: usize,
+    pub(crate) ty: jarde_reader::model::JvmBytes,
+    pub(crate) store: u32,
+    pub(crate) stored_value: ValueId,
+}
+
 /// Proves one construction as the value of one already-paired aastore. This keeps ordinary
 /// construction consumers closed while allowing the exact store under examination.
 pub(crate) fn verify_array_store(
@@ -237,14 +247,17 @@ pub(crate) fn verify_array_store(
     fields: &field::Plan,
     arrays: &crate::build::ChildArrayFacts<'_>,
     context: &ArrayCompositionContext<'_>,
-    block: &[SsaInstruction],
-    head: u32,
-    index: usize,
-    ty: jarde_reader::model::JvmBytes,
-    store: u32,
-    stored_value: ValueId,
+    candidate: ArrayStoreCandidate<'_>,
     budget: &mut Budget,
 ) -> Result<Option<Site>, crate::stop::StopReason> {
+    let ArrayStoreCandidate {
+        block,
+        head,
+        index,
+        ty,
+        store,
+        stored_value,
+    } = candidate;
     if context.reserved.contains(&head) || context.chains.owns(head) {
         return Ok(None);
     }
@@ -263,10 +276,12 @@ pub(crate) fn verify_array_store(
         budget: Some(budget),
     };
     match verify_metered(
-        head,
-        index,
-        block,
-        ty,
+        AllocationTarget {
+            head,
+            index,
+            block,
+            ty,
+        },
         &facts,
         0,
         Some((store, stored_value)),
@@ -620,30 +635,33 @@ fn conditional_site_presented(site: &Site, committed: &field::CommittedPresentat
 /// whether an instruction really is an access to the member its own receiver's type declares is that
 /// rule's verdict. `@field` is therefore decided before `@new` — [`crate::report`] runs the two in
 /// that order — and the judgement is handed in rather than taken a second time here.
+/// Shared method analysis facts consumed when building the construction [`Sites`] census.
+#[derive(Clone, Copy)]
+pub(crate) struct SitesContext<'a> {
+    pub(crate) ssa: &'a SsaTable,
+    pub(crate) operations: &'a Operations,
+    pub(crate) chains: &'a crate::concat::Plan,
+    pub(crate) reserved: &'a BTreeSet<u32>,
+    pub(crate) fields: &'a field::Plan,
+    pub(crate) member_targets: &'a [MemberInnerTargetInput],
+    pub(crate) method: &'a crate::facts::MethodFacts,
+    pub(crate) code: &'a MethodCodeFacts,
+}
+
 #[cfg(test)]
-pub(crate) fn sites(
-    ssa: &SsaTable,
-    operations: &Operations,
-    chains: &crate::concat::Plan,
-    reserved: &BTreeSet<u32>,
-    fields: &field::Plan,
-    arrays: &crate::build::ArrayInitializers,
-    member_targets: &[MemberInnerTargetInput],
-    method: &crate::facts::MethodFacts,
-    code: &MethodCodeFacts,
-) -> Sites {
+pub(crate) fn sites(ctx: SitesContext<'_>, arrays: &crate::build::ArrayInitializers) -> Sites {
     let mut meter = VerifyMeter::unmetered();
     sites_with_pending_array_composition(
-        ssa,
-        operations,
-        chains,
-        reserved,
-        fields,
+        ctx.ssa,
+        ctx.operations,
+        ctx.chains,
+        ctx.reserved,
+        ctx.fields,
         arrays,
         BTreeMap::new(),
-        member_targets,
-        method,
-        code,
+        ctx.member_targets,
+        ctx.method,
+        ctx.code,
         &mut meter,
     )
     .expect("an unmetered site census cannot stop")
@@ -652,15 +670,8 @@ pub(crate) fn sites(
 /// The report pipeline's one handoff from the array candidate proof. Sites are moved out exactly
 /// once, then enter the same allocation census and materializer as ordinary construction sites.
 pub(crate) fn sites_after_array_composition(
-    ssa: &SsaTable,
-    operations: &Operations,
-    chains: &crate::concat::Plan,
-    reserved: &BTreeSet<u32>,
-    fields: &field::Plan,
+    ctx: SitesContext<'_>,
     arrays: &mut crate::build::ArrayInitializers,
-    member_targets: &[MemberInnerTargetInput],
-    method: &crate::facts::MethodFacts,
-    code: &MethodCodeFacts,
     budget: &mut Budget,
 ) -> Result<Sites, crate::stop::StopReason> {
     let pending_sites = arrays.take_pending_sites();
@@ -668,16 +679,16 @@ pub(crate) fn sites_after_array_composition(
         budget: Some(budget),
     };
     sites_with_pending_array_composition(
-        ssa,
-        operations,
-        chains,
-        reserved,
-        fields,
+        ctx.ssa,
+        ctx.operations,
+        ctx.chains,
+        ctx.reserved,
+        ctx.fields,
         arrays,
         pending_sites,
-        member_targets,
-        method,
-        code,
+        ctx.member_targets,
+        ctx.method,
+        ctx.code,
         &mut meter,
     )
 }
@@ -734,7 +745,18 @@ fn sites_with_pending_array_composition(
                 continue;
             }
             let ty = ty.clone();
-            match verify_metered(head, index, block, ty.clone(), &facts, 0, None, meter) {
+            match verify_metered(
+                AllocationTarget {
+                    head,
+                    index,
+                    block,
+                    ty: ty.clone(),
+                },
+                &facts,
+                0,
+                None,
+                meter,
+            ) {
                 Ok(site) => {
                     plan.allocation_candidates[candidate_index].verified = true;
                     for bci in &site.owned {
@@ -803,10 +825,12 @@ fn verify(
 ) -> Result<Site, Refusal> {
     let mut meter = VerifyMeter { budget: None };
     match verify_metered(
-        head,
-        index,
-        block,
-        ty,
+        AllocationTarget {
+            head,
+            index,
+            block,
+            ty,
+        },
         facts,
         depth,
         expected_array_store,
@@ -818,16 +842,26 @@ fn verify(
     }
 }
 
-fn verify_metered(
+struct AllocationTarget<'a> {
     head: u32,
     index: usize,
-    block: &[SsaInstruction],
+    block: &'a [SsaInstruction],
     ty: jarde_reader::model::JvmBytes,
+}
+
+fn verify_metered(
+    target: AllocationTarget<'_>,
     facts: &ConstructionFacts<'_>,
     depth: u32,
     expected_array_store: Option<(u32, ValueId)>,
     meter: &mut VerifyMeter<'_>,
 ) -> Result<Site, VerifyFailure> {
+    let AllocationTarget {
+        head,
+        index,
+        block,
+        ty,
+    } = target;
     let ConstructionFacts {
         ssa,
         operations,
@@ -880,10 +914,12 @@ fn verify_metered(
                 .is_some_and(|next| operations.get(next.bci()) == Some(&Operation::Duplicate))
         {
             let site = match verify_metered(
-                bci,
-                scan,
-                block,
-                nested_ty.clone(),
+                AllocationTarget {
+                    head: bci,
+                    index: scan,
+                    block,
+                    ty: nested_ty.clone(),
+                },
                 facts,
                 depth + 1,
                 None,
@@ -1002,10 +1038,12 @@ fn verify_metered(
     let member = selected_member
         .map(|target| {
             verify_member(
-                index,
-                block,
-                constructor,
-                &operands,
+                MemberCtorCall {
+                    index,
+                    block,
+                    constructor,
+                    operands: &operands,
+                },
                 facts,
                 target,
                 &nested_sites,
@@ -1025,7 +1063,7 @@ fn verify_metered(
         let mut is_argument = false;
         for (_, value) in operands.iter().skip(1) {
             meter.charge(CountedBudgetDimension::IrItems, Some(at))?;
-            if is_the_instance(ssa, *value, &nested_produced_by) {
+            if is_the_instance(ssa, *value, nested_produced_by) {
                 is_argument = true;
                 break;
             }
@@ -1135,9 +1173,11 @@ fn verify_metered(
             }
         }
         let nested_concat = verify_concat_arguments_metered(
-            head,
-            dup.bci(),
-            at,
+            ConstructionSpan {
+                head,
+                dup: dup.bci(),
+                constructor: at,
+            },
             block,
             ssa,
             chains,
@@ -1286,12 +1326,16 @@ fn verify_metered(
                 ssa,
                 operations,
                 block,
-                head,
-                dup.bci(),
-                at,
-                store,
-                stored,
-                &ty,
+                ConstructionSpan {
+                    head,
+                    dup: dup.bci(),
+                    constructor: at,
+                },
+                ArrayStoreCheck {
+                    store,
+                    stored,
+                    class: &ty,
+                },
                 meter,
             )?
     } else {
@@ -1441,19 +1485,29 @@ fn verify_metered(
     })
 }
 
+struct MemberCtorCall<'a> {
+    index: usize,
+    block: &'a [SsaInstruction],
+    constructor: &'a SsaInstruction,
+    operands: &'a [(jarde_jvm::method_ir::Slot, ValueId)],
+}
+
 /// The restricted javac member shape. The target's declaration is already proved by class-source;
 /// this checks only this call's values and effects. In particular, the descriptor's first type is
 /// not evidence for the qualifier's static type or identity.
 fn verify_member(
-    index: usize,
-    block: &[SsaInstruction],
-    constructor: &SsaInstruction,
-    operands: &[(jarde_jvm::method_ir::Slot, ValueId)],
+    call: MemberCtorCall<'_>,
     facts: &ConstructionFacts<'_>,
     target: &MemberInnerTargetInput,
     nested_sites: &[Site],
     meter: &mut VerifyMeter<'_>,
 ) -> Result<MemberProof, VerifyFailure> {
+    let MemberCtorCall {
+        index,
+        block,
+        constructor,
+        operands,
+    } = call;
     let ConstructionFacts {
         ssa,
         operations,
@@ -1554,9 +1608,11 @@ fn verify_member(
         {
             let qualifier_bci = qualifier.bci();
             let ordinary = member_ordinary_arguments(
-                index + 3,
-                qualifier_bci,
-                at,
+                MemberArgWindow {
+                    start: index + 3,
+                    last: qualifier_bci,
+                    at,
+                },
                 block,
                 operands,
                 ssa,
@@ -1621,9 +1677,11 @@ fn verify_member(
         let after_nested =
             after_nested.expect("the nested construction's tail belongs to this block");
         let ordinary = member_ordinary_arguments(
-            after_nested,
-            nested.constructor,
-            at,
+            MemberArgWindow {
+                start: after_nested,
+                last: nested.constructor,
+                at,
+            },
             block,
             operands,
             ssa,
@@ -1820,20 +1878,26 @@ fn verify_member(
     })
 }
 
+#[derive(Clone, Copy)]
+struct MemberArgWindow {
+    start: usize,
+    last: u32,
+    at: u32,
+}
+
 /// The ordinary source arguments of a member construction whose qualifier needs no null check —
 /// the enclosing `this` itself, or a fresh allocation. The discipline is the checked qualifier's:
 /// every ordinary argument is produced after the qualifier run and before the constructor, and
 /// nothing else may stand in that window.
 fn member_ordinary_arguments(
-    start: usize,
-    last: u32,
-    at: u32,
+    window: MemberArgWindow,
     block: &[SsaInstruction],
     operands: &[(jarde_jvm::method_ir::Slot, ValueId)],
     ssa: &SsaTable,
     operations: &crate::decode::Operations,
     meter: &mut VerifyMeter<'_>,
 ) -> Result<Vec<u32>, VerifyFailure> {
+    let MemberArgWindow { start, last, at } = window;
     let order =
         |detail: String| VerifyFailure::Refusal(Refusal::shape("jre_new_member_order", detail));
     let mut arguments = Vec::new();
@@ -2224,12 +2288,16 @@ fn captured_reference(descriptor: &[u8]) -> Option<jarde_reader::model::JvmBytes
 /// `reserved` membership alone cannot establish any of these facts: this reads the specific
 /// `concat@1` chain at each argument's producer and then checks its identity, ownership, position,
 /// and physical completeness before the outer verifier may step over an allocation.
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-fn verify_concat_arguments(
+#[derive(Clone, Copy)]
+struct ConstructionSpan {
     head: u32,
     dup: u32,
     constructor: u32,
+}
+
+#[cfg(test)]
+fn verify_concat_arguments(
+    span: ConstructionSpan,
     block: &[SsaInstruction],
     ssa: &SsaTable,
     chains: &crate::concat::Plan,
@@ -2238,9 +2306,7 @@ fn verify_concat_arguments(
 ) -> Result<BTreeSet<u32>, Refusal> {
     let mut meter = VerifyMeter::unmetered();
     match verify_concat_arguments_metered(
-        head,
-        dup,
-        constructor,
+        span,
         block,
         ssa,
         chains,
@@ -2255,9 +2321,7 @@ fn verify_concat_arguments(
 }
 
 fn verify_concat_arguments_metered(
-    head: u32,
-    dup: u32,
-    constructor: u32,
+    span: ConstructionSpan,
     block: &[SsaInstruction],
     ssa: &SsaTable,
     chains: &crate::concat::Plan,
@@ -2265,6 +2329,11 @@ fn verify_concat_arguments_metered(
     dependencies: &BTreeSet<u32>,
     meter: &mut VerifyMeter<'_>,
 ) -> Result<BTreeSet<u32>, VerifyFailure> {
+    let ConstructionSpan {
+        head,
+        dup,
+        constructor,
+    } = span;
     let reject = |detail: String| {
         VerifyFailure::Refusal(Refusal::shape(
             "jre_new_concat_argument",
@@ -2576,6 +2645,13 @@ fn is_the_instance(ssa: &SsaTable, value: ValueId, produced_by: &[u32]) -> bool 
     }
 }
 
+#[derive(Clone, Copy)]
+struct ArrayStoreCheck<'a> {
+    store: u32,
+    stored: ValueId,
+    class: &'a jarde_reader::model::JvmBytes,
+}
+
 /// The composed path accepts only the instance copy the verified new/dup/init run actually leaves
 /// for this one array store. Site.instance is a source-BCI set, so it is not sufficient for this
 /// ValueId identity proof.
@@ -2583,14 +2659,20 @@ fn array_store_consumes_site_value(
     ssa: &SsaTable,
     operations: &Operations,
     block: &[SsaInstruction],
-    head: u32,
-    duplicate: u32,
-    constructor: u32,
-    store: u32,
-    stored: ValueId,
-    class: &jarde_reader::model::JvmBytes,
+    span: ConstructionSpan,
+    check: ArrayStoreCheck<'_>,
     meter: &mut VerifyMeter<'_>,
 ) -> Result<bool, VerifyFailure> {
+    let ConstructionSpan {
+        head,
+        dup: duplicate,
+        constructor,
+    } = span;
+    let ArrayStoreCheck {
+        store,
+        stored,
+        class,
+    } = check;
     for bci in [head, duplicate, constructor, store] {
         meter.charge(CountedBudgetDimension::AnalysisSteps, Some(bci))?;
     }
@@ -3543,15 +3625,17 @@ mod tests {
         let chains = crate::concat::Plan::empty();
         let method_facts = crate::facts::MethodFacts::new(name, descriptor, 0);
         sites(
-            ssa,
-            &operations,
-            &chains,
-            chains.owned(),
-            &fields,
+            SitesContext {
+                ssa,
+                operations: &operations,
+                chains: &chains,
+                reserved: chains.owned(),
+                fields: &fields,
+                member_targets: &[],
+                method: &method_facts,
+                code: &code,
+            },
             &arrays,
-            &[],
-            &method_facts,
-            &code,
         )
     }
 
@@ -3581,15 +3665,17 @@ mod tests {
         )
         .expect("array proof completes");
         sites_after_array_composition(
-            ssa,
-            &operations,
-            &chains,
-            chains.owned(),
-            &fields,
+            SitesContext {
+                ssa,
+                operations: &operations,
+                chains: &chains,
+                reserved: chains.owned(),
+                fields: &fields,
+                member_targets: &[],
+                method: &method,
+                code,
+            },
             &mut arrays,
-            &[],
-            &method,
-            code,
             &mut budget,
         )
         .expect("site composition completes")
@@ -3940,15 +4026,17 @@ mod tests {
         let method = crate::facts::MethodFacts::new(name, descriptor, parameter_slots)
             .with_access_flags(0x0009);
         sites(
-            ssa,
-            &operations,
-            &chains,
-            chains.owned(),
-            &fields,
+            SitesContext {
+                ssa,
+                operations: &operations,
+                chains: &chains,
+                reserved: chains.owned(),
+                fields: &fields,
+                member_targets: &[],
+                method: &method,
+                code,
+            },
             &arrays,
-            &[],
-            &method,
-            code,
         )
     }
 
@@ -4025,15 +4113,17 @@ mod tests {
         let arrays = crate::build::ArrayInitializers::prove(ssa, &operations, &fields, &mut budget)
             .expect("array proof completes");
         sites(
-            ssa,
-            &operations,
-            &chains,
-            chains.owned(),
-            &fields,
+            SitesContext {
+                ssa,
+                operations: &operations,
+                chains: &chains,
+                reserved: chains.owned(),
+                fields: &fields,
+                member_targets: &[],
+                method: &crate::facts::MethodFacts::new(name, descriptor, 0),
+                code,
+            },
             &arrays,
-            &[],
-            &crate::facts::MethodFacts::new(name, descriptor, 0),
-            code,
         )
     }
 
@@ -4060,15 +4150,17 @@ mod tests {
         let chains = crate::concat::Plan::empty();
         let arrays = crate::build::ArrayInitializers::default();
         sites(
-            ssa,
-            &operations,
-            &chains,
-            chains.owned(),
-            &fields,
+            SitesContext {
+                ssa,
+                operations: &operations,
+                chains: &chains,
+                reserved: chains.owned(),
+                fields: &fields,
+                member_targets: &[],
+                method: &crate::facts::MethodFacts::new(name, descriptor, 0),
+                code: &code,
+            },
             &arrays,
-            &[],
-            &crate::facts::MethodFacts::new(name, descriptor, 0),
-            &code,
         )
     }
 
@@ -4125,20 +4217,19 @@ mod tests {
             let chains = crate::concat::Plan::empty();
             let method = crate::facts::MethodFacts::new(name, descriptor, 0);
 
-            let mut arrays = crate::build::ArrayInitializers::default();
-            let plan = sites_after_array_composition(
+            let sites_ctx = SitesContext {
                 ssa,
-                &operations,
-                &chains,
-                chains.owned(),
-                &fields,
-                &mut arrays,
-                &[],
-                &method,
+                operations: &operations,
+                chains: &chains,
+                reserved: chains.owned(),
+                fields: &fields,
+                member_targets: &[],
+                method: &method,
                 code,
-                &mut proof_budget(),
-            )
-            .unwrap_or_else(|stop| panic!("{leg}: conversion census completes: {stop:?}"));
+            };
+            let mut arrays = crate::build::ArrayInitializers::default();
+            let plan = sites_after_array_composition(sites_ctx, &mut arrays, &mut proof_budget())
+                .unwrap_or_else(|stop| panic!("{leg}: conversion census completes: {stop:?}"));
             let site = plan
                 .site_at_head(0)
                 .unwrap_or_else(|| panic!("{leg}: Byte construction is a Site"));
@@ -4171,18 +4262,7 @@ mod tests {
             limits.analysis_steps = 1;
             let mut limited = Budget::new(limits);
             assert!(matches!(
-                sites_after_array_composition(
-                    ssa,
-                    &operations,
-                    &chains,
-                    chains.owned(),
-                    &fields,
-                    &mut arrays,
-                    &[],
-                    &method,
-                    code,
-                    &mut limited,
-                ),
+                sites_after_array_composition(sites_ctx, &mut arrays, &mut limited),
                 Err(crate::stop::StopReason::Budget {
                     dimension: jarde_reader::budget::BudgetDimension::AnalysisSteps,
                     at: Some(4),
@@ -4194,18 +4274,7 @@ mod tests {
             let mut cancelled = proof_budget();
             cancelled.cancellation_token().cancel();
             assert!(matches!(
-                sites_after_array_composition(
-                    ssa,
-                    &operations,
-                    &chains,
-                    chains.owned(),
-                    &fields,
-                    &mut arrays,
-                    &[],
-                    &method,
-                    code,
-                    &mut cancelled,
-                ),
+                sites_after_array_composition(sites_ctx, &mut arrays, &mut cancelled),
                 Err(crate::stop::StopReason::Cancelled { at: Some(0) })
             ));
         }
@@ -4418,15 +4487,17 @@ mod tests {
         let fields = field::Plan::empty();
         let arrays = crate::build::ArrayInitializers::default();
         let plan = sites(
-            ssa,
-            &operations,
-            &chains,
-            chains.owned(),
-            &fields,
+            SitesContext {
+                ssa,
+                operations: &operations,
+                chains: &chains,
+                reserved: chains.owned(),
+                fields: &fields,
+                member_targets: &[],
+                method: &crate::facts::MethodFacts::new(name, descriptor, 0),
+                code,
+            },
             &arrays,
-            &[],
-            &crate::facts::MethodFacts::new(name, descriptor, 0),
-            code,
         );
         assert!(
             plan.site_at_head(7).is_none(),
@@ -4472,15 +4543,17 @@ mod tests {
         let fields = field::Plan::empty();
         let arrays = crate::build::ArrayInitializers::default();
         let plan = sites(
-            ssa,
-            &operations,
-            &chains,
-            chains.owned(),
-            &fields,
+            SitesContext {
+                ssa,
+                operations: &operations,
+                chains: &chains,
+                reserved: chains.owned(),
+                fields: &fields,
+                member_targets: &[],
+                method: &crate::facts::MethodFacts::new(name, descriptor, 0),
+                code,
+            },
             &arrays,
-            &[],
-            &crate::facts::MethodFacts::new(name, descriptor, 0),
-            code,
         );
         assert!(plan.site_at_head(0).is_none());
         let refusal = plan
@@ -4555,15 +4628,17 @@ mod tests {
             let fields = field::Plan::empty();
             let arrays = crate::build::ArrayInitializers::default();
             let crossed = sites(
-                ssa,
-                &operations,
-                &chains,
-                chains.owned(),
-                &fields,
+                SitesContext {
+                    ssa,
+                    operations: &operations,
+                    chains: &chains,
+                    reserved: chains.owned(),
+                    fields: &fields,
+                    member_targets: &[],
+                    method: &crate::facts::MethodFacts::new(name, descriptor, 0),
+                    code: method_code,
+                },
                 &arrays,
-                &[],
-                &crate::facts::MethodFacts::new(name, descriptor, 0),
-                method_code,
             );
             assert!(crossed.site_at_head(0).is_none(), "{leg}");
             let refusal = crossed
@@ -5212,12 +5287,14 @@ mod tests {
             &fields,
             &child_arrays,
             &context,
-            block,
-            6,
-            head_index,
-            jarde_reader::model::JvmBytes::from_unicode("java/lang/StringBuilder"),
-            18,
-            *stored,
+            ArrayStoreCandidate {
+                block,
+                head: 6,
+                index: head_index,
+                ty: jarde_reader::model::JvmBytes::from_unicode("java/lang/StringBuilder"),
+                store: 18,
+                stored_value: *stored,
+            },
             &mut budget,
         )
         .expect("first store's independent construction proof")
@@ -5254,12 +5331,16 @@ mod tests {
             ssa,
             &operations,
             block,
-            6,
-            9,
-            15,
-            18,
-            *stored,
-            &jarde_reader::model::JvmBytes::from_unicode("java/lang/StringBuilder"),
+            ConstructionSpan {
+                head: 6,
+                dup: 9,
+                constructor: 15,
+            },
+            ArrayStoreCheck {
+                store: 18,
+                stored: *stored,
+                class: &jarde_reader::model::JvmBytes::from_unicode("java/lang/StringBuilder"),
+            },
             &mut meter,
         )
         .expect("first store identity check")
@@ -5395,15 +5476,17 @@ mod tests {
         )
         .expect("array and construction proof completes");
         let sites = sites_after_array_composition(
-            ssa,
-            &operations,
-            &chains,
-            chains.owned(),
-            &fields,
+            SitesContext {
+                ssa,
+                operations: &operations,
+                chains: &chains,
+                reserved: chains.owned(),
+                fields: &fields,
+                member_targets: &[],
+                method: &method,
+                code,
+            },
             &mut arrays,
-            &[],
-            &method,
-            code,
             &mut budget,
         )
         .expect("site census completes");
@@ -5449,15 +5532,17 @@ mod tests {
         )
         .expect("nested child-array and construction proofs complete");
         let sites = sites_after_array_composition(
-            ssa,
-            &operations,
-            &chains,
-            chains.owned(),
-            &fields,
+            SitesContext {
+                ssa,
+                operations: &operations,
+                chains: &chains,
+                reserved: chains.owned(),
+                fields: &fields,
+                member_targets: &[],
+                method: &method,
+                code,
+            },
             &mut arrays,
-            &[],
-            &method,
-            code,
             &mut budget,
         )
         .expect("site census completes");
@@ -5597,12 +5682,14 @@ mod tests {
                 &fields,
                 &child_arrays,
                 &context,
-                block,
-                6,
-                outer_index,
-                jarde_reader::model::JvmBytes::from_unicode("java/lang/StringBuilder"),
-                store,
-                stored,
+                ArrayStoreCandidate {
+                    block,
+                    head: 6,
+                    index: outer_index,
+                    ty: jarde_reader::model::JvmBytes::from_unicode("java/lang/StringBuilder"),
+                    store,
+                    stored_value: stored,
+                },
                 &mut budget,
             )
             .expect("correct stored-value proof completes")
@@ -5622,12 +5709,14 @@ mod tests {
                     &fields,
                     &child_arrays,
                     &context,
-                    block,
-                    head,
-                    index,
-                    jarde_reader::model::JvmBytes::from_unicode("java/lang/StringBuilder"),
-                    store,
-                    value,
+                    ArrayStoreCandidate {
+                        block,
+                        head,
+                        index,
+                        ty: jarde_reader::model::JvmBytes::from_unicode("java/lang/StringBuilder"),
+                        store,
+                        stored_value: value,
+                    },
                     &mut budget,
                 )
                 .expect("counterfactual refusal is not a stop")
@@ -5640,12 +5729,16 @@ mod tests {
                 ssa,
                 &operations,
                 block,
-                6,
-                store,
-                22,
-                store,
-                stored,
-                &jarde_reader::model::JvmBytes::from_unicode("java/lang/StringBuilder"),
+                ConstructionSpan {
+                    head: 6,
+                    dup: store,
+                    constructor: 22,
+                },
+                ArrayStoreCheck {
+                    store,
+                    stored,
+                    class: &jarde_reader::model::JvmBytes::from_unicode("java/lang/StringBuilder"),
+                },
                 &mut meter,
             )
             .expect("wrong-dup check completes")
@@ -5716,12 +5809,14 @@ mod tests {
                 &fields,
                 &child_arrays,
                 &context,
-                block,
-                6,
-                outer_index,
-                jarde_reader::model::JvmBytes::from_unicode("java/lang/StringBuilder"),
-                store,
-                stored,
+                ArrayStoreCandidate {
+                    block,
+                    head: 6,
+                    index: outer_index,
+                    ty: jarde_reader::model::JvmBytes::from_unicode("java/lang/StringBuilder"),
+                    store,
+                    stored_value: stored,
+                },
                 &mut complete_budget,
             )
             .expect("complete direct nested proof runs")
@@ -5742,12 +5837,14 @@ mod tests {
                 &fields,
                 &child_arrays,
                 &context,
-                block,
-                6,
-                outer_index,
-                jarde_reader::model::JvmBytes::from_unicode("java/lang/StringBuilder"),
-                store,
-                stored,
+                ArrayStoreCandidate {
+                    block,
+                    head: 6,
+                    index: outer_index,
+                    ty: jarde_reader::model::JvmBytes::from_unicode("java/lang/StringBuilder"),
+                    store,
+                    stored_value: stored,
+                },
                 &mut budget,
             ),
             Err(crate::stop::StopReason::Budget { at: Some(14), .. })
@@ -6238,12 +6335,18 @@ mod tests {
                     ssa,
                     &operations,
                     block,
-                    6,
-                    9,
-                    15,
-                    19,
-                    *stored_alias,
-                    &jarde_reader::model::JvmBytes::from_unicode("java/lang/StringBuilder"),
+                    ConstructionSpan {
+                        head: 6,
+                        dup: 9,
+                        constructor: 15,
+                    },
+                    ArrayStoreCheck {
+                        store: 19,
+                        stored: *stored_alias,
+                        class: &jarde_reader::model::JvmBytes::from_unicode(
+                            "java/lang/StringBuilder"
+                        ),
+                    },
                     &mut meter,
                 )
                 .expect("exact stored-alias guard returns a decision")
@@ -6254,12 +6357,18 @@ mod tests {
                     ssa,
                     &operations,
                     block,
-                    6,
-                    9,
-                    15,
-                    19,
-                    completed,
-                    &jarde_reader::model::JvmBytes::from_unicode("java/lang/StringBuilder"),
+                    ConstructionSpan {
+                        head: 6,
+                        dup: 9,
+                        constructor: 15,
+                    },
+                    ArrayStoreCheck {
+                        store: 19,
+                        stored: completed,
+                        class: &jarde_reader::model::JvmBytes::from_unicode(
+                            "java/lang/StringBuilder"
+                        ),
+                    },
                     &mut meter,
                 )
                 .expect("constructor-value counterfactual returns a decision")
@@ -6458,12 +6567,16 @@ mod tests {
                         &fields,
                         &child_arrays,
                         &context,
-                        block,
-                        6,
-                        head_index,
-                        jarde_reader::model::JvmBytes::from_unicode("java/lang/StringBuilder"),
-                        18,
-                        *stored,
+                        ArrayStoreCandidate {
+                            block,
+                            head: 6,
+                            index: head_index,
+                            ty: jarde_reader::model::JvmBytes::from_unicode(
+                                "java/lang/StringBuilder"
+                            ),
+                            store: 18,
+                            stored_value: *stored,
+                        },
                         &mut direct_budget,
                     )
                     .expect("site verifier passes before array effect closure")
@@ -6692,15 +6805,17 @@ mod tests {
             let method_facts = crate::facts::MethodFacts::new(name, descriptor, 0);
             let no_chain_proof = crate::concat::Plan::empty();
             let reserved_only = sites(
-                ssa,
-                &operations,
-                &no_chain_proof,
-                chains.owned(),
-                &fields,
+                SitesContext {
+                    ssa,
+                    operations: &operations,
+                    chains: &no_chain_proof,
+                    reserved: chains.owned(),
+                    fields: &fields,
+                    member_targets: &[],
+                    method: &method_facts,
+                    code,
+                },
                 &arrays,
-                &[],
-                &method_facts,
-                code,
             );
             let reserved_refusal = reserved_only
                 .refusals(&field::CommittedPresentations::empty())
@@ -6708,15 +6823,17 @@ mod tests {
                 .expect("reserved ownership cannot prove a nested argument");
             assert_eq!(reserved_refusal.code(), "jre_new_interleaved_effect");
             let sites = sites(
-                ssa,
-                &operations,
-                &chains,
-                chains.owned(),
-                &fields,
+                SitesContext {
+                    ssa,
+                    operations: &operations,
+                    chains: &chains,
+                    reserved: chains.owned(),
+                    fields: &fields,
+                    member_targets: &[],
+                    method: &method_facts,
+                    code,
+                },
                 &arrays,
-                &[],
-                &method_facts,
-                code,
             );
             let chain = chains
                 .value_at(20)
@@ -6762,9 +6879,11 @@ mod tests {
                 .expect("the concat reads a source String before appending it");
             let wrong_dependencies = value_dependency_bcis(ssa, block, [wrong_value]);
             let wrong = verify_concat_arguments(
-                site.head,
-                site.dup,
-                site.constructor,
+                ConstructionSpan {
+                    head: site.head,
+                    dup: site.dup,
+                    constructor: site.constructor,
+                },
                 block,
                 ssa,
                 &chains,
@@ -6777,9 +6896,11 @@ mod tests {
             let concat_tail = stack_value_written_at(ssa, chain.tail).expect("tail string value");
             let tail_dependencies = value_dependency_bcis(ssa, block, [concat_tail]);
             let repeated = match verify_concat_arguments(
-                site.head,
-                site.dup,
-                site.constructor,
+                ConstructionSpan {
+                    head: site.head,
+                    dup: site.dup,
+                    constructor: site.constructor,
+                },
                 block,
                 ssa,
                 &chains,
@@ -6791,9 +6912,11 @@ mod tests {
             };
             assert_eq!(repeated.code(), "jre_new_concat_argument");
             let crossed = match verify_concat_arguments(
-                site.head,
-                chain.head,
-                site.constructor,
+                ConstructionSpan {
+                    head: site.head,
+                    dup: chain.head,
+                    constructor: site.constructor,
+                },
                 block,
                 ssa,
                 &chains,
@@ -6870,15 +6993,17 @@ mod tests {
         let chains = crate::concat::Plan::empty();
         let method_facts = crate::facts::MethodFacts::new(name, descriptor, 0);
         sites(
-            ssa,
-            &operations,
-            &chains,
-            chains.owned(),
-            &fields,
+            SitesContext {
+                ssa,
+                operations: &operations,
+                chains: &chains,
+                reserved: chains.owned(),
+                fields: &fields,
+                member_targets: &[],
+                method: &method_facts,
+                code: &code,
+            },
             &crate::build::ArrayInitializers::default(),
-            &[],
-            &method_facts,
-            &code,
         )
     }
 
@@ -6913,15 +7038,17 @@ mod tests {
         let chains = crate::concat::Plan::empty();
         let method_facts = crate::facts::MethodFacts::new(name, descriptor, 0);
         sites(
-            ssa,
-            &operations,
-            &chains,
-            chains.owned(),
-            &fields,
+            SitesContext {
+                ssa,
+                operations: &operations,
+                chains: &chains,
+                reserved: chains.owned(),
+                fields: &fields,
+                member_targets: &[],
+                method: &method_facts,
+                code: &code,
+            },
             &arrays,
-            &[],
-            &method_facts,
-            &code,
         )
     }
 
@@ -6967,7 +7094,8 @@ mod tests {
         // `new TwoNested(new B("y"), new C("z"))`, `new Tagged("first", new B("second"))` and
         // `new TwoSame(new B("1"), new B("2"))`: two argument positions, the second position, and
         // one nested class twice — every nested run proves and folds into the outer expression.
-        let variants: [(&str, u32, u32, &[u32], &[u32]); 3] = [
+        type NestedVariantCase<'a> = (&'a str, u32, u32, &'a [u32], &'a [u32]);
+        let variants: [NestedVariantCase<'_>; 3] = [
             ("doubleNested", 0, 22, &[4, 13], &[10, 19]),
             ("secondPosition", 0, 15, &[6], &[12]),
             ("sameClassTwice", 0, 22, &[4, 13], &[10, 19]),

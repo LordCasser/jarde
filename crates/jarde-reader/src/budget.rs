@@ -6,7 +6,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -375,12 +375,71 @@ impl Default for CancellationToken {
     }
 }
 
+/// Computes whole elapsed milliseconds between `started_at` and `now`, saturating at `u64::MAX`.
+pub(crate) fn elapsed_millis_at(started_at: Instant, now: Instant) -> u64 {
+    now.saturating_duration_since(started_at)
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
+/// Precomputed three-state wall-clock deadline shared by [`Budget`] and [`OperationLedger`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Deadline {
+    /// `elapsed_millis == u64::MAX` or `started_at + elapsed_millis` overflows: never expires.
+    Unlimited,
+    /// `elapsed_millis == 0`: expires immediately on every checkpoint.
+    Immediate,
+    /// Finite positive deadline `started_at + Duration::from_millis(limit_ms)`.
+    At { instant: Instant, limit_ms: u64 },
+}
+
+impl Deadline {
+    pub(crate) fn from_start(started_at: Instant, elapsed_millis: u64) -> Self {
+        if elapsed_millis == 0 {
+            Self::Immediate
+        } else if elapsed_millis == u64::MAX {
+            Self::Unlimited
+        } else {
+            started_at
+                .checked_add(Duration::from_millis(elapsed_millis))
+                .map_or(Self::Unlimited, |instant| Self::At {
+                    instant,
+                    limit_ms: elapsed_millis,
+                })
+        }
+    }
+
+    pub(crate) fn check_at(self, started_at: Instant, now: Instant) -> Result<()> {
+        match self {
+            Self::Unlimited => Ok(()),
+            Self::Immediate => Err(Error::BudgetExceeded {
+                dimension: BudgetDimension::ElapsedMillis,
+                limit: 0,
+                consumed: elapsed_millis_at(started_at, now),
+                requested: 0,
+            }),
+            Self::At { instant, limit_ms } => {
+                if now >= instant {
+                    return Err(Error::BudgetExceeded {
+                        dimension: BudgetDimension::ElapsedMillis,
+                        limit: limit_ms,
+                        consumed: elapsed_millis_at(started_at, now),
+                        requested: 0,
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Budget {
     limits: Limits,
     usage: UsageSnapshot,
     cancellation: CancellationToken,
     started_at: Instant,
+    deadline: Deadline,
     facts: Option<FactsCache>,
     /// The operation's shared total, when this budget is doing part of one, and the part of it this
     /// budget's work belongs to. Both are absent on the direct single-request path, which is what
@@ -402,11 +461,14 @@ impl Budget {
     }
 
     pub fn with_cancellation_token(limits: Limits, cancellation: CancellationToken) -> Self {
+        let started_at = Instant::now();
+        let deadline = Deadline::from_start(started_at, limits.elapsed_millis);
         Self {
             limits,
             usage: UsageSnapshot::default(),
             cancellation,
-            started_at: Instant::now(),
+            started_at,
+            deadline,
             facts: None,
             ledger: None,
         }
@@ -468,6 +530,14 @@ impl Budget {
         }
     }
 
+    /// Reconciles an internal operation ledger's cumulative usage back onto this entry budget when
+    /// a parallel operation completes without leaving the internal ledger latched on the caller's
+    /// budget.
+    pub fn sync_from_ledger(&mut self, ledger: &OperationLedger) {
+        let total = ledger.usage();
+        self.usage = total;
+    }
+
     /// The instant this request's clock started.
     ///
     /// The operation ledger reads it once so that an operation's `elapsed_millis` is one wall clock
@@ -498,10 +568,44 @@ impl Budget {
     /// than a local deadline that happened to expire in the same millisecond.
     pub fn poll(&self) -> Result<()> {
         if let Some(target) = &self.ledger {
-            target.ledger.poll()?;
+            if target.ledger.has_observer() {
+                target.ledger.poll()?;
+                self.check_cancelled()?;
+                return self.check_elapsed_realtime();
+            }
+            if target.ledger.is_stopped() {
+                return Err(target.ledger.record_cancelled_and_err());
+            }
         }
-        self.check_cancelled()?;
-        self.check_elapsed()
+
+        let ledger_deadline = self
+            .ledger
+            .as_ref()
+            .map_or(Deadline::Unlimited, |target| target.ledger.deadline());
+
+        if self.cancellation.is_cancelled() {
+            if let Some(target) = &self.ledger
+                && !matches!(ledger_deadline, Deadline::Unlimited)
+            {
+                target.ledger.check_elapsed_at(Instant::now())?;
+            }
+            return self.check_cancelled();
+        }
+
+        if matches!(self.deadline, Deadline::Unlimited)
+            && matches!(ledger_deadline, Deadline::Unlimited)
+        {
+            return Ok(());
+        }
+
+        // Any finite deadline may cross expiry while the caller sleeps, waits on a condvar, or
+        // runs a slow sink callback without notifying `Budget`, so only `Deadline::Unlimited`
+        // skips reading the real clock.
+        let now = Instant::now();
+        if let Some(target) = &self.ledger {
+            target.ledger.check_elapsed_at(now)?;
+        }
+        self.check_elapsed_at(now)
     }
 
     /// Whether `requested` units of `dimension` would still fit, charging nothing.
@@ -513,7 +617,11 @@ impl Budget {
         self.poll()?;
         self.ensure_within(dimension, requested)?;
         if let Some(target) = &self.ledger {
-            target.ledger.check(dimension, requested)?;
+            if target.ledger.has_observer() {
+                target.ledger.check(dimension, requested)?;
+            } else {
+                target.ledger.probe_after_poll(dimension, requested)?;
+            }
         }
         Ok(())
     }
@@ -539,7 +647,13 @@ impl Budget {
         self.poll()?;
         self.ensure_within(dimension, requested)?;
         if let Some(target) = &self.ledger {
-            target.ledger.charge(target.owner, dimension, requested)?;
+            if target.ledger.has_observer() {
+                target.ledger.charge(target.owner, dimension, requested)?;
+            } else {
+                target
+                    .ledger
+                    .charge_after_poll(target.owner, dimension, requested)?;
+            }
         }
         if self.usage.add(dimension, requested).is_none() {
             return Err(self.exceeded(dimension, requested));
@@ -564,7 +678,13 @@ impl Budget {
             });
         }
         if let Some(target) = &self.ledger {
-            target.ledger.check_nested_depth(target.owner, depth)?;
+            if target.ledger.has_observer() {
+                target.ledger.check_nested_depth(target.owner, depth)?;
+            } else {
+                target
+                    .ledger
+                    .check_nested_depth_after_poll(target.owner, depth)?;
+            }
         }
         self.usage.nested_depth = self.usage.nested_depth.max(depth);
         Ok(())
@@ -590,9 +710,15 @@ impl Budget {
             });
         }
         if let Some(target) = &self.ledger {
-            target
-                .ledger
-                .observe_dependency_depth(target.owner, depth)?;
+            if target.ledger.has_observer() {
+                target
+                    .ledger
+                    .observe_dependency_depth(target.owner, depth)?;
+            } else {
+                target
+                    .ledger
+                    .observe_dependency_depth_after_poll(target.owner, depth)?;
+            }
         }
         self.usage.dependency_depth = self.usage.dependency_depth.max(depth);
         Ok(())
@@ -612,17 +738,15 @@ impl Budget {
         }
     }
 
-    fn check_elapsed(&self) -> Result<()> {
-        let elapsed = self.elapsed_millis();
-        if elapsed >= self.limits.elapsed_millis {
-            return Err(Error::BudgetExceeded {
-                dimension: BudgetDimension::ElapsedMillis,
-                limit: self.limits.elapsed_millis,
-                consumed: elapsed,
-                requested: 0,
-            });
+    fn check_elapsed_at(&self, now: Instant) -> Result<()> {
+        self.deadline.check_at(self.started_at, now)
+    }
+
+    fn check_elapsed_realtime(&self) -> Result<()> {
+        if matches!(self.deadline, Deadline::Unlimited) {
+            return Ok(());
         }
-        Ok(())
+        self.check_elapsed_at(Instant::now())
     }
 
     fn ensure_within(&self, dimension: CountedBudgetDimension, requested: u64) -> Result<()> {
@@ -1381,5 +1505,384 @@ mod tests {
             assert_eq!(usage.counted_usage(dimension), expected, "{dimension:?}");
             assert_eq!(budget.limits().counted_limit(dimension), 7, "{dimension:?}");
         }
+    }
+
+    #[test]
+    fn budget_remains_send_and_sync() {
+        fn _assert_budget_send_sync<T: Send + Sync>() {}
+        _assert_budget_send_sync::<Budget>();
+    }
+
+    #[test]
+    fn deadline_states_classify_immediate_finite_and_unlimited_accurately() {
+        let start = Instant::now();
+
+        assert_eq!(Deadline::from_start(start, 0), Deadline::Immediate);
+        assert!(matches!(
+            Deadline::Immediate.check_at(start, start),
+            Err(Error::BudgetExceeded {
+                dimension: BudgetDimension::ElapsedMillis,
+                limit: 0,
+                consumed: 0,
+                requested: 0,
+            })
+        ));
+
+        assert_eq!(Deadline::from_start(start, u64::MAX), Deadline::Unlimited);
+        assert!(Deadline::Unlimited.check_at(start, start).is_ok());
+
+        let near_max = Deadline::from_start(start, u64::MAX - 1);
+        match start.checked_add(Duration::from_millis(u64::MAX - 1)) {
+            Some(instant) => {
+                assert_eq!(
+                    near_max,
+                    Deadline::At {
+                        instant,
+                        limit_ms: u64::MAX - 1,
+                    }
+                );
+                assert!(near_max.check_at(start, start).is_ok());
+            }
+            None => assert_eq!(
+                near_max,
+                Deadline::Unlimited,
+                "overflowing Instant + Duration::from_millis must saturate to Unlimited"
+            ),
+        }
+
+        let boundary = Deadline::from_start(start, 1_000);
+        assert!(
+            boundary
+                .check_at(start, start + Duration::from_millis(999))
+                .is_ok()
+        );
+        assert_eq!(
+            boundary
+                .check_at(start, start + Duration::from_millis(1_000))
+                .unwrap_err(),
+            Error::BudgetExceeded {
+                dimension: BudgetDimension::ElapsedMillis,
+                limit: 1_000,
+                consumed: 1_000,
+                requested: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn elapsed_millis_modes_0_1_100_10000_and_max_behave_accurately() {
+        // 0 ms -> immediate expiry.
+        let mut zero_limits = limits(10);
+        zero_limits.elapsed_millis = 0;
+        let zero_budget = Budget::new(zero_limits);
+        assert!(matches!(
+            zero_budget.poll(),
+            Err(Error::BudgetExceeded {
+                dimension: BudgetDimension::ElapsedMillis,
+                limit: 0,
+                requested: 0,
+                ..
+            })
+        ));
+
+        // 1 ms -> expires in real time.
+        let mut one_ms_limits = limits(10);
+        one_ms_limits.elapsed_millis = 1;
+        let one_ms_budget = Budget::new(one_ms_limits);
+        let _ = one_ms_budget.poll();
+        std::thread::sleep(Duration::from_millis(3));
+        assert!(matches!(
+            one_ms_budget.poll(),
+            Err(Error::BudgetExceeded {
+                dimension: BudgetDimension::ElapsedMillis,
+                limit: 1,
+                requested: 0,
+                ..
+            })
+        ));
+
+        // 100 ms -> expires immediately after 100 ms.
+        let mut hundred_ms_limits = limits(10);
+        hundred_ms_limits.elapsed_millis = 100;
+        let hundred_ms_budget = Budget::new(hundred_ms_limits);
+        hundred_ms_budget.poll().unwrap();
+        std::thread::sleep(Duration::from_millis(115));
+        assert!(matches!(
+            hundred_ms_budget.poll(),
+            Err(Error::BudgetExceeded {
+                dimension: BudgetDimension::ElapsedMillis,
+                limit: 100,
+                requested: 0,
+                ..
+            })
+        ));
+
+        // 10_000 ms -> stays within limit until cancelled, and cancellation stops immediately.
+        let mut ten_sec_limits = limits(10);
+        ten_sec_limits.elapsed_millis = 10_000;
+        let mut ten_sec_budget = Budget::new(ten_sec_limits);
+        let token = ten_sec_budget.cancellation_token();
+        for _ in 0..70 {
+            ten_sec_budget.poll().unwrap();
+        }
+        token.cancel();
+        assert!(matches!(
+            ten_sec_budget.poll(),
+            Err(Error::Cancelled { .. })
+        ));
+        assert!(matches!(
+            ten_sec_budget.charge(CountedBudgetDimension::AnalysisSteps, 1),
+            Err(Error::Cancelled { .. })
+        ));
+
+        // u64::MAX -> Unlimited zero-syscall fast path never expires, while cancellation is immediate.
+        let max_budget = Budget::new(limits(10));
+        let max_token = max_budget.cancellation_token();
+        for _ in 0..128 {
+            max_budget.poll().unwrap();
+        }
+        max_token.cancel();
+        assert!(matches!(max_budget.poll(), Err(Error::Cancelled { .. })));
+    }
+
+    #[test]
+    fn finite_deadline_at_or_above_one_second_expires_immediately_after_sleep() {
+        use crate::ledger::{BulkStop, BulkStopKind};
+
+        let mut one_sec_limits = counted_limits(10);
+        one_sec_limits.elapsed_millis = 1_000;
+
+        // Case 1: standalone budget, polled before sleep, NO `usage()` call after sleep ->
+        // the very next `poll()` must fail immediately with `ElapsedMillis`.
+        let poll_budget = Budget::new(one_sec_limits.clone());
+        poll_budget.poll().unwrap();
+
+        // Case 2: standalone budget, charged before sleep, NO `usage()` call after sleep ->
+        // the very next `charge()` must fail immediately without mutating usage.
+        let mut charge_budget = Budget::new(one_sec_limits.clone());
+        charge_budget
+            .charge(CountedBudgetDimension::AnalysisSteps, 1)
+            .unwrap();
+
+        // Case 3: budget attached to an unobserved `OperationLedger`, charged before sleep,
+        // waited via `usage()` (matching bulk drain wait loop) -> the very next `charge()`
+        // must fail immediately with `ElapsedMillis` and record the ledger stop.
+        let mut ledger_budget = Budget::new(one_sec_limits);
+        let ledger = OperationLedger::new(&ledger_budget);
+        ledger_budget.with_ledger(ledger.clone(), UsageOwner::Delivery);
+        ledger_budget
+            .charge(CountedBudgetDimension::ResultItems, 1)
+            .unwrap();
+
+        let sleep_anchor = Instant::now();
+        while sleep_anchor.elapsed() < Duration::from_millis(1_050) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Cases 1 & 2: verified BEFORE any `usage()` call on either budget.
+        assert!(matches!(
+            poll_budget.poll(),
+            Err(Error::BudgetExceeded {
+                dimension: BudgetDimension::ElapsedMillis,
+                limit: 1_000,
+                requested: 0,
+                ..
+            })
+        ));
+        assert!(matches!(
+            charge_budget.charge(CountedBudgetDimension::AnalysisSteps, 1),
+            Err(Error::BudgetExceeded {
+                dimension: BudgetDimension::ElapsedMillis,
+                limit: 1_000,
+                requested: 0,
+                ..
+            })
+        ));
+        assert_eq!(charge_budget.usage().analysis_steps, 1);
+
+        // Case 3: explicitly observe expiry through `usage()`, then verify immediate refusal.
+        while ledger_budget.usage().elapsed_millis <= ledger_budget.limits().elapsed_millis {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(matches!(
+            ledger_budget.charge(CountedBudgetDimension::ResultItems, 1),
+            Err(Error::BudgetExceeded {
+                dimension: BudgetDimension::ElapsedMillis,
+                limit: 1_000,
+                requested: 0,
+                ..
+            })
+        ));
+        assert_eq!(ledger_budget.usage().result_items, 1);
+        assert_eq!(
+            ledger.stop_reason(),
+            Some(BulkStop {
+                owner: None,
+                kind: BulkStopKind::Budget,
+                dimension: Some(BudgetDimension::ElapsedMillis),
+            })
+        );
+        assert!(ledger.is_stopped());
+    }
+
+    #[test]
+    fn with_ledger_and_sync_from_ledger_enforce_attached_deadlines_and_observers() {
+        use crate::ledger::{
+            BulkStop, BulkStopKind, LedgerEntryTiming, LedgerObserver, LedgerSite,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug, Default)]
+        struct CountObserver(AtomicUsize);
+        impl LedgerObserver for CountObserver {
+            fn entry(&self, _site: LedgerSite, _timing: Option<LedgerEntryTiming>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn refusal(&self, _site: LedgerSite, _dimension: Option<BudgetDimension>) {}
+        }
+
+        let mut ten_sec = limits(10);
+        ten_sec.elapsed_millis = 10_000;
+
+        // 1. Poll a 10_000 ms budget, then attach an immediate (0 ms) ledger.
+        let mut budget = Budget::new(ten_sec.clone());
+        budget.poll().unwrap();
+
+        let mut zero_limits = limits(10);
+        zero_limits.elapsed_millis = 0;
+        let zero_ledger = OperationLedger::new(&Budget::new(zero_limits));
+        budget.with_ledger(zero_ledger.clone(), UsageOwner::Methods);
+        assert!(matches!(
+            budget.poll(),
+            Err(Error::BudgetExceeded {
+                dimension: BudgetDimension::ElapsedMillis,
+                limit: 0,
+                requested: 0,
+                ..
+            })
+        ));
+        assert_eq!(
+            zero_ledger.stop_reason(),
+            Some(BulkStop {
+                owner: None,
+                kind: BulkStopKind::Budget,
+                dimension: Some(BudgetDimension::ElapsedMillis),
+            })
+        );
+
+        // 2. Poll a fresh 10_000 ms budget, then attach an already-expired 1 ms ledger.
+        let mut budget = Budget::new(ten_sec.clone());
+        budget.poll().unwrap();
+        let mut expired_limits = limits(10);
+        expired_limits.elapsed_millis = 1;
+        let expired_ledger = OperationLedger::new(&Budget::new(expired_limits));
+        std::thread::sleep(Duration::from_millis(3));
+        budget.with_ledger(expired_ledger.clone(), UsageOwner::Methods);
+        assert!(matches!(
+            budget.poll(),
+            Err(Error::BudgetExceeded {
+                dimension: BudgetDimension::ElapsedMillis,
+                limit: 1,
+                requested: 0,
+                ..
+            })
+        ));
+        assert!(expired_ledger.is_stopped());
+
+        // 3. Poll a fresh 10_000 ms budget, then attach an observed 10_000 ms ledger.
+        let mut budget = Budget::new(ten_sec.clone());
+        budget.poll().unwrap();
+        let observer = Arc::new(CountObserver::default());
+        let observed_ledger =
+            OperationLedger::new(&Budget::new(ten_sec.clone())).with_observer(observer.clone());
+        budget.with_ledger(observed_ledger, UsageOwner::Methods);
+        budget.poll().unwrap();
+        assert_eq!(
+            observer.0.load(Ordering::SeqCst),
+            1,
+            "the very next poll after attaching an observed ledger must invoke the observer"
+        );
+
+        // 4. sync_from_ledger reconciles usage cleanly without disabling future deadline checks.
+        let mut synced_budget = Budget::new(ten_sec.clone());
+        synced_budget.poll().unwrap();
+        let plain_ledger = OperationLedger::new(&Budget::new(ten_sec));
+        plain_ledger
+            .charge(UsageOwner::Methods, CountedBudgetDimension::ReadBytes, 3)
+            .unwrap();
+        synced_budget.sync_from_ledger(&plain_ledger);
+        assert_eq!(synced_budget.usage().read_bytes, 3);
+        synced_budget.poll().unwrap();
+    }
+
+    #[test]
+    fn dual_deadlines_preserve_ledger_first_priority_and_local_isolation() {
+        let mut ten_sec = limits(10);
+        ten_sec.elapsed_millis = 10_000;
+        let mut tight = limits(10);
+        tight.elapsed_millis = 1;
+
+        // Case A: 10_000 ms local budget + 1 ms ledger -> ledger expires first.
+        let tight_ledger = OperationLedger::new(&Budget::new(tight.clone()));
+        let mut worker_a = Budget::new(ten_sec.clone());
+        worker_a.with_ledger(tight_ledger.clone(), UsageOwner::Methods);
+        let _ = worker_a.poll();
+        std::thread::sleep(Duration::from_millis(3));
+        assert!(matches!(
+            worker_a.poll(),
+            Err(Error::BudgetExceeded {
+                dimension: BudgetDimension::ElapsedMillis,
+                limit: 1,
+                requested: 0,
+                ..
+            })
+        ));
+        assert_eq!(
+            tight_ledger.stop_reason().and_then(|stop| stop.dimension),
+            Some(BudgetDimension::ElapsedMillis)
+        );
+
+        // Case B: 1 ms local budget + 10_000 ms ledger -> local budget expires
+        // without stopping the shared ledger.
+        let roomy_ledger = OperationLedger::new(&Budget::new(ten_sec));
+        let mut worker_b = Budget::new(tight);
+        worker_b.with_ledger(roomy_ledger.clone(), UsageOwner::Methods);
+        let _ = worker_b.poll();
+        std::thread::sleep(Duration::from_millis(3));
+        assert!(matches!(
+            worker_b.poll(),
+            Err(Error::BudgetExceeded {
+                dimension: BudgetDimension::ElapsedMillis,
+                limit: 1,
+                requested: 0,
+                ..
+            })
+        ));
+        assert_eq!(roomy_ledger.stop_reason(), None);
+        assert!(!roomy_ledger.is_stopped());
+
+        // Case C: isolated expired ledger + cancelled local budget preserves ledger-first priority.
+        let mut zero_limits = limits(10);
+        zero_limits.elapsed_millis = 0;
+        let isolated_expired = OperationLedger::new_isolated(&Budget::new(zero_limits));
+        let local_token = CancellationToken::new();
+        local_token.cancel();
+        let mut worker_c = Budget::with_cancellation_token(limits(10), local_token);
+        worker_c.with_ledger(isolated_expired.clone(), UsageOwner::Methods);
+        assert!(matches!(
+            worker_c.poll(),
+            Err(Error::BudgetExceeded {
+                dimension: BudgetDimension::ElapsedMillis,
+                limit: 0,
+                requested: 0,
+                ..
+            })
+        ));
+        assert_eq!(
+            isolated_expired
+                .stop_reason()
+                .and_then(|stop| stop.dimension),
+            Some(BudgetDimension::ElapsedMillis)
+        );
     }
 }

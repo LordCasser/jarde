@@ -36,35 +36,28 @@
 //! stopped — an exhausted budget, a stopped method, a refused class, a damaged traversal, or a stream
 //! whose `final` was never delivered.
 //!
-//! **The budget and the retention this command runs under are its own.** A whole scope is not one
-//! view, so the counted dimensions and the wall clock are the command's own finite ceilings, and
-//! the facts store ([`EXPORT_FACTS`]) is attached here so a sweep parses each container's
-//! directory once for the whole scope rather than once per class. The library invents neither
-//! number; every effective value is published in the stream's `header` record. The library requires explicit numbers and this
-//! adapter is the caller that states them: the task defaults bound *one request's view* — a 2 MiB
-//! output, sixty-five thousand archive records, four million derived items — and a whole package is
-//! not one view, so this command replaces every counted dimension with its own finite ceiling and the
-//! wall clock with its own bound ([`EXPORT_COUNTED_TOTAL`], [`EXPORT_ELAPSED_MILLIS`]) before the
-//! caller's own `--budget` declarations are applied on top. Nothing here is unbounded and nothing here
-//! is implicit: the header record publishes the effective configuration as the library reported it,
-//! so what a run really ran under is read from the run.
+//! **The budget and the retention this command runs under come from [`jarde::bulk_budget`].** A
+//! whole scope is not one interactive view, so whole-artifact commands (`export` and `source-tree`)
+//! share one library-owned finite bulk profile ([`jarde::BULK_COUNTED_TOTAL`],
+//! [`jarde::BULK_ELAPSED_MILLIS`], [`jarde::BULK_FACTS_CAPACITY`]) before the caller's own
+//! `--budget` declarations are applied on top. Nothing here is unbounded and nothing here is
+//! implicit: the header record publishes the effective configuration as the library reported it, so
+//! what a run really ran under is read from the run.
 
 use crate::task::{EXIT_COMPLETE, EXIT_INCOMPLETE, EXIT_USAGE, EnvironmentArgs, Failure, Opened};
 use clap::{ArgAction, Args, ValueEnum};
-use jarde::artifact::budget_dimension_code;
 use jarde::{
-    BudgetDimension, BulkDiagnosticEvent, BulkFinalEvent, BulkHeaderEvent, BulkRecoveryReport,
-    BulkRecoveryRequest, BulkStop, BulkStopKind, ClassEndEvent, ClassPreparedEvent,
-    CountedBudgetDimension, DeliveryAccount, Error, ExecutionReport, FactsCache, FactsCapacity,
-    Limits, MethodResultEvent, RecoveryEvidenceRequest, RecoverySink, SinkControl, UsageOwner,
-    task_budget,
+    BULK_FACTS_CAPACITY, Budget, BudgetDimension, BudgetOverride, BulkDiagnosticEvent,
+    BulkFinalEvent, BulkHeaderEvent, BulkRecoveryReport, BulkRecoveryRequest, BulkStop,
+    BulkStopKind, ClassEndEvent, ClassPreparedEvent, DeliveryAccount, Error, ExecutionReport,
+    FactsCache, Limits, MethodResultEvent, RecoveryEvidenceRequest, RecoverySink, SinkControl,
+    UsageOwner, bulk_budget, task_budget,
 };
 use serde::Serialize;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::slice;
 
 /// One `export` request: the artifact, the scope, the environment, the destination and the workers.
 #[derive(Debug, Args)]
@@ -149,104 +142,29 @@ impl Jsonl {
     }
 }
 
-/// The finite ceiling every counted dimension of a whole-package export runs under.
-///
-/// A bulk export is one operation over a whole physical scope, so the task defaults — which bound
-/// *one request's view*: `1 << 16` archive records, `1 << 22` derived items and worklist steps,
-/// 16 MiB of output — are not the numbers a whole package needs. Measured on this machine against
-/// the corpora this command is built for, one whole-package run needed:
-///
-/// | corpus | `ir_items` | `analysis_steps` |
-/// | --- | --- | --- |
-/// | `bcprov-jdk15on-152.jar` | 11,025,007 | 3,156,885 |
-/// | `S2-009.war` (54 roots) | 32,966,465 | 8,646,330 |
-///
-/// Both are past the task defaults by an order of magnitude, and one bulk stream that did not raise
-/// them stopped a real export a few dozen classes in — the defect this default set exists to remove.
-///
-/// `1 << 40` (about 1.1e12 units) is that ceiling: more than thirty thousand times the largest
-/// measured requirement, so a real package's real work fits with room for a bigger one, and still a
-/// number a run cannot reach by accident — every counted dimension stays bounded, so a run that did
-/// reach it stops with its own dimension named rather than running on without a bound. A caller with
-/// a different shape states its own numbers through `--budget`, which replaces this ceiling for the
-/// dimension it names.
-const EXPORT_COUNTED_TOTAL: u64 = 1 << 40;
-
-/// The retention this command's one operation reads through: two independent bounds, both finite,
-/// both published in the stream's `header` record as `limits.facts_capacity`.
-///
-/// A whole-scope export walks a container's **directory** once per class it holds unless that
-/// container's facts are retained. Without a store the charge grows the way the artifact is wide:
-/// `bcprov-jdk15on-152.jar` holds 2,569 directory records and 2,430 classes, so every class
-/// re-parsed the whole directory and the default totals (`archive_entries` and `result_items`:
-/// 65,536 each) were exhausted after a few dozen classes — a sweep that could not reach its own
-/// scope. Measured with these bounds over the two corpora the change uses: bcprov retains 3.7 MB
-/// for a whole 2,430-class, 15,003-method sweep against a single container product, and
-/// `S2-009.war` retains 27 MB — 53 container products, 52 of them materialized nested libraries —
-/// for a whole 7,200-class, 57,180-method sweep whose 53 directories were parsed once each. This
-/// capacity covers both with room for a taller, wider tree: 16,384 answers is far more than the
-/// container products such trees hold beside the class payloads reused across a run, and 128 MiB is
-/// nearly five times what the larger corpus retains.
-///
-/// The bounds are this command's own effective default, not a number the engine invented: a request
-/// states its facts capacity through the budget it already carries, and the header publishes the one
-/// this constant states. Retention is also not a correctness knob — an answer that does not fit is
-/// not retained, the run re-reads what it needs, and its records, their order and its exit status
-/// stay exactly what they would be with room to spare.
-const EXPORT_FACTS: FactsCapacity = FactsCapacity::new(1 << 14, 1 << 27);
-
-/// The wall clock one whole-package export runs under, in milliseconds.
-///
-/// The task default (30 s) bounds an interactive view, and a whole package is not one. Measured on
-/// this machine, the largest corpus of the benchmark set — `S2-009.war`, 12 MB, 54 containers,
-/// 7,200 classes and 57,180 methods — needed the whole thirty minutes this constant first stated
-/// just to reach 46,980 of its methods: a bound that stops the run before its scope ends is the same
-/// defect as a counted default the work does not fit, and it is why this number is stated in whole
-/// hours rather than in seconds. Two hours is that bound with room for a slower machine, a larger
-/// package, or the re-reading this worktree still does per class (task 5.4's store is not attached
-/// here): it is finite, a run that is wedged rather than working stops at it, and the stop names the
-/// clock like any other dimension. `--jobs N` shortens the wall clock the work needs without touching
-/// this ceiling, and a caller that wants a tighter deadline states one with `--budget elapsed_millis=…`.
-const EXPORT_ELAPSED_MILLIS: u64 = 2 * 60 * 60 * 1000;
-
-/// The `dimension=limit` declarations one `export` runs under, in the order they apply.
-///
-/// This command's own finite defaults come first — every counted dimension at
-/// [`EXPORT_COUNTED_TOTAL`] and the clock at [`EXPORT_ELAPSED_MILLIS`] — and the caller's own
-/// `--budget` declarations after them, so a caller's number always replaces what the command would
-/// otherwise have run with. Both halves are spelled in the one vocabulary the `--budget` parameter
-/// takes and parsed by the one place that parses it, so an unknown dimension or a zero limit is
-/// refused by the library's own check wherever it came from, and the effective result is what the
-/// stream's `header` publishes.
-///
-/// The counted dimensions are taken from the reader's own [`CountedBudgetDimension::ALL`] and each
-/// name from the reader's own dimension code, so a counted dimension added there is covered by this
-/// ceiling at the same time rather than being left at a task default nobody raised. The two
-/// high-water depths are deliberately not declared: see `OVERRIDABLE_BUDGET_DIMENSIONS` in the
-/// facade for why a deeper container or dependency walk is a scope declaration, not a budget.
-fn budget_declarations(caller: &[String]) -> Vec<String> {
-    let mut declared: Vec<String> = CountedBudgetDimension::ALL
-        .into_iter()
-        .map(|dimension| declaration(dimension.into(), EXPORT_COUNTED_TOTAL))
-        .collect();
-    declared.push(declaration(
-        BudgetDimension::ElapsedMillis,
-        EXPORT_ELAPSED_MILLIS,
-    ));
-    declared.extend(caller.iter().cloned());
-    declared
-}
-
-/// One `dimension=limit` declaration, spelled with the reader's own name for the dimension.
-fn declaration(dimension: BudgetDimension, limit: u64) -> String {
-    format!("{}={limit}", budget_dimension_code(dimension))
-}
-
 /// Runs one `export` command and returns the process exit status.
 ///
 /// The one thing this function does that the report commands do not is deliver: the records leave as
 /// the library produces them, so the exit status is decided after the operation is over rather than
 /// from a document that was rendered beside it.
+/// Attaches the CLI's sole bounded [`FactsCache`] instance (`BULK_FACTS_CAPACITY`) to `budget`.
+/// Keeping the sole production `FactsCache::current` construction inside this bulk adapter ensures
+/// ordinary library/CLI entries stay disabled-by-default.
+fn attach_bounded_retention(budget: Budget) -> Budget {
+    budget.with_facts_cache(FactsCache::current(BULK_FACTS_CAPACITY))
+}
+
+/// Builds the explicit whole-artifact CLI sweep budget with bounded retention attached.
+pub(crate) fn bulk_cli_budget(overrides: &[BudgetOverride]) -> jarde::Result<Budget> {
+    Ok(attach_bounded_retention(bulk_budget(overrides)?))
+}
+
+/// Builds the single-request CLI task budget with bounded retention attached for explicit
+/// `--boot-jar` / `--boot-jmod` runs so `ParentFirst` boot lookups reuse parsed boot directories.
+pub(crate) fn task_cli_boot_budget(overrides: &[BudgetOverride]) -> jarde::Result<Budget> {
+    Ok(attach_bounded_retention(task_budget(overrides)?))
+}
+
 pub(crate) fn run(args: Export) -> Result<ExitCode, Failure> {
     let Export {
         source,
@@ -264,23 +182,20 @@ pub(crate) fn run(args: Export) -> Result<ExitCode, Failure> {
     let declaration = environment.declaration()?;
     let workers = jobs_requested(&jobs)?;
     let framing = format.framing();
-    // The effective budget: this command's own finite defaults, then the caller's declarations after
-    // them. The one place that opens the request reads and checks all of them, so a dimension nobody
-    // could fund is refused before the input is opened.
-    let declared = budget_declarations(&budget);
-    let mut opened = Opened::open(&input, scope.as_deref(), &declared)?;
-    // The operation's own retention, attached to the budget this request already carries and before
-    // the operation is called: one handle, shared with every class task and method budget the
-    // operation builds from it, so a sweep consults one store for the whole of its scope — and the
-    // totals above stay totals of the *work* rather than of re-parsing each container once per class.
-    // The store is this command's — nothing below the CLI attaches one, and the ordinary report
-    // commands pass through this constructor with no capacity at all.
-    opened.budget = opened
-        .budget
-        .with_facts_cache(FactsCache::current(EXPORT_FACTS));
-    // The destination is created after the artifact was opened: a run that cannot have its input
-    // leaves no file behind, and a run that cannot have its file reads no further input. `create_new`
-    // is what makes both halves of that statement true.
+    // Whole-artifact sweep budget and bounded FactsCache come from the single library-owned bulk
+    // profile, with caller `--budget` overrides applied on top before opening the input.
+    let mut opened = Opened::open_bulk(&input, scope.as_deref(), &budget)?;
+    let (env_request, content) = declaration
+        .bind_with_boot(
+            &opened.engine,
+            &opened.snapshot,
+            &opened.scope,
+            &mut opened.budget,
+        )
+        .map_err(|error| Failure::export_failed(error, opened.budget.usage()))?;
+    // The destination is created after the artifact and any explicit boot archives were opened: a
+    // run that cannot have its input leaves no file behind, and a run that cannot have its file
+    // reads no further input. `create_new` is what makes both halves of that statement true.
     let file = match create_output(&output) {
         Ok(file) => file,
         Err(error) => return Err(Failure::export_failed(error, opened.budget.usage())),
@@ -290,22 +205,15 @@ pub(crate) fn run(args: Export) -> Result<ExitCode, Failure> {
     // one stream — so it asks for every evidence category, and a caller that wants less states it
     // through the library's own request rather than getting a reduced document it did not ask for
     // (change `add-demand-driven-core-results`, D1).
-    let request = BulkRecoveryRequest::for_scope(
-        declaration.bind(&opened.snapshot, &opened.scope),
-        workers,
-        method_limits()?,
-    )
-    .with_source_target(source_target)
-    .with_evidence(RecoveryEvidenceRequest::all());
+    let request = BulkRecoveryRequest::for_scope(env_request, workers, method_limits()?)
+        .with_source_target(source_target)
+        .with_evidence(RecoveryEvidenceRequest::all());
     let mut stream = Stream::new(file, output, framing);
     // One process, one library operation: the stream is this call's sink, and there is no second run
     // behind it — not a serial retry, not a per-method process.
-    let outcome = opened.engine.recover_all(
-        slice::from_ref(&opened.snapshot),
-        &request,
-        &mut opened.budget,
-        &mut stream,
-    );
+    let outcome = opened
+        .engine
+        .recover_all(&content, &request, &mut opened.budget, &mut stream);
     let stopped = stream.finish();
     let report = match outcome {
         Ok(report) => report,
@@ -357,7 +265,7 @@ fn method_limits() -> Result<Limits, Error> {
 /// operation's own, and the header record publishes both numbers. A literal count must be a positive
 /// decimal number. `0` is not "as many as there are" and neither is a value that is not a number, so
 /// both are usage errors rather than a silent fallback to one worker.
-fn jobs_requested(value: &str) -> Result<usize, Error> {
+pub(crate) fn jobs_requested(value: &str) -> Result<usize, Error> {
     if value == "auto" {
         return Ok(std::thread::available_parallelism().map_or(1, |count| count.get()));
     }

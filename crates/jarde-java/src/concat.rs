@@ -147,7 +147,8 @@ pub(crate) struct Cut {
 /// `InvokeDynamic` descriptor, and SSA operand count: either `makeConcatWithConstants` with one
 /// `CONSTANT_String` recipe containing only literal text and `\u{0001}` dynamic placeholders matching
 /// the site descriptor's parameters (no `\u{0002}`, no extra bootstrap arguments), or `makeConcat`
-/// with zero bootstrap arguments. Every other shape stays unverified and falls through to the
+/// with zero bootstrap arguments. Both forms require at most 200 JVM argument slots, counting
+/// `long` and `double` parameters as two; other shapes stay unverified and fall through to the
 /// existing dynamic-site A04 refusal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct IndyConcatSite {
@@ -369,7 +370,7 @@ impl Plan {
                 Some(bci),
                 vec![bci],
                 format!(
-                    "verified StringConcatFactory dynamic concatenation ({} part(s))",
+                    "verified StringConcatFactory bootstrap shape and stack arity ({} part(s))",
                     site.parts.len()
                 ),
             ));
@@ -815,12 +816,11 @@ fn certify_direct_field_reads(
         if matches!(
             operations.get(instruction.bci()),
             Some(Operation::Load { .. })
-        ) {
-            if local_read_count == 1 && stack_write_count == 1 {
-                if let (Some(local), Some(output)) = (local_read, stack_write) {
-                    loads.insert(instruction.bci(), (local, output));
-                }
-            }
+        ) && local_read_count == 1
+            && stack_write_count == 1
+            && let (Some(local), Some(output)) = (local_read, stack_write)
+        {
+            loads.insert(instruction.bci(), (local, output));
         }
     }
     for phi in ssa.phis() {
@@ -1083,12 +1083,11 @@ pub(crate) fn plan_four_conditional_strings(
     };
     let head = plan.refused[index].head;
     if let Some(chain) = verify_four_conditional_strings(head, ssa, canonical, operations, budget)?
+        && chain.owned.is_disjoint(&plan.owned)
     {
-        if chain.owned.is_disjoint(&plan.owned) {
-            plan.refused.remove(index);
-            plan.owned.extend(&chain.owned);
-            plan.chains.insert(chain.tail, chain);
-        }
+        plan.refused.remove(index);
+        plan.owned.extend(&chain.owned);
+        plan.chains.insert(chain.tail, chain);
     }
     Ok(plan)
 }
@@ -2501,16 +2500,14 @@ fn consumes_the_instance(
     let Some((_, receiver)) = operands.first().copied() else {
         return false;
     };
-    reaches_the_allocation(
+    let trace = AllocationTrace {
         ssa,
         operations,
         all,
         ty,
         built,
-        receiver,
-        RECEIVER_TRACE_BOUND,
-        meter,
-    )
+    };
+    reaches_the_allocation(&trace, receiver, RECEIVER_TRACE_BOUND, meter)
 }
 
 fn is_the_instance_metered(
@@ -2726,12 +2723,14 @@ mod ordered_field_budget_tests {
             ssa,
             &operations,
             &element_receiver_type,
-            Some(&declaring),
-            b"instanceFields",
-            b"(LOrderedFieldConcat;)Ljava/lang/String;",
-            ir.class_fields(),
-            &[],
-            None,
+            crate::field::FieldPlanContext {
+                declaring: Some(&declaring),
+                method_name: b"instanceFields",
+                method_descriptor: b"(LOrderedFieldConcat;)Ljava/lang/String;",
+                class_fields: ir.class_fields(),
+                superclass_writes: &[],
+                declared_types: None,
+            },
             &mut setup_budget,
         )
         .expect("field plan completes");
@@ -2932,17 +2931,28 @@ mod ordered_field_budget_tests {
     }
 }
 
+struct AllocationTrace<'a> {
+    ssa: &'a SsaTable,
+    operations: &'a Operations,
+    all: &'a [&'a SsaInstruction],
+    ty: &'a str,
+    built: &'a [u32],
+}
+
 /// One bounded step of [`consumes_the_instance`]: `steps` is what the whole walk has left.
 fn reaches_the_allocation(
-    ssa: &SsaTable,
-    operations: &Operations,
-    all: &[&SsaInstruction],
-    ty: &str,
-    built: &[u32],
+    trace: &AllocationTrace<'_>,
     value: ValueId,
     steps: usize,
     mut meter: Option<&mut VerifyMeter<'_>>,
 ) -> bool {
+    let AllocationTrace {
+        ssa,
+        operations,
+        all,
+        ty,
+        built,
+    } = *trace;
     if steps == 0 {
         return false;
     }
@@ -3006,16 +3016,7 @@ fn reaches_the_allocation(
                 _ => None,
             };
             next.is_some_and(|next| {
-                reaches_the_allocation(
-                    ssa,
-                    operations,
-                    all,
-                    ty,
-                    built,
-                    next,
-                    steps - 1,
-                    meter.as_deref_mut(),
-                )
+                reaches_the_allocation(trace, next, steps - 1, meter.as_deref_mut())
             })
         }
         // The instance as the merge of a branch left it: one arm that reaches the allocation is
@@ -3038,19 +3039,10 @@ fn reaches_the_allocation(
                 if meter.as_deref_mut().is_some_and(|meter| !meter.step(None)) {
                     return false;
                 }
-                if let PhiInput::Value(input) = input {
-                    if reaches_the_allocation(
-                        ssa,
-                        operations,
-                        all,
-                        ty,
-                        built,
-                        *input,
-                        steps - 1,
-                        meter.as_deref_mut(),
-                    ) {
-                        return true;
-                    }
+                if let PhiInput::Value(input) = input
+                    && reaches_the_allocation(trace, *input, steps - 1, meter.as_deref_mut())
+                {
+                    return true;
                 }
             }
             false
@@ -3322,6 +3314,16 @@ pub(crate) fn verify_indy_site(
     else {
         return Ok(None);
     };
+    let argument_slots = parameters
+        .iter()
+        .map(|parameter| match parameter {
+            Type::Long | Type::Double => 2,
+            _ => 1,
+        })
+        .sum::<usize>();
+    if argument_slots > 200 {
+        return Ok(None);
+    }
     if return_type != "java.lang.String" {
         return Ok(None);
     }

@@ -763,8 +763,40 @@ fn compound_recovery_keeps_output_evidence_and_cancellation_stops() {
         "no output refund"
     );
 
+    // Proof records are charged after the source map, so one IR item below the all-evidence
+    // total stops inside an observation and leaves the map complete. Measure with only SourceMap
+    // selected; stopping that same request one item short refuses the last source record.
+    let map_evidence =
+        RecoveryEvidenceRequest::essential().with_kind(RecoveryEvidenceKind::SourceMap);
+    let mut map_full_budget = task_budget(&[]).expect("the task defaults are bounded");
+    let map_full = engine
+        .recover_method_with_evidence(
+            slice::from_ref(&snapshot),
+            jarde::SourceTarget::JAVA_8,
+            &request,
+            &map_evidence,
+            &mut map_full_budget,
+        )
+        .expect("the source-map selection is recovered");
+    let map_full_report = map_full.recovery();
+    assert_eq!(map_full_report.text, full_report.text);
+    assert_eq!(
+        map_full_report.source_map.segments(),
+        full_report.source_map.segments()
+    );
+    assert_eq!(
+        map_full_report
+            .evidence
+            .state(RecoveryEvidenceKind::SourceMap),
+        EvidenceState::Complete
+    );
+    let map_used_items = map_full_budget
+        .usage()
+        .counted_usage(jarde::budget::CountedBudgetDimension::IrItems);
+    assert!(map_used_items > 1, "the source records charge bounded work");
+
     let mut map_budget = Budget::new(Limits {
-        ir_items: used_items - 1,
+        ir_items: map_used_items - 1,
         ..task_limits(&[]).expect("the task defaults are bounded")
     });
     let partial_map = engine
@@ -772,7 +804,7 @@ fn compound_recovery_keeps_output_evidence_and_cancellation_stops() {
             slice::from_ref(&snapshot),
             jarde::SourceTarget::JAVA_8,
             &request,
-            &evidence,
+            &map_evidence,
             &mut map_budget,
         )
         .expect("an evidence stop is reported");

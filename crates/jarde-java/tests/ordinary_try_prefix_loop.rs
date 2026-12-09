@@ -79,7 +79,7 @@ fn analyzed() -> (jarde_jvm::method_ir::MethodIrAnalysis, RecoveryFacts) {
         descriptor: JvmBytes(DESCRIPTOR.as_bytes().to_vec()),
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {

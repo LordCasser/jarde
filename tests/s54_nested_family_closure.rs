@@ -375,22 +375,19 @@ public class DoubleBracePair {
             &req,
             &RecoveryEvidenceRequest::essential(),
             &mut tight,
-        ) {
-            if let ClassSourceAnonymousInterfaceProjection::Projected { .. } =
-                &partial.anonymous_interface_projection
-            {
-                // Any method rewritten by double-brace must not still spell `$1` or `$2` in its
-                // own projected text.
-                for method in &partial.methods {
-                    let body = non_comment_text(&method.text);
-                    if body.contains("new java.util.ArrayList") && body.contains("{{") {
-                        assert!(
-                            !body.contains("DoubleBracePair$1")
-                                && !body.contains("DoubleBracePair$2"),
-                            "projected double-brace method must not keep dangling $N:\n{}",
-                            method.text
-                        );
-                    }
+        ) && let ClassSourceAnonymousInterfaceProjection::Projected { .. } =
+            &partial.anonymous_interface_projection
+        {
+            // Any method rewritten by double-brace must not still spell `$1` or `$2` in its
+            // own projected text.
+            for method in &partial.methods {
+                let body = non_comment_text(&method.text);
+                if body.contains("new java.util.ArrayList") && body.contains("{{") {
+                    assert!(
+                        !body.contains("DoubleBracePair$1") && !body.contains("DoubleBracePair$2"),
+                        "projected double-brace method must not keep dangling $N:\n{}",
+                        method.text
+                    );
                 }
             }
         }

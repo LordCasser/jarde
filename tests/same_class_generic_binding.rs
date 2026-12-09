@@ -729,7 +729,8 @@ fn same_class_field_read_write_proves_binding_and_reflects_like_the_original() {
 
 #[test]
 fn frozen_holder_write_boundaries_recompile_and_match_on_both_javac_legs() {
-    let cases: [(&str, &str, &[u8], &[&str], bool); 10] = [
+    type HolderWriteCase<'a> = (&'a str, &'a str, &'a [u8], &'a [&'a str], bool);
+    let cases: [HolderWriteCase<'_>; 10] = [
         (
             "javac8",
             "Hold",

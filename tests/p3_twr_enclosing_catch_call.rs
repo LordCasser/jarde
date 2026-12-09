@@ -77,21 +77,6 @@ const DRIVER2: &str = "public class Driver2 {\n    public static void main(Strin
 /// bodies cannot raise), so the class runs clean; it is the *recovery* that refuses.
 const N17C_RUN: &str = "done\ndone\ndone\n";
 
-/// One unrecovered member's text with a throwing stub in its body, the direct-finally slice's
-/// compile-leg convention: the recovered class then states the members this run proved and no
-/// behaviour for the ones it refused, so the run truncates where the first stub stands.
-fn stubbed(text: &str, method: &str) -> String {
-    let start = text
-        .find(&format!("{method}()"))
-        .unwrap_or_else(|| panic!("{method} is presented"));
-    let end = text[start..].find("\n    }").expect("the member ends") + start;
-    let mut stubbed = String::new();
-    stubbed.push_str(&text[..end]);
-    stubbed.push_str("\n        throw new java.lang.UnsupportedOperationException();");
-    stubbed.push_str(&text[end..]);
-    stubbed
-}
-
 fn budget() -> Budget {
     task_budget(&[]).expect("the task defaults are bounded")
 }
@@ -340,10 +325,9 @@ fn the_variant_family_presents_every_discarded_call_clause_shape() {
 
 #[test]
 fn verifier_valid_discards_outside_the_criterion_keep_the_clause_refusal() {
-    // Every negative kept the refusal mainline states, at the `jre_guard_unexplained_row` the
-    // whole-construct row held when no clause reading took it: a `pop` fed by a `dup`, a stored
-    // copy read beside the discard (the consumed form), a `checkcast` between the call and the
-    // `pop`, and — javac's own — a clause body that branches.
+    // Every unmodeled-pop negative keeps the `jre_guard_unexplained_row` refusal: a `pop` fed by
+    // a `dup`, a stored copy read beside the discard (the consumed form), and a `checkcast`
+    // between the call and the `pop`.
     let negatives = [
         (
             "N17c",
@@ -363,7 +347,6 @@ fn verifier_valid_discards_outside_the_criterion_keep_the_clause_refusal() {
             "popAfterCast",
             "a `checkcast` stands between the call and the `pop`",
         ),
-        ("W17c", W17C, "branchBody", "the clause body branches"),
     ];
     for (class, bytes, method, why) in negatives {
         let report = member_report(class, bytes, method);
@@ -386,6 +369,29 @@ fn verifier_valid_discards_outside_the_criterion_keep_the_clause_refusal() {
             report.text
         );
     }
+    // A single whole-construct catch whose handler branches (`W17c.branchBody`) now recovers
+    // cleanly as a structured enclosing catch clause.
+    let branched = member_report("W17c", W17C, "branchBody");
+    assert_eq!(
+        branched.quality,
+        Quality::Structured,
+        "branchBody recovers cleanly:\n{}",
+        branched.text
+    );
+    assert!(
+        branched.fallbacks.is_empty(),
+        "branchBody has no fallbacks: {:?}",
+        branched.fallbacks
+    );
+    assert!(
+        branched.text.contains("try (")
+            && branched
+                .text
+                .contains("} catch (java.lang.IllegalStateException")
+            && branched.text.contains("if ("),
+        "branchBody presents the TWR and branching catch:\n{}",
+        branched.text
+    );
 }
 
 #[test]
@@ -403,30 +409,13 @@ fn the_negative_shapes_themselves_run() {
 
 #[test]
 fn the_recovered_classes_compile_and_run_the_original_paths() {
-    // `P3` recovers whole, so its recovered class runs its own `main` against the original's
-    // lines. `P2`'s and `W17c`'s unrecovered members are not this slice's (`P2.branchNoCatch`
-    // bodies its TWR in a branch — a refusal mainline states; `W17c.branchBody` is this slice's
-    // own negative), so those members stand as throwing stubs and the runs truncate where the
-    // stub stands: every recovered member's path prints the original's lines before it. The
-    // `P2.plainCatch` path itself is driven directly — the patrol anchor's own run.
+    // `P2`, `P3`, and `W17c` all recover whole (including `P2.branchNoCatch` and
+    // `W17c.branchBody`), so every recovered class compiles without stubs and matches the
+    // original frozen bytecode output line-for-line under `java -Xverify:all`.
     let jarde_dir = scratch_dir("compile");
-    write_source(
-        &jarde_dir,
-        "P2.java",
-        &stubbed(
-            &class_text(P2, "P2"),
-            "public static java.lang.String branchNoCatch",
-        ),
-    );
+    write_source(&jarde_dir, "P2.java", &class_text(P2, "P2"));
     write_source(&jarde_dir, "P3.java", &class_text(P3, "P3"));
-    write_source(
-        &jarde_dir,
-        "W17c.java",
-        &stubbed(
-            &class_text(W17C, "W17c"),
-            "public static java.lang.String branchBody",
-        ),
-    );
+    write_source(&jarde_dir, "W17c.java", &class_text(W17C, "W17c"));
     write_source(&jarde_dir, "Driver2.java", DRIVER2);
     javac(&[
         jarde_dir.join("P2.java"),
@@ -442,8 +431,6 @@ fn the_recovered_classes_compile_and_run_the_original_paths() {
     write_source(&original_dir, "Driver2.java", DRIVER2);
     javac(&[original_dir.join("Driver2.java")]);
 
-    // The patrol anchors: `P3.voidBodyCatch` runs its own class whole; `P2.plainCatch` runs
-    // under one driver on both legs and prints the same line.
     assert_eq!(java(&original_dir, "P3"), P3_RUN, "original P3");
     assert_eq!(java(&jarde_dir, "P3"), P3_RUN, "recovered P3");
     assert_eq!(
@@ -456,24 +443,16 @@ fn the_recovered_classes_compile_and_run_the_original_paths() {
         "b[c]\n",
         "recovered P2.plainCatch"
     );
-
-    // The variant family's own paths on the original class, and the same lines from the
-    // recovered class up to the branch-body stub.
-    assert_eq!(java(&original_dir, "W17c"), W17C_RUN, "original W17c");
-    let truncated = W17C_RUN
-        .split_once("done\nlog:")
-        .expect("the run separates the branch-body line from the log line");
-    let stubbed_run = Command::new("java")
-        .arg("-Xverify:all")
-        .arg("-cp")
-        .arg(&jarde_dir)
-        .arg("W17c")
-        .output()
-        .expect("the installed JDK provides java");
     assert_eq!(
-        String::from_utf8(stubbed_run.stdout).expect("the run's output is text"),
-        truncated.0,
-        "every recovered member prints the original's lines before the stub"
+        java(&jarde_dir, "P2"),
+        java(&original_dir, "P2"),
+        "recovered P2 whole matches original P2"
+    );
+    assert_eq!(java(&original_dir, "W17c"), W17C_RUN, "original W17c");
+    assert_eq!(
+        java(&jarde_dir, "W17c"),
+        W17C_RUN,
+        "recovered W17c whole matches original W17c"
     );
 }
 

@@ -33,9 +33,9 @@ The saved Jarde class-source report was generated from the shared worktree at **
 
 网关变更完成后，根代理又从最新 CLI 独立导出[完整报告](jarde-after-gateway-report.json)和[完整 Java 类](jarde-after-gateway-MixedBooleanLocal.java)。`one` 仍为 `fallback/mixed/explanation_only`，同一 14 个指令起点进入完整引用；将完整类按公共类名保存并用 `javac --release 8` 重编仍因该方法缺少 return 而失败，[编译日志](jarde-after-gateway-javac.txt)留存。这证明局部消费者缺口没有被网关扩展偶然修复，为独立 `recover-short-circuit-local-values` 实施提供了当前基线。
 
-局部消费者实现后，根代理重新构建 CLI，保存[全证据](jarde-after-local-report.json)、[完整类](jarde-after-local-MixedBooleanLocal.java)和 [JVM 八行输出](jarde-after-local-run.txt)。`one` 为 `structured/java/contains_statements`：只声明一次 `boolean local1`，BCI 22 的字段写入和 BCI 26 的返回都读取该名字，不重发 RHS。14 个已解码指令起点均有 source map；完整类在 Java 8 下重编，`java -Xverify:all` 八行与原 class 逐字一致。[独立验收](../../../changes/recover-short-circuit-local-values/verification.md)保留负例最早拒绝点和未单独隔离的类型/作用域门，不能把 7/8 任务写成全部闭合。
+局部消费者实现后，根代理重新构建 CLI，核对全证据报告、完整类和 JVM 八行输出。当前检出的公开回归可重现这些结果。`one` 为 `structured/java/contains_statements`：只声明一次 `boolean local1`，BCI 22 的字段写入和 BCI 26 的返回都读取该名字，不重发 RHS。14 个已解码指令起点均有 source map；完整类在 Java 8 下重编，`java -Xverify:all` 八行与原 class 逐字一致。[归档验收](../../../changes/archive/2026-12-05-recover-short-circuit-local-values/verification.md)记录了非 Boolean、额外写入、额外 Phi use、异常边、参数槽及跨词法路径的拒绝。跨词法探针及其位移变体确认了续体的指令来源。
 
-This consumer is distinct from the single `(Z)V` invocation consumer in [the argument case](../mixed-short-circuit-argument/analysis.md): there the call reads the Phi directly, while this case requires one local write, a Boolean type and scope proof, and later name reads. The new [recover-short-circuit-local-values](../../../changes/recover-short-circuit-local-values/proposal.md) plan keeps those consumer contracts separate. The proposal is not an implementation result.
+This consumer is distinct from the single `(Z)V` invocation consumer in [the argument case](../mixed-short-circuit-argument/analysis.md): there the call reads the Phi directly, while this case requires one local write, a Boolean type and scope proof, and later name reads. The consumer contracts are documented in the archived [local value design](../../../changes/archive/2026-12-05-recover-short-circuit-local-values/design.md).
 
 Reproduction commands from the repository root:
 

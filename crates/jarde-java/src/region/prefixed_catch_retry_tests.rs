@@ -93,7 +93,7 @@ fn with_recovered(
         layout: LayoutMode::Generic,
     };
     let analysis = analyze_method_ir(
-        &[snapshot.clone()],
+        std::slice::from_ref(&snapshot),
         &MethodAnalysisRequest {
             environment: ResolutionEnvironment {
                 runtime: RuntimeView {
@@ -135,17 +135,20 @@ fn with_recovered(
     let mut recovery_budget = Budget::new(limits());
     let sites = crate::init::Sites::empty();
     let recovered = recover(
-        canonical,
-        &view,
-        ssa,
-        &operations,
-        ir.constant_pool(),
-        &chains,
-        &sites,
-        code,
-        Some(false),
-        false,
-        &crate::pass::JAVA_8,
+        RegionRecoveryInput {
+            canonical,
+            view: &view,
+            ssa,
+            operations: &operations,
+            pool: ir.constant_pool(),
+            chains: &chains,
+            sites: &sites,
+            code,
+            method_synchronized: Some(false),
+            return_is_boolean: false,
+            profile: &crate::pass::JAVA_8,
+            guarded_type_switch: None,
+        },
         &mut recovery_budget,
     )
     .expect("recovery completes");
@@ -296,16 +299,19 @@ fn other_original_methods_remain_structured_in_both_metadata_variants() {
 }
 
 fn test_walker<'a>(
-    canonical: &'a CanonicalCfg,
-    view: &'a NormalFlowView,
-    ssa: &'a SsaTable,
-    operations: &'a Operations,
+    ir: RegionIr<'a>,
     pool: &'a [CpEntryFacts],
-    code: &'a MethodCodeFacts,
     chains: &'a crate::concat::Plan,
     sites: &'a crate::init::Sites,
     budget: &'a mut Budget,
 ) -> Walker<'a> {
+    let RegionIr {
+        canonical,
+        view,
+        ssa,
+        operations,
+        code,
+    } = ir;
     let excluded_edge_nodes = canonical
         .edges()
         .iter()
@@ -377,6 +383,7 @@ fn exact_retry_proof_rejects_row_site_join_and_entry_drift() {
                 view,
                 ssa,
                 operations,
+                pool,
                 &code.exception_handlers,
                 None,
                 None,
@@ -393,12 +400,14 @@ fn exact_retry_proof_rejects_row_site_join_and_entry_drift() {
             let proves = |shape: &crate::guard::Catches, prefix: &[CanonicalBlockId]| {
                 let mut budget = Budget::new(limits());
                 let mut walker = test_walker(
-                    canonical,
-                    view,
-                    ssa,
-                    operations,
+                    RegionIr {
+                        canonical,
+                        view,
+                        ssa,
+                        operations,
+                        code,
+                    },
                     pool,
-                    code,
                     chains,
                     &sites,
                     &mut budget,
@@ -471,6 +480,7 @@ fn exact_normal_catch_dag_rejects_foreign_edges_cycles_and_call_return_crossings
                 view,
                 ssa,
                 operations,
+                pool,
                 &code.exception_handlers,
                 None,
                 None,
@@ -483,12 +493,14 @@ fn exact_normal_catch_dag_rejects_foreign_edges_cycles_and_call_return_crossings
             let sites = crate::init::Sites::empty();
             let mut budget = Budget::new(limits());
             let mut walker = test_walker(
-                canonical,
-                view,
-                ssa,
-                operations,
+                RegionIr {
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                },
                 pool,
-                code,
                 chains,
                 &sites,
                 &mut budget,
@@ -631,6 +643,7 @@ fn retry_normal_inner_join_accepts_only_the_active_loop_break_tail() {
                 view,
                 ssa,
                 operations,
+                pool,
                 &code.exception_handlers,
                 None,
                 None,
@@ -643,12 +656,14 @@ fn retry_normal_inner_join_accepts_only_the_active_loop_break_tail() {
             let sites = crate::init::Sites::empty();
             let mut budget = Budget::new(limits());
             let mut walker = test_walker(
-                canonical,
-                view,
-                ssa,
-                operations,
+                RegionIr {
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                },
                 pool,
-                code,
                 chains,
                 &sites,
                 &mut budget,
@@ -671,18 +686,19 @@ fn retry_normal_inner_join_accepts_only_the_active_loop_break_tail() {
             else {
                 unreachable!()
             };
-            let loop_frame = Frame::default().loop_body(
-                &proof.owners,
-                proof.exit_node,
-                proof.header_node,
-                proof.header_node,
-                Some(proof.exit_node),
-                Some(proof.exit_node),
-                BTreeSet::new(),
-                &proof.transfer_sources,
-                &BTreeSet::new(),
-                &BTreeSet::new(),
-            );
+            let empty = BTreeSet::new();
+            let loop_frame = Frame::default().loop_body(LoopBodyFrameSpec {
+                blocks: &proof.owners,
+                boundary: proof.exit_node,
+                header: proof.header_node,
+                continue_target: proof.header_node,
+                exit: Some(proof.exit_node),
+                break_target: Some(proof.exit_node),
+                exits: BTreeSet::new(),
+                transfer_sources: &proof.transfer_sources,
+                terminal_returns: &empty,
+                terminal_bodies: &empty,
+            });
             let normal_frame = loop_frame.arm(Some(proof.exit_node), Some(*branch_bci));
             let inner_join = canonical
                 .blocks()
@@ -854,6 +870,7 @@ fn retry_proof_budget_and_precancellation_leave_walker_state_unpublished() {
                 view,
                 ssa,
                 operations,
+                pool,
                 &code.exception_handlers,
                 None,
                 None,
@@ -865,20 +882,17 @@ fn retry_proof_budget_and_precancellation_leave_walker_state_unpublished() {
             .expect("named catch exists");
             let sites = crate::init::Sites::empty();
 
-            let token = CancellationToken::new();
-            token.cancel();
-            let mut cancelled_budget = Budget::with_cancellation_token(limits(), token);
-            let mut cancelled = test_walker(
+            let ir = RegionIr {
                 canonical,
                 view,
                 ssa,
                 operations,
-                pool,
                 code,
-                chains,
-                &sites,
-                &mut cancelled_budget,
-            );
+            };
+            let token = CancellationToken::new();
+            token.cancel();
+            let mut cancelled_budget = Budget::with_cancellation_token(limits(), token);
+            let mut cancelled = test_walker(ir, pool, chains, &sites, &mut cancelled_budget);
             assert!(matches!(
                 cancelled.prefixed_catch_retry_facts(start, &shape, std::slice::from_ref(&prefix)),
                 Err(StopReason::Cancelled { .. })
@@ -893,17 +907,7 @@ fn retry_proof_budget_and_precancellation_leave_walker_state_unpublished() {
             let mut limited = limits();
             limited.analysis_steps = 128;
             let mut limited_budget = Budget::new(limited);
-            let mut stopped = test_walker(
-                canonical,
-                view,
-                ssa,
-                operations,
-                pool,
-                code,
-                chains,
-                &sites,
-                &mut limited_budget,
-            );
+            let mut stopped = test_walker(ir, pool, chains, &sites, &mut limited_budget);
             stopped.visited.insert(prefix_node);
             let result =
                 stopped.prefixed_catch_retry_facts(start, &shape, std::slice::from_ref(&prefix));
@@ -923,17 +927,7 @@ fn retry_proof_budget_and_precancellation_leave_walker_state_unpublished() {
             let node = view.index_of(start).expect("try header node");
             let frame = Frame::default();
             let mut complete_budget = Budget::new(limits());
-            let mut complete = test_walker(
-                canonical,
-                view,
-                ssa,
-                operations,
-                pool,
-                code,
-                chains,
-                &sites,
-                &mut complete_budget,
-            );
+            let mut complete = test_walker(ir, pool, chains, &sites, &mut complete_budget);
             complete.visited = BTreeSet::from([prefix_node]);
             let completed = complete
                 .try_region(start, node, &frame, std::slice::from_ref(&prefix))
@@ -966,17 +960,7 @@ fn retry_proof_budget_and_precancellation_leave_walker_state_unpublished() {
             let mut late_limits = limits();
             late_limits.analysis_steps = late_limit;
             let mut late_budget = Budget::new(late_limits);
-            let mut late = test_walker(
-                canonical,
-                view,
-                ssa,
-                operations,
-                pool,
-                code,
-                chains,
-                &sites,
-                &mut late_budget,
-            );
+            let mut late = test_walker(ir, pool, chains, &sites, &mut late_budget);
             late.visited = BTreeSet::from([prefix_node]);
             let before_visited = late.visited.clone();
             let before_tail = late.unclosed_tail_at;

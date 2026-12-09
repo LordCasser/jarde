@@ -1150,7 +1150,7 @@ fn hidden_more_specific_overload_refuses_the_declared_consumer() {
     // descriptor pins the target regardless of the sibling the source package cannot see.
     let recompiled_scratch = ScratchDirectory::new("hidden-recompiled");
     compile_sources(
-        &[("probe/Hidden", &HIDDEN_HOLDER_SOURCE)],
+        &[("probe/Hidden", HIDDEN_HOLDER_SOURCE)],
         &recompiled_scratch.0,
     );
     let (success, log) = try_compile_sources(
@@ -1224,7 +1224,7 @@ fn incomparable_hidden_overload_refuses_the_ambiguous_target() {
     // The erased spelling recompiles to the original invoke's own member.
     let recompiled_scratch = ScratchDirectory::new("ambiguous-recompiled");
     compile_sources(
-        &[("probe/Ambiguous", &AMBIGUOUS_HOLDER_SOURCE)],
+        &[("probe/Ambiguous", AMBIGUOUS_HOLDER_SOURCE)],
         &recompiled_scratch.0,
     );
     let (success, log) = try_compile_sources(

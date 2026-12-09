@@ -299,6 +299,22 @@ impl FallbackReason {
         }
     }
 
+    /// The instruction a registered rule refused, and the block it was about to claim when this
+    /// reason names one.
+    ///
+    /// `None` when [`Self::pass`] names no rule. The site is this reason's own `at` and, for a
+    /// precondition, its `block_bci`. It is not an ancestor region's blocks.
+    pub(crate) fn refusal_site(&self) -> Option<(&'static crate::pass::Pass, u32, Option<u32>)> {
+        let pass = self.pass()?;
+        match self {
+            Self::UnmetPrecondition { at, block_bci, .. } => Some((pass, *at, Some(*block_bci))),
+            Self::Guard { at, .. } => Some((pass, *at, None)),
+            // `pass` currently names only those two. A later variant must carry its own anchor
+            // before an obligation can record it.
+            _ => None,
+        }
+    }
+
     /// What the reason says, in one sentence, for the artifact's own comment and the report.
     pub fn message(&self) -> String {
         match self {
@@ -487,6 +503,16 @@ struct CompoundProof {
     join: CanonicalBlockId,
 }
 
+struct CompoundEdgeCheck<'a> {
+    edge_count: usize,
+    root_is_method_entry: bool,
+    tests: &'a BTreeMap<usize, CompoundTest>,
+    exits: &'a BTreeSet<CanonicalBlockId>,
+    join: &'a CanonicalBlockId,
+    root: &'a CanonicalBlockId,
+    root_bci: u32,
+}
+
 /// Check the complete canonical edge rows touching the decoded compound tests and their two exits.
 /// The caller supplies the actual rows; tests may vary only this private proof input while keeping
 /// all canonical identities, view nodes, decoded tests, and instruction facts reader-produced.
@@ -498,18 +524,21 @@ fn compound_canonical_edges_proved<'a>(
             &'a CanonicalBlockId,
         ),
     >,
-    edge_count: usize,
-    root_is_method_entry: bool,
-    tests: &BTreeMap<usize, CompoundTest>,
-    exits: &BTreeSet<CanonicalBlockId>,
-    join: &CanonicalBlockId,
-    root: &CanonicalBlockId,
-    root_bci: u32,
+    check: &CompoundEdgeCheck<'_>,
     frame: &Frame,
     visited: &BTreeSet<usize>,
     view: &NormalFlowView,
     budget: &mut Budget,
 ) -> Result<bool, StopReason> {
+    let CompoundEdgeCheck {
+        edge_count,
+        root_is_method_entry,
+        tests,
+        exits,
+        join,
+        root,
+        root_bci,
+    } = *check;
     let scan_cost = u64::try_from(edge_count).unwrap_or(u64::MAX);
     charge(
         budget,
@@ -720,6 +749,11 @@ pub enum Region {
         groups: Vec<SwitchGroup>,
         join: Option<CanonicalBlockId>,
     },
+    /// A whole-method type switch with an internal guard restart and terminal return.
+    GuardedTypeSwitch {
+        blocks: Vec<CanonicalBlockId>,
+        branch_bci: u32,
+    },
     /// One certified javac String dispatch. `dispatch` owns the hash switch, its comparison
     /// branches and the final integer switch; only the final switch's bodies survive as arms.
     StringSwitch {
@@ -812,13 +846,16 @@ pub enum Region {
         /// The blocks written before the statement, in order.
         prefix: Vec<CanonicalBlockId>,
         /// What the rule proved: the shape, the guarded body and every block the statement owns.
-        plan: crate::guard::Plan,
+        plan: Box<crate::guard::Plan>,
         /// An internally structured protected body. The enclosing plan remains its sole physical
         /// owner; this tree supplies lexical structure to the Java writer.
         body: Option<Box<Region>>,
         /// A separately bounded conditional cleanup, present only when the finally certificate
         /// proves both physical copies and this tree owns the normal copy's lexical `if`.
         finally_body: Option<Box<Region>>,
+        /// A structured whole-construct `catch` clause attached to a guarded statement (such as
+        /// a `try`-with-resources with a branching `catch` handler).
+        enclosing_catch: Option<Box<CatchClause>>,
     },
     /// `try { … } catch (T n) { … }` — a protected range the exception table states, with one clause
     /// per row that names its `catch` type.
@@ -949,7 +986,13 @@ impl Region {
                     region.elided_cleanup_bcis(out);
                 }
             }
-            Self::Guard { plan, .. } => {
+            Self::Guard {
+                plan,
+                body,
+                finally_body,
+                enclosing_catch,
+                ..
+            } => {
                 if let crate::guard::Shape::NullableResourceFinally { normal_cleanup, .. } =
                     plan.shape()
                 {
@@ -975,6 +1018,21 @@ impl Region {
                         }
                     }
                 }
+                if let Some(sf) = plan.structured_finally() {
+                    out.extend(sf.elided_bcis.iter().copied());
+                }
+                if let Some(frag) = plan.fragmented_shared_finally() {
+                    out.extend(frag.elided_bcis.iter().copied());
+                }
+                if let Some(body) = body {
+                    body.elided_cleanup_bcis(out);
+                }
+                if let Some(cleanup) = finally_body {
+                    cleanup.elided_cleanup_bcis(out);
+                }
+                if let Some(clause) = enclosing_catch {
+                    clause.body.elided_cleanup_bcis(out);
+                }
             }
             Self::Try {
                 body,
@@ -997,6 +1055,7 @@ impl Region {
             | Self::LoopContinue { .. }
             | Self::SwitchBreak { .. }
             | Self::Fallback { .. }
+            | Self::GuardedTypeSwitch { .. }
             | Self::EntrySplitLoop { .. } => {}
             Self::ShortCircuitValue { tail, .. } => {
                 for region in tail {
@@ -1010,7 +1069,9 @@ impl Region {
     pub fn blocks(&self) -> Vec<&CanonicalBlockId> {
         match self {
             Self::Sequence { regions } => regions.iter().flat_map(Self::blocks).collect(),
-            Self::Straight { blocks } => blocks.iter().collect(),
+            Self::Straight { blocks } | Self::GuardedTypeSwitch { blocks, .. } => {
+                blocks.iter().collect()
+            }
             Self::If {
                 prefix,
                 branch,
@@ -1226,7 +1287,7 @@ impl Region {
                 .into_iter()
                 .all(Region::is_structured),
             Self::Fallback { .. } => false,
-            Self::EntrySplitLoop { .. } => true,
+            Self::EntrySplitLoop { .. } | Self::GuardedTypeSwitch { .. } => true,
             Self::LoopBreak { .. } => true,
             Self::LoopContinue { .. } => true,
             Self::SwitchBreak { .. } => true,
@@ -1272,7 +1333,7 @@ impl Region {
                 .flat_map(Region::fallbacks)
                 .collect(),
             Self::Fallback { reason, .. } => vec![reason.clone()],
-            Self::EntrySplitLoop { .. } => Vec::new(),
+            Self::EntrySplitLoop { .. } | Self::GuardedTypeSwitch { .. } => Vec::new(),
             Self::LoopBreak { .. } => Vec::new(),
             Self::LoopContinue { .. } => Vec::new(),
             Self::SwitchBreak { .. } => Vec::new(),
@@ -1294,7 +1355,9 @@ impl Region {
             Self::ShortCircuitValue { .. } => None,
             Self::TwoExitReturn { .. } => None,
             Self::SharedTailEarlyReturn { .. } => None,
-            Self::Switch { .. } | Self::StringSwitch { .. } => Some(crate::pass::SWITCH.rule()),
+            Self::Switch { .. } | Self::StringSwitch { .. } | Self::GuardedTypeSwitch { .. } => {
+                Some(crate::pass::SWITCH.rule())
+            }
             Self::Loop { .. } => Some(crate::pass::LOOP.rule()),
             Self::LoopBreak { .. } => Some(crate::pass::LOOP.rule()),
             Self::LoopContinue { .. } => Some(crate::pass::LOOP.rule()),
@@ -1377,12 +1440,29 @@ fn contains_guard_or_nested_try(region: &Region, budget: &mut Budget) -> Result<
     Ok(false)
 }
 
+type DirectRegionItems<'a> = (Vec<&'a CanonicalBlockId>, Vec<&'a Region>);
+type NodePairSets = (BTreeSet<usize>, BTreeSet<usize>);
+type FinallyRowSpan = (u32, (u32, u32));
+type PairedRegionRuns = (Vec<Region>, Vec<Region>);
+type TryLevelOutcome = (
+    Region,
+    Vec<CatchClause>,
+    Option<CanonicalBlockId>,
+    Vec<Region>,
+    Option<u32>,
+    Option<(u32, u32)>,
+);
+type ProtectedLoopRegions = (Vec<Region>, Vec<Region>, Option<u32>);
+type RegionWalkTail = (Vec<Region>, Option<CanonicalBlockId>);
+type TwrStructuredRegions = (Option<Region>, Option<CatchClause>);
+type SwitchJoinOutcome = (Option<usize>, Option<BTreeMap<u32, u32>>);
+
 fn candidate_direct_items<'a>(
     region: &'a Region,
     budget: &mut Budget,
     allow_try: bool,
     charge_inventory: bool,
-) -> Result<Option<(Vec<&'a CanonicalBlockId>, Vec<&'a Region>)>, StopReason> {
+) -> Result<Option<DirectRegionItems<'a>>, StopReason> {
     fn own<'a>(
         blocks: &mut Vec<&'a CanonicalBlockId>,
         block: &'a CanonicalBlockId,
@@ -1460,7 +1540,7 @@ fn candidate_direct_items<'a>(
                 child(&mut children, region, budget, charge_inventory)?;
             }
         }
-        Region::Straight { blocks: owned } => {
+        Region::Straight { blocks: owned } | Region::GuardedTypeSwitch { blocks: owned, .. } => {
             for block in owned {
                 own(&mut blocks, block, budget, charge_inventory)?;
             }
@@ -2030,10 +2110,8 @@ pub(crate) fn ordinary_try_list_scope(
     for region in &recovered.regions {
         poll(budget, None)?;
         charge(budget, CountedBudgetDimension::AnalysisSteps, 1, None)?;
-        if matches!(region, Region::Try { .. }) {
-            if found.replace(region).is_some() {
-                return Ok(None);
-            }
+        if matches!(region, Region::Try { .. }) && found.replace(region).is_some() {
+            return Ok(None);
         }
     }
     let Some(
@@ -2112,7 +2190,7 @@ pub(crate) fn ordinary_try_list_scope(
         return Ok(None);
     };
     let Some(catch_owners) =
-        candidate_region_mentions(std::slice::from_ref(&catch_body), budget, false, true)?
+        candidate_region_mentions(std::slice::from_ref(catch_body), budget, false, true)?
     else {
         return Ok(None);
     };
@@ -2400,13 +2478,19 @@ pub(crate) fn project_string_switches(
                 }
             }
             Region::Guard {
-                body: Some(body),
+                body,
                 finally_body,
+                enclosing_catch,
                 ..
             } => {
-                visit(body, ir, budget)?;
+                if let Some(body) = body {
+                    visit(body, ir, budget)?;
+                }
                 if let Some(cleanup) = finally_body {
                     visit(cleanup, ir, budget)?;
+                }
+                if let Some(clause) = enclosing_catch {
+                    visit(&mut clause.body, ir, budget)?;
                 }
             }
             Region::ShortCircuitValue { tail, .. } => {
@@ -2417,10 +2501,10 @@ pub(crate) fn project_string_switches(
             Region::TwoExitReturn { .. } | Region::SharedTailEarlyReturn { .. } => {}
             Region::Straight { .. }
             | Region::Fallback { .. }
-            | Region::Guard { body: None, .. }
             | Region::LoopBreak { .. }
             | Region::LoopContinue { .. }
             | Region::SwitchBreak { .. }
+            | Region::GuardedTypeSwitch { .. }
             | Region::EntrySplitLoop { .. } => {}
         }
         Ok(())
@@ -2541,19 +2625,32 @@ fn string_switch_pair(
     }))
 }
 
+/// Borrowed same-run method IR facts shared across region recovery proofs and tests.
+#[derive(Clone, Copy)]
+pub(crate) struct RegionIr<'a> {
+    pub(crate) canonical: &'a CanonicalCfg,
+    pub(crate) view: &'a NormalFlowView,
+    pub(crate) ssa: &'a SsaTable,
+    pub(crate) operations: &'a Operations,
+    pub(crate) code: &'a MethodCodeFacts,
+}
+
 /// Certifies the one bounded two-entry prefix loop before the ordinary irreducible refusal.
 /// This layer proves only the complete graph/operation/SSA roles; Builder additionally checks the
 /// source-level local decisions and exact `int` descriptor before it stages any statements.
 fn proved_entry_split_loop(
-    canonical: &CanonicalCfg,
-    view: &NormalFlowView,
-    ssa: &SsaTable,
-    operations: &Operations,
-    code: &MethodCodeFacts,
+    ir: RegionIr<'_>,
     method_synchronized: Option<bool>,
     irreducible: &[usize],
     budget: &mut Budget,
 ) -> Result<Option<Region>, StopReason> {
+    let RegionIr {
+        canonical,
+        view,
+        ssa,
+        operations,
+        code,
+    } = ir;
     let at = canonical.blocks().first().map(|block| block.id().bci());
     poll(budget, at)?;
     let blocks = canonical.blocks().len();
@@ -3194,22 +3291,42 @@ fn proved_entry_split_loop(
 /// **instructions** it decoded — and both have to be the same read's: the whole-body check below
 /// asks whether the graph accounts for exactly those instructions, which is a question no table
 /// rebuilt from a report could answer.
-pub(crate) fn recover(
-    canonical: &CanonicalCfg,
-    view: &NormalFlowView,
-    ssa: &SsaTable,
-    operations: &Operations,
-    pool: &[CpEntryFacts],
-    chains: &crate::concat::Plan,
-    sites: &crate::init::Sites,
-    code: &MethodCodeFacts,
-    method_synchronized: Option<bool>,
+/// Borrowed inputs for [`recover`].
+pub(crate) struct RegionRecoveryInput<'a> {
+    pub(crate) canonical: &'a CanonicalCfg,
+    pub(crate) view: &'a NormalFlowView,
+    pub(crate) ssa: &'a SsaTable,
+    pub(crate) operations: &'a Operations,
+    pub(crate) pool: &'a [CpEntryFacts],
+    pub(crate) chains: &'a crate::concat::Plan,
+    pub(crate) sites: &'a crate::init::Sites,
+    pub(crate) code: &'a MethodCodeFacts,
+    pub(crate) method_synchronized: Option<bool>,
     // Whether the method's descriptor states a `boolean` result — the fact the
     // two-terminal-return claim needs before it may commit ownership.
-    return_is_boolean: bool,
-    profile: &crate::pass::SourceTarget,
+    pub(crate) return_is_boolean: bool,
+    pub(crate) profile: &'a crate::pass::SourceTarget,
+    pub(crate) guarded_type_switch: Option<&'a crate::typeswitch::BodyProof>,
+}
+
+pub(crate) fn recover(
+    input: RegionRecoveryInput<'_>,
     budget: &mut Budget,
 ) -> Result<Recovered, StopReason> {
+    let RegionRecoveryInput {
+        canonical,
+        view,
+        ssa,
+        operations,
+        pool,
+        chains,
+        sites,
+        code,
+        method_synchronized,
+        return_is_boolean,
+        profile,
+        guarded_type_switch,
+    } = input;
     let live: Vec<CanonicalBlockId> = canonical
         .blocks()
         .iter()
@@ -3245,11 +3362,13 @@ pub(crate) fn recover(
         None
     } else {
         proved_entry_split_loop(
-            canonical,
-            view,
-            ssa,
-            operations,
-            code,
+            RegionIr {
+                canonical,
+                view,
+                ssa,
+                operations,
+                code,
+            },
             method_synchronized,
             &irreducible,
             budget,
@@ -3402,6 +3521,33 @@ pub(crate) fn recover(
         }
         regions.push(region);
         None
+    } else if let Some(proof) = guarded_type_switch
+        && let Some(blocks) = proof.cyclic_blocks()
+        && blocks.len() == view.len()
+        && blocks.iter().all(|id| view.index_of(id).is_some())
+    {
+        let at = Some(proof.dispatch_bci);
+        let count = blocks.len() as u64;
+        charge(
+            walker.budget,
+            CountedBudgetDimension::AnalysisSteps,
+            count,
+            at,
+        )?;
+        charge(
+            walker.budget,
+            CountedBudgetDimension::IrItems,
+            count + 1,
+            at,
+        )?;
+        // The proof lists the whole partition in bytecode order, while the projection indexes
+        // it in CFG order. The account gate reconciles these identities and the terminal.
+        walker.visited.extend(0..blocks.len());
+        regions.push(Region::GuardedTypeSwitch {
+            blocks: blocks.to_vec(),
+            branch_bci: proof.dispatch_bci,
+        });
+        None
     } else {
         // The canonical graph publishes the method entry first: the normalization creates a node for
         // the entry and for every call site it enters, so index 0 is where the body starts.
@@ -3470,6 +3616,7 @@ pub(crate) fn recover(
             );
         }
     }
+    enforce_abrupt_terminal_jls1421(&mut regions, ssa, operations);
     // A block a returned quote already names is accounted for: a refused shape's quote (`gap`)
     // commits no ownership, so without this set the scan would name the refused header — and
     // every block behind it — a second time, and two quotes owning one block would fail the
@@ -3793,10 +3940,6 @@ fn proved_loop_catch_joins(
         let at = view.id_of(handler).map(CanonicalBlockId::bci);
         poll(budget, at)?;
         charge(budget, CountedBudgetDimension::AnalysisSteps, 1, at)?;
-        let successors = view.successors(handler);
-        let [join] = successors.as_slice() else {
-            continue;
-        };
         // A second ordinary predecessor means this is no longer an exception-root handler.
         if !view.predecessors(handler).is_empty() {
             continue;
@@ -3826,235 +3969,551 @@ fn proved_loop_catch_joins(
         {
             continue;
         }
-        for header in 0..view.len() {
-            let Some(loop_of) = view.loop_entered_at(header) else {
-                continue;
-            };
-            if *join == header || !loop_of.blocks().contains(join) {
-                continue;
-            }
-            // Preserve the original full physical-span scan for every mapped row. Its result
-            // drives both the old in-loop/dominated gate and, when it finds a loop-external block,
-            // the narrowly extended terminal-owner gate below.
-            let mut single_row_span = Vec::<(usize, u32)>::new();
-            let mut single_row_span_mapped = true;
-            let mut single_row_span_original_compatible = true;
-            let mut has_external_span_block = false;
-            let single_declared = if rows.len() == 1 {
-                let row = rows[0];
-                let Some(declared) = code
-                    .exception_handlers
-                    .iter()
-                    .find(|declared| declared.ordinal == row.ordinal())
-                else {
+        let successors = view.successors(handler);
+        let single_hop_proved = if let [join] = successors.as_slice() {
+            let before = proofs.joins.len();
+            for header in 0..view.len() {
+                let Some(loop_of) = view.loop_entered_at(header) else {
                     continue;
                 };
-                charge(
-                    budget,
-                    CountedBudgetDimension::AnalysisSteps,
-                    u64::try_from(canonical.blocks().len()).unwrap_or(u64::MAX),
-                    at,
-                )?;
-                for block in canonical.blocks() {
-                    poll(budget, Some(block.id().bci()))?;
-                    if block.id().bci() < declared.end_bci && block.end_bci() > declared.start_bci {
-                        if let Some(node) = view.index_of(block.id()) {
-                            single_row_span.push((node, block.id().bci()));
-                            has_external_span_block |= !loop_of.blocks().contains(&node);
-                            // This is the original full-physical-span gate. Keep it active for
-                            // every single-row proof, including rows that do not qualify for the
-                            // terminal-owner extension.
-                            if node == header || !view.dominates(header, node) {
-                                single_row_span_original_compatible = false;
-                            }
-                        } else {
-                            single_row_span_mapped = false;
-                            single_row_span_original_compatible = false;
-                        }
-                    }
+                if *join == header || !loop_of.blocks().contains(join) {
+                    continue;
                 }
-                Some(declared)
-            } else {
-                None
-            };
-            let terminal = if rows.len() == 1 && single_row_span_mapped && has_external_span_block {
-                let row = rows[0];
-                let declared = single_declared.expect("single row has its physical facts");
-                prove_loop_catch_terminal_body(
-                    canonical, view, ssa, operations, code, row, declared, handler, *join, header,
-                    loop_of, budget,
-                )?
-            } else {
-                None
-            };
-            let empty_terminal_set = BTreeSet::new();
-            let terminal_nodes = terminal
-                .as_ref()
-                .map(|(nodes, _)| nodes)
-                .unwrap_or(&empty_terminal_set);
-            let terminal_leaves = terminal
-                .as_ref()
-                .map(|(_, leaves)| leaves)
-                .unwrap_or(&empty_terminal_set);
-            let mut compatible = rows.len() != 1
-                || (single_row_span_mapped
-                    && single_row_span_original_compatible
-                    && (terminal.is_some() || !has_external_span_block));
-            for row in &rows {
-                let declared = if rows.len() == 1 {
-                    single_declared.expect("single row has its physical facts")
-                } else {
+                // Preserve the original full physical-span scan for every mapped row. Its result
+                // drives both the old in-loop/dominated gate and, when it finds a loop-external block,
+                // the narrowly extended terminal-owner gate below.
+                let mut single_row_span = Vec::<(usize, u32)>::new();
+                let mut single_row_span_mapped = true;
+                let mut single_row_span_original_compatible = true;
+                let mut has_external_span_block = false;
+                let single_declared = if rows.len() == 1 {
+                    let row = rows[0];
+                    let Some(declared) = code
+                        .exception_handlers
+                        .iter()
+                        .find(|declared| declared.ordinal == row.ordinal())
+                    else {
+                        continue;
+                    };
                     charge(
                         budget,
                         CountedBudgetDimension::AnalysisSteps,
                         u64::try_from(canonical.blocks().len()).unwrap_or(u64::MAX),
                         at,
                     )?;
-                    let Some(declared) = code
-                        .exception_handlers
-                        .iter()
-                        .find(|declared| declared.ordinal == row.ordinal())
-                    else {
-                        compatible = false;
-                        break;
-                    };
-                    declared
-                };
-                if rows.len() == 1 && terminal.is_some() {
-                    // The terminal certificate may own only the exceptional arm that the old
-                    // natural-loop gate excluded. Recheck the cached full-span nodes with the
-                    // additional owner and test-exit requirements; ordinary rows use only the
-                    // original full-span result above.
-                    charge(
-                        budget,
-                        CountedBudgetDimension::AnalysisSteps,
-                        u64::try_from(single_row_span.len()).unwrap_or(u64::MAX),
-                        at,
-                    )?;
-                    for &(node, block_bci) in &single_row_span {
-                        poll(budget, Some(block_bci))?;
-                        let Some(id) = view.id_of(node) else {
-                            compatible = false;
-                            break;
-                        };
-                        let test_exit = if terminal.is_some() {
-                            let successors = view.successors(node);
-                            charge(
-                                budget,
-                                CountedBudgetDimension::AnalysisSteps,
-                                u64::try_from(successors.len()).unwrap_or(u64::MAX),
-                                Some(block_bci),
-                            )?;
-                            let mut test_exit = false;
-                            if ssa
-                                .block(id)
-                                .and_then(|names| names.instructions().last())
-                                .is_some_and(|last| {
-                                    operations
-                                        .get(last.bci())
-                                        .is_some_and(|operation| operation.comparison().is_some())
-                                })
-                            {
-                                for successor in successors {
-                                    poll(budget, Some(block_bci))?;
-                                    if !loop_of.blocks().contains(&successor)
-                                        && !terminal_nodes.contains(&successor)
-                                    {
-                                        test_exit = true;
-                                    }
-                                }
-                            }
-                            test_exit
-                        } else {
-                            false
-                        };
-                        let terminal_path_mismatch = terminal.is_some()
-                            && row
-                                .handler()
-                                .is_none_or(|handler_id| id.path() != handler_id.path());
-                        if node == header
-                            || test_exit
-                            || terminal_path_mismatch
-                            || (terminal.is_some()
-                                && !loop_of.blocks().contains(&node)
-                                && !terminal_nodes.contains(&node))
-                            || !view.dominates(header, node)
-                        {
-                            compatible = false;
-                            break;
-                        }
-                    }
-                } else if rows.len() > 1 {
                     for block in canonical.blocks() {
                         poll(budget, Some(block.id().bci()))?;
-                        if block.id().bci() >= declared.end_bci
-                            || block.end_bci() <= declared.start_bci
+                        if block.id().bci() < declared.end_bci
+                            && block.end_bci() > declared.start_bci
                         {
-                            continue;
+                            if let Some(node) = view.index_of(block.id()) {
+                                single_row_span.push((node, block.id().bci()));
+                                has_external_span_block |= !loop_of.blocks().contains(&node);
+                                // This is the original full-physical-span gate. Keep it active for
+                                // every single-row proof, including rows that do not qualify for the
+                                // terminal-owner extension.
+                                if node == header || !view.dominates(header, node) {
+                                    single_row_span_original_compatible = false;
+                                }
+                            } else {
+                                single_row_span_mapped = false;
+                                single_row_span_original_compatible = false;
+                            }
                         }
-                        let Some(node) = view.index_of(block.id()) else {
+                    }
+                    Some(declared)
+                } else {
+                    None
+                };
+                let terminal =
+                    if rows.len() == 1 && single_row_span_mapped && has_external_span_block {
+                        let row = rows[0];
+                        let declared = single_declared.expect("single row has its physical facts");
+                        prove_loop_catch_terminal_body(
+                            RegionIr {
+                                canonical,
+                                view,
+                                ssa,
+                                operations,
+                                code,
+                            },
+                            LoopCatchRowTarget {
+                                row,
+                                declared,
+                                header,
+                                handler,
+                                join: *join,
+                            },
+                            loop_of,
+                            budget,
+                        )?
+                    } else {
+                        None
+                    };
+                let empty_terminal_set = BTreeSet::new();
+                let terminal_nodes = terminal
+                    .as_ref()
+                    .map(|(nodes, _)| nodes)
+                    .unwrap_or(&empty_terminal_set);
+                let terminal_leaves = terminal
+                    .as_ref()
+                    .map(|(_, leaves)| leaves)
+                    .unwrap_or(&empty_terminal_set);
+                let mut compatible = rows.len() != 1
+                    || (single_row_span_mapped
+                        && single_row_span_original_compatible
+                        && (terminal.is_some() || !has_external_span_block));
+                for row in &rows {
+                    let declared = if rows.len() == 1 {
+                        single_declared.expect("single row has its physical facts")
+                    } else {
+                        charge(
+                            budget,
+                            CountedBudgetDimension::AnalysisSteps,
+                            u64::try_from(canonical.blocks().len()).unwrap_or(u64::MAX),
+                            at,
+                        )?;
+                        let Some(declared) = code
+                            .exception_handlers
+                            .iter()
+                            .find(|declared| declared.ordinal == row.ordinal())
+                        else {
                             compatible = false;
                             break;
                         };
-                        if node == header
-                            || !loop_of.blocks().contains(&node)
+                        declared
+                    };
+                    if rows.len() == 1 && terminal.is_some() {
+                        // The terminal certificate may own only the exceptional arm that the old
+                        // natural-loop gate excluded. Recheck the cached full-span nodes with the
+                        // additional owner and test-exit requirements; ordinary rows use only the
+                        // original full-span result above.
+                        charge(
+                            budget,
+                            CountedBudgetDimension::AnalysisSteps,
+                            u64::try_from(single_row_span.len()).unwrap_or(u64::MAX),
+                            at,
+                        )?;
+                        for &(node, block_bci) in &single_row_span {
+                            poll(budget, Some(block_bci))?;
+                            let Some(id) = view.id_of(node) else {
+                                compatible = false;
+                                break;
+                            };
+                            let test_exit = if terminal.is_some() {
+                                let successors = view.successors(node);
+                                charge(
+                                    budget,
+                                    CountedBudgetDimension::AnalysisSteps,
+                                    u64::try_from(successors.len()).unwrap_or(u64::MAX),
+                                    Some(block_bci),
+                                )?;
+                                let mut test_exit = false;
+                                if ssa
+                                    .block(id)
+                                    .and_then(|names| names.instructions().last())
+                                    .is_some_and(|last| {
+                                        operations.get(last.bci()).is_some_and(|operation| {
+                                            operation.comparison().is_some()
+                                        })
+                                    })
+                                {
+                                    for successor in successors {
+                                        poll(budget, Some(block_bci))?;
+                                        if !loop_of.blocks().contains(&successor)
+                                            && !terminal_nodes.contains(&successor)
+                                        {
+                                            test_exit = true;
+                                        }
+                                    }
+                                }
+                                test_exit
+                            } else {
+                                false
+                            };
+                            let terminal_path_mismatch = terminal.is_some()
+                                && row
+                                    .handler()
+                                    .is_none_or(|handler_id| id.path() != handler_id.path());
+                            if node == header
+                                || test_exit
+                                || terminal_path_mismatch
+                                || (terminal.is_some()
+                                    && !loop_of.blocks().contains(&node)
+                                    && !terminal_nodes.contains(&node))
+                                || !view.dominates(header, node)
+                            {
+                                compatible = false;
+                                break;
+                            }
+                        }
+                    } else if rows.len() > 1 {
+                        for block in canonical.blocks() {
+                            poll(budget, Some(block.id().bci()))?;
+                            if block.id().bci() >= declared.end_bci
+                                || block.end_bci() <= declared.start_bci
+                            {
+                                continue;
+                            }
+                            let Some(node) = view.index_of(block.id()) else {
+                                compatible = false;
+                                break;
+                            };
+                            if node == header
+                                || !loop_of.blocks().contains(&node)
+                                || !view.dominates(header, node)
+                            {
+                                compatible = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !compatible {
+                        break;
+                    }
+                    for protected in row.protected() {
+                        let Some(node) = view.index_of(protected) else {
+                            compatible = false;
+                            break;
+                        };
+                        if (!loop_of.blocks().contains(&node) && !terminal_nodes.contains(&node))
                             || !view.dominates(header, node)
+                            || !plain_paths_reach_join_or_throw_leaves(
+                                view,
+                                node,
+                                *join,
+                                terminal_leaves,
+                                budget,
+                            )?
                         {
                             compatible = false;
                             break;
                         }
                     }
-                }
-                if !compatible {
-                    break;
-                }
-                for protected in row.protected() {
-                    let Some(node) = view.index_of(protected) else {
-                        compatible = false;
+                    if !compatible {
                         break;
-                    };
-                    if (!loop_of.blocks().contains(&node) && !terminal_nodes.contains(&node))
-                        || !view.dominates(header, node)
-                        || !plain_paths_reach_join_or_throw_leaves(
-                            view,
-                            node,
-                            *join,
-                            &terminal_leaves,
+                    }
+                }
+                if compatible {
+                    proofs.joins.insert((handler, *join));
+                    if !terminal_nodes.is_empty() {
+                        charge(
                             budget,
-                        )?
-                    {
-                        compatible = false;
-                        break;
+                            CountedBudgetDimension::AnalysisSteps,
+                            u64::try_from(terminal_nodes.len()).unwrap_or(u64::MAX),
+                            at,
+                        )?;
+                        for node in terminal_nodes {
+                            poll(budget, view.id_of(*node).map(CanonicalBlockId::bci))?;
+                        }
+                        proofs.terminal_owners.push(LoopCatchTerminalOwner {
+                            header,
+                            handler,
+                            join: *join,
+                            row_ordinal: rows[0].ordinal(),
+                            blocks: terminal_nodes.clone(),
+                        });
                     }
                 }
-                if !compatible {
-                    break;
-                }
             }
-            if compatible {
-                proofs.joins.insert((handler, *join));
-                if !terminal_nodes.is_empty() {
-                    charge(
-                        budget,
-                        CountedBudgetDimension::AnalysisSteps,
-                        u64::try_from(terminal_nodes.len()).unwrap_or(u64::MAX),
-                        at,
-                    )?;
-                    for node in terminal_nodes {
-                        poll(budget, view.id_of(*node).map(CanonicalBlockId::bci))?;
-                    }
-                    proofs.terminal_owners.push(LoopCatchTerminalOwner {
-                        header,
-                        handler,
-                        join: *join,
-                        row_ordinal: rows[0].ordinal(),
-                        blocks: terminal_nodes.clone(),
-                    });
-                }
-            }
+            proofs.joins.len() > before
+        } else {
+            false
+        };
+        if !single_hop_proved {
+            prove_multi_hop_loop_catch_joins(
+                canonical,
+                view,
+                ssa,
+                operations,
+                code,
+                handler,
+                &rows,
+                &mut proofs.joins,
+                budget,
+            )?;
         }
     }
     Ok(proofs)
+}
+
+/// Multi-hop generalization of loop-catch irreducibility exemption (`D2` Gate 1).
+///
+/// Exempts in-loop rejoin edges `(u, j)` from a multi-block or fragmented `catch` handler
+/// component `C` inside a loop when:
+/// 1. `handler` has zero normal predecessors and every block in `C` is dominated by `handler`
+///    (zero external normal edges enter `C` below `handler`).
+/// 2. Every declared row targeting `handler` is mapped and named, and all protected blocks lie
+///    inside `loop` (or proved terminal throw/exit arms dominated by `header`), never equal to
+///    `header`.
+/// 3. Every edge `(u, j)` from `C` into `loop` targets one unique rejoin node `j != header` that
+///    lies outside every strictly nested inner loop and outside the protected blocks, while every
+///    other edge leaving `C` cleanly exits `loop` (disjoint from `loop`) or terminates in
+///    `return`/`throw`.
+/// 4. Every normal path leaving the protected blocks either stays inside `loop`, reaches `j`,
+///    cleanly exits `loop` (disjoint from `loop`), or terminates (`return`/`throw`).
+#[allow(clippy::too_many_arguments)]
+fn prove_multi_hop_loop_catch_joins(
+    canonical: &CanonicalCfg,
+    view: &NormalFlowView,
+    ssa: &SsaTable,
+    operations: &Operations,
+    code: &MethodCodeFacts,
+    handler: usize,
+    rows: &[&jarde_jvm::method_ir::CanonicalHandlerRow],
+    joins: &mut BTreeSet<(usize, usize)>,
+    budget: &mut Budget,
+) -> Result<(), StopReason> {
+    let at = view.id_of(handler).map(CanonicalBlockId::bci);
+    if !view.predecessors(handler).is_empty() || view.dominates(0, handler) {
+        return Ok(());
+    }
+    let mut candidate_loops: Vec<(usize, BTreeSet<usize>)> = (0..view.len())
+        .filter_map(|header| {
+            let loop_of = view.loop_entered_at(header)?;
+            // Partition `loop_of.blocks()` into the entry-reachable loop core (blocks reachable from
+            // method entry `0`, which form the natural-loop SCC) vs any exception-handler-only blocks
+            // that `natural_loops`'s backward walk from latches pulled into `loop_of.blocks()`.
+            let loop_core: BTreeSet<usize> = loop_of
+                .blocks()
+                .iter()
+                .copied()
+                .filter(|&node| view.dominates(0, node))
+                .collect();
+            (loop_core.contains(&header) && !loop_core.contains(&handler))
+                .then_some((header, loop_core))
+        })
+        .collect();
+    // Process innermost loops first so an outer loop (e.g. in 3-deep nested loops where `catch`
+    // both falls through into `mid` and `continue`s to `top`) sees inner rejoins already proved.
+    candidate_loops.sort_by_key(|(header, core)| (core.len(), *header));
+
+    let reaches_core_bypassing_header = |start: usize,
+                                         header: usize,
+                                         loop_core: &BTreeSet<usize>,
+                                         budget: &mut Budget|
+     -> Result<bool, StopReason> {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![start];
+        while let Some(n) = stack.pop() {
+            poll(budget, view.id_of(n).map(CanonicalBlockId::bci))?;
+            charge(budget, CountedBudgetDimension::AnalysisSteps, 1, at)?;
+            if n == header || !seen.insert(n) {
+                continue;
+            }
+            if loop_core.contains(&n) {
+                return Ok(true);
+            }
+            for succ in view.successors(n) {
+                if succ != header && !seen.contains(&succ) {
+                    stack.push(succ);
+                }
+            }
+        }
+        Ok(false)
+    };
+
+    for (header, loop_core) in candidate_loops {
+        // 1. Collect handler-owned component `C`: nodes reachable from `handler` that are not
+        // reachable from method entry `0` in `NormalFlowView`.
+        let mut component = BTreeSet::new();
+        let mut worklist = vec![handler];
+        let mut rejoin_edges: Vec<(usize, usize)> = Vec::new();
+        let mut rejoin_targets = BTreeSet::new();
+        let mut exit_targets = BTreeSet::new();
+        let mut component_valid = true;
+
+        while let Some(u) = worklist.pop() {
+            poll(budget, view.id_of(u).map(CanonicalBlockId::bci))?;
+            charge(budget, CountedBudgetDimension::AnalysisSteps, 1, at)?;
+            if !component.insert(u) {
+                continue;
+            }
+            let succs = view.successors(u);
+            if succs.is_empty() {
+                // Terminal block inside `C` must end in `return` or `throw`.
+                let terminal_ok = view.id_of(u).is_some_and(|id| {
+                    ssa.block(id)
+                        .and_then(|names| names.instructions().last())
+                        .is_some_and(|last| {
+                            matches!(
+                                operations.get(last.bci()),
+                                Some(Operation::Return | Operation::Throw)
+                            )
+                        })
+                });
+                if !terminal_ok {
+                    component_valid = false;
+                    break;
+                }
+                continue;
+            }
+            for next in succs {
+                if loop_core.contains(&next) {
+                    if !joins.contains(&(u, next)) {
+                        rejoin_edges.push((u, next));
+                        rejoin_targets.insert(next);
+                    }
+                } else if view.dominates(0, next) {
+                    // Leaves `C` into the main reachable graph outside `loop_core` (e.g. `break`).
+                    exit_targets.insert(next);
+                } else {
+                    worklist.push(next);
+                }
+            }
+        }
+        if !component_valid || rejoin_edges.is_empty() || rejoin_targets.len() != 1 {
+            continue;
+        }
+        let join = *rejoin_targets.iter().next().unwrap();
+        if join == header {
+            continue;
+        }
+        // Every node in `C` other than `handler` must have ALL normal predecessors inside `C`
+        // (proving `handler` strictly dominates every node in `C` with zero external normal entry).
+        let component_closed = component.iter().all(|&node| {
+            node == handler
+                || view
+                    .predecessors(node)
+                    .into_iter()
+                    .all(|pred| component.contains(&pred))
+        });
+        if !component_closed {
+            continue;
+        }
+        // Reject if `join` lies inside any strictly nested inner loop of `loop_core`.
+        let join_in_inner_loop = (0..view.len()).any(|other_header| {
+            other_header != header
+                && loop_core.contains(&other_header)
+                && view
+                    .loop_entered_at(other_header)
+                    .is_some_and(|inner| inner.blocks().contains(&join))
+        });
+        if join_in_inner_loop {
+            continue;
+        }
+        // Every loop-exit edge leaving `C` must cleanly exit `loop_core` without re-entering any
+        // non-header block of `loop_core` (an outer loop back-edge re-entering at `header` is
+        // reducible).
+        let mut exits_clean = true;
+        for &exit in &exit_targets {
+            if reaches_core_bypassing_header(exit, header, &loop_core, budget)? {
+                exits_clean = false;
+                break;
+            }
+        }
+        if !exits_clean {
+            continue;
+        }
+
+        // 2 & 4. Check all protected blocks of every row targeting `handler`.
+        let mut all_protected = BTreeSet::new();
+        let mut protected_ok = true;
+        let mut protected_reaches_join = false;
+        for row in rows {
+            let Some(declared) = code
+                .exception_handlers
+                .iter()
+                .find(|d| d.ordinal == row.ordinal())
+            else {
+                protected_ok = false;
+                break;
+            };
+            charge(
+                budget,
+                CountedBudgetDimension::AnalysisSteps,
+                u64::try_from(canonical.blocks().len()).unwrap_or(u64::MAX),
+                at,
+            )?;
+            for block in canonical.blocks() {
+                poll(budget, Some(block.id().bci()))?;
+                if block.id().bci() >= declared.end_bci || block.end_bci() <= declared.start_bci {
+                    continue;
+                }
+                let Some(node) = view.index_of(block.id()) else {
+                    protected_ok = false;
+                    break;
+                };
+                if node == header || !view.dominates(header, node) {
+                    protected_ok = false;
+                    break;
+                }
+                if !loop_core.contains(&node) {
+                    // External protected block must be a proved terminal throw/exit arm dominated
+                    // by `header` whose normal paths never re-enter `loop_core` bypassing `header`.
+                    let reach = view.reachable(node);
+                    let leaves_ok =
+                        !reaches_core_bypassing_header(node, header, &loop_core, budget)?
+                            && reach.iter().all(|&r| {
+                                !view.successors(r).is_empty()
+                                    || view.id_of(r).is_some_and(|id| {
+                                        ssa.block(id)
+                                            .and_then(|names| names.instructions().last())
+                                            .is_some_and(|last| {
+                                                matches!(
+                                                    operations.get(last.bci()),
+                                                    Some(Operation::Throw | Operation::Return)
+                                                )
+                                            })
+                                    })
+                            });
+                    if !leaves_ok {
+                        protected_ok = false;
+                        break;
+                    }
+                }
+                all_protected.insert(node);
+            }
+            if !protected_ok {
+                break;
+            }
+            for protected in row.protected() {
+                let Some(node) = view.index_of(protected) else {
+                    protected_ok = false;
+                    break;
+                };
+                if node == header || !view.dominates(header, node) {
+                    protected_ok = false;
+                    break;
+                }
+                all_protected.insert(node);
+            }
+            if !protected_ok {
+                break;
+            }
+        }
+        if !protected_ok || all_protected.is_empty() || all_protected.contains(&join) {
+            continue;
+        }
+        // Verify normal edges from protected blocks either stay in `loop_core` or cleanly exit
+        // `loop_core` (never re-entering bypassing `header`), and at least one protected block
+        // reaches `join`.
+        for &node in &all_protected {
+            poll(budget, view.id_of(node).map(CanonicalBlockId::bci))?;
+            charge(budget, CountedBudgetDimension::AnalysisSteps, 1, at)?;
+            if !protected_reaches_join && view.reachable(node).contains(&join) {
+                protected_reaches_join = true;
+            }
+            for succ in view.successors(node) {
+                if !loop_core.contains(&succ)
+                    && reaches_core_bypassing_header(succ, header, &loop_core, budget)?
+                {
+                    protected_ok = false;
+                    break;
+                }
+            }
+            if !protected_ok {
+                break;
+            }
+        }
+        if !protected_ok || !protected_reaches_join {
+            continue;
+        }
+        for edge in rejoin_edges {
+            joins.insert(edge);
+        }
+    }
+    Ok(())
 }
 
 /// A terminal-body exemption is tied to exactly one decoded physical table row and one canonical
@@ -4184,23 +4643,38 @@ fn finite_terminal_row_is_exclusive(
     Ok(true)
 }
 
+#[derive(Clone, Copy)]
+struct LoopCatchRowTarget<'a> {
+    row: &'a jarde_jvm::method_ir::CanonicalHandlerRow,
+    declared: &'a ExceptionHandlerFact,
+    header: usize,
+    handler: usize,
+    join: usize,
+}
+
 /// Prove the normal-flow subgraph that leaves the natural loop through one or more terminal arms
 /// of the same protected row. Every normal sink must be an actual decoded athrow site protected by
 /// that row. This proves statement ownership only; it does not assert runtime exception matching.
 fn prove_loop_catch_terminal_body(
-    canonical: &CanonicalCfg,
-    view: &NormalFlowView,
-    ssa: &SsaTable,
-    operations: &Operations,
-    code: &MethodCodeFacts,
-    row: &jarde_jvm::method_ir::CanonicalHandlerRow,
-    declared: &ExceptionHandlerFact,
-    handler: usize,
-    join: usize,
-    header: usize,
+    ir: RegionIr<'_>,
+    target: LoopCatchRowTarget<'_>,
     loop_of: &crate::normal_flow::NaturalLoop,
     budget: &mut Budget,
-) -> Result<Option<(BTreeSet<usize>, BTreeSet<usize>)>, StopReason> {
+) -> Result<Option<NodePairSets>, StopReason> {
+    let RegionIr {
+        canonical,
+        view,
+        ssa,
+        operations,
+        code,
+    } = ir;
+    let LoopCatchRowTarget {
+        row,
+        declared,
+        header,
+        handler,
+        join,
+    } = target;
     if !finite_terminal_row_is_exclusive(canonical, code, row, declared, handler, view, budget)? {
         return Ok(None);
     }
@@ -4309,21 +4783,8 @@ fn prove_loop_catch_terminal_body(
             if loop_of.blocks().contains(&root) || root == handler || root == join {
                 continue;
             }
-            let Some((arm_nodes, arm_leaves)) = prove_terminal_throw_subgraph(
-                canonical,
-                view,
-                ssa,
-                operations,
-                row,
-                declared,
-                header,
-                handler,
-                join,
-                loop_of.blocks(),
-                source,
-                root,
-                budget,
-            )?
+            let Some((arm_nodes, arm_leaves)) =
+                prove_terminal_throw_subgraph(ir, target, loop_of.blocks(), source, root, budget)?
             else {
                 continue;
             };
@@ -4376,20 +4837,27 @@ fn prove_loop_catch_terminal_body(
 }
 
 fn prove_terminal_throw_subgraph(
-    canonical: &CanonicalCfg,
-    view: &NormalFlowView,
-    ssa: &SsaTable,
-    operations: &Operations,
-    row: &jarde_jvm::method_ir::CanonicalHandlerRow,
-    declared: &ExceptionHandlerFact,
-    header: usize,
-    handler: usize,
-    join: usize,
+    ir: RegionIr<'_>,
+    target: LoopCatchRowTarget<'_>,
     natural: &BTreeSet<usize>,
     source: usize,
     root: usize,
     budget: &mut Budget,
-) -> Result<Option<(BTreeSet<usize>, BTreeSet<usize>)>, StopReason> {
+) -> Result<Option<NodePairSets>, StopReason> {
+    let RegionIr {
+        canonical,
+        view,
+        ssa,
+        operations,
+        ..
+    } = ir;
+    let LoopCatchRowTarget {
+        row,
+        declared,
+        header,
+        handler,
+        join,
+    } = target;
     let mut state = BTreeMap::<usize, u8>::new();
     let mut pending = vec![(root, false)];
     let mut owners = BTreeSet::new();
@@ -4711,13 +5179,13 @@ struct Frame {
     /// the candidate loop so exception edges cannot borrow another active named row.
     named_catch_rows: Option<Arc<BTreeSet<u32>>>,
     /// The rows consumed by the enclosing finally certificate in this bounded body. The named
-    /// catch and try catch-all are both present in the protected body; the catch body owns its
+    /// catches and try catch-all are all present in the protected body; the catch body owns its
     /// separate catch-all row.
-    own_finally: Option<((u32, (u32, u32)), Option<(u32, (u32, u32))>)>,
+    own_finally: Option<Arc<[FinallyRowSpan]>>,
     /// The four protected rows of the one five-row segmented finally certificate.
-    segmented_finally_rows: Option<[(u32, (u32, u32)); 4]>,
+    segmented_finally_rows: Option<[FinallyRowSpan; 4]>,
     /// The two disjoint body rows of the fixed two-return loop certificate.
-    multi_return_finally_rows: Option<[(u32, (u32, u32)); 2]>,
+    multi_return_finally_rows: Option<[FinallyRowSpan; 2]>,
     /// The proved two-row void finally whose protected body holds ordinary loops: a loop body
     /// frame keeps the certificate's own row so its covered exception edges stay accounted.
     void_loop_finally: bool,
@@ -4743,6 +5211,29 @@ struct Frame {
     switch_fallthrough_target: Option<u32>,
     /// Only a proved switch arm may treat the current loop's update as a continue transfer.
     switch_continue: Option<usize>,
+    /// Exclusive upper BCI of a structured TWR body walk: a block whose terminal instruction
+    /// already sits at or past this BCI belongs to the fused normal-close head and completes the
+    /// body straight without following the close-chain branches.
+    twr_body_end: Option<u32>,
+    /// Additional boundary nodes for structured `finally` walks that may have multiple normal-exit
+    /// leaves (e.g. separate `iload saved; ireturn` or `aload primary; athrow` blocks).
+    extra_boundaries: Option<Arc<BTreeSet<usize>>>,
+    /// Verified finally-mediated transfer stubs of an enclosing fragmented `SharedFinally` body.
+    finally_transfers: Option<Arc<FinallyTransferMap>>,
+}
+
+#[derive(Clone, Debug)]
+struct FinallyExitStub {
+    target: Option<usize>,
+    transfer_bci: u32,
+    standalone: bool,
+}
+
+#[derive(Clone, Debug)]
+struct FinallyTransferMap {
+    stubs: BTreeMap<usize, FinallyExitStub>,
+    join_node: Option<usize>,
+    outer_loop_depth: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -5030,21 +5521,34 @@ enum SwitchLoopJoin {
 
 type HeaderTestFacts = (u32, u32, Vec<CanonicalBlockId>);
 
+struct LoopBodyFrameSpec<'a> {
+    blocks: &'a BTreeSet<usize>,
+    boundary: usize,
+    header: usize,
+    continue_target: usize,
+    exit: Option<usize>,
+    break_target: Option<usize>,
+    exits: BTreeSet<usize>,
+    transfer_sources: &'a BTreeSet<usize>,
+    terminal_returns: &'a BTreeSet<usize>,
+    terminal_bodies: &'a BTreeSet<usize>,
+}
+
 impl Frame {
     /// The frame of one loop body: the blocks that iterate, ending where the loop tests.
-    fn loop_body(
-        &self,
-        blocks: &BTreeSet<usize>,
-        boundary: usize,
-        header: usize,
-        continue_target: usize,
-        exit: Option<usize>,
-        break_target: Option<usize>,
-        exits: BTreeSet<usize>,
-        transfer_sources: &BTreeSet<usize>,
-        terminal_returns: &BTreeSet<usize>,
-        terminal_bodies: &BTreeSet<usize>,
-    ) -> Self {
+    fn loop_body(&self, spec: LoopBodyFrameSpec<'_>) -> Self {
+        let LoopBodyFrameSpec {
+            blocks,
+            boundary,
+            header,
+            continue_target,
+            exit,
+            break_target,
+            exits,
+            transfer_sources,
+            terminal_returns,
+            terminal_bodies,
+        } = spec;
         // A loop inside a loop may not claim a block the enclosing loop's body does not hold: the
         // scope of a body is the intersection, so a nesting cannot widen it.
         let mut scope = match &self.scope {
@@ -5105,6 +5609,9 @@ impl Frame {
             switch_branch_bci: self.switch_branch_bci,
             switch_fallthrough_target: self.switch_fallthrough_target,
             switch_continue: None,
+            twr_body_end: self.twr_body_end,
+            extra_boundaries: self.extra_boundaries.clone(),
+            finally_transfers: self.finally_transfers.clone(),
         }
     }
 
@@ -5127,7 +5634,7 @@ impl Frame {
             // its owner so a throwing arm's exception edges can be matched to this try's catches.
             own_try: self.own_try,
             named_catch_rows: self.named_catch_rows.clone(),
-            own_finally: self.own_finally,
+            own_finally: self.own_finally.clone(),
             segmented_finally_rows: self.segmented_finally_rows,
             multi_return_finally_rows: self.multi_return_finally_rows,
             void_loop_finally: self.void_loop_finally,
@@ -5141,6 +5648,9 @@ impl Frame {
             switch_branch_bci: self.switch_branch_bci,
             switch_fallthrough_target: self.switch_fallthrough_target,
             switch_continue: self.switch_continue,
+            twr_body_end: self.twr_body_end,
+            extra_boundaries: self.extra_boundaries.clone(),
+            finally_transfers: self.finally_transfers.clone(),
         }
     }
 
@@ -5164,7 +5674,7 @@ impl Frame {
             allow_own_loop_entry: false,
             own_try: self.own_try,
             named_catch_rows: self.named_catch_rows.clone(),
-            own_finally: self.own_finally,
+            own_finally: self.own_finally.clone(),
             segmented_finally_rows: self.segmented_finally_rows,
             multi_return_finally_rows: self.multi_return_finally_rows,
             void_loop_finally: self.void_loop_finally,
@@ -5182,6 +5692,9 @@ impl Frame {
                 self.switch_fallthrough_target
             },
             switch_continue: continue_target,
+            twr_body_end: self.twr_body_end,
+            extra_boundaries: self.extra_boundaries.clone(),
+            finally_transfers: self.finally_transfers.clone(),
         }
     }
 
@@ -5201,7 +5714,9 @@ impl Frame {
             allow_own_loop_entry: false,
             own_try: Some(start),
             named_catch_rows: None,
-            own_finally: self.nested_finally_row.and(self.own_finally),
+            own_finally: self
+                .nested_finally_row
+                .and_then(|_| self.own_finally.clone()),
             segmented_finally_rows: self.segmented_finally_rows,
             multi_return_finally_rows: self.multi_return_finally_rows,
             void_loop_finally: self.void_loop_finally,
@@ -5215,12 +5730,19 @@ impl Frame {
             switch_branch_bci: self.switch_branch_bci,
             switch_fallthrough_target: self.switch_fallthrough_target,
             switch_continue: self.switch_continue,
+            twr_body_end: self.twr_body_end,
+            extra_boundaries: self.extra_boundaries.clone(),
+            finally_transfers: self.finally_transfers.clone(),
         }
     }
 
     /// Whether a walk must stop at one node: the node it ends at, or one the scope does not hold.
     fn stops_at(&self, node: usize) -> bool {
         self.boundary == Some(node)
+            || self
+                .extra_boundaries
+                .as_ref()
+                .is_some_and(|nodes| nodes.contains(&node))
             || self.shared_tail == Some(node)
             || self
                 .case_entries
@@ -5597,99 +6119,105 @@ struct ArmJoinHandover {
     carries_operands: bool,
 }
 
-fn retry_handler_branch_region_complete(
-    region: &Region,
-    handler: &CanonicalBlockId,
-    proof: &RetryHandlerBranchFacts,
-    continue_source_bci: u32,
-    header: &CanonicalBlockId,
-    ssa: &SsaTable,
-    operations: &Operations,
-    budget: &mut Budget,
-) -> Result<bool, StopReason> {
-    let Region::If {
-        prefix,
-        branch,
-        branch_bci,
-        then_arm,
-        else_arm,
-        join,
-    } = region
-    else {
-        return Ok(false);
-    };
-    if !prefix.is_empty() || branch != handler {
-        return Ok(false);
-    }
-    let is_retry_arm = |arm: &Region, retry_block: &CanonicalBlockId| match arm {
-        Region::Sequence { regions } => matches!(
-            regions.as_slice(),
-            [
-                Region::Straight { blocks },
-                Region::LoopContinue {
-                    source_bci,
-                    loop_header,
-                },
-            ] if blocks == std::slice::from_ref(retry_block)
-                && *source_bci == continue_source_bci
-                && loop_header == header
-        ),
-        _ => false,
-    };
-    match proof {
-        RetryHandlerBranchFacts::ThrowOrRetry {
-            branch_bci: proved_bci,
-            throw_block,
-            retry_block,
-        } => {
-            if *branch_bci != *proved_bci || join.is_some() {
-                return Ok(false);
-            }
-            let is_throw_arm = |arm: &Region| matches!(arm, Region::Straight { blocks } if blocks == std::slice::from_ref(throw_block));
-            Ok(
-                (is_throw_arm(then_arm) && is_retry_arm(else_arm, retry_block))
-                    || (is_retry_arm(then_arm, retry_block) && is_throw_arm(else_arm)),
-            )
+impl Walker<'_> {
+    fn retry_handler_branch_region_complete(
+        &mut self,
+        region: &Region,
+        handler: &CanonicalBlockId,
+        proof: &RetryHandlerBranchFacts,
+        continue_source_bci: u32,
+        header: &CanonicalBlockId,
+    ) -> Result<bool, StopReason> {
+        let Self {
+            ssa,
+            operations,
+            budget,
+            ..
+        } = self;
+        let Region::If {
+            prefix,
+            branch,
+            branch_bci,
+            then_arm,
+            else_arm,
+            join,
+        } = region
+        else {
+            return Ok(false);
+        };
+        if !prefix.is_empty() || branch != handler {
+            return Ok(false);
         }
-        RetryHandlerBranchFacts::RetryOrNormal {
-            branch_bci: proved_bci,
-            retry_block,
-            normal_entry,
-            normal_join,
-            normal_owners,
-        } => {
-            if *branch_bci != *proved_bci || join.as_ref() != Some(normal_join) {
-                return Ok(false);
+        let is_retry_arm = |arm: &Region, retry_block: &CanonicalBlockId| match arm {
+            Region::Sequence { regions } => matches!(
+                regions.as_slice(),
+                [
+                    Region::Straight { blocks },
+                    Region::LoopContinue {
+                        source_bci,
+                        loop_header,
+                    },
+                ] if blocks == std::slice::from_ref(retry_block)
+                    && *source_bci == continue_source_bci
+                    && loop_header == header
+            ),
+            _ => false,
+        };
+        match proof {
+            RetryHandlerBranchFacts::ThrowOrRetry {
+                branch_bci: proved_bci,
+                throw_block,
+                retry_block,
+            } => {
+                if *branch_bci != *proved_bci || join.is_some() {
+                    return Ok(false);
+                }
+                let is_throw_arm = |arm: &Region| matches!(arm, Region::Straight { blocks } if blocks == std::slice::from_ref(throw_block));
+                Ok(
+                    (is_throw_arm(then_arm) && is_retry_arm(else_arm, retry_block))
+                        || (is_retry_arm(then_arm, retry_block) && is_throw_arm(else_arm)),
+                )
             }
-            let retry_then = is_retry_arm(then_arm, retry_block);
-            let retry_else = is_retry_arm(else_arm, retry_block);
-            if retry_then == retry_else {
-                return Ok(false);
+            RetryHandlerBranchFacts::RetryOrNormal {
+                branch_bci: proved_bci,
+                retry_block,
+                normal_entry,
+                normal_join,
+                normal_owners,
+            } => {
+                if *branch_bci != *proved_bci || join.as_ref() != Some(normal_join) {
+                    return Ok(false);
+                }
+                let retry_then = is_retry_arm(then_arm, retry_block);
+                let retry_else = is_retry_arm(else_arm, retry_block);
+                if retry_then == retry_else {
+                    return Ok(false);
+                }
+                let normal = if retry_then {
+                    else_arm.as_ref()
+                } else {
+                    then_arm.as_ref()
+                };
+                // The closed normal region, stated by its own account: no quote, guard or nested
+                // try of its own; its composed ownership is exactly the proved owner set, held once
+                // each and naming the entry; nothing in it leaves the method; every transfer it
+                // states breaks the active retry loop; and every stated exit is the normal join.
+                let summary = summary::RegionSummary::derive(normal, ssa, operations, budget)?;
+                let owned_set: BTreeSet<&CanonicalBlockId> = summary.owned.iter().collect();
+                let closed = normal.fallbacks().is_empty()
+                    && !contains_guard_or_nested_try(normal, budget)?
+                    && owned_set.len() == summary.owned.len()
+                    && owned_set.iter().all(|block| normal_owners.contains(*block))
+                    && owned_set.len() == normal_owners.len()
+                    && normal_owners.contains(normal_entry)
+                    && summary.terminals.is_empty()
+                    && summary.transfers.iter().all(|transfer| {
+                        matches!(&transfer.kind, RegionTransferKind::Break { loop_header }
+                            if loop_header == header)
+                    })
+                    && summary.exits.iter().all(|exit| exit == normal_join);
+                Ok(closed)
             }
-            let normal = if retry_then {
-                else_arm.as_ref()
-            } else {
-                then_arm.as_ref()
-            };
-            // The closed normal region, stated by its own account: no quote, guard or nested
-            // try of its own; its composed ownership is exactly the proved owner set, held once
-            // each and naming the entry; nothing in it leaves the method; every transfer it
-            // states breaks the active retry loop; and every stated exit is the normal join.
-            let summary = summary::RegionSummary::derive(normal, ssa, operations, budget)?;
-            let owned_set: BTreeSet<&CanonicalBlockId> = summary.owned.iter().collect();
-            let closed = normal.fallbacks().is_empty()
-                && !contains_guard_or_nested_try(normal, budget)?
-                && owned_set.len() == summary.owned.len()
-                && owned_set.iter().all(|block| normal_owners.contains(*block))
-                && owned_set.len() == normal_owners.len()
-                && normal_owners.contains(normal_entry)
-                && summary.terminals.is_empty()
-                && summary.transfers.iter().all(|transfer| {
-                    matches!(&transfer.kind, RegionTransferKind::Break { loop_header }
-                        if loop_header == header)
-                })
-                && summary.exits.iter().all(|exit| exit == normal_join);
-            Ok(closed)
         }
     }
 }
@@ -5705,6 +6233,80 @@ type OwnedTry = (
     Option<RetryLoopFacts>,
     Option<(u32, u32)>,
 );
+
+#[derive(Clone, Copy)]
+struct PrefixedLoopArm<'a> {
+    next: &'a CanonicalBlockId,
+    entry: &'a CanonicalBlockId,
+    branch: &'a CanonicalBlockId,
+}
+
+#[derive(Clone, Copy)]
+struct TryFlatContext<'a> {
+    start: &'a CanonicalBlockId,
+    node: usize,
+    frame: &'a Frame,
+    shape: &'a crate::guard::Catches,
+    retry: Option<&'a RetryLoopFacts>,
+    certified: bool,
+}
+
+#[derive(Clone, Copy)]
+struct TryHandlerContext<'a> {
+    retry: Option<&'a RetryLoopFacts>,
+    retry_handler: Option<&'a RetryHandlerContinuation>,
+    certified: bool,
+    transparent: bool,
+}
+
+#[derive(Clone, Copy)]
+struct TryReturnTailEvidence<'a> {
+    prefix: &'a [CanonicalBlockId],
+    loop_blocks: &'a [CanonicalBlockId],
+    owners: &'a [CanonicalBlockId],
+    saved_visited: &'a BTreeSet<usize>,
+}
+
+struct SharedFinallyArm<'a> {
+    span: (u32, u32),
+    save: Option<u32>,
+    rows: &'a [FinallyRowSpan],
+    segmented_rows: Option<[FinallyRowSpan; 4]>,
+}
+
+#[derive(Clone, Copy)]
+struct PostTestExitEdge {
+    source: usize,
+    prefix: usize,
+    exit: usize,
+    header: usize,
+    latch: usize,
+}
+
+struct LatchLoopOptions<'a> {
+    allow_header_entry: bool,
+    prechecked_prefix_edges: &'a BTreeSet<(usize, usize, usize)>,
+    precomputed_terminal_returns: Option<BTreeSet<usize>>,
+}
+
+#[derive(Clone, Copy)]
+struct LoopBreakRoute {
+    header: usize,
+    branch: usize,
+    entry: usize,
+    stay: usize,
+    exit: usize,
+}
+
+struct SwitchFallthroughSpec<'a> {
+    groups: &'a [(Vec<i64>, bool, u32)],
+    targets: &'a BTreeMap<u32, usize>,
+    join: Option<usize>,
+    join_bci: Option<u32>,
+    dispatch_node: usize,
+    switch_bci: u32,
+    candidate_join: bool,
+}
 
 /// What one call of the walk proved, in the order the text writes it, and where the run continues.
 ///
@@ -5867,28 +6469,360 @@ fn finally_body_supported(region: &Region, nested_catch: bool) -> bool {
     }
 }
 
-fn shared_join_body_supported(region: &Region, loop_allowed: bool) -> bool {
+/// JLS §14.21 reachability gate for `FinallyCompletion::AbruptTerminal`.
+///
+/// An unconditional abrupt `finally` cannot complete normally, so placing it before any subsequent
+/// statement in an enclosing `Sequence`, or as the sole/non-completing body of a `for` loop with
+/// an update or a `do-while` loop lacking a `continue` to that loop, would emit uncompilable Java
+/// (`error: unreachable statement`). Any violating `AbruptTerminal` guard is refused cleanly into a
+/// `Region::Fallback` owning the exact same physical blocks.
+fn enforce_abrupt_terminal_jls1421(
+    regions: &mut [Region],
+    ssa: &SsaTable,
+    operations: &Operations,
+) {
+    for region in regions.iter_mut() {
+        enforce_abrupt_terminal_jls1421_node(region, ssa, operations);
+    }
+    for index in 0..regions.len() {
+        if region_completes_abruptly_via_finally(&regions[index], ssa, operations)
+            && regions[index + 1..].iter().any(region_is_non_empty)
+        {
+            refuse_abrupt_terminal_guards(&mut regions[index]);
+        }
+    }
+}
+
+fn enforce_abrupt_terminal_jls1421_node(
+    region: &mut Region,
+    ssa: &SsaTable,
+    operations: &Operations,
+) {
+    match region {
+        Region::Sequence { regions } => enforce_abrupt_terminal_jls1421(regions, ssa, operations),
+        Region::If {
+            then_arm, else_arm, ..
+        }
+        | Region::CompoundIf {
+            then_arm, else_arm, ..
+        } => {
+            enforce_abrupt_terminal_jls1421_node(then_arm, ssa, operations);
+            enforce_abrupt_terminal_jls1421_node(else_arm, ssa, operations);
+        }
+        Region::Switch { groups, .. } | Region::StringSwitch { groups, .. } => {
+            for group in groups {
+                enforce_abrupt_terminal_jls1421_node(&mut group.arm, ssa, operations);
+            }
+        }
+        Region::Try { body, catches, .. } => {
+            enforce_abrupt_terminal_jls1421_node(body, ssa, operations);
+            for clause in catches {
+                enforce_abrupt_terminal_jls1421_node(&mut clause.body, ssa, operations);
+            }
+        }
+        Region::Guard {
+            body,
+            finally_body,
+            enclosing_catch,
+            ..
+        } => {
+            if let Some(body) = body {
+                enforce_abrupt_terminal_jls1421_node(body, ssa, operations);
+            }
+            if let Some(cleanup) = finally_body {
+                enforce_abrupt_terminal_jls1421_node(cleanup, ssa, operations);
+            }
+            if let Some(clause) = enclosing_catch {
+                enforce_abrupt_terminal_jls1421_node(&mut clause.body, ssa, operations);
+            }
+        }
+        Region::Loop {
+            header,
+            form,
+            for_header,
+            body,
+            ..
+        } => {
+            enforce_abrupt_terminal_jls1421(body, ssa, operations);
+            let needs_normal_or_continue = for_header.is_some() || *form == LoopForm::DoWhile;
+            if needs_normal_or_continue
+                && body
+                    .iter()
+                    .any(|part| region_completes_abruptly_via_finally(part, ssa, operations))
+                && !body.iter().any(|part| region_has_continue_to(part, header))
+            {
+                for part in body.iter_mut() {
+                    refuse_abrupt_terminal_guards(part);
+                }
+            }
+        }
+        Region::ShortCircuitValue { tail, .. } => {
+            enforce_abrupt_terminal_jls1421(tail, ssa, operations);
+        }
+        Region::Straight { .. }
+        | Region::TwoExitReturn { .. }
+        | Region::SharedTailEarlyReturn { .. }
+        | Region::LoopBreak { .. }
+        | Region::LoopContinue { .. }
+        | Region::SwitchBreak { .. }
+        | Region::Fallback { .. }
+        | Region::GuardedTypeSwitch { .. }
+        | Region::EntrySplitLoop { .. } => {}
+    }
+}
+
+fn region_is_non_empty(region: &Region) -> bool {
+    match region {
+        Region::Straight { blocks } => !blocks.is_empty(),
+        Region::Sequence { regions } => regions.iter().any(region_is_non_empty),
+        _ => true,
+    }
+}
+
+fn region_is_abrupt_terminal_guard(region: &Region) -> bool {
+    matches!(
+        region,
+        Region::Guard { plan, .. }
+            if matches!(
+                plan.shape(),
+                crate::guard::Shape::Finally {
+                    completion: crate::guard::FinallyCompletion::AbruptTerminal { .. },
+                    ..
+                }
+            )
+    )
+}
+
+fn region_completes_abruptly_via_finally(
+    region: &Region,
+    ssa: &SsaTable,
+    operations: &Operations,
+) -> bool {
+    match region {
+        Region::Guard { .. } => region_is_abrupt_terminal_guard(region),
+        Region::Sequence { regions } => regions
+            .iter()
+            .any(|part| region_completes_abruptly_via_finally(part, ssa, operations)),
+        Region::If {
+            then_arm, else_arm, ..
+        }
+        | Region::CompoundIf {
+            then_arm, else_arm, ..
+        } => {
+            !region_can_complete_normally(then_arm, ssa, operations)
+                && !region_can_complete_normally(else_arm, ssa, operations)
+                && (region_completes_abruptly_via_finally(then_arm, ssa, operations)
+                    || region_completes_abruptly_via_finally(else_arm, ssa, operations))
+        }
+        Region::Try { body, catches, .. } => {
+            !region_can_complete_normally(body, ssa, operations)
+                && catches
+                    .iter()
+                    .all(|clause| !region_can_complete_normally(clause.body(), ssa, operations))
+                && (region_completes_abruptly_via_finally(body, ssa, operations)
+                    || catches.iter().any(|clause| {
+                        region_completes_abruptly_via_finally(clause.body(), ssa, operations)
+                    }))
+        }
+        _ => false,
+    }
+}
+
+fn region_can_complete_normally(region: &Region, ssa: &SsaTable, operations: &Operations) -> bool {
+    match region {
+        Region::Straight { blocks } => blocks
+            .last()
+            .and_then(|block| ssa.block(block))
+            .and_then(|names| names.instructions().last())
+            .and_then(|inst| operations.get(inst.bci()))
+            .is_none_or(|op| !matches!(op, Operation::Return | Operation::Throw)),
+        Region::TwoExitReturn { .. } | Region::SharedTailEarlyReturn { .. } => false,
+        Region::Guard {
+            plan, finally_body, ..
+        } => {
+            if matches!(
+                plan.shape(),
+                crate::guard::Shape::Finally {
+                    completion: crate::guard::FinallyCompletion::SavedReturn { .. }
+                        | crate::guard::FinallyCompletion::Throws { .. }
+                        | crate::guard::FinallyCompletion::AbruptTerminal { .. },
+                    ..
+                } | crate::guard::Shape::SharedFinally {
+                    completion: crate::guard::SharedFinallyCompletion::SavedReturns(_),
+                    ..
+                }
+            ) {
+                return false;
+            }
+            finally_body
+                .as_deref()
+                .is_none_or(|cleanup| region_can_complete_normally(cleanup, ssa, operations))
+        }
+        Region::Sequence { regions } => regions
+            .iter()
+            .all(|part| region_can_complete_normally(part, ssa, operations)),
+        Region::If {
+            then_arm, else_arm, ..
+        }
+        | Region::CompoundIf {
+            then_arm, else_arm, ..
+        } => {
+            region_can_complete_normally(then_arm, ssa, operations)
+                || region_can_complete_normally(else_arm, ssa, operations)
+        }
+        Region::Try { body, catches, .. } => {
+            region_can_complete_normally(body, ssa, operations)
+                || catches
+                    .iter()
+                    .any(|clause| region_can_complete_normally(clause.body(), ssa, operations))
+        }
+        Region::LoopBreak { .. } | Region::LoopContinue { .. } | Region::SwitchBreak { .. } => {
+            false
+        }
+        _ => true,
+    }
+}
+
+fn region_has_continue_to(region: &Region, header: &CanonicalBlockId) -> bool {
+    match region {
+        Region::LoopContinue { loop_header, .. } => loop_header == header,
+        Region::Sequence { regions } => regions
+            .iter()
+            .any(|part| region_has_continue_to(part, header)),
+        Region::If {
+            then_arm, else_arm, ..
+        }
+        | Region::CompoundIf {
+            then_arm, else_arm, ..
+        } => region_has_continue_to(then_arm, header) || region_has_continue_to(else_arm, header),
+        Region::Switch { groups, .. } | Region::StringSwitch { groups, .. } => groups
+            .iter()
+            .any(|group| region_has_continue_to(&group.arm, header)),
+        Region::Loop { body, .. } => body.iter().any(|part| region_has_continue_to(part, header)),
+        Region::Try { body, catches, .. } => {
+            region_has_continue_to(body, header)
+                || catches
+                    .iter()
+                    .any(|clause| region_has_continue_to(clause.body(), header))
+        }
+        Region::Guard {
+            body,
+            finally_body,
+            enclosing_catch,
+            ..
+        } => {
+            let body_reaches_continue = !region_is_abrupt_terminal_guard(region)
+                && body
+                    .as_deref()
+                    .is_some_and(|part| region_has_continue_to(part, header));
+            body_reaches_continue
+                || finally_body
+                    .as_deref()
+                    .is_some_and(|part| region_has_continue_to(part, header))
+                || enclosing_catch
+                    .as_deref()
+                    .is_some_and(|clause| region_has_continue_to(clause.body(), header))
+        }
+        Region::ShortCircuitValue { tail, .. } => {
+            tail.iter().any(|part| region_has_continue_to(part, header))
+        }
+        _ => false,
+    }
+}
+
+fn refuse_abrupt_terminal_guards(region: &mut Region) {
+    if region_is_abrupt_terminal_guard(region) {
+        let blocks: Vec<CanonicalBlockId> = region.blocks().into_iter().cloned().collect();
+        let at = blocks.first().map_or(0, CanonicalBlockId::bci);
+        *region = Region::Fallback {
+            blocks,
+            reason: FallbackReason::Guard {
+                pass: Some(&crate::pass::FINALLY),
+                code: "jre_guard_finally_copy",
+                at,
+                message: "unconditional abrupt finally violates JLS 14.21 reachability".into(),
+            },
+        };
+        return;
+    }
+    match region {
+        Region::Sequence { regions } | Region::ShortCircuitValue { tail: regions, .. } => {
+            for part in regions.iter_mut() {
+                refuse_abrupt_terminal_guards(part);
+            }
+        }
+        Region::If {
+            then_arm, else_arm, ..
+        }
+        | Region::CompoundIf {
+            then_arm, else_arm, ..
+        } => {
+            refuse_abrupt_terminal_guards(then_arm);
+            refuse_abrupt_terminal_guards(else_arm);
+        }
+        Region::Switch { groups, .. } | Region::StringSwitch { groups, .. } => {
+            for group in groups {
+                refuse_abrupt_terminal_guards(&mut group.arm);
+            }
+        }
+        Region::Loop { body, .. } => {
+            for part in body.iter_mut() {
+                refuse_abrupt_terminal_guards(part);
+            }
+        }
+        Region::Try { body, catches, .. } => {
+            refuse_abrupt_terminal_guards(body);
+            for clause in catches {
+                refuse_abrupt_terminal_guards(&mut clause.body);
+            }
+        }
+        Region::Guard {
+            body,
+            finally_body,
+            enclosing_catch,
+            ..
+        } => {
+            if let Some(body) = body {
+                refuse_abrupt_terminal_guards(body);
+            }
+            if let Some(cleanup) = finally_body {
+                refuse_abrupt_terminal_guards(cleanup);
+            }
+            if let Some(clause) = enclosing_catch {
+                refuse_abrupt_terminal_guards(&mut clause.body);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn shared_join_body_supported(
+    region: &Region,
+    loop_allowed: bool,
+    transfers_allowed: bool,
+) -> bool {
     match region {
         // A loop body may hold a loop of its own where the enclosing loop is admitted: the
         // fixed body-loop certificates prove every physical block either way, so the nesting
         // depth is the source's own, not a relaxation of the walk.
         Region::Loop { body, .. } if loop_allowed => body
             .iter()
-            .all(|part| shared_join_body_supported(part, loop_allowed)),
+            .all(|part| shared_join_body_supported(part, loop_allowed, transfers_allowed)),
+        Region::LoopBreak { .. } | Region::LoopContinue { .. } if transfers_allowed => true,
         Region::Sequence { regions } => regions
             .iter()
-            .all(|part| shared_join_body_supported(part, loop_allowed)),
+            .all(|part| shared_join_body_supported(part, loop_allowed, transfers_allowed)),
         Region::If {
             then_arm, else_arm, ..
         } => {
-            shared_join_body_supported(then_arm, loop_allowed)
-                && shared_join_body_supported(else_arm, loop_allowed)
+            shared_join_body_supported(then_arm, loop_allowed, transfers_allowed)
+                && shared_join_body_supported(else_arm, loop_allowed, transfers_allowed)
         }
         Region::CompoundIf {
             then_arm, else_arm, ..
         } => {
-            shared_join_body_supported(then_arm, loop_allowed)
-                && shared_join_body_supported(else_arm, loop_allowed)
+            shared_join_body_supported(then_arm, loop_allowed, transfers_allowed)
+                && shared_join_body_supported(else_arm, loop_allowed, transfers_allowed)
         }
         _ => finally_body_supported(region, false),
     }
@@ -6367,6 +7301,106 @@ impl<'a> Walker<'a> {
                         None,
                     )));
                 }
+                if let Some(map) = frame.finally_transfers.as_ref()
+                    && let Some(stub) = map.stubs.get(&node)
+                    && stub.standalone
+                {
+                    let in_inner_loop = frame.loop_targets.len() > map.outer_loop_depth;
+                    let is_plan_join = stub.target.is_some() && map.join_node == stub.target;
+                    if in_inner_loop
+                        && is_plan_join
+                        && let Some(inner_break) = frame.loop_targets[map.outer_loop_depth..]
+                            .iter()
+                            .rev()
+                            .find(|target| target.break_target == Some(node))
+                        && let Some(loop_header) = self.view.id_of(inner_break.header).cloned()
+                        && let Some(source_bci) = prefix
+                            .last()
+                            .and_then(|block| self.terminal_bci(block))
+                            .or(frame.transfer_source_bci)
+                    {
+                        let mut run = Vec::with_capacity(2);
+                        if !prefix.is_empty() {
+                            run.push(Region::Straight { blocks: prefix });
+                        }
+                        run.push(Region::LoopBreak {
+                            source_bci,
+                            loop_header,
+                        });
+                        return Ok(RegionStep::Done((run, None)));
+                    }
+                    let Some(target_node) = stub.target else {
+                        return Ok(RegionStep::Done(gap(
+                            prefix,
+                            vec![],
+                            FallbackReason::Guard {
+                                pass: Some(&crate::pass::FINALLY),
+                                code: "jre_guard_finally_copy",
+                                at: stub.transfer_bci,
+                                message: "finally-mediated transfer stub has no resolved target"
+                                    .into(),
+                            },
+                            None,
+                        )));
+                    };
+                    let has_enclosing_in_body_boundary = frame.boundary.is_some_and(|b| {
+                        b != node
+                            && Some(b) != map.join_node
+                            && frame.scope.as_ref().is_some_and(|scope| scope.contains(&b))
+                    });
+                    if !is_plan_join || in_inner_loop || has_enclosing_in_body_boundary {
+                        let outer_depth = map.outer_loop_depth.min(frame.loop_targets.len());
+                        if let Some((target_header, is_continue)) = frame.loop_targets
+                            [..outer_depth]
+                            .iter()
+                            .rev()
+                            .find_map(|target| {
+                                if target.break_target == Some(target_node) {
+                                    Some((target.header, false))
+                                } else if target.continue_target == target_node {
+                                    Some((target.header, true))
+                                } else {
+                                    None
+                                }
+                            })
+                            && let Some(loop_header) = self.view.id_of(target_header).cloned()
+                        {
+                            let mut run = Vec::with_capacity(2);
+                            if !prefix.is_empty() {
+                                run.push(Region::Straight { blocks: prefix });
+                            }
+                            run.push(if is_continue {
+                                Region::LoopContinue {
+                                    source_bci: stub.transfer_bci,
+                                    loop_header,
+                                }
+                            } else {
+                                Region::LoopBreak {
+                                    source_bci: stub.transfer_bci,
+                                    loop_header,
+                                }
+                            });
+                            return Ok(RegionStep::Done((run, None)));
+                        }
+                        return Ok(RegionStep::Done(gap(
+                            prefix,
+                            vec![],
+                            FallbackReason::Guard {
+                                pass: Some(&crate::pass::FINALLY),
+                                code: "jre_guard_finally_copy",
+                                at: stub.transfer_bci,
+                                message:
+                                    "finally-mediated transfer target matches no enclosing loop"
+                                        .into(),
+                            },
+                            None,
+                        )));
+                    }
+                    return Ok(RegionStep::Done(one(
+                        Region::Straight { blocks: prefix },
+                        None,
+                    )));
+                }
                 let successors_here = self.view.successors(node);
                 let current_loop = frame.loop_targets.last().map(|target| target.header);
                 let is_transfer_gateway = frame.loop_targets.iter().any(|target| {
@@ -6384,6 +7418,17 @@ impl<'a> Walker<'a> {
                                 Some((target.header, false))
                             } else if (current_loop != Some(target.header)
                                 || frame.switch_continue == Some(node)
+                                || ((frame.finally_transfers.is_some()
+                                    || frame.named_catch_rows.is_some())
+                                    && target.continue_target != target.header
+                                    && frame.boundary.is_some_and(|b| {
+                                        b != node
+                                            && b != target.header
+                                            && frame
+                                                .scope
+                                                .as_ref()
+                                                .is_some_and(|scope| scope.contains(&b))
+                                    }))
                                 || self.fragmented.as_ref().is_some_and(|proof| {
                                     frame.own_try.is_some()
                                         && proof.loop_header == target.header
@@ -6477,7 +7522,7 @@ impl<'a> Walker<'a> {
 
                 if frame.own_try != Some(node)
                     && (frame.own_finally.is_none() || frame.nested_finally_row.is_some())
-                    && self.starts_catch(&current)
+                    && self.starts_unowned_catch(&current, frame)
                 {
                     return Ok(RegionStep::Try {
                         prefix,
@@ -6544,38 +7589,58 @@ impl<'a> Walker<'a> {
                         })
                         && self.view.successor_ids(&current).len() == 2
                 });
-            let mut guard_verdict =
-                if (leaving.is_some() || monitor_entry || row_anchored_branch_finally_entry)
-                    && frame.own_finally.is_none()
-                    && self.own_monitor.is_none()
-                    && !self.visited.contains(&node)
-                    && !(frame.own_try == Some(node)
-                        && self.handlers.len() == 1
-                        && self.handlers[0].catch_type_index.is_none())
-                {
-                    Some(crate::guard::examine(
-                        self.canonical,
-                        self.view,
-                        self.ssa,
-                        self.operations,
-                        self.handlers,
-                        self.sites,
-                        self.profile,
-                        &current,
-                        self.budget,
-                    )?)
-                } else {
-                    None
-                };
+            // A TWR (or guarded statement) whose body starts with a non-throwing instruction such
+            // as `if (flag)` has its protected row begin strictly inside `current` (`current.bci()
+            // < row.start_bci <= end < row.end_bci`) while `current` itself has no throw site in
+            // that range (`leaving.is_none()`). Ask `guard::examine` at `current` so the guard is
+            // proved before `Walker` splits `current` as an ordinary top-level `if`.
+            let row_anchored_guard_entry = frame.own_try != Some(node)
+                && self.ssa.block(&current).is_some_and(|block| {
+                    let end = block
+                        .instructions()
+                        .last()
+                        .map(|instruction| instruction.bci())
+                        .unwrap_or(0);
+                    self.handlers.iter().any(|row| {
+                        current.bci() < row.start_bci && row.start_bci <= end && end < row.end_bci
+                    })
+                });
+            let mut guard_verdict = if (leaving.is_some()
+                || monitor_entry
+                || row_anchored_branch_finally_entry
+                || row_anchored_guard_entry)
+                && frame.own_finally.is_none()
+                && self.own_monitor.is_none()
+                && !self.visited.contains(&node)
+                && !(frame.own_try == Some(node)
+                    && self.handlers.len() == 1
+                    && self.handlers[0].catch_type_index.is_none())
+            {
+                Some(crate::guard::examine(
+                    self.canonical,
+                    self.view,
+                    self.ssa,
+                    self.operations,
+                    self.pool,
+                    self.handlers,
+                    self.sites,
+                    self.profile,
+                    &current,
+                    self.budget,
+                )?)
+            } else {
+                None
+            };
             // A finally certificate with control flow needs the same pre-visited recursive entry
             // as a named try. Nothing is claimed until the child has covered the exact protected
             // block set and every edge has been accounted for.
             if matches!(guard_verdict.as_ref(), Some(crate::guard::Verdict::Claimed(plan))
-                if matches!(plan.shape(), crate::guard::Shape::Finally { structured: true, .. }
-                    | crate::guard::Shape::NullableResourceFinally { .. }
-                    | crate::guard::Shape::FlagConditionalFinally { .. }
-                    | crate::guard::Shape::LocalNullConditionalFinally { .. }
-                    | crate::guard::Shape::SegmentedNullLeadFinally { .. }))
+                if plan.needs_structured_twr_walk()
+                    || matches!(plan.shape(), crate::guard::Shape::Finally { structured: true, .. }
+                        | crate::guard::Shape::NullableResourceFinally { .. }
+                        | crate::guard::Shape::FlagConditionalFinally { .. }
+                        | crate::guard::Shape::LocalNullConditionalFinally { .. }
+                        | crate::guard::Shape::SegmentedNullLeadFinally { .. }))
             {
                 return Ok(RegionStep::Call {
                     prefix,
@@ -6618,7 +7683,7 @@ impl<'a> Walker<'a> {
                     None,
                 )));
             }
-            if let Some(reason) = leaving {
+            if leaving.is_some() || row_anchored_guard_entry {
                 // P3 2.4: the two edges this walk has always refused — an exception edge and a
                 // subroutine entry — are where the guarded regions live. A rule that proves one
                 // claims every block the statement owns, and the walk continues after it.
@@ -6637,6 +7702,7 @@ impl<'a> Walker<'a> {
                                     plan,
                                     body: None,
                                     finally_body: None,
+                                    enclosing_catch: None,
                                 },
                                 join,
                             )));
@@ -6653,6 +7719,8 @@ impl<'a> Walker<'a> {
                         crate::guard::Verdict::NotGuarded => {}
                     }
                 }
+            }
+            if let Some(reason) = leaving {
                 // P3 2.7: a block this walk reached as the protected range of a `try`, whose every
                 // exception edge is one a named `catch` row of the table accounts for, is written
                 // where it is. The `catch` that owns the edge is the clause this block already
@@ -6677,7 +7745,8 @@ impl<'a> Walker<'a> {
                 if !self.leaves_only_through_dead_edges(&current)
                     && frame
                         .own_finally
-                        .is_none_or(|row| !self.finally_edges_accounted(&current, row))
+                        .as_deref()
+                        .is_none_or(|rows| !self.finally_edges_accounted(&current, rows))
                     && frame
                         .segmented_finally_rows
                         .is_none_or(|rows| !self.segmented_finally_edges_accounted(&current, rows))
@@ -6698,6 +7767,87 @@ impl<'a> Walker<'a> {
                     return Ok(RegionStep::Done(gap(prefix, vec![current], reason, None)));
                 }
             }
+            if frame
+                .twr_body_end
+                .is_some_and(|end| self.terminal_bci(&current).is_some_and(|bci| bci >= end))
+            {
+                prefix.push(current);
+                return Ok(RegionStep::Done(one(
+                    Region::Straight { blocks: prefix },
+                    None,
+                )));
+            }
+            if let Some(map) = frame.finally_transfers.as_ref()
+                && let Some(stub) = map.stubs.get(&node)
+                && !stub.standalone
+            {
+                prefix.push(current);
+                let Some(target_node) = stub.target else {
+                    return Ok(RegionStep::Done(one(
+                        Region::Straight { blocks: prefix },
+                        None,
+                    )));
+                };
+                let in_inner_loop = frame.loop_targets.len() > map.outer_loop_depth;
+                let is_plan_join = map.join_node == Some(target_node);
+                let has_enclosing_in_body_boundary = frame.boundary.is_some_and(|b| {
+                    b != node
+                        && Some(b) != map.join_node
+                        && frame.scope.as_ref().is_some_and(|scope| scope.contains(&b))
+                });
+                if !is_plan_join || in_inner_loop || has_enclosing_in_body_boundary {
+                    let outer_depth = map.outer_loop_depth.min(frame.loop_targets.len());
+                    if let Some((target_header, is_continue)) = frame.loop_targets[..outer_depth]
+                        .iter()
+                        .rev()
+                        .find_map(|target| {
+                            if target.break_target == Some(target_node) {
+                                Some((target.header, false))
+                            } else if target.continue_target == target_node {
+                                Some((target.header, true))
+                            } else {
+                                None
+                            }
+                        })
+                        && let Some(loop_header) = self.view.id_of(target_header).cloned()
+                    {
+                        return Ok(RegionStep::Done((
+                            vec![
+                                Region::Straight { blocks: prefix },
+                                if is_continue {
+                                    Region::LoopContinue {
+                                        source_bci: stub.transfer_bci,
+                                        loop_header,
+                                    }
+                                } else {
+                                    Region::LoopBreak {
+                                        source_bci: stub.transfer_bci,
+                                        loop_header,
+                                    }
+                                },
+                            ],
+                            None,
+                        )));
+                    }
+                    return Ok(RegionStep::Done(gap(
+                        prefix,
+                        vec![],
+                        FallbackReason::Guard {
+                            pass: Some(&crate::pass::FINALLY),
+                            code: "jre_guard_finally_copy",
+                            at: stub.transfer_bci,
+                            message:
+                                "fused finally-mediated transfer target matches no enclosing loop"
+                                    .into(),
+                        },
+                        None,
+                    )));
+                }
+                return Ok(RegionStep::Done(one(
+                    Region::Straight { blocks: prefix },
+                    None,
+                )));
+            }
             // The successors this frame allows: the ones inside its scope, plus the one node it
             // ends at (a loop's own test), which is kept so the run can stop *on arrival* rather
             // than claim the block. Everything else is an edge the frame drops.
@@ -6707,6 +7857,13 @@ impl<'a> Walker<'a> {
                 .filter(|successor| {
                     self.view.index_of(successor).is_some_and(|node| {
                         frame.boundary == Some(node)
+                            || frame
+                                .extra_boundaries
+                                .as_ref()
+                                .is_some_and(|nodes| nodes.contains(&node))
+                            || frame.finally_transfers.as_ref().is_some_and(|map| {
+                                map.stubs.get(&node).is_some_and(|stub| stub.standalone)
+                            })
                             || frame.shared_tail == Some(node)
                             || frame.loop_exit == Some(node)
                             || frame
@@ -6980,7 +8137,7 @@ impl<'a> Walker<'a> {
             };
             return Ok(TwoWayPlan::Done(gap(prefix, vec![branch], reason, None)));
         };
-        let Some((fall_through, taken)) = self.split_arms(&successors, target) else {
+        let Some((fall_through, taken)) = self.split_arms(successors, target) else {
             let reason = FallbackReason::UnrenderableOperand { bci: branch_bci };
             return Ok(TwoWayPlan::Done(gap(prefix, vec![branch], reason, None)));
         };
@@ -7315,6 +8472,102 @@ impl<'a> Walker<'a> {
             .or(proved_break_body_boundary_join)
             .or(in_loop_successor_join)
             .or(join_node);
+        // Inside a proved fragmented `SharedFinally` (or segmented `try/catch`), a two-way branch
+        // whose graph post-dominator escaped the local scope because one arm exits via a proved
+        // finally-mediated stub, a terminal `throw`/`return`, or an enclosing-loop `break`/`continue`
+        // while the sibling arm continues inside this scope is a one-armed `if` joining at the
+        // continuing sibling. When both arms exit/terminate, drop the outside-scope post-dominator
+        // so both arms are walked cleanly without a phantom join outside the body.
+        let join_node = if frame.finally_transfers.is_some() || frame.named_catch_rows.is_some() {
+            let join_leaves_scope = join_node.is_none_or(|join| {
+                frame
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| !scope.contains(&join))
+                    || frame.loop_targets.last().is_some_and(|target| {
+                        target.continue_target == join && target.continue_target != target.header
+                    })
+            });
+            if join_leaves_scope
+                && let (Some(a), Some(b)) = (then_node, else_node)
+                && a != b
+            {
+                let in_scope =
+                    |n: usize| frame.scope.as_ref().is_none_or(|scope| scope.contains(&n));
+                let is_pure_loop_goto = |n: usize| -> bool {
+                    let succs = self.view.successors(n);
+                    let [dest] = succs.as_slice() else {
+                        return false;
+                    };
+                    let targets_loop = frame.loop_targets.iter().any(|t| {
+                        t.break_target == Some(*dest)
+                            || (t.continue_target == *dest
+                                && (frame.loop_targets.last().map(|c| c.header) != Some(t.header)
+                                    || t.continue_target != t.header))
+                    });
+                    targets_loop
+                        && self.view.id_of(n).is_some_and(|id| {
+                            self.ssa.block(id).is_some_and(|block| {
+                                matches!(block.instructions(), [step]
+                                    if matches!(step.opcode(), 0xa7 | 0xc8)
+                                        && matches!(self.operations.get(step.bci()), Some(Operation::Transfer)))
+                            })
+                        })
+                };
+                let is_direct_loop_transfer = |n: usize| -> bool {
+                    frame.loop_targets.iter().any(|t| {
+                        t.break_target == Some(n)
+                            || (t.continue_target == n
+                                && (frame.loop_targets.last().map(|c| c.header) != Some(t.header)
+                                    || t.continue_target != t.header))
+                    })
+                };
+                let is_top_level_join_stub = |n: usize| -> bool {
+                    frame.finally_transfers.as_ref().is_some_and(|map| {
+                        frame.loop_targets.len() == map.outer_loop_depth
+                            && map
+                                .stubs
+                                .get(&n)
+                                .is_some_and(|stub| stub.standalone && stub.target == map.join_node)
+                    })
+                };
+                let is_exiting_arm = |n: usize| -> bool {
+                    frame.finally_transfers.as_ref().is_some_and(|map| {
+                        map.stubs.get(&n).is_some_and(|stub| {
+                            stub.standalone
+                                || stub.target.is_none()
+                                || stub.target != map.join_node
+                                || frame.loop_targets.len() > map.outer_loop_depth
+                        })
+                    }) || self.view.successors(n).is_empty()
+                        || is_direct_loop_transfer(n)
+                        || is_pure_loop_goto(n)
+                };
+                let is_non_join_exit =
+                    |n: usize| -> bool { is_exiting_arm(n) && !is_top_level_join_stub(n) };
+                let can_stay = |n: usize, other: usize| -> bool {
+                    !self.view.is_loop_header(n)
+                        && ((in_scope(n) && !is_exiting_arm(n))
+                            || (in_scope(n) && !is_non_join_exit(n) && is_non_join_exit(other))
+                            || (is_top_level_join_stub(n) && is_non_join_exit(other)))
+                };
+                let a_stays = can_stay(a, b) && is_exiting_arm(b);
+                let b_stays = can_stay(b, a) && is_exiting_arm(a);
+                if a_stays && !b_stays {
+                    Some(a)
+                } else if b_stays && !a_stays {
+                    Some(b)
+                } else if is_exiting_arm(a) && is_exiting_arm(b) {
+                    None
+                } else {
+                    join_node
+                }
+            } else {
+                join_node
+            }
+        } else {
+            join_node
+        };
         // A successor that *is* the join is the whole arm: the branch arrives at the
         // place its structure ends at directly, so that arm holds no block of its own —
         // the block starting there belongs to whatever follows the `if` — and the other
@@ -7597,11 +8850,13 @@ impl<'a> Walker<'a> {
             let mut continued = if nested_side_exit.is_some() {
                 match self.continue_prefixed_loop_arm(
                     &mut arm_run,
-                    next,
-                    walk,
-                    &branch,
+                    PrefixedLoopArm {
+                        next,
+                        entry: walk,
+                        branch: &branch,
+                    },
                     &arm_frame,
-                    &arm_trial.visited(),
+                    arm_trial.visited(),
                     nested_side_exit.as_ref(),
                 ) {
                     Ok(value) => value,
@@ -7616,11 +8871,13 @@ impl<'a> Walker<'a> {
                 if !continued {
                     continued = self.continue_prefixed_loop_arm(
                         &mut arm_run,
-                        next,
-                        walk,
-                        &branch,
+                        PrefixedLoopArm {
+                            next,
+                            entry: walk,
+                            branch: &branch,
+                        },
                         &arm_frame,
-                        &arm_trial.visited(),
+                        arm_trial.visited(),
                         None,
                     )?;
                 }
@@ -8155,6 +9412,91 @@ impl<'a> Walker<'a> {
             Some(join_block)
         });
         let join = continuing_join.or(shared_latch).or(join);
+        // When an early-exit `if` has no join and no enclosing boundary (`frame.boundary == None`),
+        // a continuing arm (e.g. `if (s == null) return -9; switch (s) { ... }`) may stop after an
+        // in-arm `Switch`/`StringSwitch` with an unwalked continuation (`Some(next)`). Continue
+        // walking that arm only when the sibling arm is a pure unreachable early exit and `arm_start`
+        // strictly dominates every continued block, with bounded strict forward progress.
+        if join.is_none() && arm_frame.boundary.is_none() {
+            let mut continue_exclusive = |arm_run: &mut Vec<Region>,
+                                          arm_next: &mut Option<CanonicalBlockId>,
+                                          arm_start: Option<usize>,
+                                          sibling_run: &[Region],
+                                          sibling_start: Option<usize>|
+             -> Result<(), StopReason> {
+                let Some(arm_entry) = arm_start else {
+                    return Ok(());
+                };
+                let sibling_is_pure_exit = matches!(sibling_run, [Region::Straight { .. }])
+                    && sibling_run.iter().flat_map(Region::blocks).all(|block| {
+                        self.view
+                            .index_of(block)
+                            .is_some_and(|node| !self.view.reaches(arm_entry, node))
+                    });
+                if !sibling_is_pure_exit
+                    || !matches!(
+                        arm_run.last(),
+                        Some(
+                            Region::Switch { .. }
+                                | Region::StringSwitch { .. }
+                                | Region::If { join: Some(_), .. }
+                                | Region::CompoundIf { join: Some(_), .. }
+                        )
+                    )
+                {
+                    return Ok(());
+                }
+                for _ in 0..4 {
+                    let Some(next_id) = arm_next.clone() else {
+                        break;
+                    };
+                    let Some(next_node) = self.view.index_of(&next_id) else {
+                        break;
+                    };
+                    if self.visited.contains(&next_node)
+                        || !self.view.dominates(arm_entry, next_node)
+                        || arm_frame
+                            .scope
+                            .as_ref()
+                            .is_some_and(|scope| !scope.contains(&next_node))
+                        || sibling_start.is_some_and(|s| self.view.reaches(s, next_node))
+                    {
+                        break;
+                    }
+                    let (more_run, more_next) = match self.region_at(&next_id, &arm_frame) {
+                        Ok(res) => res,
+                        Err(stop) => {
+                            self.restore_claims_and_tail(&arms_trial);
+                            return Err(stop);
+                        }
+                    };
+                    let progressed = !more_run.is_empty() && more_next.as_ref() != Some(&next_id);
+                    arm_run.extend(more_run);
+                    *arm_next = more_next;
+                    if !progressed {
+                        break;
+                    }
+                }
+                Ok(())
+            };
+            if then_next.is_some() && else_next.is_none() {
+                continue_exclusive(
+                    &mut then_run,
+                    &mut then_next,
+                    then_node,
+                    &else_run,
+                    else_node,
+                )?;
+            } else if else_next.is_some() && then_next.is_none() {
+                continue_exclusive(
+                    &mut else_run,
+                    &mut else_next,
+                    else_node,
+                    &then_run,
+                    then_node,
+                )?;
+            }
+        }
         let join_node = join.as_ref().and_then(|join| self.view.index_of(join));
         // A nested value can meet at its own join before this arm meets the outer
         // join. Keep that intervening straight run inside the *same* arm and frame.
@@ -8362,6 +9704,7 @@ impl<'a> Walker<'a> {
                     plan,
                     body: Some(Box::new(body)),
                     finally_body: None,
+                    enclosing_catch: None,
                 },
                 join,
             ));
@@ -8396,6 +9739,7 @@ impl<'a> Walker<'a> {
                 plan,
                 body: None,
                 finally_body: None,
+                enclosing_catch: None,
             },
             None,
         ))
@@ -8413,37 +9757,74 @@ impl<'a> Walker<'a> {
         let Some(crate::guard::Verdict::Claimed(plan)) = guard_verdict.take() else {
             unreachable!("the structured finally verdict was just matched")
         };
-        let recovered = match plan.shape() {
-            crate::guard::Shape::NullableResourceFinally { .. } => self
-                .nullable_resource_finally_regions(&current, &plan, frame)?
-                .map(|(body, cleanup)| (body, Some(cleanup))),
-            crate::guard::Shape::FlagConditionalFinally { .. } => self
-                .flag_conditional_finally_regions(&current, &plan, frame)?
-                .map(|(body, cleanup)| (body, Some(cleanup))),
-            crate::guard::Shape::LocalNullConditionalFinally { .. } => self
-                .local_null_conditional_finally_regions(&current, &plan, frame)?
-                .map(|(body, cleanup)| (body, Some(cleanup))),
-            crate::guard::Shape::SegmentedNullLeadFinally { .. } => self
-                .segmented_null_lead_finally_regions(&current, &plan, frame)?
-                .map(|(body, cleanup)| (body, Some(cleanup))),
-            crate::guard::Shape::Finally {
-                completion: crate::guard::FinallyCompletion::Void { .. },
-                row_ordinal,
-                ..
-            } => self
-                .bounded_shared_finally_body(
-                    &current,
-                    plan.body(),
-                    None,
-                    ((*row_ordinal, plan.body()), None),
-                    &plan,
-                    frame,
-                    None,
-                )?
-                .map(|body| (body, None)),
-            _ => self
-                .finally_body(&current, &plan, frame)?
-                .map(|body| (body, None)),
+        if matches!(plan.shape(), crate::guard::Shape::Resources { .. }) {
+            if let Some((body, enclosing_catch)) =
+                self.twr_structured_regions(current, &plan, frame)?
+            {
+                let join = plan.join().cloned();
+                for block in plan.owned() {
+                    if let Some(node) = self.view.index_of(block) {
+                        self.visited.insert(node);
+                    }
+                }
+                return Ok(one(
+                    Region::Guard {
+                        prefix,
+                        plan,
+                        body: body.map(Box::new),
+                        finally_body: None,
+                        enclosing_catch: enclosing_catch.map(Box::new),
+                    },
+                    join,
+                ));
+            }
+            let reason = FallbackReason::Guard {
+                pass: Some(&crate::pass::TWR),
+                code: "jre_guard_body",
+                at: current.bci(),
+                message: "the try-with-resources body or catch has no complete bounded structure"
+                    .into(),
+            };
+            return Ok(gap(prefix, plan.owned().to_vec(), reason, None));
+        }
+        let recovered = if plan.structured_finally().is_some() {
+            self.structured_abrupt_finally_regions(current, &plan, frame)?
+                .map(|(body, cleanup)| (body, Some(cleanup)))
+        } else {
+            match plan.shape() {
+                crate::guard::Shape::NullableResourceFinally { .. } => self
+                    .nullable_resource_finally_regions(current, &plan, frame)?
+                    .map(|(body, cleanup)| (body, Some(cleanup))),
+                crate::guard::Shape::FlagConditionalFinally { .. } => self
+                    .flag_conditional_finally_regions(current, &plan, frame)?
+                    .map(|(body, cleanup)| (body, Some(cleanup))),
+                crate::guard::Shape::LocalNullConditionalFinally { .. } => self
+                    .local_null_conditional_finally_regions(current, &plan, frame)?
+                    .map(|(body, cleanup)| (body, Some(cleanup))),
+                crate::guard::Shape::SegmentedNullLeadFinally { .. } => self
+                    .segmented_null_lead_finally_regions(current, &plan, frame)?
+                    .map(|(body, cleanup)| (body, Some(cleanup))),
+                crate::guard::Shape::Finally {
+                    completion: crate::guard::FinallyCompletion::Void { .. },
+                    row_ordinal,
+                    ..
+                } => self
+                    .bounded_shared_finally_body(
+                        current,
+                        SharedFinallyArm {
+                            span: plan.body(),
+                            save: None,
+                            rows: &[(*row_ordinal, plan.body())],
+                            segmented_rows: None,
+                        },
+                        &plan,
+                        frame,
+                    )?
+                    .map(|body| (body, None)),
+                _ => self
+                    .finally_body(current, &plan, frame)?
+                    .map(|body| (body, None)),
+            }
         };
         if let Some((body, cleanup)) = recovered {
             let join = plan.join().cloned();
@@ -8458,6 +9839,7 @@ impl<'a> Walker<'a> {
                     plan,
                     body: Some(Box::new(body)),
                     finally_body: cleanup.map(Box::new),
+                    enclosing_catch: None,
                 },
                 join,
             ));
@@ -8565,10 +9947,10 @@ impl<'a> Walker<'a> {
     ) -> Result<Run, StopReason> {
         let recovered = match plan.shape() {
             crate::guard::Shape::Finally { .. } => self
-                .finally_body(&current, &plan, frame)?
+                .finally_body(current, &plan, frame)?
                 .map(|body| (body, None)),
             crate::guard::Shape::LockGuardFinally { .. } => self
-                .lock_guard_finally_body(&current, &plan, frame)?
+                .lock_guard_finally_body(current, &plan, frame)?
                 .map(|body| (body, None)),
             // The straight-increment statement's protected body: the same bounded walker, with
             // the certificate's one row and no saved value — the body is ordinary straight code
@@ -8576,49 +9958,51 @@ impl<'a> Walker<'a> {
             crate::guard::Shape::StraightIncrementFinally { row_ordinal, .. } => self
                 .bounded_shared_finally_body(
                     current,
-                    plan.body(),
-                    None,
-                    ((*row_ordinal, plan.body()), None),
+                    SharedFinallyArm {
+                        span: plan.body(),
+                        save: None,
+                        rows: &[(*row_ordinal, plan.body())],
+                        segmented_rows: None,
+                    },
                     &plan,
                     frame,
-                    None,
                 )?
                 .map(|body| (body, None)),
             crate::guard::Shape::ConditionalFinally { .. } => self
-                .conditional_finally_regions(&current, &plan, frame)?
+                .conditional_finally_regions(current, &plan, frame)?
                 .map(|(body, cleanup)| (body, Some(cleanup))),
             crate::guard::Shape::NullableResourceFinally { .. } => self
-                .nullable_resource_finally_regions(&current, &plan, frame)?
+                .nullable_resource_finally_regions(current, &plan, frame)?
                 .map(|(body, cleanup)| (body, Some(cleanup))),
             crate::guard::Shape::FlagConditionalFinally { .. } => self
-                .flag_conditional_finally_regions(&current, &plan, frame)?
+                .flag_conditional_finally_regions(current, &plan, frame)?
                 .map(|(body, cleanup)| (body, Some(cleanup))),
             crate::guard::Shape::LocalNullConditionalFinally { .. } => self
-                .local_null_conditional_finally_regions(&current, &plan, frame)?
+                .local_null_conditional_finally_regions(current, &plan, frame)?
                 .map(|(body, cleanup)| (body, Some(cleanup))),
             crate::guard::Shape::SharedFinally { .. } => self
-                .shared_finally_body(&current, &plan, frame)?
+                .shared_finally_body(current, &plan, frame)?
                 .map(|body| (body, None)),
             crate::guard::Shape::EmptyCatchCallFinally { .. } => self
-                .empty_catch_call_finally_body(&current, &plan, frame)?
+                .empty_catch_call_finally_body(current, &plan, frame)?
                 .map(|body| (body, None)),
             crate::guard::Shape::TwoCatchReturnFinally { .. } => self
-                .two_catch_return_finally_body(&current, &plan, frame)?
+                .two_catch_return_finally_body(current, &plan, frame)?
                 .map(|body| (body, None)),
             crate::guard::Shape::NestedCleanupFinally { .. } => self
-                .nested_cleanup_finally_regions(&current, &plan, frame)?
+                .nested_cleanup_finally_regions(current, &plan, frame)?
                 .map(|(body, cleanup)| (body, Some(cleanup))),
             crate::guard::Shape::SegmentedFinally { .. } => self
-                .segmented_finally_body(&current, &plan, frame)?
+                .segmented_finally_body(current, &plan, frame)?
                 .map(|body| (body, None)),
             crate::guard::Shape::MultiReturnLoopFinally { .. } => self
-                .multi_return_loop_finally_body(&current, &plan, frame)?
+                .multi_return_loop_finally_body(current, &plan, frame)?
                 .map(|body| (body, None)),
             crate::guard::Shape::ResourceGuardFinally { .. } => self
-                .resource_guard_finally_body(&current, &plan, frame)?
+                .resource_guard_finally_body(current, &plan, frame)?
                 .map(|body| (body, None)),
             crate::guard::Shape::HandlerLoopFinally { .. } => self
-                .handler_loop_finally_regions(&current, &plan, frame)?
+                .handler_loop_finally_regions(current, &plan, frame)?
                 .map(|(body, cleanup)| (body, Some(cleanup))),
             _ => None,
         };
@@ -8632,9 +10016,10 @@ impl<'a> Walker<'a> {
             return Ok(one(
                 Region::Guard {
                     prefix,
-                    plan,
+                    plan: Box::new(plan),
                     body: Some(Box::new(body)),
                     finally_body: finally_body.map(Box::new),
+                    enclosing_catch: None,
                 },
                 join,
             ));
@@ -8732,8 +10117,8 @@ impl<'a> Walker<'a> {
                 .filter_map(|node| walker.view.id_of(*node).cloned())
                 .collect::<BTreeSet<_>>();
             if tail_next.is_some()
-                || !matches!(tail.as_slice(), [Region::Straight { blocks }] if blocks == &[next.clone()])
-                || !continuation_claims_are_exact(&[next.clone()], &newly_visited)
+                || !matches!(tail.as_slice(), [Region::Straight { blocks }] if blocks == std::slice::from_ref(next))
+                || !continuation_claims_are_exact(std::slice::from_ref(next), &newly_visited)
             {
                 return Ok(None);
             }
@@ -8920,8 +10305,8 @@ impl<'a> Walker<'a> {
                     .filter_map(|node| self.view.id_of(*node).cloned())
                     .collect::<BTreeSet<_>>();
                 if tail_next.is_some()
-                    || !matches!(tail.as_slice(), [Region::Straight { blocks }] if blocks == &[next.clone()])
-                    || !continuation_claims_are_exact(&[next.clone()], &newly_visited)
+                    || !matches!(tail.as_slice(), [Region::Straight { blocks }] if blocks == std::slice::from_ref(next))
+                    || !continuation_claims_are_exact(std::slice::from_ref(next), &newly_visited)
                 {
                     self.restore_shape_claims(&trial);
                     return Ok(false);
@@ -9058,6 +10443,7 @@ impl<'a> Walker<'a> {
                 | Region::LoopBreak { .. }
                 | Region::LoopContinue { .. }
                 | Region::SwitchBreak { .. }
+                | Region::GuardedTypeSwitch { .. }
                 | Region::EntrySplitLoop { .. } => true,
                 Region::If {
                     then_arm, else_arm, ..
@@ -9221,13 +10607,12 @@ impl<'a> Walker<'a> {
                 if edge.kind() != CanonicalEdgeKind::Normal {
                     return Ok(None);
                 }
-                if !owners.contains(edge.to()) {
-                    if edge.to() != join
+                if !owners.contains(edge.to())
+                    && (edge.to() != join
                         || ![parent_id.clone(), gateway_id.clone()].contains(edge.from())
-                        || !exits.insert(edge.from().clone())
-                    {
-                        return Ok(None);
-                    }
+                        || !exits.insert(edge.from().clone()))
+                {
+                    return Ok(None);
                 }
             }
             for edge in self.incoming(owner) {
@@ -9420,10 +10805,10 @@ impl<'a> Walker<'a> {
                 if edge.kind() != CanonicalEdgeKind::Normal {
                     return Ok(None);
                 }
-                if !owners.contains(edge.to()) {
-                    if edge.to() != join || exit_source.replace(edge.from().clone()).is_some() {
-                        return Ok(None);
-                    }
+                if !owners.contains(edge.to())
+                    && (edge.to() != join || exit_source.replace(edge.from().clone()).is_some())
+                {
+                    return Ok(None);
                 }
             }
             for edge in self.incoming(owner) {
@@ -9501,7 +10886,7 @@ impl<'a> Walker<'a> {
             return Ok(false);
         }
         let trial = TrialState::of(self);
-        let attempt = (|| -> Result<Option<(Vec<Region>, Vec<Region>)>, StopReason> {
+        let attempt = (|| -> Result<Option<PairedRegionRuns>, StopReason> {
             if !self.closed_straight_chain(prefix, branch, next, branch, frame)? {
                 return Ok(None);
             }
@@ -9742,13 +11127,16 @@ impl<'a> Walker<'a> {
     fn continue_prefixed_loop_arm(
         &mut self,
         run: &mut Vec<Region>,
-        next: &CanonicalBlockId,
-        entry: &CanonicalBlockId,
-        branch: &CanonicalBlockId,
+        arm: PrefixedLoopArm<'_>,
         frame: &Frame,
         visited_before: &BTreeSet<usize>,
         side_exit: Option<&NestedLoopSideExit>,
     ) -> Result<bool, StopReason> {
+        let PrefixedLoopArm {
+            next,
+            entry,
+            branch,
+        } = arm;
         if let Some(proof) = side_exit {
             return self.continue_nested_loop_side_exit(
                 run,
@@ -10060,7 +11448,7 @@ impl<'a> Walker<'a> {
             let Some(join_node) = walker.view.index_of(join) else {
                 return Ok(None);
             };
-            if tail_blocks != &[join.clone()]
+            if tail_blocks != std::slice::from_ref(join)
                 || tail_next.is_some()
                 || walker.view.successors(join_node) != [boundary]
             {
@@ -10177,6 +11565,60 @@ impl<'a> Walker<'a> {
         })
     }
 
+    /// Whether every normal path through `region` already ended in an explicit abrupt transfer
+    /// (`break`, `continue`, `return`, or `throw`) and cannot fall through to a following
+    /// continuation block.
+    fn region_transfers_out(&mut self, region: &Region, at: u32) -> Result<bool, StopReason> {
+        let mut worklist = vec![region];
+        while let Some(current) = worklist.pop() {
+            poll(self.budget, Some(at))?;
+            charge(
+                self.budget,
+                CountedBudgetDimension::AnalysisSteps,
+                1,
+                Some(at),
+            )?;
+            match current {
+                Region::LoopBreak { .. }
+                | Region::LoopContinue { .. }
+                | Region::SwitchBreak { .. } => {}
+                Region::Sequence { regions } => {
+                    let Some(last) = regions.last() else {
+                        return Ok(false);
+                    };
+                    worklist.push(last);
+                }
+                Region::Try { body, catches, .. } => {
+                    worklist.push(body);
+                    for clause in catches {
+                        worklist.push(&clause.body);
+                    }
+                }
+                Region::If {
+                    then_arm, else_arm, ..
+                }
+                | Region::CompoundIf {
+                    then_arm, else_arm, ..
+                } => {
+                    worklist.push(then_arm);
+                    worklist.push(else_arm);
+                }
+                Region::Straight { blocks } => {
+                    let abrupt = blocks
+                        .last()
+                        .and_then(|block| self.terminal_bci(block))
+                        .and_then(|bci| self.operations.get(bci))
+                        .is_some_and(|op| matches!(op, Operation::Return | Operation::Throw));
+                    if !abrupt {
+                        return Ok(false);
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
     /// Continue one nested `If`'s unclaimed forward join inside its enclosing arm. The only
     /// admitted tail is a closed straight run ending at the arm's original boundary. The visited
     /// snapshot is checked against its physical blocks before the run is attached to the arm.
@@ -10187,6 +11629,32 @@ impl<'a> Walker<'a> {
         frame: &Frame,
     ) -> Result<bool, StopReason> {
         let Some(next) = next else { return Ok(true) };
+        if let Some(next_node) = self.view.index_of(next) {
+            if frame
+                .loop_targets
+                .iter()
+                .any(|target| target.header == next_node || target.continue_target == next_node)
+            {
+                return Ok(true);
+            }
+            if frame
+                .loop_targets
+                .iter()
+                .any(|target| target.break_target == Some(next_node))
+                && match run.last() {
+                    Some(last) => self.region_transfers_out(last, next.bci())?,
+                    None => false,
+                }
+            {
+                return Ok(true);
+            }
+            if Some(next_node) != frame.boundary
+                && !matches!(run.last(), Some(Region::Fallback { .. }))
+                && self.visited.contains(&next_node)
+            {
+                return Ok(false);
+            }
+        }
         let Some(boundary) = frame.boundary else {
             return Ok(true);
         };
@@ -10199,11 +11667,7 @@ impl<'a> Walker<'a> {
         // walked and the caller resumes at that block, the loop's own walk claiming it next.
         if let Some(node) = self.view.index_of(next)
             && !self.visited.contains(&node)
-            && (self.view.is_loop_header(node)
-                || frame
-                    .loop_targets
-                    .last()
-                    .is_some_and(|target| target.continue_target == node))
+            && self.view.is_loop_header(node)
             && frame
                 .scope
                 .as_ref()
@@ -10219,7 +11683,7 @@ impl<'a> Walker<'a> {
             ..
         }) = run.last()
         else {
-            return Ok(true);
+            return Ok(matches!(run.last(), Some(Region::Fallback { .. })));
         };
         if inner_join != next || next.path() != branch.path() || next.bci() <= branch.bci() {
             return Ok(false);
@@ -10495,6 +11959,21 @@ impl<'a> Walker<'a> {
     /// paths, not the handler's own binding row, which starts at its handler's own entry — and
     /// asks that its start fall strictly inside the probe block, the same lead fact the two
     /// cheaper branches state.
+    fn starts_unowned_catch(&self, block: &CanonicalBlockId, frame: &Frame) -> bool {
+        if let Some(owned) = frame.named_catch_rows.as_deref() {
+            let Some(last) = self.terminal_bci(block) else {
+                return false;
+            };
+            return self.handlers.iter().any(|row| {
+                !owned.contains(&row.ordinal)
+                    && row.catch_type_index.is_some()
+                    && row.start_bci >= block.bci()
+                    && row.start_bci <= last
+            });
+        }
+        self.starts_catch(block)
+    }
+
     fn starts_catch(&self, block: &CanonicalBlockId) -> bool {
         let body_rows = || {
             self.handlers
@@ -11046,19 +12525,17 @@ impl<'a> Walker<'a> {
                 }
                 retry_out += 1;
             }
-            if owner_nodes.contains(&from.unwrap_or(usize::MAX))
-                || owner_nodes.contains(&to.unwrap_or(usize::MAX))
+            if (owner_nodes.contains(&from.unwrap_or(usize::MAX))
+                || owner_nodes.contains(&to.unwrap_or(usize::MAX)))
+                && edge.kind() != CanonicalEdgeKind::Normal
+                && !(edge.from() == start
+                    && edge.to() == &handler
+                    && edge.kind()
+                        == (CanonicalEdgeKind::Exception {
+                            handler_ordinal: row.ordinal,
+                        }))
             {
-                if edge.kind() != CanonicalEdgeKind::Normal
-                    && !(edge.from() == start
-                        && edge.to() == &handler
-                        && edge.kind()
-                            == (CanonicalEdgeKind::Exception {
-                                handler_ordinal: row.ordinal,
-                            }))
-                {
-                    return Ok(None);
-                }
+                return Ok(None);
             }
             if to == Some(normal_join_node)
                 && from_owned
@@ -11164,10 +12641,9 @@ impl<'a> Walker<'a> {
                 && candidate.end_bci == shape.protected_end
                 && candidate.handler_bci == handler.bci()
                 && candidate.catch_type_index.is_some()
+                && matching_row.replace(candidate).is_some()
             {
-                if matching_row.replace(candidate).is_some() {
-                    return Ok(None);
-                }
+                return Ok(None);
             }
         }
         let Some(row) = matching_row else {
@@ -11710,15 +13186,12 @@ impl<'a> Walker<'a> {
         }
         let handler_shape_complete = if let Some(branch) = &proof.handler_branch {
             clause.handler == proof.handler
-                && retry_handler_branch_region_complete(
+                && self.retry_handler_branch_region_complete(
                     catch_body,
                     &proof.handler,
                     branch,
                     proof.continue_source_bci,
                     &proof.header,
-                    self.ssa,
-                    self.operations,
-                    self.budget,
                 )?
         } else {
             let Some(handler_expected) = proof
@@ -11787,6 +13260,7 @@ impl<'a> Walker<'a> {
             self.view,
             self.ssa,
             self.operations,
+            self.pool,
             self.handlers,
             self.fragmented.as_ref(),
             frame.nested_finally_row,
@@ -11799,18 +13273,19 @@ impl<'a> Walker<'a> {
     /// The loop frame a retry proof walks its protected body in.
     #[inline(never)]
     fn try_retry_frame(&self, frame: &Frame, proof: &RetryLoopFacts) -> Frame {
-        let mut loop_frame = frame.loop_body(
-            &proof.owners,
-            proof.exit_node,
-            proof.header_node,
-            proof.header_node,
-            Some(proof.exit_node),
-            Some(proof.exit_node),
-            BTreeSet::new(),
-            &proof.transfer_sources,
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-        );
+        let empty = BTreeSet::new();
+        let mut loop_frame = frame.loop_body(LoopBodyFrameSpec {
+            blocks: &proof.owners,
+            boundary: proof.exit_node,
+            header: proof.header_node,
+            continue_target: proof.header_node,
+            exit: Some(proof.exit_node),
+            break_target: Some(proof.exit_node),
+            exits: BTreeSet::new(),
+            transfer_sources: &proof.transfer_sources,
+            terminal_returns: &empty,
+            terminal_bodies: &empty,
+        });
         loop_frame.allow_own_loop_entry = true;
         if proof.handler_branch.is_some()
             && let Some(target) = loop_frame.loop_targets.last_mut()
@@ -11862,18 +13337,7 @@ impl<'a> Walker<'a> {
                 return Err(stop);
             }
         };
-        let (body, catches, join, tails, exit_bci, named_dispatch) = *level;
-        self.try_region_finish(
-            trial,
-            *shape,
-            retry,
-            body,
-            catches,
-            join,
-            tails,
-            exit_bci,
-            named_dispatch,
-        )
+        self.try_region_finish(trial, *shape, retry, *level)
     }
 
     /// Retry proof, trial and walk frame for [`Self::try_region_body`], popped before the walk.
@@ -11915,7 +13379,7 @@ impl<'a> Walker<'a> {
             && !frame.lock_guard_finally
             && self.own_monitor.is_none()
         {
-            self.retry_loop_facts(start, &shape, entry_prefix)?
+            self.retry_loop_facts(start, shape, entry_prefix)?
         } else {
             None
         };
@@ -11948,17 +13412,7 @@ impl<'a> Walker<'a> {
         frame: &Frame,
         shape: &crate::guard::Catches,
         retry: Option<&RetryLoopFacts>,
-    ) -> Result<
-        Box<(
-            Region,
-            Vec<CatchClause>,
-            Option<CanonicalBlockId>,
-            Vec<Region>,
-            Option<u32>,
-            Option<(u32, u32)>,
-        )>,
-        StopReason,
-    > {
+    ) -> Result<Box<TryLevelOutcome>, StopReason> {
         self.try_level(start, node, frame, shape, retry)
             .map(Box::new)
     }
@@ -11970,13 +13424,9 @@ impl<'a> Walker<'a> {
         mut trial: Option<TrialState>,
         shape: crate::guard::Catches,
         retry: Option<RetryLoopFacts>,
-        body: Region,
-        catches: Vec<CatchClause>,
-        join: Option<CanonicalBlockId>,
-        tails: Vec<Region>,
-        exit_bci: Option<u32>,
-        named_dispatch: Option<(u32, u32)>,
+        level: TryLevelOutcome,
     ) -> Result<Option<OwnedTry>, StopReason> {
+        let (body, catches, join, tails, exit_bci, named_dispatch) = level;
         if let Some(proof) = &retry {
             let complete = match if tails.is_empty() {
                 let checkpoint = trial.as_ref().expect("retry checkpoint").visited();
@@ -12237,7 +13687,7 @@ impl<'a> Walker<'a> {
         loop_header: &CanonicalBlockId,
         shape: &crate::guard::Catches,
         protected_frame: &Frame,
-    ) -> Result<Option<(Vec<Region>, Vec<Region>, Option<u32>)>, StopReason> {
+    ) -> Result<Option<ProtectedLoopRegions>, StopReason> {
         poll(self.budget, Some(loop_header.bci()))?;
         let checkpoint_items = self
             .visited
@@ -12313,7 +13763,7 @@ impl<'a> Walker<'a> {
         shape: &crate::guard::Catches,
         protected_frame: &Frame,
         trial: &TrialState,
-    ) -> Result<Option<(Vec<Region>, Vec<Region>, Option<u32>)>, StopReason> {
+    ) -> Result<Option<ProtectedLoopRegions>, StopReason> {
         let Some(rows) =
             named_catch_rows_for_shape(self.canonical, self.handlers, shape, self.budget)?
         else {
@@ -12581,10 +14031,12 @@ impl<'a> Walker<'a> {
             loop_header,
             shape,
             &loop_frame,
-            prefix_blocks,
-            &child_blocks,
-            &candidate_owner_blocks,
-            trial.visited(),
+            TryReturnTailEvidence {
+                prefix: prefix_blocks,
+                loop_blocks: &child_blocks,
+                owners: &candidate_owner_blocks,
+                saved_visited: trial.visited(),
+            },
         )? {
             return Ok(None);
         }
@@ -12599,11 +14051,12 @@ impl<'a> Walker<'a> {
     /// ([`crate::guard::Catches::inner`]), so the walk below runs once per level and only the
     /// innermost level's body is a region of a protected range itself.
     ///
-    /// The **boundary** every clause body ends at is the code after the whole statement. For a
-    /// statement of one range that is the level's own join; for a level whose body is the nested
-    /// inner `try` it is the inner statement's join — the code the outer statement runs on
-    /// completion, because its body *is* that inner statement — read through the transfer blocks
-    /// `javac` may leave between the two ([`Self::after_join`]).
+    /// The **boundary** every clause body ends at is the code after the whole statement: the
+    /// level's own join. For a level whose body is the nested inner `try` **plus a tail**, that
+    /// tail is walked from the inner join to the outer join, and the outer join is the boundary;
+    /// when both levels state one join — the outer body *is* the inner statement, and the inner
+    /// join is the glue `goto` after the outer clause — the inner join is read through the
+    /// transfer blocks `javac` may leave between the two ([`Self::after_join`]).
     #[inline(never)]
     fn try_level(
         &mut self,
@@ -12612,17 +14065,7 @@ impl<'a> Walker<'a> {
         frame: &Frame,
         shape: &crate::guard::Catches,
         retry: Option<&RetryLoopFacts>,
-    ) -> Result<
-        (
-            Region,
-            Vec<CatchClause>,
-            Option<CanonicalBlockId>,
-            Vec<Region>,
-            Option<u32>,
-            Option<(u32, u32)>,
-        ),
-        StopReason,
-    > {
+    ) -> Result<TryLevelOutcome, StopReason> {
         // A protected range or a clause body whose walk met a gap keeps its own statements inside
         // the `try` and reports the quote the gap owes beside the statement ([`Run`]): the region a
         // slot holds is one region, and the sibling quote is written after the `try` in the same
@@ -12638,15 +14081,17 @@ impl<'a> Walker<'a> {
             start.bci() == proof.outer_start || start.bci() == proof.inner_start
         });
         let (body, boundary, body_closed) = if let Some(inner) = &shape.inner {
-            self.try_level_inner(start, node, frame, shape, inner, certified, &mut tails)?
+            self.try_level_inner(start, node, frame, shape, inner, &mut tails)?
         } else {
             self.try_level_flat(
-                start,
-                node,
-                frame,
-                shape,
-                retry,
-                certified,
+                TryFlatContext {
+                    start,
+                    node,
+                    frame,
+                    shape,
+                    retry,
+                    certified,
+                },
                 &mut tails,
                 &mut exit_bci,
             )?
@@ -12664,9 +14109,12 @@ impl<'a> Walker<'a> {
                 site,
                 frame,
                 handler_boundary,
-                retry,
-                retry_handler.as_ref(),
-                certified,
+                TryHandlerContext {
+                    retry,
+                    retry_handler: retry_handler.as_ref(),
+                    certified,
+                    transparent: shape.transparent.is_some(),
+                },
                 &mut tails,
             )?
             else {
@@ -12683,6 +14131,12 @@ impl<'a> Walker<'a> {
         }
         let named_dispatch =
             Self::named_try_dispatch(shape, certified, body_closed, &body, &catches, &tails);
+        if exit_bci.is_none()
+            && let Some(range) = named_dispatch
+            && let Some(join) = &shape.join
+        {
+            exit_bci = self.flat_named_try_exit(&body, &catches, range, shape.lead.0, join);
+        }
         Ok((
             body,
             catches,
@@ -12691,6 +14145,236 @@ impl<'a> Walker<'a> {
             exit_bci,
             named_dispatch,
         ))
+    }
+
+    /// A range-end goto can be the last instruction of the owned body block. The join alone
+    /// describes only that goto; the handler must independently fall through to the same block.
+    fn flat_named_try_exit(
+        &self,
+        body: &Region,
+        catches: &[CatchClause],
+        (start, end): (u32, u32),
+        lead_start: u32,
+        join: &CanonicalBlockId,
+    ) -> Option<u32> {
+        let [clause] = catches else { return None };
+        let [row] = clause.rows() else { return None };
+        let (Region::Straight { blocks: body }, Region::Straight { blocks: handler }) =
+            (body, clause.body.as_ref())
+        else {
+            return None;
+        };
+        let ([body], [handler]) = (body.as_slice(), handler.as_slice()) else {
+            return None;
+        };
+        if handler != clause.handler()
+            || handler.bci() <= end
+            || [body, handler, join].into_iter().any(|id| id.is_clone())
+        {
+            return None;
+        }
+        // A shared handler has an entry outside this protected body's dispatch.
+        let dispatch = CanonicalEdgeKind::Exception {
+            handler_ordinal: *row,
+        };
+        if !self
+            .edge_index
+            .incoming(handler)
+            .map(|edge| (edge.from(), edge.kind()))
+            .eq([(body, dispatch)])
+        {
+            return None;
+        }
+        let join_node = self.view.index_of(join)?;
+        let rejoins = |block| {
+            self.view
+                .index_of(block)
+                .is_some_and(|node| self.view.successors(node) == [join_node])
+        };
+        // Frame replay visits the canonical block's original members in ascending BCI order.
+        // With its last instruction at `end`, the first bounds the whole preceding prefix.
+        let [first, .., exit] = self.ssa.block(body)?.instructions() else {
+            return None;
+        };
+        if exit.bci() != end
+            || !matches!(exit.opcode(), 0xa7 | 0xc8)
+            || !rejoins(body)
+            || !rejoins(handler)
+        {
+            return None;
+        }
+        if first.bci() < start {
+            if first.bci() != lead_start || body.bci() != lead_start {
+                return None;
+            }
+            let physical_row = self.code.exception_handlers.get(*row as usize)?;
+            if physical_row.start_bci != start
+                || physical_row.end_bci != end
+                || physical_row.handler_bci != handler.bci()
+            {
+                return None;
+            }
+            let body_node = self.view.index_of(body)?;
+            let raw_members = self.canonical.blocks().get(body_node)?.blocks();
+            // Raw CFG blocks split after every transfer; a fused canonical node may absorb a
+            // forward goto, but a one-member original block cannot contain such an internal edge.
+            if raw_members != [body.bci()] {
+                return None;
+            }
+        }
+        let physical_index = |bci| {
+            self.code
+                .instructions
+                .binary_search_by_key(&bci, |i| i.bci)
+                .ok()
+        };
+        let offset = self.code.operands()[physical_index(end)?].branch_offset?;
+        let last = self.ssa.block(handler)?.instructions().last()?.bci();
+        let index = physical_index(last)?;
+        let operands = &self.code.operands()[index];
+        (end.checked_add_signed(offset) == Some(join.bci())
+            && operands.branch_offset.is_none()
+            && operands.switch.is_none()
+            && operands.effective_opcode != 0xa9 // ret has no branch operand
+            && last + self.code.instructions[index].width == join.bci())
+        .then_some(end)
+    }
+
+    /// The terminal value return an ordinary named handler's two arms own alone, or `None`.
+    ///
+    /// The handler walk came back as one `If` whose two arms end at `join` and did not continue
+    /// past it. When `join` is a block the clause owns by itself — inside the handler frame,
+    /// entered only by those two arms' normal edges, leaving by no edge, holding one
+    /// value-returning instruction — it is the `return` the two arms feed, and it belongs inside
+    /// the `catch`. Every fact is a bounded local read made before anything is claimed, so a
+    /// refused join changes nothing; the one accepted block is then claimed outright, exactly as
+    /// the walk of a one-instruction terminal block would claim it, without the global visited
+    /// snapshot a speculative walk would copy per handler.
+    fn handler_terminal_return(
+        &mut self,
+        handler: &[Region],
+        next: Option<&CanonicalBlockId>,
+        frame: &Frame,
+    ) -> Result<Option<Region>, StopReason> {
+        let [
+            Region::If {
+                branch,
+                then_arm,
+                else_arm,
+                join: Some(join),
+                ..
+            },
+        ] = handler
+        else {
+            return Ok(None);
+        };
+        if next != Some(join) {
+            return Ok(None);
+        }
+        // The value rule the builder applies wants two straight leaves; a nested arm states no
+        // single exit block of its own here.
+        let (
+            Region::Straight {
+                blocks: then_blocks,
+            },
+            Region::Straight {
+                blocks: else_blocks,
+            },
+        ) = (then_arm.as_ref(), else_arm.as_ref())
+        else {
+            return Ok(None);
+        };
+        let (Some(then_exit), Some(else_exit)) = (then_blocks.last(), else_blocks.last()) else {
+            return Ok(None);
+        };
+        if join.is_clone()
+            || join.path() != branch.path()
+            || join.bci() <= branch.bci()
+            || join == then_exit
+            || join == else_exit
+        {
+            return Ok(None);
+        }
+        let Some(join_node) = self.view.index_of(join) else {
+            return Ok(None);
+        };
+        // The handler frame's own bounds, read as the walk would read them before it claims a
+        // block: where it stops (the code after the `try`, a shared tail, a switch arm's
+        // entries, its scope) and a switch's own join.
+        if self.visited.contains(&join_node)
+            || frame.stops_at(join_node)
+            || frame.stops_at_switch_boundary(join_node)
+            || frame.loop_exit == Some(join_node)
+            || self.view.is_loop_header(join_node)
+        {
+            return Ok(None);
+        }
+        // Exactly the two arms enter, by normal edges, and nothing leaves. The two expected rows
+        // are the bound: a third edge, whichever block it is from, refuses.
+        let mut enters = [Some(then_exit), Some(else_exit)];
+        let mut enters_are_arms = true;
+        for edge in self.edge_index.incoming(join).take(3) {
+            let slot = enters
+                .iter_mut()
+                .find(|slot| slot.is_some_and(|exit| exit == edge.from()));
+            enters_are_arms &= edge.kind() == CanonicalEdgeKind::Normal && slot.is_some();
+            if let Some(slot) = slot {
+                *slot = None;
+            }
+        }
+        if !enters_are_arms
+            || enters.iter().any(Option::is_some)
+            || !self.outgoing(join).is_empty()
+            || !self.view.successors(join_node).is_empty()
+        {
+            return Ok(None);
+        }
+        // One value-consuming return is the whole block: nothing before it to present or reorder.
+        let [terminal] = self
+            .ssa
+            .block(join)
+            .map(|names| names.instructions())
+            .unwrap_or(&[])
+        else {
+            return Ok(None);
+        };
+        if terminal.bci() != join.bci()
+            || self.operations.get(terminal.bci()) != Some(&Operation::Return)
+            || !(0xac..=0xb0).contains(&terminal.opcode())
+            || terminal.reads().len() != 1
+        {
+            return Ok(None);
+        }
+        // The price of the reads above — at most three incoming rows and the block's own outgoing
+        // rows — and of the two method-wide reads below: every exception row (`starts_catch`) and
+        // every enclosing loop target. Only a block that passed every fixed check pays for them,
+        // so a refused shape never starts a linear scan for free.
+        charge(
+            self.budget,
+            CountedBudgetDimension::AnalysisSteps,
+            u64::try_from(
+                3_usize
+                    .saturating_add(self.outgoing(join).len())
+                    .saturating_add(self.handlers.len())
+                    .saturating_add(frame.loop_targets.len()),
+            )
+            .unwrap_or(u64::MAX),
+            Some(join.bci()),
+        )?;
+        poll(self.budget, Some(join.bci()))?;
+        // An enclosing loop that names this block as its exit or continue destination would have
+        // the walk read a transfer leaf, not the straight return this is; a protected range that
+        // begins here is a `try` the walk dispatches on its own.
+        if frame.loop_targets.iter().any(|target| {
+            target.break_target == Some(join_node) || target.continue_target == join_node
+        }) || self.starts_catch(join)
+        {
+            return Ok(None);
+        }
+        self.visited.insert(join_node);
+        Ok(Some(Region::Straight {
+            blocks: vec![join.clone()],
+        }))
     }
 
     /// One catch handler of [`Self::try_level`], walked after the protected body has returned.
@@ -12702,13 +14386,17 @@ impl<'a> Walker<'a> {
         site: &crate::guard::CatchSite,
         frame: &Frame,
         handler_boundary: Option<usize>,
-        retry: Option<&RetryLoopFacts>,
-        retry_handler: Option<&RetryHandlerContinuation>,
-        certified: bool,
+        context: TryHandlerContext<'_>,
         tails: &mut Vec<Region>,
     ) -> Result<Option<CatchClause>, StopReason> {
-        let (mut handler, handler_next) =
-            self.region_at(&site.handler, &frame.arm(handler_boundary, None))?;
+        let TryHandlerContext {
+            retry,
+            retry_handler,
+            certified,
+            transparent,
+        } = context;
+        let handler_frame = frame.arm(handler_boundary, None);
+        let (mut handler, handler_next) = self.region_at(&site.handler, &handler_frame)?;
         let continuation = retry
             .map(|proof| (&proof.handler, &proof.header, proof.continue_source_bci))
             .or_else(|| {
@@ -12748,15 +14436,12 @@ impl<'a> Walker<'a> {
                     RetryHandlerBranchFacts::RetryOrNormal { normal_join, .. } => Some(normal_join),
                 };
                 if handler_next.as_ref() != expected_next
-                    || !retry_handler_branch_region_complete(
+                    || !self.retry_handler_branch_region_complete(
                         region,
                         handler_id,
                         branch,
                         source_bci,
                         retry_header,
-                        self.ssa,
-                        self.operations,
-                        self.budget,
                     )?
                 {
                     return Ok(None);
@@ -12774,7 +14459,22 @@ impl<'a> Walker<'a> {
                 });
             }
         }
+        // The terminal return is an ordinary named clause's own: a certified or retry statement,
+        // a transparent catch-all, or a certified single catch-all row keeps its dedicated
+        // reading of the handler.
+        let terminal_return = !transparent
+            && matches!(site.types, crate::guard::CatchTypes::Named(_))
+            && handler_next.is_some();
         let handler = if certified || retry.is_some() || retry_handler.is_some() {
+            sequence_region(handler)
+        } else if terminal_return
+            && let Some(tail) =
+                self.handler_terminal_return(&handler, handler_next.as_ref(), &handler_frame)?
+        {
+            // The two arms' own terminal return is the clause's last statement. The whole run
+            // stays in the clause: the head-only slot below would hand the return to the outer
+            // tails, outside the `catch` it belongs to.
+            handler.push(tail);
             sequence_region(handler)
         } else {
             let (handler, handler_tails) = split(handler);
@@ -12804,7 +14504,6 @@ impl<'a> Walker<'a> {
         frame: &Frame,
         shape: &crate::guard::Catches,
         inner: &crate::guard::Catches,
-        certified: bool,
         tails: &mut Vec<Region>,
     ) -> Result<(Region, Option<CanonicalBlockId>, bool), StopReason> {
         let outer_frame = if self.fragmented.as_ref().is_some_and(|proof| {
@@ -12832,18 +14531,24 @@ impl<'a> Walker<'a> {
             }),
         };
         tails.extend(inner_tails);
-        if certified
-            && shape.join != join
+        // The outer body runs on past the inner statement: its tail is walked from the inner join
+        // under the outer join as boundary (none, when the tail returns or throws), so the tail
+        // stays inside the outer `try` (its exceptions are the outer clause's) and the outer
+        // clause body stops at the same join. The boundary the handler walk is given is the one
+        // this tail was walked to — the same value, stated once.
+        if shape.join != join
             && let Some(tail_start) = join
         {
             let boundary_node = shape.join.as_ref().and_then(|id| self.view.index_of(id));
-            let (tail, _) = self.region_at(&tail_start, &frame.protected(boundary_node, node))?;
+            let (tail, tail_next) =
+                self.region_at(&tail_start, &frame.protected(boundary_node, node))?;
+            let tail_closed = tail_next.is_none() || tail_next == shape.join;
             Ok((
                 Region::Sequence {
                     regions: vec![inner_region, sequence_region(tail)],
                 },
                 shape.join.clone(),
-                body_closed,
+                body_closed && tail_closed,
             ))
         } else {
             let boundary = join.as_ref().map(|join| self.after_join(join));
@@ -12855,27 +14560,51 @@ impl<'a> Walker<'a> {
     #[inline(never)]
     fn try_level_flat(
         &mut self,
-        start: &CanonicalBlockId,
-        node: usize,
-        frame: &Frame,
-        shape: &crate::guard::Catches,
-        retry: Option<&RetryLoopFacts>,
-        certified: bool,
+        context: TryFlatContext<'_>,
         tails: &mut Vec<Region>,
         exit_bci: &mut Option<u32>,
     ) -> Result<(Region, Option<CanonicalBlockId>, bool), StopReason> {
+        let TryFlatContext {
+            start,
+            node,
+            frame,
+            shape,
+            retry,
+            certified,
+        } = context;
         let boundary = shape.join.clone();
         let boundary_node = boundary
             .as_ref()
             .and_then(|block| self.view.index_of(block));
         let mut protected_frame = frame.protected(boundary_node, node);
         if let Some(proof) = &shape.transparent {
-            protected_frame.own_finally = Some((
+            protected_frame.own_finally = Some(Arc::from([
                 (proof.rows[0], proof.range),
-                Some((proof.rows[1], proof.range)),
-            ));
+                (proof.rows[1], proof.range),
+            ]));
+        }
+        if shape.segmented {
+            let seg_rows: BTreeSet<u32> = shape
+                .sites
+                .iter()
+                .flat_map(|site| site.rows.iter().copied())
+                .collect();
+            let seg_scope: BTreeSet<usize> = self
+                .canonical
+                .blocks()
+                .iter()
+                .filter(|block| {
+                    block.id().bci() < shape.protected_end && block.end_bci() > shape.lead.0
+                })
+                .filter_map(|block| self.view.index_of(block.id()))
+                .collect();
+            protected_frame.named_catch_rows = Some(Arc::new(seg_rows));
+            if !seg_scope.is_empty() {
+                protected_frame.scope = Some(seg_scope);
+            }
         }
         let composed_guards = !certified
+            && !shape.segmented
             && retry.is_none()
             && self.fragmented.is_none()
             && shape.transparent.is_none()
@@ -12909,6 +14638,33 @@ impl<'a> Walker<'a> {
         } else {
             self.region_at(start, &protected_frame)?
         };
+        if shape.segmented {
+            while let Some(at) = body_next.as_ref() {
+                if Some(at) == boundary.as_ref() {
+                    break;
+                }
+                let Some(at_node) = self.view.index_of(at) else {
+                    break;
+                };
+                if protected_frame
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| !scope.contains(&at_node))
+                    || self.visited.contains(&at_node)
+                {
+                    break;
+                }
+                let (part, following) = self.region_at(at, &protected_frame)?;
+                if part.is_empty() || following.as_ref() == Some(at) {
+                    break;
+                }
+                body.extend(part);
+                body_next = following;
+            }
+            if body_next.as_ref() == boundary.as_ref() {
+                body_next = None;
+            }
+        }
         if composed_guards
             && !composed_prefix_loop
             && let [
@@ -12941,7 +14697,7 @@ impl<'a> Walker<'a> {
             *exit_bci = Some(bridge.bci());
             body_next = None;
         }
-        let body = if certified || retry.is_some() || composed_prefix_loop {
+        let body = if certified || shape.segmented || retry.is_some() || composed_prefix_loop {
             sequence_region(body)
         } else {
             let (body, body_tails) = split(body);
@@ -12986,6 +14742,7 @@ impl<'a> Walker<'a> {
         (body_closed
             && shape.transparent.is_none()
             && !certified
+            && !shape.segmented
             && shape.lead.1 < shape.protected_end
             && ordinary
             && !quoted_gap)
@@ -13000,11 +14757,14 @@ impl<'a> Walker<'a> {
         loop_header: &CanonicalBlockId,
         shape: &crate::guard::Catches,
         frame: &Frame,
-        prefix: &[CanonicalBlockId],
-        loop_blocks: &[CanonicalBlockId],
-        owners: &[CanonicalBlockId],
-        saved_visited: &BTreeSet<usize>,
+        evidence: TryReturnTailEvidence<'_>,
     ) -> Result<bool, StopReason> {
+        let TryReturnTailEvidence {
+            prefix,
+            loop_blocks,
+            owners,
+            saved_visited,
+        } = evidence;
         let at = tail.bci();
         let work = self
             .handlers
@@ -13687,7 +15447,8 @@ impl<'a> Walker<'a> {
             crate::guard::FinallyCompletion::Void { .. } => return Ok(None),
             // The exception-only body is rendered from its certified straight range; it must not
             // pass through the saved-return-oriented structured-finally walker.
-            crate::guard::FinallyCompletion::Throws { .. } => return Ok(None),
+            crate::guard::FinallyCompletion::Throws { .. }
+            | crate::guard::FinallyCompletion::AbruptTerminal { .. } => return Ok(None),
         };
         let named_span = nested_row.and_then(|ordinal| {
             self.handlers
@@ -13695,7 +15456,11 @@ impl<'a> Walker<'a> {
                 .find(|row| row.ordinal == ordinal)
                 .map(|row| (ordinal, (row.start_bci, row.end_bci)))
         });
-        frame.own_finally = Some(((*row_ordinal, plan.body()), named_span));
+        let mut own_rows = vec![(*row_ordinal, plan.body())];
+        if let Some(span) = named_span {
+            own_rows.push(span);
+        }
+        frame.own_finally = Some(Arc::from(own_rows));
         frame.nested_finally_row = nested_row;
         let walked = self.region_at(start, &frame);
         let (mut regions, mut next) = match walked {
@@ -13920,7 +15685,7 @@ impl<'a> Walker<'a> {
         start: &CanonicalBlockId,
         frame: &Frame,
         expected: &BTreeSet<usize>,
-    ) -> Result<Option<(Vec<Region>, Option<CanonicalBlockId>)>, StopReason> {
+    ) -> Result<Option<RegionWalkTail>, StopReason> {
         let (mut regions, mut next) = self.region_at(start, frame)?;
         for _ in 0..expected.len() {
             let Some(at) = next.as_ref() else {
@@ -14180,7 +15945,7 @@ impl<'a> Walker<'a> {
         frame.scope = Some(expected.clone());
         frame.boundary = Some(exit_node);
         frame.own_try = Some(start_node);
-        frame.own_finally = Some(((*row_ordinal, plan.body()), None));
+        frame.own_finally = Some(Arc::from([(*row_ordinal, plan.body())]));
         let walked = self.region_at(start, &frame);
         let (regions, next) = match walked {
             Ok(result) => result,
@@ -14285,7 +16050,7 @@ impl<'a> Walker<'a> {
         frame.scope = Some(expected.clone());
         frame.boundary = Some(exit_node);
         frame.own_try = Some(start_node);
-        frame.own_finally = Some(((*row_ordinal, plan.body()), None));
+        frame.own_finally = Some(Arc::from([(*row_ordinal, plan.body())]));
         let walked = self.region_at(start, &frame);
         let (regions, next) = match walked {
             Ok(result) => result,
@@ -14372,7 +16137,7 @@ impl<'a> Walker<'a> {
         frame.scope = Some(expected.clone());
         frame.boundary = None;
         frame.own_try = Some(start_node);
-        frame.own_finally = Some(((rows[0], plan.body()), None));
+        frame.own_finally = Some(Arc::from([(rows[0], plan.body())]));
         frame.segmented_finally_rows = Some([
             (rows[0], segments[0]),
             (rows[1], segments[1]),
@@ -14582,7 +16347,7 @@ impl<'a> Walker<'a> {
         frame.scope = Some(expected.clone());
         frame.boundary = Some(exit_node);
         frame.own_try = Some(start_node);
-        frame.own_finally = Some(((row_ordinal, plan.body()), None));
+        frame.own_finally = Some(Arc::from([(row_ordinal, plan.body())]));
         let walked = self.region_at(start, &frame);
         let (regions, next) = match walked {
             Ok(run) => run,
@@ -14796,6 +16561,258 @@ impl<'a> Walker<'a> {
         )))
     }
 
+    /// Recovers the bounded internal region of a structured TWR body and/or its structured
+    /// whole-construct enclosing `catch` clause inside one atomic trial.
+    fn twr_structured_regions(
+        &mut self,
+        start: &CanonicalBlockId,
+        plan: &crate::guard::Plan,
+        outer: &Frame,
+    ) -> Result<Option<TwrStructuredRegions>, StopReason> {
+        let crate::guard::Shape::Resources {
+            structured_body,
+            body_rows,
+            ..
+        } = plan.shape()
+        else {
+            return Ok(None);
+        };
+        let previous = TrialState::of(self);
+        let recovered_body = if *structured_body {
+            let span = plan.body();
+            let expected: BTreeSet<usize> = plan
+                .owned()
+                .iter()
+                .filter_map(|block| {
+                    let names = self.ssa.block(block)?;
+                    names
+                        .instructions()
+                        .iter()
+                        .any(|instruction| {
+                            span.0 <= instruction.bci() && instruction.bci() < span.1
+                        })
+                        .then(|| self.view.index_of(block))
+                        .flatten()
+                })
+                .collect();
+            let Some(start_node) = self.view.index_of(start) else {
+                self.restore_claims(&previous);
+                return Ok(None);
+            };
+            if expected.is_empty()
+                || !expected.contains(&start_node)
+                || expected.iter().any(|node| {
+                    self.visited.contains(node)
+                        || outer
+                            .scope
+                            .as_ref()
+                            .is_some_and(|scope| !scope.contains(node))
+                })
+                || expected.iter().any(|node| {
+                    *node != start_node
+                        && self
+                            .view
+                            .predecessors(*node)
+                            .iter()
+                            .any(|parent| !expected.contains(parent))
+                })
+            {
+                self.restore_claims(&previous);
+                return Ok(None);
+            }
+            let own_rows: Vec<(u32, (u32, u32))> = body_rows
+                .iter()
+                .filter_map(|ordinal| {
+                    self.handlers
+                        .iter()
+                        .find(|row| row.ordinal == *ordinal)
+                        .map(|row| (*ordinal, (row.start_bci, row.end_bci)))
+                })
+                .collect();
+            let mut frame = outer.clone();
+            frame.scope = Some(expected.clone());
+            frame.boundary = self
+                .canonical
+                .blocks()
+                .iter()
+                .find(|block| block.id().bci() == span.1)
+                .and_then(|block| self.view.index_of(block.id()));
+            frame.own_try = Some(start_node);
+            frame.own_finally = Some(Arc::from(own_rows));
+            frame.lock_guard_finally = true;
+            frame.twr_body_end = Some(span.1);
+            let (mut regions, mut next) = match self.region_at(start, &frame) {
+                Ok(result) => result,
+                Err(stop) => {
+                    self.restore_claims(&previous);
+                    return Err(stop);
+                }
+            };
+            while let Some(at) = next.as_ref() {
+                if !self
+                    .view
+                    .index_of(at)
+                    .is_some_and(|node| expected.contains(&node))
+                {
+                    break;
+                }
+                let (part, following) = match self.region_at(at, &frame) {
+                    Ok(result) => result,
+                    Err(stop) => {
+                        self.restore_claims(&previous);
+                        return Err(stop);
+                    }
+                };
+                if part.is_empty() || following.as_ref() == Some(at) {
+                    self.restore_claims(&previous);
+                    return Ok(None);
+                }
+                regions.extend(part);
+                next = following;
+            }
+            if next.as_ref().is_some_and(|at| at.bci() == span.1) {
+                next = None;
+            }
+            let body = sequence_region(regions);
+            let blocks = body.blocks();
+            let actual: BTreeSet<usize> = blocks
+                .iter()
+                .filter_map(|block| self.view.index_of(block))
+                .collect();
+            if next.is_some()
+                || !body.fallbacks().is_empty()
+                || actual != expected
+                || actual.len() != blocks.len()
+                || self
+                    .visited
+                    .difference(previous.visited())
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    != expected
+            {
+                self.restore_claims(&previous);
+                return Ok(None);
+            }
+            Some(body)
+        } else {
+            None
+        };
+
+        let recovered_catch =
+            if let Some(clause) = plan.enclosing().filter(|clause| clause.is_structured()) {
+                let before_catch = self.visited.clone();
+                let expected: BTreeSet<usize> = clause
+                    .blocks()
+                    .iter()
+                    .filter_map(|block| self.view.index_of(block))
+                    .collect();
+                let Some(handler_node) = self.view.index_of(clause.handler()) else {
+                    self.restore_claims(&previous);
+                    return Ok(None);
+                };
+                if expected.len() != clause.blocks().len()
+                    || !expected.contains(&handler_node)
+                    || expected.iter().any(|node| {
+                        self.visited.contains(node)
+                            || outer
+                                .scope
+                                .as_ref()
+                                .is_some_and(|scope| !scope.contains(node))
+                    })
+                    || !self.view.predecessors(handler_node).is_empty()
+                    || expected.iter().any(|node| {
+                        *node != handler_node
+                            && self
+                                .view
+                                .predecessors(*node)
+                                .iter()
+                                .any(|parent| !expected.contains(parent))
+                    })
+                {
+                    self.restore_claims(&previous);
+                    return Ok(None);
+                }
+                let mut frame = outer.clone();
+                frame.scope = Some(expected.clone());
+                frame.boundary = clause
+                    .continuation()
+                    .and_then(|block| self.view.index_of(block));
+                frame.own_try = None;
+                frame.own_finally = None;
+                frame.segmented_finally_rows = None;
+                frame.multi_return_finally_rows = None;
+                frame.void_loop_finally = false;
+                frame.lock_guard_finally = false;
+                frame.nested_finally_row = None;
+                frame.twr_body_end = None;
+                let (mut regions, mut next) = match self.region_at(clause.handler(), &frame) {
+                    Ok(result) => result,
+                    Err(stop) => {
+                        self.restore_claims(&previous);
+                        return Err(stop);
+                    }
+                };
+                while let Some(at) = next.as_ref() {
+                    if !self
+                        .view
+                        .index_of(at)
+                        .is_some_and(|node| expected.contains(&node))
+                    {
+                        break;
+                    }
+                    let (part, following) = match self.region_at(at, &frame) {
+                        Ok(result) => result,
+                        Err(stop) => {
+                            self.restore_claims(&previous);
+                            return Err(stop);
+                        }
+                    };
+                    if part.is_empty() || following.as_ref() == Some(at) {
+                        self.restore_claims(&previous);
+                        return Ok(None);
+                    }
+                    regions.extend(part);
+                    next = following;
+                }
+                if next
+                    .as_ref()
+                    .is_some_and(|at| Some(at) == clause.continuation())
+                {
+                    next = None;
+                }
+                let catch_body = sequence_region(regions);
+                let blocks = catch_body.blocks();
+                let actual: BTreeSet<usize> = blocks
+                    .iter()
+                    .filter_map(|block| self.view.index_of(block))
+                    .collect();
+                if next.is_some()
+                    || !catch_body.fallbacks().is_empty()
+                    || actual != expected
+                    || actual.len() != blocks.len()
+                    || self
+                        .visited
+                        .difference(&before_catch)
+                        .copied()
+                        .collect::<BTreeSet<_>>()
+                        != expected
+                {
+                    self.restore_claims(&previous);
+                    return Ok(None);
+                }
+                Some(CatchClause {
+                    types: crate::guard::CatchTypes::Named(vec![clause.catch_type()]),
+                    handler: clause.handler().clone(),
+                    parameter: clause.parameter(),
+                    rows: vec![clause.row_ordinal()],
+                    body: Box::new(catch_body),
+                })
+            } else {
+                None
+            };
+        Ok(Some((recovered_body, recovered_catch)))
+    }
+
     fn shared_finally_body(
         &mut self,
         start: &CanonicalBlockId,
@@ -14803,10 +16820,11 @@ impl<'a> Walker<'a> {
         outer: &Frame,
     ) -> Result<Option<Region>, StopReason> {
         let crate::guard::Shape::SharedFinally {
-            rows,
+            named_rows,
+            any_rows,
             catch_body,
             catch_handler,
-            catch_type,
+            catch_types,
             catch_parameter,
             completion,
             ..
@@ -14815,37 +16833,55 @@ impl<'a> Walker<'a> {
             return Ok(None);
         };
         let previous = TrialState::of(self);
-        let try_rows = ((rows[0], plan.body()), Some((rows[1], plan.body())));
+        let (try_rows, catch_rows): (Vec<FinallyRowSpan>, Vec<FinallyRowSpan>) =
+            if let Some(frag) = plan.fragmented_shared_finally() {
+                (frag.try_rows.clone(), frag.catch_rows.clone())
+            } else {
+                let mut rows: Vec<FinallyRowSpan> = named_rows
+                    .iter()
+                    .copied()
+                    .map(|ordinal| (ordinal, plan.body()))
+                    .collect();
+                rows.push((any_rows[0], plan.body()));
+                (rows, vec![(any_rows[1], *catch_body)])
+            };
         let try_body = self.bounded_shared_finally_body(
             start,
-            plan.body(),
-            match completion {
-                crate::guard::SharedFinallyCompletion::SavedReturns(returns) => Some(returns[0].0),
-                crate::guard::SharedFinallyCompletion::Joined { .. }
-                | crate::guard::SharedFinallyCompletion::JoinedValue { .. } => None,
+            SharedFinallyArm {
+                span: plan.body(),
+                save: match completion {
+                    crate::guard::SharedFinallyCompletion::SavedReturns(returns) => {
+                        Some(returns[0].0)
+                    }
+                    crate::guard::SharedFinallyCompletion::Joined { .. }
+                    | crate::guard::SharedFinallyCompletion::JoinedValue { .. } => None,
+                },
+                rows: &try_rows,
+                segmented_rows: None,
             },
-            try_rows,
             plan,
             outer,
-            None,
         )?;
         let Some(try_body) = try_body else {
             self.restore_claims(&previous);
             return Ok(None);
         };
-        let catch_rows = ((rows[2], *catch_body), None);
         let catch = self.bounded_shared_finally_body(
             catch_handler,
-            *catch_body,
-            match completion {
-                crate::guard::SharedFinallyCompletion::SavedReturns(returns) => Some(returns[1].0),
-                crate::guard::SharedFinallyCompletion::Joined { .. }
-                | crate::guard::SharedFinallyCompletion::JoinedValue { .. } => None,
+            SharedFinallyArm {
+                span: *catch_body,
+                save: match completion {
+                    crate::guard::SharedFinallyCompletion::SavedReturns(returns) => {
+                        Some(returns[1].0)
+                    }
+                    crate::guard::SharedFinallyCompletion::Joined { .. }
+                    | crate::guard::SharedFinallyCompletion::JoinedValue { .. } => None,
+                },
+                rows: &catch_rows,
+                segmented_rows: None,
             },
-            catch_rows,
             plan,
             outer,
-            None,
         );
         let catch = match catch {
             Ok(catch) => catch,
@@ -14872,7 +16908,7 @@ impl<'a> Walker<'a> {
             transparent: None,
             named_dispatch: None,
             catches: vec![CatchClause {
-                types: crate::guard::CatchTypes::Named(vec![*catch_type]),
+                types: crate::guard::CatchTypes::Named(catch_types.clone()),
                 handler: catch_handler.clone(),
                 parameter: *catch_parameter,
                 rows: Vec::new(),
@@ -14908,12 +16944,14 @@ impl<'a> Walker<'a> {
         ];
         let try_body = self.bounded_shared_finally_body(
             start,
-            plan.body(),
-            None,
-            (owned_rows[0], Some(owned_rows[2])),
+            SharedFinallyArm {
+                span: plan.body(),
+                save: None,
+                rows: &[owned_rows[0], owned_rows[2]],
+                segmented_rows: Some(owned_rows),
+            },
             plan,
             outer,
-            Some(owned_rows),
         )?;
         let Some(try_body) = try_body else {
             self.restore_claims(&previous);
@@ -14921,12 +16959,14 @@ impl<'a> Walker<'a> {
         };
         let catch = self.bounded_shared_finally_body(
             catch_handler,
-            *catch_body,
-            None,
-            ((rows[4], *catch_body), None),
+            SharedFinallyArm {
+                span: *catch_body,
+                save: None,
+                rows: &[(rows[4], *catch_body)],
+                segmented_rows: None,
+            },
             plan,
             outer,
-            None,
         );
         let catch = match catch {
             Ok(catch) => catch,
@@ -14976,12 +17016,14 @@ impl<'a> Walker<'a> {
         // rows remain distinct from the named-catch segmented certificate.
         self.bounded_shared_finally_body(
             start,
-            plan.body(),
-            None,
-            ((rows[0], segments[0]), None),
+            SharedFinallyArm {
+                span: plan.body(),
+                save: None,
+                rows: &[(rows[0], segments[0])],
+                segmented_rows: None,
+            },
             plan,
             outer,
-            None,
         )
     }
 
@@ -15015,12 +17057,14 @@ impl<'a> Walker<'a> {
         };
         self.bounded_shared_finally_body(
             start,
-            plan.body(),
-            save,
-            ((*row_ordinal, plan.body()), None),
+            SharedFinallyArm {
+                span: plan.body(),
+                save,
+                rows: &[(*row_ordinal, plan.body())],
+                segmented_rows: None,
+            },
             plan,
             outer,
-            None,
         )
     }
 
@@ -15056,12 +17100,14 @@ impl<'a> Walker<'a> {
         };
         self.bounded_shared_finally_body(
             start,
-            plan.body(),
-            save,
-            ((*row_ordinal, plan.body()), None),
+            SharedFinallyArm {
+                span: plan.body(),
+                save,
+                rows: &[(*row_ordinal, plan.body())],
+                segmented_rows: None,
+            },
             plan,
             outer,
-            None,
         )
     }
 
@@ -15084,12 +17130,14 @@ impl<'a> Walker<'a> {
         };
         let Some(body) = self.bounded_shared_finally_body(
             start,
-            plan.body(),
-            None,
-            ((rows[0], plan.body()), None),
+            SharedFinallyArm {
+                span: plan.body(),
+                save: None,
+                rows: &[(rows[0], plan.body())],
+                segmented_rows: None,
+            },
             plan,
             outer,
-            None,
         )?
         else {
             return Ok(None);
@@ -15112,12 +17160,14 @@ impl<'a> Walker<'a> {
         }
         let Some(cleanup) = self.bounded_shared_finally_body(
             cleanup_start,
-            *normal_cleanup,
-            None,
-            ((rows[0], plan.body()), None),
+            SharedFinallyArm {
+                span: *normal_cleanup,
+                save: None,
+                rows: &[(rows[0], plan.body())],
+                segmented_rows: None,
+            },
             plan,
             outer,
-            None,
         )?
         else {
             return Ok(None);
@@ -15128,17 +17178,29 @@ impl<'a> Walker<'a> {
         Ok(Some((body, cleanup)))
     }
 
-    fn bounded_shared_finally_body(
+    /// Walks both the protected `try` body and the canonical `finally` copy for a proved
+    /// conditional or unconditional abrupt `finally` (`Shape::Finally` with `StructuredFinally`).
+    fn structured_abrupt_finally_regions(
         &mut self,
         start: &CanonicalBlockId,
-        span: (u32, u32),
-        save: Option<u32>,
-        rows: ((u32, (u32, u32)), Option<(u32, (u32, u32))>),
         plan: &crate::guard::Plan,
         outer: &Frame,
-        segmented_rows: Option<[(u32, (u32, u32)); 4]>,
-    ) -> Result<Option<Region>, StopReason> {
-        let expected: BTreeSet<usize> = plan
+    ) -> Result<Option<(Region, Region)>, StopReason> {
+        let crate::guard::Shape::Finally { row_ordinal, .. } = plan.shape() else {
+            return Ok(None);
+        };
+        let Some(sf) = plan.structured_finally() else {
+            return Ok(None);
+        };
+        let Some(start_node) = self.view.index_of(start) else {
+            return Ok(None);
+        };
+        let Some(entry_node) = self.view.index_of(&sf.entry) else {
+            return Ok(None);
+        };
+
+        let body_span = plan.body();
+        let body_expected: BTreeSet<usize> = plan
             .owned()
             .iter()
             .filter_map(|block| {
@@ -15146,24 +17208,304 @@ impl<'a> Walker<'a> {
                     .block(block)
                     .is_some_and(|names| {
                         names.instructions().iter().any(|instruction| {
-                            span.0 <= instruction.bci() && instruction.bci() < span.1
+                            body_span.0 <= instruction.bci() && instruction.bci() < body_span.1
                         })
                     })
                     .then(|| self.view.index_of(block))
                     .flatten()
             })
             .collect();
-        let Some(start_node) = self.view.index_of(start) else {
+        let finally_expected: BTreeSet<usize> = sf
+            .blocks
+            .iter()
+            .filter_map(|block| self.view.index_of(block))
+            .collect();
+        let exit_boundary_nodes: BTreeSet<usize> = sf
+            .normal_exit_boundaries
+            .iter()
+            .filter_map(|block| self.view.index_of(block))
+            .collect();
+        if !body_expected.contains(&start_node)
+            || !finally_expected.contains(&entry_node)
+            || exit_boundary_nodes.len() != sf.normal_exit_boundaries.len()
+        {
             return Ok(None);
-        };
-        if !expected.contains(&start_node)
-            || expected.iter().any(|node| {
+        }
+        if body_expected
+            .iter()
+            .chain(finally_expected.iter())
+            .any(|node| {
                 self.visited.contains(node)
                     || outer
                         .scope
                         .as_ref()
                         .is_some_and(|scope| !scope.contains(node))
             })
+        {
+            return Ok(None);
+        }
+
+        // Collect all authorized exception rows: this finally's catch-all row, its optional
+        // binding row, any outer `own_finally` rows, and any enclosing outer `try` rows when
+        // walking inside an already-claimed outer `try`.
+        let mut own_rows: Vec<(u32, (u32, u32))> = Vec::new();
+        if let Some(row) = self.handlers.iter().find(|r| r.ordinal == *row_ordinal) {
+            own_rows.push((row.ordinal, (row.start_bci, row.end_bci)));
+        }
+        if let Some(binding_ord) = sf.binding_row
+            && let Some(row) = self.handlers.iter().find(|r| r.ordinal == binding_ord)
+        {
+            own_rows.push((row.ordinal, (row.start_bci, row.end_bci)));
+        }
+        if let Some(existing) = outer.own_finally.as_deref() {
+            own_rows.extend_from_slice(existing);
+        }
+        if outer.own_try.is_some() {
+            let inner_max = sf.binding_row.map_or(*row_ordinal, |b| b.max(*row_ordinal));
+            for row in self.handlers {
+                if row.ordinal > inner_max
+                    && row.start_bci <= body_span.0
+                    && row.end_bci >= body_span.1
+                    && !own_rows.iter().any(|(ord, _)| *ord == row.ordinal)
+                {
+                    own_rows.push((row.ordinal, (row.start_bci, row.end_bci)));
+                }
+            }
+        }
+        let own_rows: Arc<[(u32, (u32, u32))]> = Arc::from(own_rows);
+
+        let previous = TrialState::of(self);
+
+        // 1. Walk `try` body.
+        let mut body_frame = outer.clone();
+        body_frame.scope = Some(body_expected.clone());
+        body_frame.boundary = (!body_expected.contains(&entry_node)).then_some(entry_node);
+        body_frame.extra_boundaries = None;
+        body_frame.twr_body_end = Some(body_span.1);
+        body_frame.own_finally = Some(own_rows.clone());
+        body_frame.nested_finally_row = None;
+        let walked_body = self.region_at(start, &body_frame);
+        let (mut body_regions, mut body_next) = match walked_body {
+            Ok(result) => result,
+            Err(stop) => {
+                self.restore_claims(&previous);
+                return Err(stop);
+            }
+        };
+        while let Some(at) = body_next.as_ref() {
+            if !self
+                .view
+                .index_of(at)
+                .is_some_and(|node| body_expected.contains(&node))
+            {
+                break;
+            }
+            let (part, following) = match self.region_at(at, &body_frame) {
+                Ok(result) => result,
+                Err(stop) => {
+                    self.restore_claims(&previous);
+                    return Err(stop);
+                }
+            };
+            if part.is_empty() || following.as_ref() == Some(at) {
+                self.restore_claims(&previous);
+                return Ok(None);
+            }
+            body_regions.extend(part);
+            body_next = following;
+        }
+        if body_next.as_ref().is_some_and(|at| at == &sf.entry) {
+            body_next = None;
+        }
+        let body = if body_regions.len() == 1 {
+            body_regions.into_iter().next().unwrap()
+        } else {
+            Region::Sequence {
+                regions: body_regions,
+            }
+        };
+        let body_blocks = body.blocks();
+        let body_actual: BTreeSet<usize> = body_blocks
+            .iter()
+            .filter_map(|block| self.view.index_of(block))
+            .collect();
+        if body_next.is_some()
+            || !body.fallbacks().is_empty()
+            || body_actual != body_expected
+            || body_actual.len() != body_blocks.len()
+        {
+            self.restore_claims(&previous);
+            return Ok(None);
+        }
+
+        // 2. Walk canonical `finally` body. If `sf.entry` shares a canonical block with `try`
+        // (fused straight-line entry like `C3::retOverride`), release its visited bit first.
+        let shared_entry = body_expected.contains(&entry_node);
+        if shared_entry {
+            self.visited.remove(&entry_node);
+        }
+        let before_finally = self.visited.clone();
+
+        let mut finally_frame = outer.clone();
+        finally_frame.scope = Some(finally_expected.clone());
+        finally_frame.twr_body_end = None;
+        if exit_boundary_nodes.len() == 1 {
+            finally_frame.boundary = exit_boundary_nodes.iter().next().copied();
+            finally_frame.extra_boundaries = None;
+        } else if exit_boundary_nodes.len() > 1 {
+            finally_frame.boundary = None;
+            finally_frame.extra_boundaries = Some(Arc::new(exit_boundary_nodes.clone()));
+        } else {
+            finally_frame.boundary = None;
+            finally_frame.extra_boundaries = None;
+        }
+        finally_frame.own_finally = Some(own_rows);
+        finally_frame.nested_finally_row = None;
+        let walked_finally = self.region_at(&sf.entry, &finally_frame);
+        let (mut finally_regions, mut finally_next) = match walked_finally {
+            Ok(result) => result,
+            Err(stop) => {
+                self.restore_claims(&previous);
+                return Err(stop);
+            }
+        };
+        while let Some(at) = finally_next.as_ref() {
+            if !self
+                .view
+                .index_of(at)
+                .is_some_and(|node| finally_expected.contains(&node))
+            {
+                break;
+            }
+            let (part, following) = match self.region_at(at, &finally_frame) {
+                Ok(result) => result,
+                Err(stop) => {
+                    self.restore_claims(&previous);
+                    return Err(stop);
+                }
+            };
+            if part.is_empty() || following.as_ref() == Some(at) {
+                self.restore_claims(&previous);
+                return Ok(None);
+            }
+            finally_regions.extend(part);
+            finally_next = following;
+        }
+        if finally_next.as_ref().is_some_and(|at| {
+            self.view
+                .index_of(at)
+                .is_some_and(|node| exit_boundary_nodes.contains(&node))
+        }) {
+            finally_next = None;
+        }
+        let cleanup = if finally_regions.len() == 1 {
+            finally_regions.into_iter().next().unwrap()
+        } else {
+            Region::Sequence {
+                regions: finally_regions,
+            }
+        };
+        let cleanup_blocks = cleanup.blocks();
+        let cleanup_actual: BTreeSet<usize> = cleanup_blocks
+            .iter()
+            .filter_map(|block| self.view.index_of(block))
+            .collect();
+        let newly_visited: BTreeSet<usize> =
+            self.visited.difference(&before_finally).copied().collect();
+        if finally_next.is_some()
+            || !cleanup.fallbacks().is_empty()
+            || cleanup_actual != finally_expected
+            || cleanup_actual.len() != cleanup_blocks.len()
+            || newly_visited != finally_expected
+        {
+            self.restore_claims(&previous);
+            return Ok(None);
+        }
+        Ok(Some((body, cleanup)))
+    }
+
+    fn bounded_shared_finally_body(
+        &mut self,
+        start: &CanonicalBlockId,
+        arm: SharedFinallyArm<'_>,
+        plan: &crate::guard::Plan,
+        outer: &Frame,
+    ) -> Result<Option<Region>, StopReason> {
+        let SharedFinallyArm {
+            span,
+            save,
+            rows,
+            segmented_rows,
+        } = arm;
+        let fragmented_shared = plan.fragmented_shared_finally();
+        let is_try_side = span == plan.body();
+        let expected: BTreeSet<usize> = if let Some(frag) = fragmented_shared {
+            let (segments, stubs) = if is_try_side {
+                (&frag.try_segments, &frag.try_stubs)
+            } else {
+                (&frag.catch_segments, &frag.catch_stubs)
+            };
+            let mut nodes: BTreeSet<usize> = plan
+                .owned()
+                .iter()
+                .filter_map(|block| {
+                    self.ssa
+                        .block(block)
+                        .is_some_and(|names| {
+                            names.instructions().iter().any(|instruction| {
+                                segments
+                                    .iter()
+                                    .any(|&(s, e)| s <= instruction.bci() && instruction.bci() < e)
+                            })
+                        })
+                        .then(|| self.view.index_of(block))
+                        .flatten()
+                })
+                .collect();
+            // Standalone void-return stubs execute `return;` and are owned by the body walk.
+            for stub in stubs {
+                if stub.standalone
+                    && stub.target.is_none()
+                    && let Some(node) = self.view.index_of(&stub.block)
+                {
+                    nodes.insert(node);
+                }
+            }
+            nodes
+        } else {
+            plan.owned()
+                .iter()
+                .filter_map(|block| {
+                    self.ssa
+                        .block(block)
+                        .is_some_and(|names| {
+                            names.instructions().iter().any(|instruction| {
+                                span.0 <= instruction.bci() && instruction.bci() < span.1
+                            })
+                        })
+                        .then(|| self.view.index_of(block))
+                        .flatten()
+                })
+                .collect()
+        };
+        let Some(start_node) = self.view.index_of(start) else {
+            return Ok(None);
+        };
+        if !expected.contains(&start_node)
+            || expected.iter().any(|node| {
+                self.visited.contains(node)
+                    || (fragmented_shared.is_none()
+                        && outer
+                            .scope
+                            .as_ref()
+                            .is_some_and(|scope| !scope.contains(node)))
+            })
+            || (fragmented_shared.is_some()
+                && is_try_side
+                && outer
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| !scope.contains(&start_node)))
             || expected.iter().any(|node| {
                 *node != start_node
                     && self
@@ -15186,14 +17528,61 @@ impl<'a> Walker<'a> {
         // statements — which is what a branching guard body is. The boundary is the block the
         // canonical graph starts there; a range whose end is fused into the body's own block has
         // no such block and needs none.
-        frame.boundary = self
-            .canonical
-            .blocks()
-            .iter()
-            .find(|block| block.id().bci() == span.1)
-            .and_then(|block| self.view.index_of(block.id()));
+        frame.boundary = if fragmented_shared.is_some() {
+            None
+        } else {
+            self.canonical
+                .blocks()
+                .iter()
+                .find(|block| block.id().bci() == span.1)
+                .and_then(|block| self.view.index_of(block.id()))
+        };
+        let transfer_map = if let Some(frag) = fragmented_shared {
+            let stubs_list = if is_try_side {
+                &frag.try_stubs
+            } else {
+                &frag.catch_stubs
+            };
+            let mut stubs = BTreeMap::new();
+            for stub in stubs_list {
+                let Some(stub_node) = self.view.index_of(&stub.block) else {
+                    self.restore_claims(&previous);
+                    return Ok(None);
+                };
+                if stub.standalone && stub.target.is_none() {
+                    continue;
+                }
+                let target = match stub.target.as_ref() {
+                    Some(target_id) => match self.view.index_of(target_id) {
+                        Some(node) => Some(node),
+                        None => {
+                            self.restore_claims(&previous);
+                            return Ok(None);
+                        }
+                    },
+                    None => None,
+                };
+                stubs.insert(
+                    stub_node,
+                    FinallyExitStub {
+                        target,
+                        transfer_bci: stub.transfer_bci,
+                        standalone: stub.standalone,
+                    },
+                );
+            }
+            let map = Arc::new(FinallyTransferMap {
+                stubs,
+                join_node: plan.join().and_then(|join| self.view.index_of(join)),
+                outer_loop_depth: outer.loop_targets.len(),
+            });
+            frame.finally_transfers = Some(Arc::clone(&map));
+            Some(map)
+        } else {
+            None
+        };
         frame.own_try = Some(start_node);
-        frame.own_finally = Some(rows);
+        frame.own_finally = Some(Arc::from(rows));
         frame.segmented_finally_rows = segmented_rows;
         frame.multi_return_finally_rows = match plan.shape() {
             crate::guard::Shape::MultiReturnLoopFinally { rows, segments, .. } => {
@@ -15218,7 +17607,8 @@ impl<'a> Walker<'a> {
             crate::guard::Shape::HandlerLoopFinally { normal_cleanup, .. }
                 if *normal_cleanup == span
         );
-        let looping_body = handler_loop_cleanup
+        let looping_body = fragmented_shared.is_some()
+            || handler_loop_cleanup
             || (span == plan.body()
                 && matches!(
                     plan.shape(),
@@ -15249,7 +17639,9 @@ impl<'a> Walker<'a> {
                 return Err(stop);
             }
         };
-        if looping_body {
+        let continue_sequence =
+            looping_body || matches!(plan.shape(), crate::guard::Shape::SharedFinally { .. });
+        if continue_sequence {
             while let Some(at) = next.as_ref() {
                 if !self
                     .view
@@ -15272,8 +17664,47 @@ impl<'a> Walker<'a> {
                 regions.extend(part);
                 next = following;
             }
-            if next.as_ref().is_some_and(|at| at.bci() == span.1) {
+            if fragmented_shared.is_none() && next.as_ref().is_some_and(|at| at.bci() == span.1) {
                 next = None;
+            }
+            if let Some(map) = transfer_map.as_ref()
+                && let Some(at) = next.as_ref()
+                && let Some(next_node) = self.view.index_of(at)
+                && let Some(stub) = map.stubs.get(&next_node)
+                && stub.standalone
+            {
+                if stub.target.is_some() && stub.target == map.join_node {
+                    next = None;
+                } else if let Some(target_node) = stub.target {
+                    let outer_depth = map.outer_loop_depth.min(frame.loop_targets.len());
+                    if let Some((target_header, is_continue)) = frame.loop_targets[..outer_depth]
+                        .iter()
+                        .rev()
+                        .find_map(|target| {
+                            if target.break_target == Some(target_node) {
+                                Some((target.header, false))
+                            } else if target.continue_target == target_node {
+                                Some((target.header, true))
+                            } else {
+                                None
+                            }
+                        })
+                        && let Some(loop_header) = self.view.id_of(target_header).cloned()
+                    {
+                        regions.push(if is_continue {
+                            Region::LoopContinue {
+                                source_bci: stub.transfer_bci,
+                                loop_header,
+                            }
+                        } else {
+                            Region::LoopBreak {
+                                source_bci: stub.transfer_bci,
+                                loop_header,
+                            }
+                        });
+                        next = None;
+                    }
+                }
             }
         }
         let body = if regions.len() == 1 {
@@ -15298,7 +17729,7 @@ impl<'a> Walker<'a> {
             })
             .count();
         if next.is_some()
-            || !shared_join_body_supported(&body, looping_body)
+            || !shared_join_body_supported(&body, looping_body, fragmented_shared.is_some())
             || actual != expected
             || actual.len() != blocks.len()
             || save_count != usize::from(save.is_some())
@@ -15331,8 +17762,8 @@ impl<'a> Walker<'a> {
             })
         });
         match (first, second) {
-            (true, false) => self.finally_edges_accounted(block, (rows[0], Some(rows[2]))),
-            (false, true) => self.finally_edges_accounted(block, (rows[1], Some(rows[3]))),
+            (true, false) => self.finally_edges_accounted(block, &[rows[0], rows[2]]),
+            (false, true) => self.finally_edges_accounted(block, &[rows[1], rows[3]]),
             (false, false) | (true, true) => false,
         }
     }
@@ -15357,34 +17788,29 @@ impl<'a> Walker<'a> {
         let [row] = matches.as_slice() else {
             return false;
         };
-        self.finally_edges_accounted(block, (*row, None))
+        self.finally_edges_accounted(block, &[*row])
     }
 
     fn finally_edges_accounted(
         &self,
         block: &CanonicalBlockId,
-        rows: ((u32, (u32, u32)), Option<(u32, (u32, u32))>),
+        rows: &[(u32, (u32, u32))],
     ) -> bool {
         let mut accounted = false;
         for edge in self.outgoing(block) {
             match edge.kind() {
                 CanonicalEdgeKind::Exception { handler_ordinal } => {
-                    let matches =
-                        [Some(rows.0), rows.1]
-                            .into_iter()
-                            .flatten()
-                            .any(|(ordinal, span)| {
-                                handler_ordinal == ordinal
-                                    && self.canonical.handler_rows().iter().any(|row| {
-                                        row.ordinal() == ordinal && row.handler() == Some(edge.to())
-                                    })
-                                    && self.ssa.block(block).is_some_and(|names| {
-                                        names.instructions().iter().any(|instruction| {
-                                            span.0 <= instruction.bci()
-                                                && instruction.bci() < span.1
-                                        })
-                                    })
-                            });
+                    let matches = rows.iter().copied().any(|(ordinal, span)| {
+                        handler_ordinal == ordinal
+                            && self.canonical.handler_rows().iter().any(|row| {
+                                row.ordinal() == ordinal && row.handler() == Some(edge.to())
+                            })
+                            && self.ssa.block(block).is_some_and(|names| {
+                                names.instructions().iter().any(|instruction| {
+                                    span.0 <= instruction.bci() && instruction.bci() < span.1
+                                })
+                            })
+                    });
                     if !matches {
                         return false;
                     }
@@ -15444,6 +17870,45 @@ impl<'a> Walker<'a> {
     /// a caller can charge or poll while it reads the rows.
     fn outgoing(&self, block: &CanonicalBlockId) -> &'a [CanonicalEdge] {
         self.edge_index.outgoing(block)
+    }
+
+    /// Whether every block of one bounded local is the method's own code (no `jsr` clone) and
+    /// every canonical edge entering or leaving it is a normal edge: no exception edge, no call
+    /// edge, no `ret` return. This is the view exact predecessor sets are read from. The index
+    /// rows are read without allocating; the incident rows are charged like any other edge pass,
+    /// because the outer block's incoming count grows with the method, not with the local.
+    fn local_is_plain(
+        &mut self,
+        blocks: impl IntoIterator<Item = CanonicalBlockId>,
+        at: u32,
+    ) -> Result<bool, StopReason> {
+        let blocks: Vec<CanonicalBlockId> = blocks.into_iter().collect();
+        let rows = blocks
+            .iter()
+            .map(|block| {
+                self.outgoing(block)
+                    .len()
+                    .saturating_add(self.edge_index.incoming(block).count())
+            })
+            .sum::<usize>();
+        charge(
+            self.budget,
+            CountedBudgetDimension::AnalysisSteps,
+            u64::try_from(rows).unwrap_or(u64::MAX),
+            Some(at),
+        )?;
+        Ok(blocks.into_iter().all(|block| {
+            !block.is_clone()
+                && self
+                    .outgoing(&block)
+                    .iter()
+                    .chain(
+                        self.edge_index
+                            .incoming(&block)
+                            .filter(|edge| edge.from() != &block),
+                    )
+                    .all(|edge| edge.kind() == CanonicalEdgeKind::Normal)
+        }))
     }
 
     /// Every edge that enters `block`, in published row order. A pure read, like [`Self::outgoing`].
@@ -15981,16 +18446,19 @@ impl<'a> Walker<'a> {
                 .edges()
                 .iter()
                 .map(|edge| (edge.from(), edge.kind(), edge.to())),
-            self.canonical.edges().len(),
-            self.canonical
-                .blocks()
-                .first()
-                .is_some_and(|entry| entry.id() == root),
-            &discovered,
-            &exits,
-            &join,
-            root,
-            root_bci,
+            &CompoundEdgeCheck {
+                edge_count: self.canonical.edges().len(),
+                root_is_method_entry: self
+                    .canonical
+                    .blocks()
+                    .first()
+                    .is_some_and(|entry| entry.id() == root),
+                tests: &discovered,
+                exits: &exits,
+                join: &join,
+                root,
+                root_bci,
+            },
             frame,
             &self.visited,
             self.view,
@@ -16401,13 +18869,12 @@ impl<'a> Walker<'a> {
                         return Ok(None);
                     }
                 }
-                if edge.to() == &proof.join {
-                    if edge.kind() != CanonicalEdgeKind::Normal
+                if edge.to() == &proof.join
+                    && (edge.kind() != CanonicalEdgeKind::Normal
                         || !allowed_join_sources.contains(edge.from())
-                        || !join_sources.insert(edge.from().clone())
-                    {
-                        return Ok(None);
-                    }
+                        || !join_sources.insert(edge.from().clone()))
+                {
+                    return Ok(None);
                 }
             }
             for block in &all_arms {
@@ -17260,7 +19727,7 @@ impl<'a> Walker<'a> {
         outer_branch: &CanonicalBlockId,
         outer_branch_bci: u32,
         frame: &Frame,
-    ) -> Result<Option<(Vec<Region>, Option<CanonicalBlockId>)>, StopReason> {
+    ) -> Result<Option<RegionWalkTail>, StopReason> {
         // Method-level candidates keep their original restriction. The only protected-range
         // extension is a candidate that starts at the exact entry of one try body: its boundary
         // and exception-table row then prove the complete local ownership without widening an
@@ -17391,7 +19858,7 @@ impl<'a> Walker<'a> {
                 };
                 if matches!(self.operations.get(first.bci()), Some(Operation::Push(_))) {
                     producers.push(block);
-                    if producers.len() > 2 {
+                    if producers.len() > 3 {
                         return Ok(None);
                     }
                 } else {
@@ -17450,7 +19917,11 @@ impl<'a> Walker<'a> {
                 return Ok(None);
             }
         }
-        if tests.len() < 2 || tests.len() > MAX_SHORT_CIRCUIT_TESTS || producers.len() != 2 {
+        if tests.len() < 2
+            || tests.len() > MAX_SHORT_CIRCUIT_TESTS
+            || producers.is_empty()
+            || producers.len() > 3
+        {
             return Ok(None);
         }
         let mut ordered = tests.into_iter().zip(test_edges).collect::<Vec<_>>();
@@ -17484,6 +19955,22 @@ impl<'a> Walker<'a> {
         };
         let Some(consumer) = self.view.successor_ids(&true_producer).first().cloned() else {
             return Ok(None);
+        };
+        // A third producer is one closed shape only: a leaf the outer test enters directly,
+        // beside the two-test chain, and not one of the last test's two leaves. Anything else
+        // with three producers stays unrecognised; a `None` here means exactly two producers.
+        let extra_leaf = match producers.as_slice() {
+            [_, _] => None,
+            [_, _, _] => {
+                let (outer_fallthrough, outer_taken) = &test_edges[0];
+                let Some(leaf) = [outer_fallthrough, outer_taken].into_iter().find(|leaf| {
+                    producers.contains(*leaf) && *leaf != last_fallthrough && *leaf != last_taken
+                }) else {
+                    return Ok(None);
+                };
+                Some(leaf.clone())
+            }
+            _ => return Ok(None),
         };
         let Some(consumer_node) = self.view.index_of(&consumer) else {
             return Ok(None);
@@ -17522,9 +20009,13 @@ impl<'a> Walker<'a> {
             .iter()
             .map(|(block, _)| self.view.index_of(block).expect("collected gateway"))
             .collect::<Vec<_>>();
+        let extra_node = extra_leaf
+            .as_ref()
+            .map(|block| self.view.index_of(block).expect("collected producer"));
         let mut participants = test_nodes[1..].to_vec();
         participants.extend(&gateway_nodes);
         participants.extend([true_node, false_node, consumer_node]);
+        participants.extend(extra_node);
         if participants.iter().any(|node| self.visited.contains(node))
             || participants.iter().copied().collect::<BTreeSet<_>>().len() != participants.len()
         {
@@ -17599,9 +20090,11 @@ impl<'a> Walker<'a> {
                 return Ok(None);
             }
         }
+        let mut consumer_predecessors = vec![true_node, false_node];
+        consumer_predecessors.extend(extra_node);
         if !same_nodes(
             &self.view.predecessors(consumer_node),
-            &[true_node, false_node],
+            &consumer_predecessors,
         ) {
             return Ok(None);
         }
@@ -17616,6 +20109,7 @@ impl<'a> Walker<'a> {
             false_producer.clone(),
             consumer.clone(),
         ]);
+        participant_ids.extend(extra_leaf.iter().cloned());
         let scan_items = participant_ids
             .iter()
             .filter_map(|block| self.ssa.block(block))
@@ -17705,6 +20199,7 @@ impl<'a> Walker<'a> {
             false_producer.clone(),
             consumer.clone(),
         ]);
+        owned_blocks.extend(extra_leaf.iter().cloned());
         owned_blocks.sort_by_key(CanonicalBlockId::bci);
         owned_blocks.dedup();
         if let Some((range_start, range_end, handler_ordinal, handler_bci)) = protected_try {
@@ -17793,6 +20288,118 @@ impl<'a> Walker<'a> {
             .any(|block| self.excluded_edge_nodes.contains(block))
         {
             return Ok(None);
+        }
+
+        // Three producers close exactly one shape: the outer test enters one pure 0/1 leaf
+        // directly, its other edge enters a two-test chain whose first taken edge is one of the
+        // last test's two leaves (the shared end, whichever value it carries), and all three
+        // leaves meet at the one block that writes a `Z` field. No value rule reads three
+        // leaves, so the whole local — outer test, chain, leaves, and the consumer block with the
+        // statements after its write — is quoted once, here, before any value proof; the run
+        // resumes at the consumer block's own successor.
+        if let Some(extra_leaf) = extra_leaf.as_ref() {
+            let Some(extra_node) = extra_node else {
+                return Ok(None);
+            };
+            let [first_edge, second_edge, last_edge] = test_edges.as_slice() else {
+                return Ok(None);
+            };
+            // The anchor is the consumer block's first instruction: the static `putstatic Z` that
+            // reads the value the three leaves deliver. The first consumer anchor above may
+            // instead be a store or a call, and a later write in the block is not this value's.
+            let write_bci = consumer_block
+                .instructions()
+                .first()
+                .and_then(|instruction| {
+                    (instruction.opcode() == 0xb3
+                        && matches!(
+                            self.operations.get(instruction.bci()),
+                            Some(Operation::Field {
+                                access: crate::facts::FieldAccess::Write,
+                                is_static: true,
+                                descriptor,
+                                ..
+                            }) if descriptor.0 == b"Z"
+                        ))
+                    .then_some(instruction.bci())
+                });
+            // A leaf is exactly one literal, or one literal and a transfer to the consumer.
+            let boolean_leaf = |block: &CanonicalBlockId| {
+                let Some(names) = self.ssa.block(block) else {
+                    return false;
+                };
+                let Some(push) = names.instructions().first() else {
+                    return false;
+                };
+                let push_is_literal = matches!(literal(block), Some(0 | 1))
+                    && matches!(self.operations.get(push.bci()), Some(Operation::Push(_)));
+                match names.instructions().get(1) {
+                    None => push_is_literal,
+                    Some(transfer) => {
+                        push_is_literal
+                            && names.instructions().len() == 2
+                            && matches!(transfer.opcode(), 0xa7 | 0xc8)
+                            && matches!(
+                                self.operations.get(transfer.bci()),
+                                Some(Operation::Transfer)
+                            )
+                            && transfer.reads().is_empty()
+                            && transfer.writes().is_empty()
+                    }
+                }
+            };
+            let [_, inner_first, inner_last] = tests.as_slice() else {
+                return Ok(None);
+            };
+            let leaves_forward = [&true_producer, &false_producer, extra_leaf]
+                .into_iter()
+                .all(|leaf| leaf.bci() < consumer.bci());
+            if protected_try.is_some()
+                || consumer_two_way
+                || consumer_terminal_branches
+                || (first_edge.0 != *extra_leaf && first_edge.1 != *extra_leaf)
+                || (first_edge.0 != inner_first.0 && first_edge.1 != inner_first.0)
+                || second_edge.0 != inner_last.0
+                || (second_edge.1 != last_edge.0 && second_edge.1 != last_edge.1)
+                || !boolean_leaf(extra_leaf)
+                || !boolean_leaf(&true_producer)
+                || !boolean_leaf(&false_producer)
+                // The inner chain's two leaves carry complementary values; the outer's direct
+                // leaf may carry either.
+                || literal(&true_producer) != Some(1)
+                || literal(&false_producer) != Some(0)
+                || !leaves_forward
+                || self.view.predecessors(extra_node) != [test_nodes[0]]
+                || self.view.successor_ids(extra_leaf) != [consumer.clone()]
+            {
+                return Ok(None);
+            }
+            if !self.local_is_plain(
+                std::iter::once(outer_branch.clone()).chain(participant_ids.iter().cloned()),
+                outer_branch_bci,
+            )? {
+                return Ok(None);
+            }
+            let Some(write_bci) = write_bci else {
+                return Ok(None);
+            };
+            for node in participants {
+                self.visited.insert(node);
+            }
+            let mut quoted = vec![outer_branch.clone()];
+            quoted.extend(participant_ids);
+            quoted.sort_by_key(CanonicalBlockId::bci);
+            quoted.dedup();
+            return Ok(Some(gap(
+                prefix.to_vec(),
+                quoted,
+                FallbackReason::ShortCircuitValueUnproved {
+                    first_branch_bci: outer_branch_bci,
+                    last_branch_bci: inner_last.1,
+                    consumer_bci: write_bci,
+                },
+                next,
+            )));
         }
 
         // Commit ownership only after the entire local shape passed. The outer block was inserted
@@ -17905,13 +20512,11 @@ impl<'a> Walker<'a> {
                     .terminal_bci(returned)
                     .and_then(|bci| self.operations.get(bci))
                     .is_some_and(|operation| matches!(operation, Operation::Return))
-            {
-                if shape
+                && shape
                     .replace((test.clone(), returned.clone(), test_node, return_node))
                     .is_some()
-                {
-                    return Ok(None);
-                }
+            {
+                return Ok(None);
             }
         }
         let Some((inner, returned, inner_node, return_node)) = shape else {
@@ -17962,7 +20567,7 @@ impl<'a> Walker<'a> {
                 incoming_return.push((edge.kind(), edge.from().clone()));
             }
         }
-        if !exact_normal_predecessors(&incoming_inner, &[outer.clone()])
+        if !exact_normal_predecessors(&incoming_inner, std::slice::from_ref(outer))
             || !exact_normal_predecessors(&incoming_return, &[outer.clone(), inner.clone()])
         {
             return Ok(None);
@@ -18450,14 +21055,13 @@ impl<'a> Walker<'a> {
             poll(self.budget, Some(at))?;
             let from_owned = expected_outgoing.contains_key(&from);
             let enters_route = route_destinations.contains(&to);
-            if from_owned {
-                if kind != CanonicalEdgeKind::Normal
+            if from_owned
+                && (kind != CanonicalEdgeKind::Normal
                     || !expected_outgoing
                         .get_mut(&from)
-                        .is_some_and(|expected| expected.remove(&to))
-                {
-                    return Ok(false);
-                }
+                        .is_some_and(|expected| expected.remove(&to)))
+            {
+                return Ok(false);
             }
             if enters_route && (kind != CanonicalEdgeKind::Normal || !from_owned) {
                 return Ok(false);
@@ -19011,8 +21615,69 @@ impl<'a> Walker<'a> {
             return false;
         }
         predecessors.iter().all(|predecessor| {
-            self.view.dominates(branch, *predecessor) && !self.view.dominates(join, *predecessor)
+            (self.view.dominates(branch, *predecessor) && !self.view.dominates(join, *predecessor))
+                || self.exception_predecessor_dominated_by_branch(branch, join, *predecessor)
         })
+    }
+
+    /// Whether a normal predecessor `predecessor` of `join` that lives in an exception-handler
+    /// island (unreachable from method entry via normal edges alone) is entered exclusively via
+    /// exception edges whose sources lie in `branch`'s forward region (dominated by `branch` and
+    /// not dominated by `join`).
+    fn exception_predecessor_dominated_by_branch(
+        &self,
+        branch: usize,
+        join: usize,
+        predecessor: usize,
+    ) -> bool {
+        if self.view.dominates(0, predecessor) {
+            return false;
+        }
+        let mut worklist = vec![predecessor];
+        let mut seen = BTreeSet::new();
+        let mut saw_dominated_source = false;
+        while let Some(u) = worklist.pop() {
+            if !seen.insert(u) {
+                continue;
+            }
+            if u == join {
+                return false;
+            }
+            if self.view.dominates(0, u) {
+                if self.view.dominates(branch, u) && !self.view.dominates(join, u) {
+                    saw_dominated_source = true;
+                    continue;
+                }
+                return false;
+            }
+            let mut has_pred = false;
+            for pred in self.view.predecessors(u) {
+                has_pred = true;
+                worklist.push(pred);
+            }
+            if let Some(u_id) = self.view.id_of(u) {
+                for edge in self.incoming(u_id) {
+                    match edge.kind() {
+                        CanonicalEdgeKind::Exception { .. } => {
+                            if let Some(src) = self.view.index_of(edge.from())
+                                && src != u
+                            {
+                                has_pred = true;
+                                worklist.push(src);
+                            }
+                        }
+                        CanonicalEdgeKind::Normal => {}
+                        CanonicalEdgeKind::Call { .. } | CanonicalEdgeKind::Return { .. } => {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if !has_pred {
+                return false;
+            }
+        }
+        saw_dominated_source
     }
 
     /// The loop whose header this walk just entered.
@@ -19036,14 +21701,17 @@ impl<'a> Walker<'a> {
     /// below still rechecks the exact incoming canonical edge, decoded targets and parent scope.
     fn loop_terminal_return_edge_candidate(
         &self,
-        source: usize,
-        prefix: usize,
-        normal_exit: usize,
-        header: usize,
-        latch: usize,
+        edge: PostTestExitEdge,
         blocks: &BTreeSet<usize>,
         parent: &Frame,
     ) -> bool {
+        let PostTestExitEdge {
+            source,
+            prefix,
+            exit: normal_exit,
+            header,
+            latch,
+        } = edge;
         let header_successors = self.view.successors(header);
         if source != header
             || header_successors.len() != 2
@@ -19187,15 +21855,15 @@ impl<'a> Walker<'a> {
                     body_branch = false;
                     break;
                 };
-                let terminal_return = self.loop_terminal_return_edge_candidate(
-                    header_node,
-                    prefix_node,
+                let edge = PostTestExitEdge {
+                    source: header_node,
+                    prefix: prefix_node,
                     exit,
-                    header_node,
-                    latch_node,
-                    &blocks,
-                    frame,
-                );
+                    header: header_node,
+                    latch: latch_node,
+                };
+                let terminal_return =
+                    self.loop_terminal_return_edge_candidate(edge, &blocks, frame);
                 if terminal_return {
                     if terminal_returns.is_none() {
                         terminal_returns =
@@ -19204,25 +21872,16 @@ impl<'a> Walker<'a> {
                     if terminal_returns
                         .as_ref()
                         .is_some_and(|leaves| leaves.contains(&prefix_node))
+                        && header_prefix_edges.insert((header_node, prefix_node, exit))
+                        && header_prefix_edges.len() == 1
                     {
-                        if header_prefix_edges.insert((header_node, prefix_node, exit))
-                            && header_prefix_edges.len() == 1
-                        {
-                            continue;
-                        }
+                        continue;
                     }
                     body_branch = false;
                     break;
                 }
-                if !self.post_test_break_prefix_proved(
-                    header_node,
-                    prefix_node,
-                    exit,
-                    header_node,
-                    latch_node,
-                    &blocks,
-                    frame,
-                )? || !header_prefix_edges.insert((header_node, prefix_node, exit))
+                if !self.post_test_break_prefix_proved(edge, &blocks, frame)?
+                    || !header_prefix_edges.insert((header_node, prefix_node, exit))
                     || header_prefix_edges.len() > 1
                 {
                     body_branch = false;
@@ -19230,18 +21889,20 @@ impl<'a> Walker<'a> {
                 }
             }
         }
-        if body_branch {
-            if let Some(region) = self.latch_tested_loop(
+        if body_branch
+            && let Some(region) = self.latch_tested_loop(
                 header,
                 header_node,
                 &blocks,
                 frame,
-                true,
-                &header_prefix_edges,
-                terminal_returns.take(),
-            )? {
-                return Ok(region);
-            }
+                LatchLoopOptions {
+                    allow_header_entry: true,
+                    prechecked_prefix_edges: &header_prefix_edges,
+                    precomputed_terminal_returns: terminal_returns.take(),
+                },
+            )?
+        {
+            return Ok(region);
         }
         if let Some(region) = self.effectful_dual_exit_loop(header, header_node, &loop_of, frame)? {
             return Ok(region);
@@ -19249,15 +21910,18 @@ impl<'a> Walker<'a> {
         if let Some(region) = self.header_tested_loop(header, header_node, &blocks, frame)? {
             return Ok(region);
         }
+        let empty_prefix_edges = BTreeSet::new();
         if !body_branch
             && let Some(region) = self.latch_tested_loop(
                 header,
                 header_node,
                 &blocks,
                 frame,
-                false,
-                &BTreeSet::new(),
-                terminal_returns.take(),
+                LatchLoopOptions {
+                    allow_header_entry: false,
+                    prechecked_prefix_edges: &empty_prefix_edges,
+                    precomputed_terminal_returns: terminal_returns.take(),
+                },
             )?
         {
             return Ok(region);
@@ -19378,18 +22042,19 @@ impl<'a> Walker<'a> {
                     inner_transfer_sources.insert(*node);
                 }
             }
-            let mut outer_frame = frame.loop_body(
-                &outer_scope,
-                outer_header_node,
-                outer_header_node,
-                outer_header_node,
-                Some(outer_exit_node),
-                Some(outer_exit_node),
-                outer_exits,
-                &outer_transfer_sources,
-                &BTreeSet::new(),
-                &BTreeSet::new(),
-            );
+            let empty = BTreeSet::new();
+            let mut outer_frame = frame.loop_body(LoopBodyFrameSpec {
+                blocks: &outer_scope,
+                boundary: outer_header_node,
+                header: outer_header_node,
+                continue_target: outer_header_node,
+                exit: Some(outer_exit_node),
+                break_target: Some(outer_exit_node),
+                exits: outer_exits,
+                transfer_sources: &outer_transfer_sources,
+                terminal_returns: &empty,
+                terminal_bodies: &empty,
+            });
             outer_frame.allow_own_loop_entry = true;
 
             // Walk the already-proved straight prefix through the existing reader. The inner
@@ -19418,18 +22083,18 @@ impl<'a> Walker<'a> {
             // ordinary If/Try walks the exact break and continue identities.
             let inner_exit_node = facts.normal_join_node;
             let inner_exits = BTreeSet::from([inner_exit_node]);
-            let mut inner_frame = outer_frame.loop_body(
-                &facts.inner_nodes,
-                inner_exit_node,
-                facts.inner_header_node,
-                facts.inner_header_node,
-                Some(inner_exit_node),
-                Some(inner_exit_node),
-                inner_exits,
-                &inner_transfer_sources,
-                &BTreeSet::new(),
-                &BTreeSet::new(),
-            );
+            let mut inner_frame = outer_frame.loop_body(LoopBodyFrameSpec {
+                blocks: &facts.inner_nodes,
+                boundary: inner_exit_node,
+                header: facts.inner_header_node,
+                continue_target: facts.inner_header_node,
+                exit: Some(inner_exit_node),
+                break_target: Some(inner_exit_node),
+                exits: inner_exits,
+                transfer_sources: &inner_transfer_sources,
+                terminal_returns: &empty,
+                terminal_bodies: &empty,
+            });
             inner_frame.allow_own_loop_entry = true;
             let Some(inner_target) = inner_frame.loop_targets.last_mut() else {
                 return Ok(None);
@@ -19802,6 +22467,7 @@ impl<'a> Walker<'a> {
             self.view,
             self.ssa,
             self.operations,
+            self.pool,
             self.handlers,
             self.fragmented.as_ref(),
             None,
@@ -20416,8 +23082,8 @@ impl<'a> Walker<'a> {
                 || (three_way && outer.is_none_or(|outer| self.view.successors(join) != [outer]))
                 || (!three_way && self.view.successors(join) != [boundary])
                 || self.view.successors(other) != [boundary]
-                || !exact_normal_predecessors(&incoming(entry_id), &[parent_id.clone()])
-                || !exact_normal_predecessors(&incoming(other_id), &[parent_id.clone()])
+                || !exact_normal_predecessors(&incoming(entry_id), std::slice::from_ref(parent_id))
+                || !exact_normal_predecessors(&incoming(other_id), std::slice::from_ref(parent_id))
                 || (!three_way
                     && !exact_normal_predecessors(
                         &incoming(boundary_id),
@@ -20429,14 +23095,23 @@ impl<'a> Walker<'a> {
                         &[effect_id.clone(), bridge_id.clone(), other_id.clone()],
                     ))
                 || (!three_way
-                    && !exact_normal_predecessors(&outgoing(&join_id), &[boundary_id.clone()]))
+                    && !exact_normal_predecessors(
+                        &outgoing(&join_id),
+                        std::slice::from_ref(boundary_id),
+                    ))
                 || (three_way
                     && outer.is_none_or(|outer| {
                         self.view.id_of(outer).is_none_or(|outer_id| {
-                            !exact_normal_predecessors(&outgoing(&join_id), &[outer_id.clone()])
+                            !exact_normal_predecessors(
+                                &outgoing(&join_id),
+                                std::slice::from_ref(outer_id),
+                            )
                         })
                     }))
-                || !exact_normal_predecessors(&outgoing(other_id), &[boundary_id.clone()])
+                || !exact_normal_predecessors(
+                    &outgoing(other_id),
+                    std::slice::from_ref(boundary_id),
+                )
                 || self.leaving_edge(parent_id).is_some()
                 || self.leaving_edge(entry_id).is_some()
                 || self.leaving_edge(other_id).is_some()
@@ -20471,10 +23146,10 @@ impl<'a> Walker<'a> {
                         .index_of(from)
                         .is_none_or(|node| blocks.contains(&node))
                 })
-            || !exact_normal_predecessors(&incoming(&body_id), &[header.clone()])
-            || !exact_normal_predecessors(&incoming(&effect_id), &[header.clone()])
-            || !exact_normal_predecessors(&incoming(&bridge_id), &[body_id.clone()])
-            || !exact_normal_predecessors(&incoming(&latch_id), &[body_id.clone()])
+            || !exact_normal_predecessors(&incoming(&body_id), std::slice::from_ref(header))
+            || !exact_normal_predecessors(&incoming(&effect_id), std::slice::from_ref(header))
+            || !exact_normal_predecessors(&incoming(&bridge_id), std::slice::from_ref(&body_id))
+            || !exact_normal_predecessors(&incoming(&latch_id), std::slice::from_ref(&body_id))
             || !exact_normal_predecessors(
                 &incoming(&join_id),
                 &if let Some(empty_id) = &empty_id {
@@ -20488,9 +23163,9 @@ impl<'a> Walker<'a> {
                 &outgoing(&body_id),
                 &[bridge_id.clone(), latch_id.clone()],
             )
-            || !exact_normal_predecessors(&outgoing(&effect_id), &[join_id.clone()])
-            || !exact_normal_predecessors(&outgoing(&bridge_id), &[join_id.clone()])
-            || !exact_normal_predecessors(&outgoing(&latch_id), &[header.clone()])
+            || !exact_normal_predecessors(&outgoing(&effect_id), std::slice::from_ref(&join_id))
+            || !exact_normal_predecessors(&outgoing(&bridge_id), std::slice::from_ref(&join_id))
+            || !exact_normal_predecessors(&outgoing(&latch_id), std::slice::from_ref(header))
             || self.view.successors(body) != [bridge, *latch]
                 && self.view.successors(body) != [*latch, bridge]
             || self.leaving_edge(header).is_some()
@@ -21058,18 +23733,19 @@ impl<'a> Walker<'a> {
         }
         let mut scope = blocks.clone();
         scope.extend([effect, bridge]);
-        let mut body_frame = frame.loop_body(
-            &scope,
-            join,
-            header_node,
-            header_node,
-            Some(join),
-            Some(join),
-            BTreeSet::from([join]),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-        );
+        let empty = BTreeSet::new();
+        let mut body_frame = frame.loop_body(LoopBodyFrameSpec {
+            blocks: &scope,
+            boundary: join,
+            header: header_node,
+            continue_target: header_node,
+            exit: Some(join),
+            break_target: Some(join),
+            exits: BTreeSet::from([join]),
+            transfer_sources: &empty,
+            terminal_returns: &empty,
+            terminal_bodies: &empty,
+        });
         self.include_fragmented_catch_scope(&mut body_frame, header_node);
         body_frame.allow_own_loop_entry = true;
         let (body_regions, next) = self.loop_body_sequence(header, &body_frame, &scope)?;
@@ -21086,7 +23762,7 @@ impl<'a> Walker<'a> {
             matches!(arm, Region::Sequence { regions }
                 if matches!(regions.as_slice(),
                     [Region::Straight { blocks }, Region::LoopBreak { source_bci, loop_header }]
-                    if blocks == &[block.clone()] && *source_bci == at && loop_header == header))
+                    if blocks == std::slice::from_ref(block) && *source_bci == at && loop_header == header))
         };
         let body_shape = if let [
             Region::If {
@@ -21118,7 +23794,7 @@ impl<'a> Walker<'a> {
                                 exits_through(arm, &bridge_id, bridge_transfer.bci())
                             })
                             && inner.iter().any(|arm| {
-                                matches!(arm, Region::Straight { blocks } if blocks == &[latch_id.clone()])
+                                matches!(arm, Region::Straight { blocks } if blocks == std::slice::from_ref(&latch_id))
                             })
                     } else {
                         false
@@ -21365,18 +24041,18 @@ impl<'a> Walker<'a> {
                 let terminal_returns = self.loop_terminal_returns(blocks, exit_node, frame)?;
                 let terminal_bodies = self.loop_catch_terminal_body(header_node)?;
                 self.charge_loop_terminal_scope_copy(header_node, &terminal_bodies)?;
-                let mut body_frame = frame.loop_body(
+                let mut body_frame = frame.loop_body(LoopBodyFrameSpec {
                     blocks,
-                    header_node,
-                    header_node,
-                    header_node,
-                    exit_node,
-                    exit_node,
+                    boundary: header_node,
+                    header: header_node,
+                    continue_target: header_node,
+                    exit: exit_node,
+                    break_target: exit_node,
                     exits,
-                    &transfer_sources,
-                    &terminal_returns,
-                    &terminal_bodies,
-                );
+                    transfer_sources: &transfer_sources,
+                    terminal_returns: &terminal_returns,
+                    terminal_bodies: &terminal_bodies,
+                });
                 self.include_fragmented_catch_scope(&mut body_frame, header_node);
                 let (body, _) = self.loop_body_sequence(&chain.body, &body_frame, blocks)?;
                 self.visited.extend(test_nodes.iter().copied());
@@ -21465,6 +24141,7 @@ impl<'a> Walker<'a> {
             && !self.leaves_only_through_dead_edges(header)
             && frame
                 .own_finally
+                .as_deref()
                 .is_none_or(|rows| !self.finally_edges_accounted(header, rows))
             && frame
                 .segmented_finally_rows
@@ -21498,7 +24175,9 @@ impl<'a> Walker<'a> {
         // The exact exit/frame-scoped return certificate is shared by the induction proof, body
         // frame, coverage accounting, and final tail-latch source check.
         let terminal_returns = self.loop_terminal_returns(blocks, exit_node, frame)?;
-        let terminal_bodies = self.loop_catch_terminal_body(header_node)?;
+        let mut terminal_bodies = self.loop_catch_terminal_body(header_node)?;
+        let accounted_throws = self.loop_accounted_throw_leaves(blocks, exit_node, frame)?;
+        terminal_bodies.extend(accounted_throws.iter().copied());
         self.charge_loop_terminal_scope_copy(header_node, &terminal_bodies)?;
         let side_exit = match exit_node {
             Some(parent_exit) => {
@@ -21520,12 +24199,14 @@ impl<'a> Walker<'a> {
             .iter()
             .flat_map(|candidate| candidate.owners.iter().copied())
             .collect();
-        let for_header = self.prove_for_header(
+        let for_header = self.prove_for_header_in_context(
             header,
             header_node,
             blocks,
             &terminal_returns,
             &side_domain_owners,
+            &accounted_throws,
+            frame.own_finally.is_some() || frame.own_try.is_some(),
         )?;
         let mut all_exits: BTreeSet<usize> = frame
             .loop_targets
@@ -21559,26 +24240,23 @@ impl<'a> Walker<'a> {
             blocks,
             frame,
         )?;
-        let mut body_frame = frame.loop_body(
+        let mut body_frame = frame.loop_body(LoopBodyFrameSpec {
             blocks,
-            header_node,
-            header_node,
-            for_header
+            boundary: header_node,
+            header: header_node,
+            continue_target: for_header
                 .as_ref()
                 .and_then(|proof| self.view.index_of(&proof.update_block))
                 .unwrap_or(header_node),
-            exit_node,
-            exit_gateway.map(|(_, target, _)| target).or(exit_node),
+            exit: exit_node,
+            break_target: exit_gateway.map(|(_, target, _)| target).or(exit_node),
             exits,
-            &transfer_sources,
-            &terminal_returns,
-            &terminal_bodies,
-        );
-        if matches!(self.handlers.len(), 3 | 4)
-            && frame.own_finally.is_some()
-            && frame.own_try.is_some()
-        {
-            body_frame.own_finally = frame.own_finally;
+            transfer_sources: &transfer_sources,
+            terminal_returns: &terminal_returns,
+            terminal_bodies: &terminal_bodies,
+        });
+        if self.handlers.len() >= 3 && frame.own_finally.is_some() && frame.own_try.is_some() {
+            body_frame.own_finally = frame.own_finally.clone();
             body_frame.own_try = frame.own_try;
             body_frame.segmented_finally_rows = frame.segmented_finally_rows;
             body_frame.multi_return_finally_rows = frame.multi_return_finally_rows;
@@ -21587,7 +24265,7 @@ impl<'a> Walker<'a> {
         // protected body leaves through the certificate's handler, and the row is what accounts
         // for that edge. The flag is set by the claim alone, so no other two-row shape widens.
         if self.handlers.len() == 2 && frame.void_loop_finally {
-            body_frame.own_finally = frame.own_finally;
+            body_frame.own_finally = frame.own_finally.clone();
             body_frame.own_try = frame.own_try;
         }
         // The proved lock guard's and resource guard's protected bodies are ordinary code, so their
@@ -21595,7 +24273,7 @@ impl<'a> Walker<'a> {
         // the claim proved are what account for those edges. Like the flag above, this one is set by
         // the claim alone.
         if frame.lock_guard_finally && frame.own_finally.is_some() && frame.own_try.is_some() {
-            body_frame.own_finally = frame.own_finally;
+            body_frame.own_finally = frame.own_finally.clone();
             body_frame.own_try = frame.own_try;
         }
         self.include_fragmented_catch_scope(&mut body_frame, header_node);
@@ -21832,12 +24510,26 @@ impl<'a> Walker<'a> {
         {
             gateway_origins.push(proof.update_transfer_bci);
         }
+        let allowed_latch_rows: Option<BTreeSet<u32>> =
+            if frame.named_catch_rows.is_some() || frame.own_finally.is_some() {
+                let mut rows = frame
+                    .named_catch_rows
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(finally_rows) = frame.own_finally.as_deref() {
+                    rows.extend(finally_rows.iter().map(|(ordinal, _)| *ordinal));
+                }
+                Some(rows)
+            } else {
+                None
+            };
         let latch_origin = match self.implicit_tail_latch_origin(
             header_node,
             &body,
             for_header.as_ref(),
             Some(&terminal_returns),
-            frame.named_catch_rows.as_deref(),
+            allowed_latch_rows.as_ref(),
         ) {
             Ok(origin) => origin,
             Err(stop) => {
@@ -22939,6 +25631,7 @@ impl<'a> Walker<'a> {
     /// an actual CFG destination, so a nested `continue` may target it only after this proof has
     /// established that Java's `for` update executes there. Checking every incoming edge prevents
     /// a body effect before the update from being moved into the header with it.
+    #[cfg(test)]
     fn prove_for_header(
         &mut self,
         header: &CanonicalBlockId,
@@ -22946,6 +25639,28 @@ impl<'a> Walker<'a> {
         blocks: &BTreeSet<usize>,
         terminal_returns: &BTreeSet<usize>,
         side_domain_owners: &BTreeSet<usize>,
+    ) -> Result<Option<ForHeader>, StopReason> {
+        self.prove_for_header_in_context(
+            header,
+            header_node,
+            blocks,
+            terminal_returns,
+            side_domain_owners,
+            &BTreeSet::new(),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prove_for_header_in_context(
+        &mut self,
+        header: &CanonicalBlockId,
+        header_node: usize,
+        blocks: &BTreeSet<usize>,
+        terminal_returns: &BTreeSet<usize>,
+        side_domain_owners: &BTreeSet<usize>,
+        extra_terminal_bodies: &BTreeSet<usize>,
+        in_protected_body: bool,
     ) -> Result<Option<ForHeader>, StopReason> {
         let at = Some(header.bci());
         poll(self.budget, at)?;
@@ -22963,15 +25678,18 @@ impl<'a> Walker<'a> {
             u64::try_from(items).unwrap_or(u64::MAX),
             at,
         )?;
-        self.for_header_candidate(
+        self.for_header_candidate_in_context(
             header,
             header_node,
             blocks,
             terminal_returns,
             side_domain_owners,
+            extra_terminal_bodies,
+            in_protected_body,
         )
     }
 
+    #[cfg(test)]
     fn for_header_candidate(
         &mut self,
         header: &CanonicalBlockId,
@@ -22979,6 +25697,28 @@ impl<'a> Walker<'a> {
         blocks: &BTreeSet<usize>,
         terminal_returns: &BTreeSet<usize>,
         side_domain_owners: &BTreeSet<usize>,
+    ) -> Result<Option<ForHeader>, StopReason> {
+        self.for_header_candidate_in_context(
+            header,
+            header_node,
+            blocks,
+            terminal_returns,
+            side_domain_owners,
+            &BTreeSet::new(),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn for_header_candidate_in_context(
+        &mut self,
+        header: &CanonicalBlockId,
+        header_node: usize,
+        blocks: &BTreeSet<usize>,
+        terminal_returns: &BTreeSet<usize>,
+        side_domain_owners: &BTreeSet<usize>,
+        extra_terminal_bodies: &BTreeSet<usize>,
+        in_protected_body: bool,
     ) -> Result<Option<ForHeader>, StopReason> {
         let terminal_body = self.loop_catch_terminal_body(header_node)?;
         let Some((proof, preheader, invariants)) = (|| {
@@ -23265,7 +26005,9 @@ impl<'a> Walker<'a> {
                 return Ok(None);
             };
             for instruction in names.instructions() {
-                let body_owner = blocks.contains(&node) || terminal_body.contains(&node);
+                let body_owner = blocks.contains(&node)
+                    || terminal_body.contains(&node)
+                    || extra_terminal_bodies.contains(&node);
                 // A break-body candidate's side body is part of the presented `for`'s own
                 // braces: its reads and writes of the induction slot are the loop statement's
                 // business (the side body's every path leaves at the break, so it feeds no
@@ -23302,7 +26044,26 @@ impl<'a> Walker<'a> {
                         let certified_return_read = terminal_returns.contains(&node)
                             && reads_induction
                             && !writes_induction;
-                        if !certified_return_read {
+                        // An exception-handler component outside normal flow (not reachable from
+                        // method entry `0` in `NormalFlowView`) may reuse the same physical slot
+                        // for its own caught exception parameter without ever reading the loop's
+                        // induction value.
+                        let disjoint_handler_reuse = in_protected_body
+                            && !self.view.dominates(0, node)
+                            && instruction
+                                .reads()
+                                .iter()
+                                .filter(|(at, _)| *at == Slot::Local(proof.slot))
+                                .all(|(_, val)| match self.ssa.value(*val).def() {
+                                    Definition::Instruction { block, .. }
+                                    | Definition::Phi { block, .. }
+                                    | Definition::Caught { block, .. } => self
+                                        .view
+                                        .index_of(block)
+                                        .is_some_and(|def_node| !self.view.dominates(0, def_node)),
+                                    Definition::Entry { .. } => false,
+                                });
+                        if !certified_return_read && !disjoint_handler_reuse {
                             return Ok(None);
                         }
                     }
@@ -23352,7 +26113,7 @@ impl<'a> Walker<'a> {
         header_node: usize,
         blocks: &BTreeSet<usize>,
     ) -> Result<Option<Run>, StopReason> {
-        let Some((first_bci, _, _)) = self.first_latch_test_suffix(header) else {
+        let Some((first_bci, _)) = self.first_latch_test_suffix(header) else {
             return Ok(None);
         };
         if self
@@ -23421,7 +26182,7 @@ impl<'a> Walker<'a> {
                 if self.branch_arity_proved(&current, test_bci, op).is_err()
                     || (self.leaving_edge(&current).is_some()
                         && !self.leaves_only_through_dead_edges(&current))
-                    || !self.latch_test_suffix_is_effect_free(&current, test_bci)
+                    || !self.latch_test_suffix_is_effect_free(&current)
                 {
                     return Ok(None);
                 }
@@ -23614,69 +26375,64 @@ impl<'a> Walker<'a> {
         Ok(Some((run, Some(exit))))
     }
 
-    fn first_latch_test_suffix(
-        &self,
-        block: &CanonicalBlockId,
-    ) -> Option<(u32, usize, BTreeSet<u32>)> {
-        let test_bci = self.terminal_bci(block)?;
-        self.operations.get(test_bci)?.comparison()?;
-        let names = self.ssa.block(block)?;
-        let condition_bcis: BTreeSet<_> = self
-            .condition_value_bcis(block, test_bci, names)
-            .into_iter()
-            .filter(|bci| {
-                matches!(
-                    self.operations.get(*bci),
-                    Some(
-                        Operation::Push(_)
-                            | Operation::Load { .. }
-                            | Operation::Arithmetic { .. }
-                            | Operation::Negate
-                            | Operation::NumericComparison { .. }
-                            | Operation::Invoke(_)
-                            | Operation::Field {
-                                access: crate::facts::FieldAccess::Read,
-                                ..
-                            }
-                    )
-                )
-            })
-            .collect();
-        let first_condition = names
-            .instructions()
-            .iter()
-            .position(|instruction| condition_bcis.contains(&instruction.bci()))?;
-        Some((test_bci, first_condition, condition_bcis))
-    }
-
-    /// Whether the first test's suffix of one bottom-tested chain holds nothing but the values
-    /// that test reads.
+    /// The branch a bottom-tested loop's block tests itself with, and the position from which its
+    /// instructions belong to the condition that branch writes.
     ///
     /// The block is written once as the loop's body, and the build writes the instructions before
     /// the condition's first value as the body's own statements (`recover-postfix-condition-
     /// positions`: `last = xs[i];` shares the block with the `xs[i++] != 0` the do-while's
-    /// condition starts at). Everything from that first value on belongs to the condition, and the
-    /// per-instruction rule is the one `test_is_pure` states — a value the test writes has exactly
-    /// one place where it is admitted — so an effect the test would have to run has no place there
-    /// and the chain is declined.
-    fn latch_test_suffix_is_effect_free(&self, block: &CanonicalBlockId, test_bci: u32) -> bool {
-        let Some((_, first_condition, _)) = self.first_latch_test_suffix(block) else {
+    /// condition starts at). Which instructions the condition *consumes* is the set the branch
+    /// reaches through the block's own producers; which of them the condition can *hold* is stated
+    /// once, per instruction, by [`Self::test_expression_instruction`]. The split is the first
+    /// value the branch consumes *from the stack*: the update an `iinc` or a store performs before
+    /// its own slot is read is consumed by the branch too, but it writes a slot rather than a stack
+    /// value, so it stays in the body as the statement it is and the condition reads the slot after
+    /// that statement — exactly what the `do … while` writes. Everything from the split on must be
+    /// an instruction the condition can hold, so a read with two readers, a store, or any other
+    /// effect in the suffix declines the latch.
+    fn first_latch_test_suffix(&self, block: &CanonicalBlockId) -> Option<(u32, usize)> {
+        let test_bci = self.terminal_bci(block)?;
+        self.operations.get(test_bci)?.comparison()?;
+        let names = self.ssa.block(block)?;
+        let condition_bcis = self.condition_value_bcis(block, test_bci, names);
+        let first_condition = names.instructions().iter().position(|instruction| {
+            instruction.bci() != test_bci
+                && condition_bcis.contains(&instruction.bci())
+                && instruction
+                    .writes()
+                    .iter()
+                    .any(|(slot, _)| matches!(slot, Slot::Stack(_)))
+        })?;
+        Some((test_bci, first_condition))
+    }
+
+    /// Whether one bottom-tested block's test suffix holds nothing but the values that test reads.
+    ///
+    /// Two claims about a latch share this shape: a chain's first test, whose block is also the
+    /// body entry, and a single latch the body left behind (`latch_tested_loop`, where the block
+    /// holds the body's last statements before its own test). Everything from the condition's first
+    /// value on belongs to the condition, and the per-instruction rule is the one `test_is_pure`
+    /// states — a value the test writes has exactly one place where it is admitted, and a throwing
+    /// read stays there only with its single reader — so an effect the test would have to run has no
+    /// place there and the latch is declined.
+    fn latch_test_suffix_is_effect_free(&self, block: &CanonicalBlockId) -> bool {
+        let Some((test_bci, first_condition)) = self.first_latch_test_suffix(block) else {
             return false;
         };
         let Some(names) = self.ssa.block(block) else {
             return false;
         };
-        // The condition's own values are the *unfiltered* set the branch reads through the block's
-        // producers; the per-instruction rule is the same one `test_is_pure` states, so a value the
-        // test writes has one place where it is admitted (`recover-postfix-condition-positions`
-        // admits the array read and the `iload; iinc` pair here too).
         let condition_bcis = self.condition_value_bcis(block, test_bci, names);
         let reads_per_value = block_reads_per_value(names);
-        if names.instructions()[first_condition..]
+        // Everything before the condition's first value is the body's own lead: the block is the
+        // loop's body written once, and the build writes those instructions as the statements they
+        // are (`recover-postfix-condition-positions`: `last = xs[i];` shares the block with the
+        // `xs[i++] != 0` the do-while's condition starts at).
+        names.instructions()[first_condition..]
             .iter()
-            .any(|instruction| {
-                instruction.bci() != test_bci
-                    && !self.test_expression_instruction(
+            .all(|instruction| {
+                instruction.bci() == test_bci
+                    || self.test_expression_instruction(
                         block,
                         test_bci,
                         instruction,
@@ -23685,14 +26441,6 @@ impl<'a> Walker<'a> {
                         true,
                     )
             })
-        {
-            return false;
-        }
-        // Everything before the condition's first value is the body's own lead: the block is the
-        // loop's body written once, and the build writes those instructions as the statements they
-        // are (`recover-postfix-condition-positions`: `last = xs[i];` shares the block with the
-        // `xs[i++] != 0` the do-while's condition starts at).
-        true
     }
 
     /// The `do … while` shape: one latch, whose own branch tests and jumps back to the header.
@@ -23702,10 +26450,13 @@ impl<'a> Walker<'a> {
         header_node: usize,
         blocks: &BTreeSet<usize>,
         frame: &Frame,
-        allow_header_entry: bool,
-        prechecked_prefix_edges: &BTreeSet<(usize, usize, usize)>,
-        precomputed_terminal_returns: Option<BTreeSet<usize>>,
+        options: LatchLoopOptions<'_>,
     ) -> Result<Option<Run>, StopReason> {
+        let LatchLoopOptions {
+            allow_header_entry,
+            prechecked_prefix_edges,
+            precomputed_terminal_returns,
+        } = options;
         let latches = self
             .view
             .loop_entered_at(header_node)
@@ -23782,15 +26533,14 @@ impl<'a> Walker<'a> {
                 {
                     continue;
                 }
-                let terminal_return = self.loop_terminal_return_edge_candidate(
-                    header_node,
-                    successor,
-                    exact_exit_node,
-                    header_node,
-                    latch_node,
-                    blocks,
-                    frame,
-                );
+                let edge = PostTestExitEdge {
+                    source: header_node,
+                    prefix: successor,
+                    exit: exact_exit_node,
+                    header: header_node,
+                    latch: latch_node,
+                };
+                let terminal_return = self.loop_terminal_return_edge_candidate(edge, blocks, frame);
                 if terminal_return {
                     if !terminal_returns_checked {
                         terminal_returns = self.loop_terminal_returns(blocks, exit_node, frame)?;
@@ -23802,15 +26552,7 @@ impl<'a> Walker<'a> {
                     certified_prefix_edges.insert((header_node, successor));
                     continue;
                 }
-                if !self.post_test_break_prefix_proved(
-                    header_node,
-                    successor,
-                    exact_exit_node,
-                    header_node,
-                    latch_node,
-                    blocks,
-                    frame,
-                )? {
+                if !self.post_test_break_prefix_proved(edge, blocks, frame)? {
                     return Ok(None);
                 }
                 certified_prefix_edges.insert((header_node, successor));
@@ -23864,22 +26606,14 @@ impl<'a> Walker<'a> {
                 return Ok(Some(gap(Vec::new(), vec![header.clone()], reason, None)));
             }
         }
-        let latch_body_prefix = if let Err(reason) = self.test_is_pure(&latch, test_bci, false) {
-            let Some((_, first_condition, condition_bcis)) = self.first_latch_test_suffix(&latch)
-            else {
-                return Ok(Some(gap(Vec::new(), vec![header.clone()], reason, None)));
-            };
-            let Some(names) = self.ssa.block(&latch) else {
-                return Ok(Some(gap(Vec::new(), vec![header.clone()], reason, None)));
-            };
-            if first_condition == 0
-                || names.instructions()[first_condition..]
-                    .iter()
-                    .any(|instruction| {
-                        instruction.bci() != test_bci
-                            && !condition_bcis.contains(&instruction.bci())
-                    })
-            {
+        // A split latch — the body's last statements and the test sharing one block — holds more
+        // than a pure test block, so it is admitted by the same per-instruction rule the test
+        // itself states: the latch's test suffix must hold nothing but the values the branch
+        // writes (`recover-postfix-condition-positions` admits the array read here exactly as the
+        // header test does), and the block before the condition's first value is written as the
+        // body's own statements.
+        let latch_body_prefix = if let Err(reason) = self.test_is_pure(&latch, test_bci, true) {
+            if !self.latch_test_suffix_is_effect_free(&latch) {
                 return Ok(Some(gap(Vec::new(), vec![header.clone()], reason, None)));
             }
             true
@@ -23905,15 +26639,14 @@ impl<'a> Walker<'a> {
                 {
                     continue;
                 }
-                let terminal_return = self.loop_terminal_return_edge_candidate(
-                    *source,
-                    successor,
-                    exact_exit_node,
-                    header_node,
-                    latch_node,
-                    blocks,
-                    frame,
-                );
+                let edge = PostTestExitEdge {
+                    source: *source,
+                    prefix: successor,
+                    exit: exact_exit_node,
+                    header: header_node,
+                    latch: latch_node,
+                };
+                let terminal_return = self.loop_terminal_return_edge_candidate(edge, blocks, frame);
                 if terminal_return {
                     if !terminal_returns_checked {
                         terminal_returns = self.loop_terminal_returns(blocks, exit_node, frame)?;
@@ -23922,15 +26655,7 @@ impl<'a> Walker<'a> {
                     if !terminal_returns.contains(&successor) {
                         return Ok(None);
                     }
-                } else if !self.post_test_break_prefix_proved(
-                    *source,
-                    successor,
-                    exact_exit_node,
-                    header_node,
-                    latch_node,
-                    blocks,
-                    frame,
-                )? {
+                } else if !self.post_test_break_prefix_proved(edge, blocks, frame)? {
                     return Ok(None);
                 }
                 certified_prefix_nodes.insert(successor);
@@ -23978,18 +26703,18 @@ impl<'a> Walker<'a> {
         } else {
             None
         };
-        let mut body_frame = frame.loop_body(
+        let mut body_frame = frame.loop_body(LoopBodyFrameSpec {
             blocks,
-            latch_node,
-            header_node,
-            latch_node,
-            exit_node,
-            exit_node,
-            exits.clone(),
-            &transfer_sources,
-            &terminal_returns,
-            &terminal_bodies,
-        );
+            boundary: latch_node,
+            header: header_node,
+            continue_target: latch_node,
+            exit: exit_node,
+            break_target: exit_node,
+            exits: exits.clone(),
+            transfer_sources: &transfer_sources,
+            terminal_returns: &terminal_returns,
+            terminal_bodies: &terminal_bodies,
+        });
         self.include_fragmented_catch_scope(&mut body_frame, header_node);
         body_frame.allow_own_loop_entry = allow_header_entry;
         let (mut body, _) = match self.loop_body_sequence(header, &body_frame, blocks) {
@@ -24122,7 +26847,7 @@ impl<'a> Walker<'a> {
             poll(self.budget, Some(edge.from().bci()))?;
             outgoing.push((edge.kind(), edge.to().clone()));
         }
-        if !exact_normal_predecessors(&incoming, &[source_id.clone()])
+        if !exact_normal_predecessors(&incoming, std::slice::from_ref(source_id))
             || outgoing != [(CanonicalEdgeKind::Normal, exit.clone())]
         {
             return Ok(false);
@@ -24139,14 +26864,17 @@ impl<'a> Walker<'a> {
     /// The existing `loop_exit_bridge` remains the preferred proof for an effect-free goto.
     fn post_test_break_prefix_proved(
         &mut self,
-        source: usize,
-        prefix: usize,
-        exit: usize,
-        header: usize,
-        latch: usize,
+        edge: PostTestExitEdge,
         blocks: &BTreeSet<usize>,
         parent: &Frame,
     ) -> Result<bool, StopReason> {
+        let PostTestExitEdge {
+            source,
+            prefix,
+            exit,
+            header,
+            latch,
+        } = edge;
         if !blocks.contains(&source)
             || !blocks.contains(&header)
             || !blocks.contains(&latch)
@@ -24425,7 +27153,7 @@ impl<'a> Walker<'a> {
             .incoming(bridge_id)
             .map(|edge| (edge.kind(), edge.from().clone()))
             .collect();
-        if !exact_normal_predecessors(&incoming, &[source_id.clone()]) {
+        if !exact_normal_predecessors(&incoming, std::slice::from_ref(source_id)) {
             return None;
         }
         // It is one `goto`/`jsr` and nothing else, and it takes no leaving edge of its own.
@@ -25102,8 +27830,17 @@ impl<'a> Walker<'a> {
             if *entry == exit {
                 continue;
             }
-            let Some(owners) =
-                self.loop_break_body_route(header, branch, *entry, *stay, exit, blocks, frame)?
+            let Some(owners) = self.loop_break_body_route(
+                LoopBreakRoute {
+                    header,
+                    branch,
+                    entry: *entry,
+                    stay: *stay,
+                    exit,
+                },
+                blocks,
+                frame,
+            )?
             else {
                 continue;
             };
@@ -25188,14 +27925,17 @@ impl<'a> Walker<'a> {
     /// every path must end at the exact loop break target.
     fn loop_break_body_route(
         &mut self,
-        header: usize,
-        branch: usize,
-        entry: usize,
-        stay: usize,
-        exit: usize,
+        route: LoopBreakRoute,
         blocks: &BTreeSet<usize>,
         frame: &Frame,
     ) -> Result<Option<BTreeSet<usize>>, StopReason> {
+        let LoopBreakRoute {
+            header,
+            branch,
+            entry,
+            stay,
+            exit,
+        } = route;
         poll(
             self.budget,
             self.view.id_of(branch).map(CanonicalBlockId::bci),
@@ -26025,6 +28765,99 @@ impl<'a> Walker<'a> {
         }))
     }
 
+    /// Terminal `athrow` leaves reachable solely from branches inside a protected loop whose
+    /// exception edges are fully accounted for by the enclosing `finally` or named `catch` rows.
+    /// Like `loop_terminal_returns`, an `athrow` leaf has no normal back edge to the header, so
+    /// natural-loop discovery excludes it even though it belongs lexically to the loop body.
+    fn loop_accounted_throw_leaves(
+        &mut self,
+        blocks: &BTreeSet<usize>,
+        normal_exit: Option<usize>,
+        frame: &Frame,
+    ) -> Result<BTreeSet<usize>, StopReason> {
+        if frame.own_finally.is_none()
+            && frame.named_catch_rows.is_none()
+            && frame.own_try.is_none()
+        {
+            return Ok(BTreeSet::new());
+        }
+        let mut leaves = BTreeSet::new();
+        for &source in blocks {
+            let Some(source_id) = self.view.id_of(source) else {
+                continue;
+            };
+            poll(self.budget, Some(source_id.bci()))?;
+            charge(
+                self.budget,
+                CountedBudgetDimension::AnalysisSteps,
+                1,
+                Some(source_id.bci()),
+            )?;
+            let successors = self.view.successors(source);
+            let Some(operation) = self
+                .terminal_bci(source_id)
+                .and_then(|bci| self.operations.get(bci))
+            else {
+                continue;
+            };
+            if !((successors.len() == 2 && operation.comparison().is_some())
+                || (successors.len() >= 2 && operation.switch().is_some()))
+            {
+                continue;
+            }
+            for candidate in successors {
+                if blocks.contains(&candidate)
+                    || Some(candidate) == normal_exit
+                    || frame
+                        .scope
+                        .as_ref()
+                        .is_some_and(|scope| !scope.contains(&candidate))
+                    || frame
+                        .finally_transfers
+                        .as_ref()
+                        .is_some_and(|map| map.stubs.get(&candidate).is_some_and(|s| s.standalone))
+                    || !self.view.successors(candidate).is_empty()
+                {
+                    continue;
+                }
+                let preds = self.view.predecessors(candidate);
+                if preds.is_empty() || preds.iter().any(|pred| !blocks.contains(pred)) {
+                    continue;
+                }
+                let Some(id) = self.view.id_of(candidate).cloned() else {
+                    continue;
+                };
+                if !self.ssa.block(&id).is_some_and(|block| {
+                    block.instructions().last().is_some_and(|last| {
+                        matches!(
+                            self.operations.get(last.bci()),
+                            Some(Operation::Throw | Operation::Return)
+                        )
+                    })
+                }) {
+                    continue;
+                }
+                let edges_accounted = self
+                    .outgoing(&id)
+                    .iter()
+                    .all(|edge| matches!(edge.kind(), CanonicalEdgeKind::Exception { .. }))
+                    && (frame
+                        .own_finally
+                        .as_deref()
+                        .is_some_and(|rows| self.finally_edges_accounted(&id, rows))
+                        || (frame.named_catch_rows.is_some()
+                            && self.named_catch_edges_accounted(&id, frame)?)
+                        || (frame.own_try.is_some()
+                            && frame.named_catch_rows.is_none()
+                            && self.edges_accounted_by_catches(&id, frame)));
+                if edges_accounted {
+                    leaves.insert(candidate);
+                }
+            }
+        }
+        Ok(leaves)
+    }
+
     /// Exact normal-flow predecessors that consist of a single edge to an enclosing loop target.
     fn loop_transfer_sources(&self, targets: &BTreeSet<usize>) -> BTreeSet<usize> {
         (0..self.view.len())
@@ -26111,7 +28944,7 @@ impl<'a> Walker<'a> {
                     .map(|edge| (edge.kind(), edge.from().clone()))
                     .collect();
                 let outgoing: Vec<_> = self.outgoing(id).iter().map(|edge| edge.kind()).collect();
-                if !exact_normal_predecessors(&incoming, &[source_id.clone()])
+                if !exact_normal_predecessors(&incoming, std::slice::from_ref(source_id))
                     || !outgoing.is_empty()
                 {
                     continue;
@@ -26961,15 +29794,15 @@ impl<'a> Walker<'a> {
         });
         let fall_throughs = match candidate_fallthroughs {
             Some(proof) => Some(proof),
-            None => self.switch_fallthroughs(
-                &groups,
-                &targets,
-                join_node,
+            None => self.switch_fallthroughs(&SwitchFallthroughSpec {
+                groups: &groups,
+                targets: &targets,
+                join: join_node,
                 join_bci,
-                node,
-                branch.bci(),
+                dispatch_node: node,
+                switch_bci: branch.bci(),
                 candidate_join,
-            )?,
+            })?,
         };
         let mut ordered_groups = groups.clone();
         let case_entries: BTreeSet<usize> = targets.values().copied().collect();
@@ -27574,7 +30407,7 @@ impl<'a> Walker<'a> {
         default: u32,
         frame: &Frame,
         at: u32,
-    ) -> Result<(Option<usize>, Option<BTreeMap<u32, u32>>), StopReason> {
+    ) -> Result<SwitchJoinOutcome, StopReason> {
         if let Some(join) = self.switch_forward_join_linear(branch, successors, frame, at)? {
             return Ok((Some(join), None));
         }
@@ -27740,15 +30573,15 @@ impl<'a> Walker<'a> {
                 continue;
             }
             if let Some(Some(fallthroughs)) = self
-                .switch_fallthroughs(
-                    &groups,
-                    &candidate_targets,
-                    Some(candidate),
-                    Some(candidate_bci),
-                    branch,
-                    at,
-                    true,
-                )?
+                .switch_fallthroughs(&SwitchFallthroughSpec {
+                    groups: &groups,
+                    targets: &candidate_targets,
+                    join: Some(candidate),
+                    join_bci: Some(candidate_bci),
+                    dispatch_node: branch,
+                    switch_bci: at,
+                    candidate_join: true,
+                })?
                 .map(|fallthroughs| fallthroughs.is_empty().then_some(fallthroughs))
             {
                 join_candidates.push((candidate, fallthroughs));
@@ -27925,13 +30758,7 @@ impl<'a> Walker<'a> {
     /// `Some(empty)` is a complete proof that no case entry flows into another case entry.
     fn switch_fallthroughs(
         &mut self,
-        groups: &[(Vec<i64>, bool, u32)],
-        targets: &BTreeMap<u32, usize>,
-        join: Option<usize>,
-        join_bci: Option<u32>,
-        dispatch_node: usize,
-        switch_bci: u32,
-        candidate_join: bool,
+        spec: &SwitchFallthroughSpec<'_>,
     ) -> Result<Option<BTreeMap<u32, u32>>, StopReason> {
         let edges = self
             .canonical
@@ -27943,13 +30770,7 @@ impl<'a> Walker<'a> {
             self.view,
             self.ssa,
             self.operations,
-            groups,
-            targets,
-            join,
-            join_bci,
-            dispatch_node,
-            switch_bci,
-            candidate_join,
+            spec,
             self.budget,
         )
     }
@@ -27964,13 +30785,7 @@ fn prove_switch_fallthroughs<'edge, E>(
     view: &NormalFlowView,
     ssa: &SsaTable,
     operations: &Operations,
-    groups: &[(Vec<i64>, bool, u32)],
-    targets: &BTreeMap<u32, usize>,
-    join: Option<usize>,
-    join_bci: Option<u32>,
-    dispatch_node: usize,
-    switch_bci: u32,
-    candidate_join: bool,
+    spec: &SwitchFallthroughSpec<'_>,
     budget: &mut Budget,
 ) -> Result<Option<BTreeMap<u32, u32>>, StopReason>
 where
@@ -27982,6 +30797,15 @@ where
         ),
     >,
 {
+    let SwitchFallthroughSpec {
+        groups,
+        targets,
+        join,
+        join_bci,
+        dispatch_node,
+        switch_bci,
+        candidate_join,
+    } = *spec;
     let entries: BTreeMap<usize, u32> = targets.iter().map(|(bci, node)| (*node, *bci)).collect();
     if entries.len() != targets.len()
         || groups
@@ -29034,42 +31858,44 @@ mod tests {
         }
 
         with_real_conditional_switch(
-            CLASS,
-            "test",
-            "(IZZ)Ljava/lang/String;",
-            11,
-            175,
-            &[
-                0, 8, 36, 63, 67, 71, 96, 121, 125, 150, 153, 175, 197, 201, 205, 227,
-            ],
-            &[
-                (0, 8),
-                (0, 197),
-                (8, 36),
-                (8, 121),
-                (8, 150),
-                (8, 153),
-                (36, 63),
-                (36, 121),
-                (63, 67),
-                (63, 121),
-                (67, 71),
-                (67, 96),
-                (71, 175),
-                (96, 175),
-                (121, 125),
-                (121, 175),
-                (125, 175),
-                (150, 175),
-                (153, 175),
-                (175, 197),
-                (197, 201),
-                (197, 227),
-                (201, 205),
-                (201, 227),
-                (205, 227),
-            ],
-            &[36, 121, 150, 153],
+            ConditionalSwitchFixture {
+                class: CLASS,
+                method_name: "test",
+                method_descriptor: "(IZZ)Ljava/lang/String;",
+                switch_bci: 11,
+                join_bci: 175,
+                expected_blocks: &[
+                    0, 8, 36, 63, 67, 71, 96, 121, 125, 150, 153, 175, 197, 201, 205, 227,
+                ],
+                expected_edges: &[
+                    (0, 8),
+                    (0, 197),
+                    (8, 36),
+                    (8, 121),
+                    (8, 150),
+                    (8, 153),
+                    (36, 63),
+                    (36, 121),
+                    (63, 67),
+                    (63, 121),
+                    (67, 71),
+                    (67, 96),
+                    (71, 175),
+                    (96, 175),
+                    (121, 125),
+                    (121, 175),
+                    (125, 175),
+                    (150, 175),
+                    (153, 175),
+                    (175, 197),
+                    (197, 201),
+                    (197, 227),
+                    (201, 205),
+                    (201, 227),
+                    (205, 227),
+                ],
+                expected_case_targets: &[36, 121, 150, 153],
+            },
             |input| {
                 let canonical = input.canonical;
                 let ssa = input.ssa;
@@ -29091,17 +31917,20 @@ mod tests {
                 )
                 .expect("string concat planning succeeds");
                 let recovered = recover(
-                    canonical,
-                    view,
-                    ssa,
-                    operations,
-                    pool,
-                    &chains,
-                    &crate::init::Sites::empty(),
-                    code,
-                    Some(false),
-                    false,
-                    &crate::pass::JAVA_8,
+                    RegionRecoveryInput {
+                        canonical,
+                        view,
+                        ssa,
+                        operations,
+                        pool,
+                        chains: &chains,
+                        sites: &crate::init::Sites::empty(),
+                        code,
+                        method_synchronized: Some(false),
+                        return_is_boolean: false,
+                        profile: &crate::pass::JAVA_8,
+                        guarded_type_switch: None,
+                    },
                     &mut budget,
                 )
                 .expect("FT2 region recovery completes");
@@ -29564,42 +32393,44 @@ mod tests {
             "../../../tests/fixtures/recovered-inputs/evidence/java-syntax-2026-10-11/cf12-upstream-remaining-root-v1/full-replay-root-v1/TestSwitchWithFallThroughCase2.test/original/classes/jadx/tests/integration/switches/TestSwitchWithFallThroughCase2$TestCls.class"
         );
         with_real_conditional_switch(
-            CLASS,
-            "test",
-            "(IZZ)Ljava/lang/String;",
-            11,
-            175,
-            &[
-                0, 8, 36, 63, 67, 71, 96, 121, 125, 150, 153, 175, 197, 201, 205, 227,
-            ],
-            &[
-                (0, 8),
-                (0, 197),
-                (8, 36),
-                (8, 121),
-                (8, 150),
-                (8, 153),
-                (36, 63),
-                (36, 121),
-                (63, 67),
-                (63, 121),
-                (67, 71),
-                (67, 96),
-                (71, 175),
-                (96, 175),
-                (121, 125),
-                (121, 175),
-                (125, 175),
-                (150, 175),
-                (153, 175),
-                (175, 197),
-                (197, 201),
-                (197, 227),
-                (201, 205),
-                (201, 227),
-                (205, 227),
-            ],
-            &[36, 121, 150, 153],
+            ConditionalSwitchFixture {
+                class: CLASS,
+                method_name: "test",
+                method_descriptor: "(IZZ)Ljava/lang/String;",
+                switch_bci: 11,
+                join_bci: 175,
+                expected_blocks: &[
+                    0, 8, 36, 63, 67, 71, 96, 121, 125, 150, 153, 175, 197, 201, 205, 227,
+                ],
+                expected_edges: &[
+                    (0, 8),
+                    (0, 197),
+                    (8, 36),
+                    (8, 121),
+                    (8, 150),
+                    (8, 153),
+                    (36, 63),
+                    (36, 121),
+                    (63, 67),
+                    (63, 121),
+                    (67, 71),
+                    (67, 96),
+                    (71, 175),
+                    (96, 175),
+                    (121, 125),
+                    (121, 175),
+                    (125, 175),
+                    (150, 175),
+                    (153, 175),
+                    (175, 197),
+                    (197, 201),
+                    (197, 227),
+                    (201, 205),
+                    (201, 227),
+                    (205, 227),
+                ],
+                expected_case_targets: &[36, 121, 150, 153],
+            },
             |input| {
                 let canonical = input.canonical;
                 let ssa = input.ssa;
@@ -30098,17 +32929,20 @@ mod tests {
         let view = crate::normal_flow::NormalFlowView::build(canonical, &mut budget)
             .expect("normal-flow view from that canonical CFG");
         let recovered = recover(
-            canonical,
-            &view,
-            ssa,
-            &operations,
-            ir.constant_pool(),
-            &chains,
-            &crate::init::Sites::empty(),
-            code,
-            Some(false),
-            false,
-            &crate::pass::JAVA_8,
+            RegionRecoveryInput {
+                canonical,
+                view: &view,
+                ssa,
+                operations: &operations,
+                pool: ir.constant_pool(),
+                chains: &chains,
+                sites: &crate::init::Sites::empty(),
+                code,
+                method_synchronized: Some(false),
+                return_is_boolean: false,
+                profile: &crate::pass::JAVA_8,
+                guarded_type_switch: None,
+            },
             &mut budget,
         )
         .expect("the real method region walk completes");
@@ -30689,7 +33523,7 @@ mod tests {
             runtime_transformation: RuntimeUncertainty::None,
         };
         let analysis = analyze_method_ir(
-            &[snapshot.clone()],
+            std::slice::from_ref(&snapshot),
             &MethodAnalysisRequest {
                 environment: ResolutionEnvironment {
                     runtime: RuntimeView {
@@ -30802,13 +33636,15 @@ mod tests {
                 &view,
                 ssa,
                 &operations,
-                &groups,
-                &targets,
-                Some(join_node),
-                join_bci,
-                dispatch_node,
-                switch_bci,
-                false,
+                &SwitchFallthroughSpec {
+                    groups: &groups,
+                    targets: &targets,
+                    join: Some(join_node),
+                    join_bci,
+                    dispatch_node,
+                    switch_bci,
+                    candidate_join: false,
+                },
                 &mut proof_budget,
             )
         };
@@ -30945,13 +33781,15 @@ mod tests {
                 self.view,
                 self.ssa,
                 operations,
-                &self.groups,
-                &self.targets,
-                Some(self.join_node),
-                Some(self.join_bci),
-                self.dispatch_node,
-                self.switch_bci,
-                candidate_join,
+                &SwitchFallthroughSpec {
+                    groups: &self.groups,
+                    targets: &self.targets,
+                    join: Some(self.join_node),
+                    join_bci: Some(self.join_bci),
+                    dispatch_node: self.dispatch_node,
+                    switch_bci: self.switch_bci,
+                    candidate_join,
+                },
                 proof_budget,
             )
         }
@@ -30990,17 +33828,31 @@ mod tests {
         }
     }
 
-    fn with_real_conditional_switch<R>(
-        class: &[u8],
-        method_name: &str,
-        method_descriptor: &str,
+    struct ConditionalSwitchFixture<'a> {
+        class: &'a [u8],
+        method_name: &'a str,
+        method_descriptor: &'a str,
         switch_bci: u32,
         join_bci: u32,
-        expected_blocks: &[u32],
-        expected_edges: &[(u32, u32)],
-        expected_case_targets: &[u32],
+        expected_blocks: &'a [u32],
+        expected_edges: &'a [(u32, u32)],
+        expected_case_targets: &'a [u32],
+    }
+
+    fn with_real_conditional_switch<R>(
+        fixture: ConditionalSwitchFixture<'_>,
         f: impl FnOnce(&RealSwitchInputs<'_>) -> R,
     ) -> R {
+        let ConditionalSwitchFixture {
+            class,
+            method_name,
+            method_descriptor,
+            switch_bci,
+            join_bci,
+            expected_blocks,
+            expected_edges,
+            expected_case_targets,
+        } = fixture;
         use jarde_jvm::engine::analyze_method_ir;
         use jarde_jvm::environment::ResolutionEnvironment;
         use jarde_jvm::ir::{AnalysisStage, MethodAnalysisRequest};
@@ -31066,7 +33918,7 @@ mod tests {
             descriptor: JvmBytes(method_descriptor.as_bytes().to_vec()),
         };
         let analysis = analyze_method_ir(
-            &[snapshot.clone()],
+            std::slice::from_ref(&snapshot),
             &MethodAnalysisRequest {
                 environment: ResolutionEnvironment {
                     runtime: RuntimeView {
@@ -31237,25 +34089,27 @@ mod tests {
             "49795c66605066655f48ac37b862ccd132e43b74d290653afd51762ab1a409b7"
         );
         with_real_conditional_switch(
-            CLASS,
-            "innerSwitchBreak",
-            "(II)Ljava/lang/String;",
-            9,
-            80,
-            &[0, 36, 56, 66, 73, 80, 90, 97],
-            &[
-                (0, 36),
-                (0, 80),
-                (0, 90),
-                (36, 56),
-                (36, 66),
-                (56, 73),
-                (66, 73),
-                (73, 80),
-                (80, 97),
-                (90, 97),
-            ],
-            &[36, 90],
+            ConditionalSwitchFixture {
+                class: CLASS,
+                method_name: "innerSwitchBreak",
+                method_descriptor: "(II)Ljava/lang/String;",
+                switch_bci: 9,
+                join_bci: 80,
+                expected_blocks: &[0, 36, 56, 66, 73, 80, 90, 97],
+                expected_edges: &[
+                    (0, 36),
+                    (0, 80),
+                    (0, 90),
+                    (36, 56),
+                    (36, 66),
+                    (56, 73),
+                    (66, 73),
+                    (73, 80),
+                    (80, 97),
+                    (90, 97),
+                ],
+                expected_case_targets: &[36, 90],
+            },
             |input| {
                 assert_eq!(input.last_ssa_instruction_bci(36), Some(37));
                 assert!(matches!(
@@ -31282,46 +34136,49 @@ mod tests {
             "3ec50697523d585c5a23797922f0289334f6e76e9e83f92596d46fdce4cf0b44"
         );
         with_real_conditional_switch(
-            CLASS,
-            "test",
-            "(I)V",
-            5,
-            164,
-            &[
-                0, 48, 56, 63, 71, 78, 98, 111, 118, 124, 131, 136, 137, 153, 164, 171, 176, 181,
-            ],
-            &[
-                (0, 48),
-                (0, 56),
-                (0, 71),
-                (0, 137),
-                (0, 164),
-                (48, 164),
-                (56, 63),
-                (56, 164),
-                (63, 164),
-                (71, 78),
-                (71, 164),
-                (78, 98),
-                (78, 136),
-                (98, 111),
-                (98, 118),
-                (111, 118),
-                (111, 131),
-                (118, 124),
-                (118, 136),
-                (124, 131),
-                (124, 136),
-                (131, 136),
-                (137, 153),
-                (137, 164),
-                (164, 171),
-                (164, 181),
-                (171, 176),
-                (171, 181),
-                (176, 181),
-            ],
-            &[48, 56, 71, 137],
+            ConditionalSwitchFixture {
+                class: CLASS,
+                method_name: "test",
+                method_descriptor: "(I)V",
+                switch_bci: 5,
+                join_bci: 164,
+                expected_blocks: &[
+                    0, 48, 56, 63, 71, 78, 98, 111, 118, 124, 131, 136, 137, 153, 164, 171, 176,
+                    181,
+                ],
+                expected_edges: &[
+                    (0, 48),
+                    (0, 56),
+                    (0, 71),
+                    (0, 137),
+                    (0, 164),
+                    (48, 164),
+                    (56, 63),
+                    (56, 164),
+                    (63, 164),
+                    (71, 78),
+                    (71, 164),
+                    (78, 98),
+                    (78, 136),
+                    (98, 111),
+                    (98, 118),
+                    (111, 118),
+                    (111, 131),
+                    (118, 124),
+                    (118, 136),
+                    (124, 131),
+                    (124, 136),
+                    (131, 136),
+                    (137, 153),
+                    (137, 164),
+                    (164, 171),
+                    (164, 181),
+                    (171, 176),
+                    (171, 181),
+                    (176, 181),
+                ],
+                expected_case_targets: &[48, 56, 71, 137],
+            },
             |input| {
                 use crate::facts::Operation;
 
@@ -31547,13 +34404,15 @@ mod tests {
                         });
                         compound_canonical_edges_proved(
                             rows.iter().copied(),
-                            rows.len(),
-                            root_is_method_entry,
-                            &closure_tests,
-                            &closure_exits,
-                            &proof.join,
-                            &root,
-                            root_branch_bci,
+                            &CompoundEdgeCheck {
+                                edge_count: rows.len(),
+                                root_is_method_entry,
+                                tests: &closure_tests,
+                                exits: &closure_exits,
+                                join: &proof.join,
+                                root: &root,
+                                root_bci: root_branch_bci,
+                            },
                             &Frame::default(),
                             &closure_visited,
                             input.view,
@@ -32123,17 +34982,20 @@ mod tests {
                     ..Limits::default()
                 });
                 let recovered = recover(
-                    input.canonical,
-                    input.view,
-                    input.ssa,
-                    input.operations,
-                    input.pool,
-                    &crate::concat::Plan::empty(),
-                    &crate::init::Sites::empty(),
-                    input.code,
-                    Some(false),
-                    false,
-                    &crate::pass::JAVA_8,
+                    RegionRecoveryInput {
+                        canonical: input.canonical,
+                        view: input.view,
+                        ssa: input.ssa,
+                        operations: input.operations,
+                        pool: input.pool,
+                        chains: &crate::concat::Plan::empty(),
+                        sites: &crate::init::Sites::empty(),
+                        code: input.code,
+                        method_synchronized: Some(false),
+                        return_is_boolean: false,
+                        profile: &crate::pass::JAVA_8,
+                        guarded_type_switch: None,
+                    },
                     &mut recovery_budget,
                 )
                 .expect("the frozen reader method recovers as a complete Region tree");
@@ -32386,7 +35248,7 @@ mod tests {
             runtime_transformation: RuntimeUncertainty::None,
         };
         let analysis = analyze_method_ir(
-            &[snapshot.clone()],
+            std::slice::from_ref(&snapshot),
             &MethodAnalysisRequest {
                 environment: ResolutionEnvironment {
                     runtime: RuntimeView {
@@ -32432,17 +35294,20 @@ mod tests {
         let view = NormalFlowView::build(canonical, &mut budget)
             .expect("normal-flow view projects the exact canonical CFG");
         let recovered = recover(
-            canonical,
-            &view,
-            ssa,
-            &operations,
-            ir.constant_pool(),
-            &chains,
-            &crate::init::Sites::empty(),
-            code,
-            Some(false),
-            false,
-            &crate::pass::JAVA_8,
+            RegionRecoveryInput {
+                canonical,
+                view: &view,
+                ssa,
+                operations: &operations,
+                pool: ir.constant_pool(),
+                chains: &chains,
+                sites: &crate::init::Sites::empty(),
+                code,
+                method_synchronized: Some(false),
+                return_is_boolean: false,
+                profile: &crate::pass::JAVA_8,
+                guarded_type_switch: None,
+            },
             &mut budget,
         )
         .expect("the real two-payload method recovers");
@@ -32554,23 +35419,25 @@ mod tests {
             "d185c867cc368dd8ff7a662b2351b8a18390a6c95e510046fe65d22b39798406"
         );
         with_real_conditional_switch(
-            CLASS,
-            "partialBreak",
-            "(II)Ljava/lang/String;",
-            9,
-            74,
-            &[0, 36, 40, 57, 67, 74],
-            &[
-                (0, 36),
-                (0, 57),
-                (0, 67),
-                (36, 40),
-                (36, 57),
-                (40, 67),
-                (57, 74),
-                (67, 74),
-            ],
-            &[36, 57, 67],
+            ConditionalSwitchFixture {
+                class: CLASS,
+                method_name: "partialBreak",
+                method_descriptor: "(II)Ljava/lang/String;",
+                switch_bci: 9,
+                join_bci: 74,
+                expected_blocks: &[0, 36, 40, 57, 67, 74],
+                expected_edges: &[
+                    (0, 36),
+                    (0, 57),
+                    (0, 67),
+                    (36, 40),
+                    (36, 57),
+                    (40, 67),
+                    (57, 74),
+                    (67, 74),
+                ],
+                expected_case_targets: &[36, 57, 67],
+            },
             |input| {
                 assert_eq!(input.prove(), None);
             },
@@ -32588,23 +35455,25 @@ mod tests {
             "63978aeef832dec2f8a52e34d969576555032b163726ffd75307da433ebdb707"
         );
         with_real_conditional_switch(
-            CLASS,
-            "partialBreak",
-            "(II)Ljava/lang/String;",
-            9,
-            74,
-            &[0, 36, 40, 57, 67, 74],
-            &[
-                (0, 36),
-                (0, 57),
-                (0, 67),
-                (36, 40),
-                (36, 67),
-                (40, 67),
-                (57, 74),
-                (67, 74),
-            ],
-            &[36, 57, 67],
+            ConditionalSwitchFixture {
+                class: CLASS,
+                method_name: "partialBreak",
+                method_descriptor: "(II)Ljava/lang/String;",
+                switch_bci: 9,
+                join_bci: 74,
+                expected_blocks: &[0, 36, 40, 57, 67, 74],
+                expected_edges: &[
+                    (0, 36),
+                    (0, 57),
+                    (0, 67),
+                    (36, 40),
+                    (36, 67),
+                    (40, 67),
+                    (57, 74),
+                    (67, 74),
+                ],
+                expected_case_targets: &[36, 57, 67],
+            },
             |input| {
                 assert_eq!(input.prove(), Some(BTreeMap::from([(36, 67)])));
             },
@@ -32622,28 +35491,30 @@ mod tests {
             "49795c66605066655f48ac37b862ccd132e43b74d290653afd51762ab1a409b7"
         );
         with_real_conditional_switch(
-            CLASS,
-            "innerLoopBreak",
-            "(II)Ljava/lang/String;",
-            9,
-            87,
-            &[0, 36, 38, 43, 54, 57, 63, 70, 80, 87],
-            &[
-                (0, 36),
-                (0, 70),
-                (0, 80),
-                (36, 38),
-                (38, 43),
-                (38, 63),
-                (43, 54),
-                (43, 57),
-                (54, 63),
-                (57, 38),
-                (63, 70),
-                (70, 87),
-                (80, 87),
-            ],
-            &[36, 70, 80],
+            ConditionalSwitchFixture {
+                class: CLASS,
+                method_name: "innerLoopBreak",
+                method_descriptor: "(II)Ljava/lang/String;",
+                switch_bci: 9,
+                join_bci: 87,
+                expected_blocks: &[0, 36, 38, 43, 54, 57, 63, 70, 80, 87],
+                expected_edges: &[
+                    (0, 36),
+                    (0, 70),
+                    (0, 80),
+                    (36, 38),
+                    (38, 43),
+                    (38, 63),
+                    (43, 54),
+                    (43, 57),
+                    (54, 63),
+                    (57, 38),
+                    (63, 70),
+                    (70, 87),
+                    (80, 87),
+                ],
+                expected_case_targets: &[36, 70, 80],
+            },
             |input| {
                 assert!(input.view_has_edge(36, 38));
                 assert!(input.view_has_edge(38, 43));
@@ -32671,14 +35542,16 @@ mod tests {
             "49795c66605066655f48ac37b862ccd132e43b74d290653afd51762ab1a409b7"
         );
         with_real_conditional_switch(
-            CLASS,
-            "terminalCase",
-            "(I)Ljava/lang/String;",
-            9,
-            84,
-            &[0, 36, 48, 67, 77, 84],
-            &[(0, 36), (0, 48), (0, 67), (0, 77), (67, 84), (77, 84)],
-            &[36, 48, 67, 77],
+            ConditionalSwitchFixture {
+                class: CLASS,
+                method_name: "terminalCase",
+                method_descriptor: "(I)Ljava/lang/String;",
+                switch_bci: 9,
+                join_bci: 84,
+                expected_blocks: &[0, 36, 48, 67, 77, 84],
+                expected_edges: &[(0, 36), (0, 48), (0, 67), (0, 77), (67, 84), (77, 84)],
+                expected_case_targets: &[36, 48, 67, 77],
+            },
             |input| {
                 assert_eq!(input.last_ssa_instruction_bci(36), Some(47));
                 assert!(matches!(input.operations.get(47), Some(Operation::Return)));
@@ -32800,7 +35673,7 @@ mod tests {
             runtime_transformation: RuntimeUncertainty::None,
         };
         let analysis = analyze_method_ir(
-            &[snapshot.clone()],
+            std::slice::from_ref(&snapshot),
             &MethodAnalysisRequest {
                 environment: ResolutionEnvironment {
                     runtime: RuntimeView {
@@ -33001,13 +35874,15 @@ mod tests {
                 &view,
                 ssa,
                 &Operations::of(code, ir.constant_pool()),
-                &groups,
-                &targets,
-                None,
-                None,
-                dispatch_node,
-                6,
-                false,
+                &SwitchFallthroughSpec {
+                    groups: &groups,
+                    targets: &targets,
+                    join: None,
+                    join_bci: None,
+                    dispatch_node,
+                    switch_bci: 6,
+                    candidate_join: false,
+                },
                 &mut proof_budget,
             )
             .expect("ample budget completes the private certificate probe"),
@@ -33024,6 +35899,7 @@ mod tests {
             elapsed_millis: u64::MAX,
             ..Limits::default()
         });
+        let empty_targets = BTreeMap::new();
         assert_eq!(
             prove_switch_fallthroughs(
                 canonical
@@ -33033,13 +35909,15 @@ mod tests {
                 &view,
                 ssa,
                 &operation_facts,
-                &candidate_groups,
-                &BTreeMap::new(),
-                Some(candidate_join),
-                Some(7),
-                dispatch_node,
-                6,
-                true,
+                &SwitchFallthroughSpec {
+                    groups: &candidate_groups,
+                    targets: &empty_targets,
+                    join: Some(candidate_join),
+                    join_bci: Some(7),
+                    dispatch_node,
+                    switch_bci: 6,
+                    candidate_join: true,
+                },
                 &mut candidate_budget,
             )
             .expect("ample candidate proof completes"),
@@ -33162,7 +36040,7 @@ mod tests {
                 runtime_transformation: RuntimeUncertainty::None,
             };
             let analysis = analyze_method_ir(
-                &[snapshot.clone()],
+                std::slice::from_ref(&snapshot),
                 &MethodAnalysisRequest {
                     environment: ResolutionEnvironment {
                         runtime: RuntimeView {
@@ -33475,7 +36353,7 @@ mod tests {
             runtime_transformation: RuntimeUncertainty::None,
         };
         let analysis = analyze_method_ir(
-            &[snapshot.clone()],
+            std::slice::from_ref(&snapshot),
             &MethodAnalysisRequest {
                 environment: ResolutionEnvironment {
                     runtime: RuntimeView {
@@ -33782,7 +36660,7 @@ mod tests {
             runtime_transformation: RuntimeUncertainty::None,
         };
         let analysis = analyze_method_ir(
-            &[snapshot.clone()],
+            std::slice::from_ref(&snapshot),
             &MethodAnalysisRequest {
                 environment: ResolutionEnvironment {
                     runtime: RuntimeView {
@@ -34269,7 +37147,7 @@ mod tests {
                 runtime_transformation: RuntimeUncertainty::None,
             };
             let analysis = analyze_method_ir(
-                &[snapshot.clone()],
+                std::slice::from_ref(&snapshot),
                 &MethodAnalysisRequest {
                     environment: ResolutionEnvironment {
                         runtime: RuntimeView {
@@ -34570,7 +37448,6 @@ mod tests {
         use jarde_jvm::ir::{AnalysisStage, MethodAnalysisRequest};
         use jarde_reader::artifact::{ArtifactInput, ArtifactSnapshot};
         use jarde_reader::budget::{CancellationToken, Limits};
-        use jarde_reader::classfile::MethodCodeFacts;
         use jarde_reader::model::{
             ClassBytesId, Digest, JvmBytes, PhysicalClassLocation, PhysicalDefinitionId,
             PhysicalMethodId, PhysicalVariant,
@@ -34648,7 +37525,7 @@ mod tests {
                 runtime_transformation: RuntimeUncertainty::None,
             };
             let analysis = analyze_method_ir(
-                &[snapshot.clone()],
+                std::slice::from_ref(&snapshot),
                 &MethodAnalysisRequest {
                     environment: ResolutionEnvironment {
                         runtime: RuntimeView {
@@ -34694,11 +37571,13 @@ mod tests {
                      budget: &mut Budget| {
             let irreducible = view.irreducible_blocks(&BTreeSet::new());
             proved_entry_split_loop(
-                canonical,
-                view,
-                ssa,
-                operations,
-                code,
+                RegionIr {
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    code,
+                },
                 Some(false),
                 &irreducible,
                 budget,
@@ -34888,7 +37767,7 @@ mod tests {
                 runtime_transformation: RuntimeUncertainty::None,
             };
             let analysis = analyze_method_ir(
-                &[snapshot.clone()],
+                std::slice::from_ref(&snapshot),
                 &MethodAnalysisRequest {
                     environment: ResolutionEnvironment {
                         runtime: RuntimeView {
@@ -34928,16 +37807,19 @@ mod tests {
         }
 
         fn make_walker<'a>(
-            canonical: &'a CanonicalCfg,
-            view: &'a NormalFlowView,
-            ssa: &'a SsaTable,
-            operations: &'a Operations,
+            ir: RegionIr<'a>,
             pool: &'a [CpEntryFacts],
             chains: &'a crate::concat::Plan,
             sites: &'a crate::init::Sites,
-            code: &'a MethodCodeFacts,
             budget: &'a mut Budget,
         ) -> Walker<'a> {
+            let RegionIr {
+                canonical,
+                view,
+                ssa,
+                operations,
+                code,
+            } = ir;
             Walker {
                 canonical,
                 edge_index: CanonicalEdgeIndex::from_canonical(canonical),
@@ -35049,7 +37931,7 @@ mod tests {
                 runtime_transformation: RuntimeUncertainty::None,
             };
             let analysis = analyze_method_ir(
-                &[snapshot.clone()],
+                std::slice::from_ref(&snapshot),
                 &MethodAnalysisRequest {
                     environment: ResolutionEnvironment {
                         runtime: RuntimeView {
@@ -35115,26 +37997,25 @@ mod tests {
             let chains = crate::concat::Plan::empty();
             let sites = crate::init::Sites::empty();
 
-            let mut ample = Budget::new(limits(1 << 20));
-            let mut walker = make_walker(
+            let ir = RegionIr {
                 canonical,
-                &view,
+                view: &view,
                 ssa,
-                &operations,
-                pool,
-                &chains,
-                &sites,
+                operations: &operations,
                 code,
-                &mut ample,
-            );
+            };
+            let mut ample = Budget::new(limits(1 << 20));
+            let mut walker = make_walker(ir, pool, &chains, &sites, &mut ample);
             assert!(
                 walker
                     .post_test_break_prefix_proved(
-                        header_node,
-                        prefix_node,
-                        exit_node,
-                        header_node,
-                        latch_node,
+                        PostTestExitEdge {
+                            source: header_node,
+                            prefix: prefix_node,
+                            exit: exit_node,
+                            header: header_node,
+                            latch: latch_node,
+                        },
                         &blocks,
                         &Frame::default()
                     )
@@ -35143,25 +38024,17 @@ mod tests {
             assert!(ample.usage().analysis_steps > 0, "proof scans are charged");
 
             let mut wrong_owner_budget = Budget::new(limits(1 << 20));
-            let mut wrong_owner = make_walker(
-                canonical,
-                &view,
-                ssa,
-                &operations,
-                pool,
-                &chains,
-                &sites,
-                code,
-                &mut wrong_owner_budget,
-            );
+            let mut wrong_owner = make_walker(ir, pool, &chains, &sites, &mut wrong_owner_budget);
             assert!(
                 !wrong_owner
                     .post_test_break_prefix_proved(
-                        latch_node,
-                        prefix_node,
-                        exit_node,
-                        header_node,
-                        latch_node,
+                        PostTestExitEdge {
+                            source: latch_node,
+                            prefix: prefix_node,
+                            exit: exit_node,
+                            header: header_node,
+                            latch: latch_node,
+                        },
                         &blocks,
                         &Frame::default()
                     )
@@ -35174,25 +38047,17 @@ mod tests {
             );
 
             let mut wrong_exit_budget = Budget::new(limits(1 << 20));
-            let mut wrong_exit = make_walker(
-                canonical,
-                &view,
-                ssa,
-                &operations,
-                pool,
-                &chains,
-                &sites,
-                code,
-                &mut wrong_exit_budget,
-            );
+            let mut wrong_exit = make_walker(ir, pool, &chains, &sites, &mut wrong_exit_budget);
             assert!(
                 !wrong_exit
                     .post_test_break_prefix_proved(
-                        header_node,
-                        prefix_node,
-                        header_node,
-                        header_node,
-                        latch_node,
+                        PostTestExitEdge {
+                            source: header_node,
+                            prefix: prefix_node,
+                            exit: header_node,
+                            header: header_node,
+                            latch: latch_node,
+                        },
                         &blocks,
                         &Frame::default()
                     )
@@ -35205,17 +38070,7 @@ mod tests {
             );
 
             let mut parent_stop_budget = Budget::new(limits(1 << 20));
-            let mut parent_stop = make_walker(
-                canonical,
-                &view,
-                ssa,
-                &operations,
-                pool,
-                &chains,
-                &sites,
-                code,
-                &mut parent_stop_budget,
-            );
+            let mut parent_stop = make_walker(ir, pool, &chains, &sites, &mut parent_stop_budget);
             let stop_frame = Frame {
                 boundary: Some(prefix_node),
                 ..Frame::default()
@@ -35223,11 +38078,13 @@ mod tests {
             assert!(
                 !parent_stop
                     .post_test_break_prefix_proved(
-                        header_node,
-                        prefix_node,
-                        exit_node,
-                        header_node,
-                        latch_node,
+                        PostTestExitEdge {
+                            source: header_node,
+                            prefix: prefix_node,
+                            exit: exit_node,
+                            header: header_node,
+                            latch: latch_node,
+                        },
                         &blocks,
                         &stop_frame
                     )
@@ -35253,24 +38110,16 @@ mod tests {
             let prefix_proof_work =
                 u64::try_from(prefix_proof_work).expect("post-test prefix charge fits u64");
             let mut short_budget = Budget::new(limits(1));
-            let mut short = make_walker(
-                canonical,
-                &view,
-                ssa,
-                &operations,
-                pool,
-                &chains,
-                &sites,
-                code,
-                &mut short_budget,
-            );
+            let mut short = make_walker(ir, pool, &chains, &sites, &mut short_budget);
             assert_eq!(
                 short.post_test_break_prefix_proved(
-                    header_node,
-                    prefix_node,
-                    exit_node,
-                    header_node,
-                    latch_node,
+                    PostTestExitEdge {
+                        source: header_node,
+                        prefix: prefix_node,
+                        exit: exit_node,
+                        header: header_node,
+                        latch: latch_node,
+                    },
                     &blocks,
                     &Frame::default()
                 ),
@@ -35297,24 +38146,16 @@ mod tests {
             let token = CancellationToken::new();
             token.cancel();
             let mut cancelled_budget = Budget::with_cancellation_token(limits(1 << 20), token);
-            let mut cancelled = make_walker(
-                canonical,
-                &view,
-                ssa,
-                &operations,
-                pool,
-                &chains,
-                &sites,
-                code,
-                &mut cancelled_budget,
-            );
+            let mut cancelled = make_walker(ir, pool, &chains, &sites, &mut cancelled_budget);
             assert_eq!(
                 cancelled.post_test_break_prefix_proved(
-                    header_node,
-                    prefix_node,
-                    exit_node,
-                    header_node,
-                    latch_node,
+                    PostTestExitEdge {
+                        source: header_node,
+                        prefix: prefix_node,
+                        exit: exit_node,
+                        header: header_node,
+                        latch: latch_node,
+                    },
                     &blocks,
                     &Frame::default()
                 ),
@@ -35337,17 +38178,7 @@ mod tests {
             );
 
             let mut loop_budget = Budget::new(limits(1 << 20));
-            let mut loop_walker = make_walker(
-                canonical,
-                &view,
-                ssa,
-                &operations,
-                pool,
-                &chains,
-                &sites,
-                code,
-                &mut loop_budget,
-            );
+            let mut loop_walker = make_walker(ir, pool, &chains, &sites, &mut loop_budget);
             let (regions, next) = loop_walker
                 .loop_region(&header, header_node, &Frame::default())
                 .expect("ample structured walk budget");
@@ -35490,24 +38321,28 @@ mod tests {
                     let changed_sites = crate::init::Sites::empty();
                     let mut changed_budget = Budget::new(limits(1 << 20));
                     let mut changed_walker = make_walker(
-                        changed_canonical,
-                        changed_view,
-                        changed_ssa,
-                        changed_operations,
+                        RegionIr {
+                            canonical: changed_canonical,
+                            view: changed_view,
+                            ssa: changed_ssa,
+                            operations: changed_operations,
+                            code: changed_code,
+                        },
                         changed_pool,
                         &changed_chains,
                         &changed_sites,
-                        changed_code,
                         &mut changed_budget,
                     );
                     assert!(
                         !changed_walker
                             .post_test_break_prefix_proved(
-                                changed_header_node,
-                                changed_prefix_node,
-                                changed_exit_node,
-                                changed_header_node,
-                                changed_latch_node,
+                                PostTestExitEdge {
+                                    source: changed_header_node,
+                                    prefix: changed_prefix_node,
+                                    exit: changed_exit_node,
+                                    header: changed_header_node,
+                                    latch: changed_latch_node,
+                                },
                                 changed_blocks,
                                 &Frame::default(),
                             )
@@ -35526,7 +38361,6 @@ mod tests {
         use jarde_jvm::ir::{AnalysisStage, MethodAnalysisRequest};
         use jarde_reader::artifact::{ArtifactInput, ArtifactSnapshot};
         use jarde_reader::budget::{CancellationToken, Limits};
-        use jarde_reader::classfile::MethodCodeFacts;
         use jarde_reader::model::{
             ClassBytesId, Digest, JvmBytes, PhysicalClassLocation, PhysicalDefinitionId,
             PhysicalMethodId, PhysicalVariant,
@@ -35568,16 +38402,19 @@ mod tests {
         }
 
         fn make_walker<'a>(
-            canonical: &'a CanonicalCfg,
-            view: &'a NormalFlowView,
-            ssa: &'a SsaTable,
-            operations: &'a Operations,
+            ir: RegionIr<'a>,
             pool: &'a [CpEntryFacts],
             chains: &'a crate::concat::Plan,
             sites: &'a crate::init::Sites,
-            code: &'a MethodCodeFacts,
             budget: &'a mut Budget,
         ) -> Walker<'a> {
+            let RegionIr {
+                canonical,
+                view,
+                ssa,
+                operations,
+                code,
+            } = ir;
             Walker {
                 canonical,
                 edge_index: CanonicalEdgeIndex::from_canonical(canonical),
@@ -35661,7 +38498,7 @@ mod tests {
                 runtime_transformation: RuntimeUncertainty::None,
             };
             let analysis = analyze_method_ir(
-                &[snapshot.clone()],
+                std::slice::from_ref(&snapshot),
                 &MethodAnalysisRequest {
                     environment: ResolutionEnvironment {
                         runtime: RuntimeView {
@@ -35710,18 +38547,15 @@ mod tests {
                 .clone();
             let chains = crate::concat::Plan::empty();
             let sites = crate::init::Sites::empty();
-            let mut proof_budget = Budget::new(limits(1 << 20));
-            let mut walker = make_walker(
+            let ir = RegionIr {
                 canonical,
-                &view,
+                view: &view,
                 ssa,
-                &operations,
-                pool,
-                &chains,
-                &sites,
+                operations: &operations,
                 code,
-                &mut proof_budget,
-            );
+            };
+            let mut proof_budget = Budget::new(limits(1 << 20));
+            let mut walker = make_walker(ir, pool, &chains, &sites, &mut proof_budget);
             let for_header = walker
                 .prove_for_header(
                     &header,
@@ -35915,7 +38749,7 @@ mod tests {
                 runtime_transformation: RuntimeUncertainty::None,
             };
             let control_analysis = analyze_method_ir(
-                &[control_snapshot.clone()],
+                std::slice::from_ref(&control_snapshot),
                 &MethodAnalysisRequest {
                     environment: ResolutionEnvironment {
                         runtime: RuntimeView {
@@ -35983,14 +38817,16 @@ mod tests {
             let control_sites = crate::init::Sites::empty();
             let mut control_proof_budget = Budget::new(limits(1 << 20));
             let mut control_walker = make_walker(
-                control_canonical,
-                &control_view,
-                control_ssa,
-                &control_operations,
+                RegionIr {
+                    canonical: control_canonical,
+                    view: &control_view,
+                    ssa: control_ssa,
+                    operations: &control_operations,
+                    code: control_code,
+                },
                 control_pool,
                 &control_chains,
                 &control_sites,
-                control_code,
                 &mut control_proof_budget,
             );
             assert_eq!(
@@ -36010,17 +38846,7 @@ mod tests {
 
             // The full real loop must publish one for-header and exactly one explicit continue.
             let mut output_budget = Budget::new(limits(1 << 20));
-            let mut output_walker = make_walker(
-                canonical,
-                &view,
-                ssa,
-                &operations,
-                pool,
-                &chains,
-                &sites,
-                code,
-                &mut output_budget,
-            );
+            let mut output_walker = make_walker(ir, pool, &chains, &sites, &mut output_budget);
             let output = output_walker
                 .header_tested_loop(&header, header_node, &blocks, &Frame::default())
                 .expect("full body proof completes")
@@ -36048,17 +38874,8 @@ mod tests {
             // Replaying the exact two local proofs with one unit less than their measured cost
             // must return Budget, never a partial join certificate or a claimed region.
             let mut measured_parent_budget = Budget::new(limits(1 << 20));
-            let mut measured_parent = make_walker(
-                canonical,
-                &view,
-                ssa,
-                &operations,
-                pool,
-                &chains,
-                &sites,
-                code,
-                &mut measured_parent_budget,
-            );
+            let mut measured_parent =
+                make_walker(ir, pool, &chains, &sites, &mut measured_parent_budget);
             let parent_frame = &scope_frame;
             let parent_before = measured_parent.budget.usage().analysis_steps;
             assert!(
@@ -36078,17 +38895,7 @@ mod tests {
             drop(measured_parent);
             assert!(parent_cost > 1);
             let mut short_parent_budget = Budget::new(limits(parent_cost - 1));
-            let mut short_parent = make_walker(
-                canonical,
-                &view,
-                ssa,
-                &operations,
-                pool,
-                &chains,
-                &sites,
-                code,
-                &mut short_parent_budget,
-            );
+            let mut short_parent = make_walker(ir, pool, &chains, &sites, &mut short_parent_budget);
             assert!(matches!(
                 short_parent.ladder_join(
                     parent_branch,
@@ -36108,17 +38915,8 @@ mod tests {
             drop(short_parent);
 
             let mut measured_child_budget = Budget::new(limits(1 << 20));
-            let mut measured_child = make_walker(
-                canonical,
-                &view,
-                ssa,
-                &operations,
-                pool,
-                &chains,
-                &sites,
-                code,
-                &mut measured_child_budget,
-            );
+            let mut measured_child =
+                make_walker(ir, pool, &chains, &sites, &mut measured_child_budget);
             let child_frame = Frame {
                 boundary: Some(boundary),
                 shared_tail: Some(boundary),
@@ -36177,17 +38975,7 @@ mod tests {
                     _ => unreachable!(),
                 }
                 let mut refusal_budget = Budget::new(limits(1 << 20));
-                let mut refusing = make_walker(
-                    canonical,
-                    &view,
-                    ssa,
-                    &operations,
-                    pool,
-                    &chains,
-                    &sites,
-                    code,
-                    &mut refusal_budget,
-                );
+                let mut refusing = make_walker(ir, pool, &chains, &sites, &mut refusal_budget);
                 assert_eq!(
                     refusing
                         .direct_continue_local_join(
@@ -36204,17 +38992,7 @@ mod tests {
             }
 
             let mut short_child_budget = Budget::new(limits(child_cost - 1));
-            let mut short_child = make_walker(
-                canonical,
-                &view,
-                ssa,
-                &operations,
-                pool,
-                &chains,
-                &sites,
-                code,
-                &mut short_child_budget,
-            );
+            let mut short_child = make_walker(ir, pool, &chains, &sites, &mut short_child_budget);
             assert!(matches!(
                 short_child.direct_continue_local_join(
                     child_branch,
@@ -36235,17 +39013,7 @@ mod tests {
             let token = CancellationToken::new();
             token.cancel();
             let mut cancelled_budget = Budget::with_cancellation_token(limits(1 << 20), token);
-            let mut cancelled = make_walker(
-                canonical,
-                &view,
-                ssa,
-                &operations,
-                pool,
-                &chains,
-                &sites,
-                code,
-                &mut cancelled_budget,
-            );
+            let mut cancelled = make_walker(ir, pool, &chains, &sites, &mut cancelled_budget);
             assert_eq!(
                 cancelled.direct_continue_local_join(
                     child_branch,
@@ -36345,7 +39113,7 @@ mod tests {
             runtime_transformation: RuntimeUncertainty::None,
         };
         let analysis = analyze_method_ir(
-            &[snapshot.clone()],
+            std::slice::from_ref(&snapshot),
             &MethodAnalysisRequest {
                 environment: ResolutionEnvironment {
                     runtime: RuntimeView {
@@ -36563,7 +39331,7 @@ mod tests {
             runtime_transformation: RuntimeUncertainty::None,
         };
         let analysis = analyze_method_ir(
-            &[snapshot.clone()],
+            std::slice::from_ref(&snapshot),
             &MethodAnalysisRequest {
                 environment: ResolutionEnvironment {
                     runtime: RuntimeView {
@@ -36860,7 +39628,7 @@ mod tests {
             runtime_transformation: RuntimeUncertainty::None,
         };
         let analysis = analyze_method_ir(
-            &[snapshot.clone()],
+            std::slice::from_ref(&snapshot),
             &MethodAnalysisRequest {
                 environment: ResolutionEnvironment {
                     runtime: RuntimeView {
@@ -37210,6 +39978,1384 @@ mod tests {
                 assert!(stopped, "the second arm stops late on this fixture");
             },
         );
+    }
+
+    #[test]
+    fn saved_return_finally_body_rejects_a_preclaimed_protected_block_atomically() {
+        use jarde_jvm::engine::analyze_method_ir;
+        use jarde_jvm::environment::ResolutionEnvironment;
+        use jarde_jvm::ir::{AnalysisStage, MethodAnalysisRequest};
+        use jarde_reader::artifact::{ArtifactInput, ArtifactSnapshot};
+        use jarde_reader::budget::Limits;
+        use jarde_reader::model::{
+            ClassBytesId, Digest, JvmBytes, PhysicalClassLocation, PhysicalDefinitionId,
+            PhysicalMethodId, PhysicalVariant,
+        };
+        use jarde_reader::view::{
+            DelegationPolicy, LayoutMode, LoadDomain, LoadRoot, LoaderId, ModuleMode,
+            MultiReleasePolicy, PhysicalScope, PhysicalView, RuntimeProfile, RuntimeUncertainty,
+            RuntimeView,
+        };
+
+        const CLASS: &[u8] = include_bytes!(
+            "../../../tests/fixtures/recovered-inputs/evidence/java-syntax-2026-09-22/finally-completion/implicit-cleanup/ImplicitCleanup.class"
+        );
+        let mut analysis_budget = Budget::new(Limits {
+            input_bytes: 1 << 20,
+            archive_entries: 100,
+            entry_bytes: 1 << 20,
+            read_bytes: 1 << 20,
+            class_bytes: 1 << 20,
+            attribute_bytes: 1 << 20,
+            code_bytes: 1 << 20,
+            result_items: 1 << 20,
+            output_bytes: 1 << 20,
+            class_headers: 100,
+            method_bodies: 100,
+            ir_items: 1 << 20,
+            ir_edges: 1 << 20,
+            analysis_steps: 1 << 20,
+            normalization_clones: 1 << 20,
+            nested_depth: 32,
+            dependency_depth: 32,
+            elapsed_millis: u64::MAX,
+        });
+        let snapshot =
+            ArtifactSnapshot::open(ArtifactInput::bytes(CLASS.to_vec()), &mut analysis_budget)
+                .expect("frozen class opens");
+        let definition = PhysicalDefinitionId {
+            location: PhysicalClassLocation::StandaloneRoot {
+                snapshot: snapshot.id().clone(),
+            },
+            class_bytes: ClassBytesId {
+                digest: Digest(blake3::hash(CLASS).to_hex().to_string()),
+                length: CLASS.len() as u64,
+            },
+            variant: PhysicalVariant::Base,
+        };
+        let domain = LoadDomain {
+            loader: LoaderId("app".to_owned()),
+            parent_loader: None,
+            delegation: DelegationPolicy::ParentFirst,
+            roots: vec![LoadRoot::StandaloneClass {
+                snapshot: snapshot.id().clone(),
+            }],
+            module_mode: ModuleMode::ClassPath,
+            external_override: RuntimeUncertainty::None,
+            runtime_transformation: RuntimeUncertainty::None,
+        };
+        let analysis = analyze_method_ir(
+            std::slice::from_ref(&snapshot),
+            &MethodAnalysisRequest {
+                environment: ResolutionEnvironment {
+                    runtime: RuntimeView {
+                        physical: PhysicalView {
+                            snapshot: snapshot.id().clone(),
+                            scope: PhysicalScope::SnapshotAll,
+                        },
+                        profile: RuntimeProfile {
+                            java_release: 8,
+                            multi_release: MultiReleasePolicy::Disabled,
+                            layout: LayoutMode::Generic,
+                        },
+                        load_domain: domain.clone(),
+                    },
+                    domains: vec![domain],
+                    providers: Vec::new(),
+                },
+                method: PhysicalMethodId {
+                    owner: definition,
+                    name: JvmBytes(b"run".to_vec()),
+                    descriptor: JvmBytes(b"()I".to_vec()),
+                },
+                stages: AnalysisStage::ALL.to_vec(),
+            },
+            &mut analysis_budget,
+        )
+        .expect("reader analyzes frozen run()I");
+        let ir = analysis.ir();
+        let canonical = ir.canonical().expect("canonical CFG");
+        let ssa = ir.ssa().expect("method SSA");
+        let code = ir.code().expect("decoded code");
+        let operations = Operations::of(code, ir.constant_pool());
+        let view = NormalFlowView::build(canonical, &mut analysis_budget)
+            .expect("normal-flow view builds");
+        let start = canonical
+            .blocks()
+            .iter()
+            .find(|block| block.id().bci() == 0 && block.id().path().is_empty())
+            .expect("fixture method entry block")
+            .id();
+        let sites = crate::init::Sites::empty();
+        let mut walk_budget = Budget::new(Limits {
+            analysis_steps: 1 << 20,
+            elapsed_millis: u64::MAX,
+            ..Limits::default()
+        });
+        let plan = match crate::guard::examine(
+            canonical,
+            &view,
+            ssa,
+            &operations,
+            ir.constant_pool(),
+            &code.exception_handlers,
+            &sites,
+            &crate::pass::JAVA_8,
+            start,
+            &mut walk_budget,
+        )
+        .expect("the real guard proof completes")
+        {
+            crate::guard::Verdict::Claimed(plan)
+                if matches!(plan.shape(), crate::guard::Shape::Finally { .. }) =>
+            {
+                plan
+            }
+            verdict => panic!("fixture has the expected finally guard plan: {verdict:?}"),
+        };
+        assert_eq!(plan.body(), (0, 20));
+        assert!(matches!(
+            plan.shape(),
+            crate::guard::Shape::Finally {
+                completion: crate::guard::FinallyCompletion::SavedReturn { .. },
+                ..
+            }
+        ));
+
+        let chains = crate::concat::Plan::empty();
+        macro_rules! fresh_walker {
+            ($budget:expr) => {
+                Walker {
+                    canonical,
+                    edge_index: CanonicalEdgeIndex::from_canonical(canonical),
+                    view: &view,
+                    ssa,
+                    operations: &operations,
+                    pool: ir.constant_pool(),
+                    chains: &chains,
+                    sites: &sites,
+                    code,
+                    method_synchronized: Some(false),
+                    has_reachable_explicit_monitor: false,
+                    return_is_boolean: false,
+                    handlers: &code.exception_handlers,
+                    profile: &crate::pass::JAVA_8,
+                    budget: $budget,
+                    catch_joins: BTreeSet::new(),
+                    loop_catch_terminal_owners: Vec::new(),
+                    fragmented: None,
+                    excluded_edge_nodes: BTreeSet::new(),
+                    visited: BTreeSet::new(),
+                    unclosed_tail_at: None,
+                    own_monitor: None,
+                    depth: 0,
+                }
+            };
+        }
+        let mut walker = fresh_walker!(&mut walk_budget);
+        let expected: BTreeSet<usize> = plan
+            .owned()
+            .iter()
+            .filter_map(|block| {
+                ssa.block(block)
+                    .is_some_and(|names| {
+                        names.instructions().iter().any(|instruction| {
+                            plan.body().0 <= instruction.bci() && instruction.bci() < plan.body().1
+                        })
+                    })
+                    .then(|| view.index_of(block))
+                    .flatten()
+            })
+            .collect();
+        let start_node = view.index_of(start).expect("entry is in view");
+        assert!(expected.contains(&start_node));
+        let existing_owner = expected
+            .iter()
+            .copied()
+            .find(|node| {
+                *node != start_node
+                    && view
+                        .predecessors(*node)
+                        .iter()
+                        .any(|predecessor| expected.contains(predecessor))
+            })
+            .expect("plan has a nonentry protected block reached from within its body");
+
+        let clean = walker
+            .finally_body(start, &plan, &Frame::default())
+            .expect("clean bounded walk completes")
+            .expect("clean bounded walk builds the protected child");
+        let clean_blocks: BTreeSet<usize> = clean
+            .blocks()
+            .iter()
+            .filter_map(|block| view.index_of(block))
+            .collect();
+        assert_eq!(clean_blocks, expected);
+        assert_eq!(clean_blocks.len(), clean.blocks().len());
+        assert_eq!(TrialState::of(&walker).visited(), &expected);
+
+        walker.visited.clear();
+        walker.visited.insert(existing_owner);
+        let checkpoint = TrialState::of(&walker);
+        assert_eq!(
+            walker
+                .finally_body(start, &plan, &Frame::default())
+                .expect("overlap refusal is not a stop"),
+            None,
+            "an already-owned real protected block rejects the child"
+        );
+        let after = TrialState::of(&walker);
+        assert_eq!(after.visited, checkpoint.visited);
+        assert_eq!(after.unclosed_tail_at, checkpoint.unclosed_tail_at);
+        assert_eq!(after.catch_joins, checkpoint.catch_joins);
+        assert_eq!(
+            format!("{:?}", after.loop_catch_terminal_owners),
+            format!("{:?}", checkpoint.loop_catch_terminal_owners)
+        );
+        assert_eq!(
+            format!("{:?}", after.fragmented),
+            format!("{:?}", checkpoint.fragmented)
+        );
+        assert_eq!(after.excluded_edge_nodes, checkpoint.excluded_edge_nodes);
+        assert_eq!(
+            format!("{:?}", after.own_monitor),
+            format!("{:?}", checkpoint.own_monitor)
+        );
+        assert_eq!(after.depth, checkpoint.depth);
+
+        macro_rules! assert_trial_eq {
+            ($actual:expr, $expected:expr) => {{
+                let actual = $actual;
+                let expected = $expected;
+                assert_eq!(actual.visited, expected.visited);
+                assert_eq!(actual.unclosed_tail_at, expected.unclosed_tail_at);
+                assert_eq!(actual.catch_joins, expected.catch_joins);
+                assert_eq!(
+                    format!("{:?}", actual.loop_catch_terminal_owners),
+                    format!("{:?}", expected.loop_catch_terminal_owners)
+                );
+                assert_eq!(
+                    format!("{:?}", actual.fragmented),
+                    format!("{:?}", expected.fragmented)
+                );
+                assert_eq!(actual.excluded_edge_nodes, expected.excluded_edge_nodes);
+                assert_eq!(
+                    format!("{:?}", actual.own_monitor),
+                    format!("{:?}", expected.own_monitor)
+                );
+                assert_eq!(actual.depth, expected.depth);
+            }};
+        }
+        let sentinel_edge = plan
+            .owned()
+            .iter()
+            .find(|block| {
+                view.index_of(block)
+                    .is_some_and(|node| expected.contains(&node))
+            })
+            .expect("real protected edge block");
+        let outer_owner = canonical
+            .blocks()
+            .iter()
+            .map(|block| block.id())
+            .filter_map(|block| view.index_of(block))
+            .find(|node| !expected.contains(node))
+            .expect("the method has an outer block beyond the protected subtree");
+        let mut found_budget_stop = false;
+        for limit in 0..512 {
+            let mut budget = Budget::new(Limits {
+                analysis_steps: limit,
+                elapsed_millis: u64::MAX,
+                ..Limits::default()
+            });
+            let mut stopped = fresh_walker!(&mut budget);
+            stopped.visited.insert(outer_owner);
+            stopped.unclosed_tail_at = Some(777);
+            stopped.catch_joins.insert((start_node, existing_owner));
+            stopped.excluded_edge_nodes.insert(sentinel_edge.clone());
+            stopped.depth = 3;
+            let checkpoint = TrialState::of(&stopped);
+            let stop = stopped
+                .finally_body(start, &plan, &Frame::default())
+                .expect_err("finite subregion budget stops the walk");
+            let StopReason::Budget {
+                dimension,
+                consumed,
+                requested,
+                written,
+                limit: reported_limit,
+                at,
+            } = stop
+            else {
+                panic!("bounded recursive walk returns its budget stop: {stop:?}");
+            };
+            let after = TrialState::of(&stopped);
+            assert_trial_eq!(after, checkpoint);
+            if at.is_some_and(|at| at != start.bci()) {
+                assert_eq!(
+                    dimension,
+                    jarde_reader::budget::BudgetDimension::AnalysisSteps
+                );
+                assert!(consumed > 0, "descendant stop follows charged work");
+                assert!(requested > 0);
+                assert_eq!(written, 0);
+                assert_eq!(reported_limit, limit);
+                assert_eq!(budget.usage().analysis_steps, consumed);
+                found_budget_stop = true;
+                break;
+            }
+        }
+        assert!(
+            found_budget_stop,
+            "the real protected subtree has a budget stop after entering a descendant"
+        );
+
+        use jarde_reader::budget::{BudgetDimension, CancellationToken};
+        use jarde_reader::ledger::{
+            LedgerEntryTiming, LedgerObserver, LedgerSite, OperationLedger, UsageOwner,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Debug)]
+        struct CancelOnLedgerEntry {
+            token: CancellationToken,
+            target: usize,
+            entries: AtomicUsize,
+        }
+        impl LedgerObserver for CancelOnLedgerEntry {
+            fn entry(&self, _site: LedgerSite, _timing: Option<LedgerEntryTiming>) {
+                if self.entries.fetch_add(1, Ordering::SeqCst) + 1 == self.target {
+                    self.token.cancel();
+                }
+            }
+            fn refusal(&self, _site: LedgerSite, _dimension: Option<BudgetDimension>) {}
+        }
+
+        let mut found_ledger_cancel = false;
+        for target in 1..128 {
+            let token = CancellationToken::new();
+            let mut budget = Budget::with_cancellation_token(
+                Limits {
+                    analysis_steps: u64::MAX,
+                    elapsed_millis: u64::MAX,
+                    ..Limits::default()
+                },
+                token.clone(),
+            );
+            let observer = Arc::new(CancelOnLedgerEntry {
+                token,
+                target,
+                entries: AtomicUsize::new(0),
+            });
+            let ledger = OperationLedger::new(&budget).with_observer(observer.clone());
+            budget.with_ledger(ledger, UsageOwner::Methods);
+            let mut stopped = fresh_walker!(&mut budget);
+            stopped.visited.insert(outer_owner);
+            stopped.unclosed_tail_at = Some(777);
+            stopped.catch_joins.insert((start_node, existing_owner));
+            stopped.excluded_edge_nodes.insert(sentinel_edge.clone());
+            stopped.depth = 3;
+            let checkpoint = TrialState::of(&stopped);
+            let stop = stopped
+                .finally_body(start, &plan, &Frame::default())
+                .expect_err("ledger cancellation stops the bounded walk");
+            let after = TrialState::of(&stopped);
+            assert_trial_eq!(after, checkpoint);
+            if matches!(stop, StopReason::Cancelled { at: Some(at) } if at != start.bci()) {
+                assert!(observer.entries.load(Ordering::SeqCst) >= target);
+                found_ledger_cancel = true;
+                break;
+            }
+            assert!(
+                matches!(stop, StopReason::Cancelled { .. }),
+                "ledger-triggered cancellation remains the original stop: {stop:?}"
+            );
+        }
+        assert!(
+            found_ledger_cancel,
+            "ledger cancellation is observed after entering the protected descendant"
+        );
+    }
+
+    /// `Walker::finally_edges_accounted` is the Frame's authorization of one protected block's
+    /// exception edges: each exception edge must name an ordinal the Frame states, the canonical
+    /// row of that ordinal must name the edge's target as its handler, and an instruction of the
+    /// block must lie in the Frame's half-open span. A subroutine entry edge is never accounted,
+    /// and a block without an exception edge accounts nothing.
+    ///
+    /// No public entry hands this check a Frame it did not certify itself: the crossing table is
+    /// quoted whole (`CrossingExceptionRegions`) before any walk, the subroutine body is
+    /// `NotGuarded`, and `ImplicitCleanup.run()` is recovered through its certified row. The
+    /// refusals below are therefore observable only where the Frame is the input.
+    #[test]
+    fn finally_edges_accounted_authorizes_only_the_rows_the_frame_states() {
+        use CanonicalEdgeKind::{Call, Exception, Normal};
+        const IMPLICIT_CLEANUP: &[u8] = include_bytes!(
+            "../../../tests/fixtures/recovered-inputs/evidence/java-syntax-2026-09-22/finally-completion/implicit-cleanup/ImplicitCleanup.class"
+        );
+        with_method_shapes(
+            IMPLICIT_CLEANUP,
+            b"run",
+            b"()I",
+            |canonical, view, ssa, operations, code, pool| {
+                let chains = crate::concat::Plan::empty();
+                let sites = crate::init::Sites::empty();
+                let mut budget = Budget::new(trial_limits());
+                let walker = trial_walker!(
+                    budget, &chains, &sites, canonical, view, ssa, operations, pool, code
+                );
+                let block = |bci: u32| {
+                    canonical
+                        .blocks()
+                        .iter()
+                        .map(|block| block.id())
+                        .find(|id| id.bci() == bci && id.path().is_empty())
+                        .expect("the block exists")
+                        .clone()
+                };
+                let instructions = |id: &CanonicalBlockId| {
+                    ssa.block(id)
+                        .expect("the block has SSA")
+                        .instructions()
+                        .iter()
+                        .map(|step| step.bci())
+                        .collect::<Vec<_>>()
+                };
+                let leaving = |id: &CanonicalBlockId| {
+                    walker
+                        .outgoing(id)
+                        .iter()
+                        .map(|edge| (edge.kind(), edge.to().bci()))
+                        .collect::<Vec<_>>()
+                };
+
+                // One catch-all row [0, 20) -> 25. The entry branches at 3 and leaves through two
+                // normal edges beside its exception edge; the arm at 6 throws at 10; the arm at 15
+                // runs past the row's end at 20.
+                assert_eq!(
+                    code.exception_handlers
+                        .iter()
+                        .map(|row| (row.ordinal, row.start_bci, row.end_bci, row.handler_bci))
+                        .collect::<Vec<_>>(),
+                    vec![(0, 0, 20, 25)]
+                );
+                assert_eq!(
+                    canonical
+                        .handler_rows()
+                        .iter()
+                        .map(|row| {
+                            (
+                                row.ordinal(),
+                                row.handler().map(CanonicalBlockId::bci),
+                                row.protected()
+                                    .iter()
+                                    .map(CanonicalBlockId::bci)
+                                    .collect::<Vec<_>>(),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    vec![(0, Some(25), vec![0, 6, 15])]
+                );
+                assert_eq!(
+                    leaving(&block(0)),
+                    vec![
+                        (Normal, 6),
+                        (Normal, 15),
+                        (Exception { handler_ordinal: 0 }, 25)
+                    ]
+                );
+                assert_eq!(
+                    leaving(&block(6)),
+                    vec![(Exception { handler_ordinal: 0 }, 25)]
+                );
+                assert_eq!(
+                    leaving(&block(15)),
+                    vec![(Exception { handler_ordinal: 0 }, 25)]
+                );
+                assert_eq!(instructions(&block(6)), vec![6, 7, 10, 11, 14]);
+                assert_eq!(instructions(&block(15)), vec![15, 16, 19, 20, 23, 24]);
+
+                let row = (0u32, (0u32, 20u32));
+                assert!(
+                    walker.finally_edges_accounted(&block(0), &[row]),
+                    "the certified row accounts the entry, normal edges beside"
+                );
+                assert!(walker.finally_edges_accounted(&block(6), &[row]));
+                assert!(walker.finally_edges_accounted(&block(15), &[row]));
+
+                // A row the edge does not name authorizes nothing, whichever slot states it.
+                assert!(!walker.finally_edges_accounted(&block(6), &[(1, (0, 20))]));
+                assert!(
+                    walker.finally_edges_accounted(&block(6), &[(1, (0, 20)), row]),
+                    "the second slot authorizes as the first does"
+                );
+                assert!(!walker.finally_edges_accounted(&block(6), &[(1, (0, 20)), (1, (0, 20))]));
+
+                // The span is half-open over the block's own instructions.
+                assert!(
+                    walker.finally_edges_accounted(&block(15), &[(0, (0, 16))]),
+                    "BCI 15 lies inside [0, 16)"
+                );
+                assert!(
+                    !walker.finally_edges_accounted(&block(15), &[(0, (0, 15))]),
+                    "the end is exclusive: [0, 15) holds no instruction of the block"
+                );
+                assert!(
+                    walker.finally_edges_accounted(&block(6), &[(0, (10, 11))]),
+                    "the start is inclusive"
+                );
+                assert!(
+                    !walker.finally_edges_accounted(&block(6), &[(0, (8, 10))]),
+                    "a span between two instructions holds none"
+                );
+                assert!(
+                    !walker.finally_edges_accounted(&block(6), &[(0, (15, 20))]),
+                    "a span moved past the block's instructions authorizes nothing"
+                );
+
+                // A block that leaves through no exception edge accounts nothing.
+                assert!(walker.outgoing(&block(25)).is_empty());
+                assert!(!walker.finally_edges_accounted(&block(25), &[row]));
+            },
+        );
+
+        const OVERLAP: &[u8] =
+            include_bytes!("../../../fuzz/corpus/method_analysis/exception-overlap.class");
+        with_method_shapes(
+            OVERLAP,
+            b"guarded",
+            b"(I)I",
+            |canonical, view, ssa, operations, code, pool| {
+                let chains = crate::concat::Plan::empty();
+                let sites = crate::init::Sites::empty();
+                let mut budget = Budget::new(trial_limits());
+                let walker = trial_walker!(
+                    budget, &chains, &sites, canonical, view, ssa, operations, pool, code
+                );
+                let throwing = canonical
+                    .blocks()
+                    .iter()
+                    .map(|block| block.id())
+                    .find(|id| id.bci() == 4 && id.path().is_empty())
+                    .expect("the guarded block exists")
+                    .clone();
+
+                // Three records compete for the one throwing block: [0, 6) -> 11, [4, 9) -> 14
+                // and [0, 9) -> 11, each covering its instructions at 4 and 5.
+                assert_eq!(
+                    code.exception_handlers
+                        .iter()
+                        .map(|row| (row.ordinal, row.start_bci, row.end_bci, row.handler_bci))
+                        .collect::<Vec<_>>(),
+                    vec![(0, 0, 6, 11), (1, 4, 9, 14), (2, 0, 9, 11)]
+                );
+                assert_eq!(
+                    walker
+                        .outgoing(&throwing)
+                        .iter()
+                        .map(|edge| (edge.kind(), edge.to().bci()))
+                        .collect::<Vec<_>>(),
+                    vec![
+                        (Exception { handler_ordinal: 0 }, 11),
+                        (Exception { handler_ordinal: 1 }, 14),
+                        (Exception { handler_ordinal: 2 }, 11)
+                    ]
+                );
+                assert_eq!(
+                    ssa.block(&throwing)
+                        .expect("the throwing block has SSA")
+                        .instructions()
+                        .iter()
+                        .map(|step| step.bci())
+                        .collect::<Vec<_>>(),
+                    vec![4, 5]
+                );
+
+                let rows = [
+                    (0u32, (0u32, 6u32)),
+                    (1u32, (4u32, 9u32)),
+                    (2u32, (0u32, 9u32)),
+                ];
+                for (first, second) in [
+                    (0usize, None),
+                    (1, None),
+                    (2, None),
+                    (0, Some(1usize)),
+                    (1, Some(2)),
+                    (0, Some(2)),
+                ] {
+                    let mut pair = vec![rows[first]];
+                    if let Some(index) = second {
+                        pair.push(rows[index]);
+                    }
+                    assert!(
+                        !walker.finally_edges_accounted(&throwing, &pair),
+                        "rows {first} and {second:?}: the edge no stated row names keeps the block quoted"
+                    );
+                }
+            },
+        );
+
+        const JSR: &[u8] = include_bytes!("../../../fuzz/corpus/method_analysis/jsr-ret.class");
+        with_method_shapes(
+            JSR,
+            b"finallyPath",
+            b"(I)I",
+            |canonical, view, ssa, operations, code, pool| {
+                let chains = crate::concat::Plan::empty();
+                let sites = crate::init::Sites::empty();
+                let mut budget = Budget::new(trial_limits());
+                let walker = trial_walker!(
+                    budget, &chains, &sites, canonical, view, ssa, operations, pool, code
+                );
+                let block = |bci: u32| {
+                    canonical
+                        .blocks()
+                        .iter()
+                        .map(|block| block.id())
+                        .find(|id| id.bci() == bci && id.path().is_empty())
+                        .expect("the block exists")
+                        .clone()
+                };
+
+                // The entry's `jsr` at 5 leaves through a subroutine call beside its exception
+                // edge of the one row [0, 8) -> 11; the handler's own `jsr` at 12 leaves the same way.
+                assert_eq!(
+                    code.exception_handlers
+                        .iter()
+                        .map(|row| (row.ordinal, row.start_bci, row.end_bci, row.handler_bci))
+                        .collect::<Vec<_>>(),
+                    vec![(0, 0, 8, 11)]
+                );
+                assert_eq!(
+                    walker
+                        .outgoing(&block(0))
+                        .iter()
+                        .map(|edge| (edge.kind(), edge.to().bci()))
+                        .collect::<Vec<_>>(),
+                    vec![
+                        (Exception { handler_ordinal: 0 }, 11),
+                        (Call { call_site: 5 }, 17)
+                    ]
+                );
+                assert_eq!(
+                    walker
+                        .outgoing(&block(11))
+                        .iter()
+                        .map(|edge| (edge.kind(), edge.to().bci()))
+                        .collect::<Vec<_>>(),
+                    vec![(Call { call_site: 12 }, 17)]
+                );
+                assert!(
+                    !walker.finally_edges_accounted(&block(0), &[(0, (0, 8))]),
+                    "a correct row does not account a subroutine entry edge beside it"
+                );
+                assert!(
+                    !walker.finally_edges_accounted(&block(11), &[(0, (0, 8))]),
+                    "a block leaving only through a subroutine entry is not accounted"
+                );
+            },
+        );
+
+        // The target is read from the table, not from the Frame: `ImplicitCleanup`'s entry — its
+        // real edges, instructions and span — asked against a table whose ordinal 0 names handler
+        // 11 instead of the edge's 25.
+        with_method_shapes(
+            IMPLICIT_CLEANUP,
+            b"run",
+            b"()I",
+            |canonical, view, ssa, operations, code, pool| {
+                let chains = crate::concat::Plan::empty();
+                let sites = crate::init::Sites::empty();
+                let mut budget = Budget::new(trial_limits());
+                let entry = canonical
+                    .blocks()
+                    .iter()
+                    .map(|block| block.id())
+                    .find(|id| id.bci() == 0 && id.path().is_empty())
+                    .expect("the entry exists")
+                    .clone();
+                with_method_shapes(JSR, b"finallyPath", b"(I)I", |other, _, _, _, _, _| {
+                    assert_eq!(
+                        other
+                            .handler_rows()
+                            .iter()
+                            .map(|row| (row.ordinal(), row.handler().map(CanonicalBlockId::bci)))
+                            .collect::<Vec<_>>(),
+                        vec![(0, Some(11))]
+                    );
+                    let walker = Walker {
+                        canonical: other,
+                        edge_index: CanonicalEdgeIndex::from_canonical(canonical),
+                        view,
+                        ssa,
+                        operations,
+                        pool,
+                        chains: &chains,
+                        sites: &sites,
+                        code,
+                        method_synchronized: Some(false),
+                        has_reachable_explicit_monitor: false,
+                        return_is_boolean: false,
+                        handlers: &code.exception_handlers,
+                        profile: &crate::pass::JAVA_8,
+                        budget: &mut budget,
+                        catch_joins: BTreeSet::new(),
+                        loop_catch_terminal_owners: Vec::new(),
+                        fragmented: None,
+                        excluded_edge_nodes: BTreeSet::new(),
+                        visited: BTreeSet::new(),
+                        unclosed_tail_at: None,
+                        own_monitor: None,
+                        depth: 0,
+                    };
+                    assert_eq!(
+                        walker
+                            .outgoing(&entry)
+                            .iter()
+                            .map(|edge| (edge.kind(), edge.to().bci()))
+                            .collect::<Vec<_>>(),
+                        vec![
+                            (Normal, 6),
+                            (Normal, 15),
+                            (Exception { handler_ordinal: 0 }, 25)
+                        ]
+                    );
+                    assert!(
+                        !walker.finally_edges_accounted(&entry, &[(0, (0, 20))]),
+                        "an ordinal whose row names another handler accounts no edge"
+                    );
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn enforce_abrupt_terminal_jls1421_refuses_unreachable_sibling_for_update_and_do_while() {
+        const FINALLY_EXPLICIT_RETURN: &[u8] = include_bytes!(
+            "../../../tests/fixtures/recover-exception-only-finally-completion/neighbors/finally-explicit-return.class"
+        );
+        // Build a real proved `AbruptTerminal` `Plan` from the committed fixture rather than
+        // synthesizing fake IR structures.
+        with_method_shapes(
+            FINALLY_EXPLICIT_RETURN,
+            b"tryThrowsFinallyRuns",
+            b"()I",
+            |canonical, view, ssa, operations, code, pool| {
+                let sites = crate::init::Sites::empty();
+                let mut budget = Budget::new(trial_limits());
+                let entry = canonical.blocks()[0].id().clone();
+                let verdict = crate::guard::examine(
+                    canonical,
+                    view,
+                    ssa,
+                    operations,
+                    pool,
+                    &code.exception_handlers,
+                    &sites,
+                    &crate::pass::JAVA_8,
+                    &entry,
+                    &mut budget,
+                )
+                .expect("guard examination completes");
+                let plan = match verdict {
+                    crate::guard::Verdict::Claimed(plan) => plan,
+                    other => panic!("expected Claimed AbruptTerminal plan, got {other:?}"),
+                };
+                assert!(matches!(
+                    plan.shape(),
+                    crate::guard::Shape::Finally {
+                        completion: crate::guard::FinallyCompletion::AbruptTerminal { .. },
+                        ..
+                    }
+                ));
+                let guard_region = || Region::Guard {
+                    prefix: Vec::new(),
+                    plan: plan.clone(),
+                    body: None,
+                    finally_body: None,
+                    enclosing_catch: None,
+                };
+                let b0 = plan.owned()[0].clone();
+                let b1 = plan.owned()[1].clone();
+                let trailing = || Region::Straight {
+                    blocks: vec![b1.clone()],
+                };
+                let return_block = canonical
+                    .blocks()
+                    .iter()
+                    .map(|block| block.id().clone())
+                    .find(|id| {
+                        ssa.block(id)
+                            .and_then(|names| names.instructions().last())
+                            .and_then(|inst| operations.get(inst.bci()))
+                            .is_some_and(|op| matches!(op, Operation::Return))
+                    })
+                    .expect("fixture has a Return block");
+
+                // (a) Subsequent sibling in enclosing sequence -> refused.
+                let mut seq = vec![guard_region(), trailing()];
+                enforce_abrupt_terminal_jls1421(&mut seq, ssa, operations);
+                assert!(matches!(seq[0], Region::Fallback { .. }));
+
+                // Positive control: nested inside `if` branch (empty else completes normally)
+                // followed by post-`if` statement -> preserved!
+                let mut if_then = vec![
+                    Region::If {
+                        prefix: Vec::new(),
+                        branch: b0.clone(),
+                        branch_bci: 0,
+                        then_arm: Box::new(guard_region()),
+                        else_arm: Box::new(Region::Straight { blocks: Vec::new() }),
+                        join: Some(b1.clone()),
+                    },
+                    trailing(),
+                ];
+                enforce_abrupt_terminal_jls1421(&mut if_then, ssa, operations);
+                assert!(matches!(
+                    &if_then[0],
+                    Region::If { then_arm, .. } if matches!(then_arm.as_ref(), Region::Guard { .. })
+                ));
+
+                // Negative control: both arms of `if/else` are AbruptTerminal followed by trailing -> refused!
+                let mut if_both = vec![
+                    Region::If {
+                        prefix: Vec::new(),
+                        branch: b0.clone(),
+                        branch_bci: 0,
+                        then_arm: Box::new(guard_region()),
+                        else_arm: Box::new(guard_region()),
+                        join: Some(b1.clone()),
+                    },
+                    trailing(),
+                ];
+                enforce_abrupt_terminal_jls1421(&mut if_both, ssa, operations);
+                assert!(matches!(
+                    &if_both[0],
+                    Region::If { then_arm, else_arm, .. }
+                        if matches!(then_arm.as_ref(), Region::Fallback { .. })
+                            && matches!(else_arm.as_ref(), Region::Fallback { .. })
+                ));
+
+                // P1-2(a): `if (c) { AbruptTerminal } else { return; }` followed by trailing -> refused!
+                let mut if_mixed_return = vec![
+                    Region::If {
+                        prefix: Vec::new(),
+                        branch: b0.clone(),
+                        branch_bci: 0,
+                        then_arm: Box::new(guard_region()),
+                        else_arm: Box::new(Region::Straight {
+                            blocks: vec![return_block.clone()],
+                        }),
+                        join: Some(b1.clone()),
+                    },
+                    trailing(),
+                ];
+                enforce_abrupt_terminal_jls1421(&mut if_mixed_return, ssa, operations);
+                assert!(matches!(
+                    &if_mixed_return[0],
+                    Region::If { then_arm, .. } if matches!(then_arm.as_ref(), Region::Fallback { .. })
+                ));
+
+                // (b) Sole body of `for` loop with update lacking `continue` -> refused.
+                let for_header = ForHeader {
+                    init_bci: 0,
+                    update_bci: 10,
+                    slot: 2,
+                    update_block: b1.clone(),
+                };
+                let mut bad_for = vec![Region::Loop {
+                    header: b0.clone(),
+                    tests: vec![(b0.clone(), 0, Continuation::FallThrough)],
+                    test_operator: None,
+                    form: LoopForm::While,
+                    for_header: Some(for_header.clone()),
+                    body: vec![guard_region()],
+                    exit: Some(b1.clone()),
+                    gateway_origins: Vec::new(),
+                }];
+                enforce_abrupt_terminal_jls1421(&mut bad_for, ssa, operations);
+                assert!(matches!(
+                    &bad_for[0],
+                    Region::Loop { body, .. } if matches!(body[0], Region::Fallback { .. })
+                ));
+
+                // P1-2(a2): `for (...) { if (c) { AbruptTerminal } else { return; } }` -> refused!
+                let mut bad_for_mixed = vec![Region::Loop {
+                    header: b0.clone(),
+                    tests: vec![(b0.clone(), 0, Continuation::FallThrough)],
+                    test_operator: None,
+                    form: LoopForm::While,
+                    for_header: Some(for_header.clone()),
+                    body: vec![Region::If {
+                        prefix: Vec::new(),
+                        branch: b0.clone(),
+                        branch_bci: 0,
+                        then_arm: Box::new(guard_region()),
+                        else_arm: Box::new(Region::Straight {
+                            blocks: vec![return_block],
+                        }),
+                        join: Some(b1.clone()),
+                    }],
+                    exit: Some(b1.clone()),
+                    gateway_origins: Vec::new(),
+                }];
+                enforce_abrupt_terminal_jls1421(&mut bad_for_mixed, ssa, operations);
+                assert!(matches!(
+                    &bad_for_mixed[0],
+                    Region::Loop { body, .. }
+                        if matches!(
+                            &body[0],
+                            Region::If { then_arm, .. }
+                                if matches!(then_arm.as_ref(), Region::Fallback { .. })
+                        )
+                ));
+
+                // P1-2(b): `for (...) { try { if (c) continue; } finally { return 1; } }` ->
+                // `continue` inside AbruptTerminal's `try` body is intercepted and cannot reach `i++`!
+                let mut intercepted_continue_for = vec![Region::Loop {
+                    header: b0.clone(),
+                    tests: vec![(b0.clone(), 0, Continuation::FallThrough)],
+                    test_operator: None,
+                    form: LoopForm::While,
+                    for_header: Some(for_header.clone()),
+                    body: vec![Region::Guard {
+                        prefix: Vec::new(),
+                        plan: plan.clone(),
+                        body: Some(Box::new(Region::If {
+                            prefix: Vec::new(),
+                            branch: b0.clone(),
+                            branch_bci: 0,
+                            then_arm: Box::new(Region::LoopContinue {
+                                source_bci: 5,
+                                loop_header: b0.clone(),
+                            }),
+                            else_arm: Box::new(Region::Straight { blocks: Vec::new() }),
+                            join: Some(b1.clone()),
+                        })),
+                        finally_body: None,
+                        enclosing_catch: None,
+                    }],
+                    exit: Some(b1.clone()),
+                    gateway_origins: Vec::new(),
+                }];
+                enforce_abrupt_terminal_jls1421(&mut intercepted_continue_for, ssa, operations);
+                assert!(matches!(
+                    &intercepted_continue_for[0],
+                    Region::Loop { body, .. } if matches!(body[0], Region::Fallback { .. })
+                ));
+
+                // Positive control for (b): `for` loop with `continue` outside AbruptTerminal -> preserved!
+                let mut ok_for = vec![Region::Loop {
+                    header: b0.clone(),
+                    tests: vec![(b0.clone(), 0, Continuation::FallThrough)],
+                    test_operator: None,
+                    form: LoopForm::While,
+                    for_header: Some(for_header),
+                    body: vec![
+                        Region::If {
+                            prefix: Vec::new(),
+                            branch: b0.clone(),
+                            branch_bci: 0,
+                            then_arm: Box::new(Region::LoopContinue {
+                                source_bci: 5,
+                                loop_header: b0.clone(),
+                            }),
+                            else_arm: Box::new(Region::Straight { blocks: Vec::new() }),
+                            join: Some(b1.clone()),
+                        },
+                        guard_region(),
+                    ],
+                    exit: Some(b1.clone()),
+                    gateway_origins: Vec::new(),
+                }];
+                enforce_abrupt_terminal_jls1421(&mut ok_for, ssa, operations);
+                assert!(matches!(
+                    &ok_for[0],
+                    Region::Loop { body, .. } if matches!(body[1], Region::Guard { .. })
+                ));
+
+                // (c) Sole body of `do-while` loop lacking `continue` -> refused.
+                let mut bad_do_while = vec![Region::Loop {
+                    header: b0.clone(),
+                    tests: vec![(b1.clone(), 10, Continuation::Taken)],
+                    test_operator: None,
+                    form: LoopForm::DoWhile,
+                    for_header: None,
+                    body: vec![guard_region()],
+                    exit: Some(b1.clone()),
+                    gateway_origins: Vec::new(),
+                }];
+                enforce_abrupt_terminal_jls1421(&mut bad_do_while, ssa, operations);
+                assert!(matches!(
+                    &bad_do_while[0],
+                    Region::Loop { body, .. } if matches!(body[0], Region::Fallback { .. })
+                ));
+
+                // Positive control for (c): `do-while` loop with `continue` -> preserved!
+                let mut ok_do_while = vec![Region::Loop {
+                    header: b0.clone(),
+                    tests: vec![(b1.clone(), 10, Continuation::Taken)],
+                    test_operator: None,
+                    form: LoopForm::DoWhile,
+                    for_header: None,
+                    body: vec![
+                        Region::If {
+                            prefix: Vec::new(),
+                            branch: b0.clone(),
+                            branch_bci: 0,
+                            then_arm: Box::new(Region::LoopContinue {
+                                source_bci: 5,
+                                loop_header: b0.clone(),
+                            }),
+                            else_arm: Box::new(Region::Straight { blocks: Vec::new() }),
+                            join: Some(b1.clone()),
+                        },
+                        guard_region(),
+                    ],
+                    exit: Some(b1.clone()),
+                    gateway_origins: Vec::new(),
+                }];
+                enforce_abrupt_terminal_jls1421(&mut ok_do_while, ssa, operations);
+                assert!(matches!(
+                    &ok_do_while[0],
+                    Region::Loop { body, .. } if matches!(body[1], Region::Guard { .. })
+                ));
+            },
+        );
+    }
+
+    #[test]
+    fn multi_hop_loop_catch_joins_exempts_tangle_and_refuses_mutated_irreducible_counterexamples() {
+        const IRREDUCIBLE: &[u8] = include_bytes!(
+            "../../../tests/fixtures/recovered-inputs/changes/recover-proved-compound-statement-conditions/results/cycle-negative-validation-root-v1/fixtures/CompoundStatementConditionsIrreducible.class"
+        );
+        // 0. Genuine 2-entry normal loop stays Irreducible.
+        with_method_shapes(
+            IRREDUCIBLE,
+            b"test",
+            b"(ZZZZLjava/lang/StringBuilder;)Ljava/lang/String;",
+            |canonical, view, ssa, operations, code, _pool| {
+                let mut budget = Budget::new(trial_limits());
+                let proof =
+                    proved_loop_catch_joins(canonical, view, ssa, operations, code, &mut budget)
+                        .expect("proof completes");
+                assert!(proof.joins.is_empty());
+                assert!(
+                    !view.irreducible_blocks(&proof.joins).is_empty(),
+                    "genuine 2-entry normal loop must remain irreducible"
+                );
+            },
+        );
+
+        // Compile `D2::tangle` once to test positive + mutated negative CFG counterexamples.
+        let temp = std::env::temp_dir().join(format!(
+            "jarde-t4-multi-hop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let src = temp.join("TangleGate1.java");
+        std::fs::write(
+            &src,
+            r#"
+public class TangleGate1 {
+    public static int tangle(int[] xs) {
+        int acc = 0;
+        outer:
+        for (int i = 0; i < xs.length; i++) {
+            try {
+                for (int j = 0; j < 3; j++) {
+                    int v = xs[i] + j;
+                    if (v == 0) {
+                        throw new ArithmeticException("zero");
+                    }
+                    if (v == 5) {
+                        continue outer;
+                    }
+                    if (v == 9) {
+                        break outer;
+                    }
+                    acc += 100 / v;
+                }
+            } catch (ArithmeticException e) {
+                acc -= 7;
+                if (acc < 0) {
+                    break outer;
+                }
+            } finally {
+                acc += 1;
+            }
+        }
+        return acc;
+    }
+
+    public static int tangleWithPrefixBranch(int[] xs, boolean jump) {
+        int acc = 0;
+        int i = 0;
+        int j = 0;
+        int v = 1;
+        if (jump) {
+            if (acc == 99) {
+                return -1;
+            }
+            return -2;
+        }
+        outer:
+        for (; i < xs.length; i++) {
+            try {
+                for (j = 0; j < 3; j++) {
+                    v = xs[i] + j;
+                    if (v == 0) {
+                        throw new ArithmeticException("zero");
+                    }
+                    if (v == 5) {
+                        continue outer;
+                    }
+                    if (v == 9) {
+                        break outer;
+                    }
+                    acc += 100 / v;
+                }
+            } catch (ArithmeticException e) {
+                acc -= 7;
+                if (acc < 0) {
+                    break outer;
+                }
+            } finally {
+                acc += 1;
+            }
+        }
+        return acc;
+    }
+}
+"#,
+        )
+        .unwrap();
+        let status = std::process::Command::new("javac")
+            .args(["--release", "8", "-g:none", "-d"])
+            .arg(&temp)
+            .arg(&src)
+            .status()
+            .expect("javac runs");
+        assert!(status.success(), "javac compiled TangleGate1");
+        let class_bytes = std::fs::read(temp.join("TangleGate1.class")).unwrap();
+        let _ = std::fs::remove_dir_all(&temp);
+
+        // 1. Positive: `D2::tangle` passes `irreducible_blocks(&catch_joins)`.
+        with_method_shapes(
+            &class_bytes,
+            b"tangle",
+            b"([I)I",
+            |canonical, view, ssa, operations, code, _pool| {
+                let mut budget = Budget::new(trial_limits());
+                let proof =
+                    proved_loop_catch_joins(canonical, view, ssa, operations, code, &mut budget)
+                        .expect("proof completes");
+                assert!(
+                    !proof.joins.is_empty(),
+                    "tangle multi-hop catch join must be proved"
+                );
+                assert!(
+                    view.irreducible_blocks(&proof.joins).is_empty(),
+                    "tangle must pass irreducible_blocks after catch_joins exemption"
+                );
+            },
+        );
+
+        // Read exact BCIs from `tangleWithPrefixBranch` (where `acc, i, j, v` are initialized
+        // before the outer loop so all mutated jump targets are JVM-verifier valid!).
+        let (
+            code_start,
+            handler_bci,
+            rejoin_bci,
+            rejoin_goto_bci,
+            inner_header_bci,
+            branch_bci,
+            branch_len,
+        ) = with_method_shapes(
+            &class_bytes,
+            b"tangleWithPrefixBranch",
+            b"([IZ)I",
+            |canonical, view, _ssa, _operations, code, _pool| {
+                let handler_bci = code
+                    .exception_handlers
+                    .iter()
+                    .find(|row| row.catch_type_index.is_some())
+                    .expect("named catch row")
+                    .handler_bci;
+                let handler_node = canonical
+                    .blocks()
+                    .iter()
+                    .find(|b| b.id().bci() == handler_bci)
+                    .and_then(|b| view.index_of(b.id()))
+                    .expect("handler block");
+                let rejoin_bci = view
+                    .successors(handler_node)
+                    .into_iter()
+                    .filter_map(|s| view.id_of(s).map(CanonicalBlockId::bci))
+                    .max()
+                    .expect("rejoin block");
+                let rejoin_goto_bci = code
+                    .instructions
+                    .iter()
+                    .find(|i| i.bci >= rejoin_bci && i.opcode == 0xa7)
+                    .expect("rejoin goto")
+                    .bci;
+                let inner_header_bci = (0..view.len())
+                    .filter_map(|h| {
+                        view.loop_entered_at(h)
+                            .map(|_| view.id_of(h).unwrap().bci())
+                    })
+                    .max()
+                    .expect("inner loop header");
+                let ifeq = code
+                    .instructions
+                    .iter()
+                    .find(|i| i.opcode == 0x99)
+                    .expect("if (jump) ifeq");
+                let start = ifeq.bci as usize;
+                let end = code
+                    .instructions
+                    .iter()
+                    .find(|i| i.bci > ifeq.bci && i.opcode == 0xac)
+                    .expect("first ireturn")
+                    .bci as usize
+                    + 1;
+                (
+                    code.code_span.start as usize,
+                    handler_bci,
+                    rejoin_bci,
+                    rejoin_goto_bci,
+                    inner_header_bci,
+                    start,
+                    end - start,
+                )
+            },
+        );
+
+        // 2. Counterexample: catch jumping into inner-loop header (verifier-valid because `j` & `v`
+        // are initialized before the outer loop).
+        {
+            let mut mutated = class_bytes.clone();
+            let pos = code_start + rejoin_goto_bci as usize;
+            let off = i16::try_from(inner_header_bci as i32 - rejoin_goto_bci as i32)
+                .unwrap()
+                .to_be_bytes();
+            mutated[pos + 1] = off[0];
+            mutated[pos + 2] = off[1];
+            with_method_shapes(
+                &mutated,
+                b"tangleWithPrefixBranch",
+                b"([IZ)I",
+                |canonical, view, ssa, operations, code, _pool| {
+                    let mut budget = Budget::new(trial_limits());
+                    let proof = proved_loop_catch_joins(
+                        canonical,
+                        view,
+                        ssa,
+                        operations,
+                        code,
+                        &mut budget,
+                    )
+                    .expect("proof completes");
+                    assert!(
+                        proof.joins.is_empty(),
+                        "catch jumping into inner loop header must NOT be exempted"
+                    );
+                    assert!(
+                        !view.irreducible_blocks(&proof.joins).is_empty(),
+                        "catch jumping into inner loop header must remain Irreducible"
+                    );
+                },
+            );
+        }
+
+        // 3a. External normal edge into handler entry (`aconst_null; goto handler`).
+        {
+            let mut mutated = class_bytes.clone();
+            let pos = code_start + branch_bci;
+            let goto_bci = (branch_bci + 4) as i32;
+            let off = i16::try_from(handler_bci as i32 - goto_bci)
+                .unwrap()
+                .to_be_bytes();
+            mutated[pos + 3] = 0x01; // aconst_null
+            mutated[pos + 4] = 0xa7; // goto
+            mutated[pos + 5] = off[0];
+            mutated[pos + 6] = off[1];
+            for b in &mut mutated[pos + 7..pos + branch_len] {
+                *b = 0x00;
+            }
+            with_method_shapes(
+                &mutated,
+                b"tangleWithPrefixBranch",
+                b"([IZ)I",
+                |canonical, view, ssa, operations, code, _pool| {
+                    let mut budget = Budget::new(trial_limits());
+                    let proof = proved_loop_catch_joins(
+                        canonical,
+                        view,
+                        ssa,
+                        operations,
+                        code,
+                        &mut budget,
+                    )
+                    .expect("proof completes");
+                    assert!(
+                        proof.joins.is_empty(),
+                        "external normal edge into handler entry must NOT be exempted"
+                    );
+                    assert!(
+                        !view.irreducible_blocks(&proof.joins).is_empty(),
+                        "external normal edge into handler entry must remain Irreducible"
+                    );
+                },
+            );
+        }
+
+        // 3b. External normal edge into handler rejoin block below handler (`goto rejoin_bci`).
+        {
+            let mut mutated = class_bytes.clone();
+            let pos = code_start + branch_bci;
+            let goto_bci = (branch_bci + 3) as i32;
+            let off = i16::try_from(rejoin_bci as i32 - goto_bci)
+                .unwrap()
+                .to_be_bytes();
+            mutated[pos + 3] = 0xa7; // goto
+            mutated[pos + 4] = off[0];
+            mutated[pos + 5] = off[1];
+            for b in &mut mutated[pos + 6..pos + branch_len] {
+                *b = 0x00;
+            }
+            with_method_shapes(
+                &mutated,
+                b"tangleWithPrefixBranch",
+                b"([IZ)I",
+                |canonical, view, ssa, operations, code, _pool| {
+                    let mut budget = Budget::new(trial_limits());
+                    let proof = proved_loop_catch_joins(
+                        canonical,
+                        view,
+                        ssa,
+                        operations,
+                        code,
+                        &mut budget,
+                    )
+                    .expect("proof completes");
+                    assert!(
+                        proof.joins.is_empty(),
+                        "external normal edge into handler rejoin block must NOT be exempted"
+                    );
+                    assert!(
+                        !view.irreducible_blocks(&proof.joins).is_empty(),
+                        "external normal edge into handler rejoin block must remain Irreducible"
+                    );
+                },
+            );
+        }
     }
 }
 

@@ -10,4 +10,4 @@
 
 追加的 [`BooleanMergeControls.java`](BooleanMergeControls.java) 同时固定 1/0 正极性和 0/1 反极性；Java 8 class SHA-256 `f521c4330cbb789fa69b81c4ff623b97d416cccbc1fe17861cb2e29c4d5e682b`，[`boolean-merge-javap.txt`](boolean-merge-javap.txt)显示两方法的 BCI 4/7/10/11/14/15 形状相同而两常量对调。原 class 和去掉虚构 package 的 [JADX 完整类](boolean-merge-jadx.java)均重编并在 `-Xverify:all` 下通过八行；[`boolean-merge-original-run.txt`](boolean-merge-original-run.txt)与[`boolean-merge-jadx-run.txt`](boolean-merge-jadx-run.txt)逐字相同。JADX 对正极性输出测试本身，对反极性输出 `!` 测试。Jarde 的实施后文本与行为将由独立 CLI 验收补录；本条不预称已经实现简写。
 
-实施后的[根代理独立验收](../../../changes/simplify-proved-boolean-conditional-returns/verification-root.md)已经补录：最新 Jarde 对 1/0、0/1 输出测试或 `!`，两份完整类的原/JADX/Jarde 八行各自一致；Jarde 重编 class 与 JADX 重编 class 各自逐字节相同。另存的 verifier-valid 2/3 改码负例仍输出 `% 2 != 0`，其 Jarde 重编运行与改码原 class 八行一致。旧报告仍保留为修前基线。
+实施后的[根代理独立验收](../../../changes/archive/2026-12-05-simplify-proved-boolean-conditional-returns/verification-root.md)已经补录：最新 Jarde 对 1/0、0/1 输出测试或 `!`，两份完整类的原/JADX/Jarde 八行各自一致；Jarde 重编 class 与 JADX 重编 class 各自逐字节相同。另存的 verifier-valid 2/3 改码负例仍输出 `% 2 != 0`，其 Jarde 重编运行与改码原 class 八行一致。旧报告仍保留为修前基线。

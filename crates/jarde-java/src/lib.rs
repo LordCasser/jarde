@@ -80,6 +80,7 @@ pub(crate) mod generic_source_proof;
 pub(crate) mod generic_types;
 #[cfg(test)]
 mod generic_types_tests;
+pub(crate) mod typeswitch;
 pub use region::guard;
 pub mod init;
 pub mod lambda;
@@ -139,12 +140,19 @@ pub use lambda::{LambdaCapture, LambdaForm, LambdaRecord, LambdaRefusal, type_of
 pub use pass::{IrTable, Pass, Precondition, RuleVersion, SourceTarget};
 pub use proof_obligation::{ProofObligationOutcome, ProofObligationRecord};
 pub use report::{
-    CallerPreviewRequest, CapturedOuterReadInput, CapturedParameterReadInput, OuterSuperCallInput,
-    RecoveryContent, RecoveryOutcome, RecoveryReport, RecoveryRequest, RegionRecord,
-    VerifiedRecoveryRequest, recover,
+    CallerPreviewRequest, CapturedOuterReadInput, RecordPatternComponentInput,
+    RecordPatternTargetInput, RecoveryContent, RecoveryOutcome, RecoveryReport, RecoveryRequest,
+    RegionRecord, SealedSelectorInput, VerifiedRecoveryRequest, recover,
 };
 
-pub use ast::{AssignOp, BinaryOp, ConstructorTarget, Expr, ExprKind, Stmt, StmtKind, Type};
+pub use ast::{
+    AssignOp, BinaryOp, ConstructorTarget, Expr, ExprKind, RecordComponentPattern, Stmt, StmtKind,
+    Type, TypeSwitchArm, TypeSwitchLabel,
+};
+pub use emit::ergonomic::{
+    EmissionStyle, format_ergonomic_method, format_ergonomic_source,
+    format_ergonomic_source_with_import_scope,
+};
 pub use emit::{comment_text, escape_string};
 pub use facts::{
     ACC_BRIDGE, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, ACC_SYNTHETIC, ArithmeticOp, CallTarget,

@@ -327,7 +327,30 @@ fn source_targets_preserve_mr_symbol_and_ir_identity_and_separate_artifact_confi
     };
     let mut recovered = Vec::new();
     let mut dependencies = Vec::new();
-    for target in [SourceTarget::JAVA_7, SourceTarget::JAVA_8] {
+    // One owner admits every spelling: the constant, the number and the wire form.
+    let seventeen: SourceTarget =
+        serde_json::from_value(serde_json::json!({"java_release": 17})).unwrap();
+    let twenty_one = SourceTarget::new(21).unwrap();
+    assert_eq!(seventeen, SourceTarget::JAVA_17);
+    assert_eq!(SourceTarget::new(17).unwrap(), seventeen);
+    assert_eq!(twenty_one, SourceTarget::JAVA_21);
+    assert_eq!(
+        serde_json::from_value::<SourceTarget>(serde_json::json!({"java_release": 21})).unwrap(),
+        twenty_one
+    );
+    for (target, release) in [(seventeen, 17), (twenty_one, 21)] {
+        assert_eq!(
+            serde_json::to_value(target).unwrap(),
+            serde_json::json!({"java_release": release})
+        );
+    }
+    let targets = [
+        SourceTarget::JAVA_7,
+        SourceTarget::JAVA_8,
+        seventeen,
+        twenty_one,
+    ];
+    for target in targets {
         let OperationOutcome::Performed(report) = engine
             .recover_target(
                 std::slice::from_ref(&snapshot),
@@ -349,7 +372,34 @@ fn source_targets_preserve_mr_symbol_and_ir_identity_and_separate_artifact_confi
         );
         recovered.push(report);
     }
-    assert_eq!(dependencies[0], dependencies[1]);
+    // Every registered target reads the same MR-selected physical method and the same dependency
+    // under the same runtime; only the output configuration differs.
+    assert_eq!(targets.len(), recovered.len());
+    for (index, other) in recovered.iter().enumerate().skip(1) {
+        let first = &recovered[0];
+        assert_eq!(first.method, other.method);
+        assert_eq!(
+            first.recovered.analysis().environment_identity,
+            other.recovered.analysis().environment_identity
+        );
+        assert_eq!(
+            first.recovered.analysis().reads,
+            other.recovered.analysis().reads
+        );
+        let a = first.recovered.recovery();
+        let b = other.recovered.recovery();
+        assert_eq!(a.text, b.text, "{:?}", targets[index]);
+        assert_eq!(dependencies[0], dependencies[index]);
+        let binding_a = a.artifact.binding().unwrap();
+        let binding_b = b.artifact.binding().unwrap();
+        assert_eq!(binding_a.environment(), binding_b.environment());
+        assert_eq!(binding_a.text_digest(), binding_b.text_digest());
+        let mismatch = binding_a.mismatch(binding_b).unwrap();
+        assert_eq!(
+            mismatch.dimensions(),
+            &[jarde_java::ArtifactDimension::Configuration]
+        );
+    }
     assert_eq!(
         dependencies[0].member,
         SymbolRef::Method {
@@ -358,31 +408,23 @@ fn source_targets_preserve_mr_symbol_and_ir_identity_and_separate_artifact_confi
             descriptor: JvmBytes(b"()V".to_vec())
         }
     );
-    let a = recovered[0].recovered.recovery();
-    let b = recovered[1].recovered.recovery();
-    assert_eq!(recovered[0].method, recovered[1].method);
     assert_eq!(
-        recovered[0].recovered.analysis().environment_identity,
-        recovered[1].recovered.analysis().environment_identity
-    );
-    assert_eq!(
-        recovered[0].recovered.analysis().reads,
-        recovered[1].recovered.analysis().reads
-    );
-    assert_eq!(a.text, b.text);
-    let binding7 = a.artifact.binding().unwrap();
-    let binding8 = b.artifact.binding().unwrap();
-    assert_eq!(binding7.environment(), binding8.environment());
-    assert_eq!(binding7.text_digest(), binding8.text_digest());
-    let mismatch = binding7.mismatch(binding8).unwrap();
-    assert_eq!(
-        mismatch.dimensions(),
-        &[jarde_java::ArtifactDimension::Configuration]
+        recovered[3].recovered.recovery().source_target,
+        SourceTarget::JAVA_21
     );
     // Invalid output configuration cannot poison the independent physical/IR APIs.
-    for release in [0, 6, 9, 11, u16::MAX] {
-        assert!(SourceTarget::new(release).is_err());
+    for release in [0, 6, 9, 11, 16, 18, 20, 22, u16::MAX] {
+        let error = SourceTarget::new(release).unwrap_err().to_string();
+        assert!(
+            error.contains("source_target_unregistered")
+                && error.contains(&format!("target {release} is not registered"))
+                && error.contains("supported targets: 7, 8, 17, 21"),
+            "{error}"
+        );
     }
+    assert!(
+        serde_json::from_value::<SourceTarget>(serde_json::json!({"java_release": 9})).is_err()
+    );
     let OperationOutcome::Performed(pure) = engine
         .analyze_target(
             std::slice::from_ref(&snapshot),
@@ -435,6 +477,112 @@ fn source(bytes: &[u8], class: &str, target: SourceTarget) -> ClassSourceReport 
         panic!("unique fixture")
     };
     report
+}
+
+/// Compile one source with the real `javac --release 8` and return its only class file.
+fn javac8_class(label: &str, file: &str, source: &str) -> Vec<u8> {
+    let directory =
+        std::env::temp_dir().join(format!("jarde-s1-unit-name-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join(file), source).unwrap();
+    let compiled = std::process::Command::new("javac")
+        .args(["--release", "8", "-g:none", file])
+        .current_dir(&directory)
+        .output()
+        .expect("javac runs");
+    assert!(
+        compiled.status.success(),
+        "{label}: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let mut classes = Vec::new();
+    let mut directories = vec![directory.clone()];
+    while let Some(current) = directories.pop() {
+        for entry in std::fs::read_dir(&current).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("class") {
+                classes.push(std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+    assert_eq!(classes.len(), 1, "{label}: one class file");
+    classes.pop().unwrap()
+}
+
+#[test]
+fn java17_refuses_underscore_and_restricted_unit_names_that_java8_keeps() {
+    // javac 23.0.1: every row compiles under `--release 8`. Under `--release 17` the three
+    // refused rows fail, while a contextual keyword stays legal as a package segment.
+    let cases: &[(&str, &str, &str, &str, &str, bool)] = &[
+        (
+            "type-underscore",
+            "_.java",
+            "public class _ {}",
+            "_",
+            "class _",
+            true,
+        ),
+        (
+            "package-underscore",
+            "C.java",
+            "package _; public class C {}",
+            "_/C",
+            "package _;",
+            true,
+        ),
+        (
+            "restricted-type",
+            "record.java",
+            "public class record {}",
+            "record",
+            "class record",
+            true,
+        ),
+        (
+            "restricted-package",
+            "In.java",
+            "package record; public class In {}",
+            "record/In",
+            "package record;",
+            false,
+        ),
+    ];
+    for &(label, file, text, class, declaration, refused) in cases {
+        let bytes = javac8_class(label, file, text);
+        let eight = source(&bytes, class, SourceTarget::JAVA_8);
+        let seventeen = source(&bytes, class, SourceTarget::JAVA_17);
+        assert_eq!(eight.class, seventeen.class, "{label}");
+        assert_eq!(eight.runtime_profile, seventeen.runtime_profile, "{label}");
+        assert_eq!(eight.methods.len(), seventeen.methods.len(), "{label}");
+        assert!(eight.text.contains(declaration), "{label}: {}", eight.text);
+        if refused {
+            assert!(
+                seventeen.text.contains(&format!("`{class}` names")),
+                "{label}: {}",
+                seventeen.text
+            );
+            assert!(
+                seventeen
+                    .text
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .all(|line| line.starts_with("// jarde: source_target_refused: ")),
+                "{label}: {}",
+                seventeen.text
+            );
+        } else {
+            assert!(
+                !seventeen.text.contains("source_target_refused")
+                    && seventeen.text.contains(declaration),
+                "{label}: {}",
+                seventeen.text
+            );
+        }
+    }
 }
 
 #[test]
@@ -866,4 +1014,204 @@ fn class_source_widening_keeps_method_bci_and_defining_loader_scopes() {
             }
         }
     }
+}
+
+#[test]
+fn java17_refuses_to_declare_a_method_named_underscore_and_keeps_its_physical_identity() {
+    // javac 23.0.1 `--release 8`: `_` is a legal method name; from Java 9 on it is a keyword.
+    let bytes = javac8_class(
+        "underscore-method",
+        "UnderscoreMethods.java",
+        "public class UnderscoreMethods { public int _(int x) { return x + 1; } public int other(int x) { return x * 2; } }",
+    );
+    let eight = source(&bytes, "UnderscoreMethods", SourceTarget::JAVA_8);
+    let seventeen = source(&bytes, "UnderscoreMethods", SourceTarget::JAVA_17);
+    assert_eq!(eight.class, seventeen.class);
+    assert_eq!(eight.runtime_profile, seventeen.runtime_profile);
+    assert_eq!(eight.methods.len(), seventeen.methods.len());
+    for (a, b) in eight.methods.iter().zip(&seventeen.methods) {
+        assert_eq!(a.item.identity, b.item.identity);
+        assert_eq!(a.item.name, b.item.name);
+    }
+    assert!(eight.text.contains("public int _(int arg1) {"));
+    assert!(eight.text.contains("public int other(int arg1) {"));
+    // The whole-class entry: no declaration of `_` is written, its row states why, and the
+    // sibling member is presented exactly as under Java 8.
+    assert!(!seventeen.text.contains("int _("));
+    assert!(seventeen.text.contains(
+        "// jarde: source_target_refused: the raw method name `_` is a keyword from Java 9 on, so Java source target 17 cannot declare it."
+    ));
+    assert!(seventeen.text.contains("public int other(int arg1) {"));
+    assert!(seventeen.text.contains("return arg1 * 2;"));
+
+    // The single-method entry: the same rule refuses the declaration through the declaration
+    // plan's `jre_declaration_source_target`, names the physical member and keeps the body.
+    let snapshot = open(&bytes);
+    let mut environment = env(&snapshot);
+    environment.policy = EnvironmentPolicy::SingleClass;
+    environment.profile = RuntimeProfile {
+        java_release: 8,
+        multi_release: MultiReleasePolicy::Disabled,
+        layout: LayoutMode::Generic,
+    };
+    let request = MethodOperationRequest {
+        method: MethodRef::Name {
+            class: ClassNameQuery::internal("UnderscoreMethods"),
+            name: JvmBytes(b"_".to_vec()),
+            descriptor: None,
+        },
+        environment,
+    };
+    let mut recovered = Vec::new();
+    for target in [SourceTarget::JAVA_8, SourceTarget::JAVA_17] {
+        let OperationOutcome::Performed(report) = Engine::new()
+            .recover_target(
+                std::slice::from_ref(&snapshot),
+                target,
+                &request,
+                &mut Budget::new(limits()),
+            )
+            .unwrap()
+        else {
+            panic!("unique fixture")
+        };
+        let recovery = report.recovered.recovery();
+        assert_eq!(report.method.name, JvmBytes(b"_".to_vec()));
+        assert_eq!(report.method.descriptor, JvmBytes(b"(I)I".to_vec()));
+        assert_eq!(recovery.source_target, target);
+        assert_eq!(recovery.runtime_profile, request.environment.profile);
+        // The envelope's declaration is not part of the recovered text under either target; the
+        // declaration rule's own diagnostic is what states the refusal, and only under 17.
+        assert!(recovery.text.contains("return arg1 + 1;"));
+        assert!(recovery.produced());
+        let serialized = serde_json::to_value(recovery).unwrap().to_string();
+        assert_eq!(
+            serialized.contains("jre_declaration_source_target"),
+            target == SourceTarget::JAVA_17
+        );
+        assert_eq!(
+            serialized.contains("\"jre_declaration\""),
+            target == SourceTarget::JAVA_8
+        );
+        recovered.push(report);
+    }
+    assert_eq!(recovered[0].method, recovered[1].method);
+}
+
+#[test]
+fn java17_refuses_a_class_signature_whose_type_parameter_is_an_underscore() {
+    // javac 23.0.1 `--release 8`: `public class Holder<_> { public _ value; }` compiles with a
+    // warning. Java 8 projects the generic header; Java 17 cannot declare the type parameter.
+    let bytes = javac8_class(
+        "holder-underscore",
+        "Holder.java",
+        "public class Holder<_> { public _ value; }",
+    );
+    let eight = source(&bytes, "Holder", SourceTarget::JAVA_8);
+    let seventeen = source(&bytes, "Holder", SourceTarget::JAVA_17);
+    assert_eq!(eight.class, seventeen.class);
+    assert_eq!(eight.runtime_profile, seventeen.runtime_profile);
+    assert_eq!(eight.fields.len(), seventeen.fields.len());
+    assert_eq!(
+        eight.fields[0].item.identity,
+        seventeen.fields[0].item.identity
+    );
+    assert_eq!(eight.methods.len(), seventeen.methods.len());
+    assert_eq!(
+        eight.methods[0].item.identity,
+        seventeen.methods[0].item.identity
+    );
+    let raw = "<_:Ljava/lang/Object;>Ljava/lang/Object;";
+    let header8 = eight.declaration.as_ref().unwrap();
+    assert_eq!(
+        header8.generic_signature.as_ref().map(|s| s.0.as_slice()),
+        Some(raw.as_bytes())
+    );
+    assert!(header8.generic_refusal.is_none());
+    assert!(
+        eight
+            .text
+            .contains(&format!("class Signature `{raw}` projected"))
+    );
+    assert!(
+        eight
+            .text
+            .contains("public class Holder<_> extends java.lang.Object {")
+    );
+    assert_eq!(
+        eight.fields[0].declaration.as_deref(),
+        Some("public _ value")
+    );
+    // The whole generic header and the class variable scope are refused under 17; the raw
+    // Signature stays on the physical header, and the field takes the existing erased fallback.
+    let header17 = seventeen.declaration.as_ref().unwrap();
+    assert_eq!(
+        header17.generic_signature.as_ref().map(|s| s.0.as_slice()),
+        Some(raw.as_bytes())
+    );
+    let refusal = header17.generic_refusal.as_deref().unwrap();
+    assert!(refusal.contains("type parameter `_` of the class Signature is a keyword from Java 9 on, so Java source target 17 cannot declare it"), "{refusal}");
+    assert!(
+        seventeen
+            .text
+            .contains(&format!("class Signature `{raw}` not projected"))
+    );
+    assert!(
+        seventeen
+            .text
+            .contains("class Signature projection refused: ")
+    );
+    assert!(
+        seventeen
+            .text
+            .contains("public class Holder extends java.lang.Object {")
+    );
+    assert!(!seventeen.text.contains("<_>") && !seventeen.text.contains("public _ "));
+    assert_eq!(
+        seventeen.fields[0].declaration.as_deref(),
+        Some("public java.lang.Object value")
+    );
+    assert!(
+        seventeen
+            .text
+            .contains("type variable `_` is not declared in the available Signature scope")
+    );
+}
+
+#[test]
+fn java17_refuses_a_method_signature_whose_type_parameter_is_an_underscore() {
+    // javac 23.0.1 `--release 8`: `public <_> _ id(_ x)` compiles with a warning. Java 8
+    // projects the generic declaration; Java 17 cannot declare the method's own type parameter.
+    let bytes = javac8_class(
+        "method-underscore",
+        "M.java",
+        "public class M { public <_> _ id(_ x) { return x; } }",
+    );
+    let eight = source(&bytes, "M", SourceTarget::JAVA_8);
+    let seventeen = source(&bytes, "M", SourceTarget::JAVA_17);
+    assert_eq!(eight.class, seventeen.class);
+    assert_eq!(eight.runtime_profile, seventeen.runtime_profile);
+    assert_eq!(eight.methods.len(), seventeen.methods.len());
+    for (a, b) in eight.methods.iter().zip(&seventeen.methods) {
+        assert_eq!(a.item.identity, b.item.identity);
+    }
+    let generic = eight.methods[1].declaration.as_deref().unwrap();
+    assert_eq!(generic, "public <_ extends java.lang.Object> _ id(_ arg1)");
+    assert!(eight.methods[1].markers.iter().any(|marker| {
+        marker.starts_with("// jarde: generic Signature `<_:Ljava/lang/Object;>(T_;)T_;` projected")
+    }));
+    // The same physical member keeps its descriptor-spelled declaration and body under 17; the
+    // generic projection is refused with the parameter and the target named.
+    assert_eq!(
+        seventeen.methods[1].declaration.as_deref(),
+        Some("public java.lang.Object id(java.lang.Object arg1)")
+    );
+    assert_eq!(seventeen.methods[1].markers.len(), 1);
+    assert_eq!(
+        seventeen.methods[1].markers[0],
+        "// jarde: generic Signature projection refused for `id(Ljava/lang/Object;)Ljava/lang/Object;`: unsupported (method_generic_source_unproved): type parameter `_` of the member Signature is a keyword from Java 9 on, so Java source target 17 cannot declare it"
+    );
+    assert!(!seventeen.text.contains("<_") && !seventeen.text.contains(" _ id("));
+    assert!(seventeen.text.contains("return arg1;"));
+    assert!(eight.text.contains("return arg1;"));
 }

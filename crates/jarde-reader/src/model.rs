@@ -1,5 +1,6 @@
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::borrow::Cow;
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -28,8 +29,21 @@ impl JvmBytes {
     /// Decode only when the bytes are valid MUTF-8 and their UTF-16 value is scalar text.
     /// A valid unpaired surrogate has no Rust String; its raw bytes remain available.
     pub fn to_unicode(&self) -> Option<String> {
-        String::from_utf16(&decode_valid_mutf8(&self.0)?).ok()
+        decode_mutf8_cow(&self.0).map(Cow::into_owned)
     }
+}
+
+/// Decode raw JVM Modified UTF-8 bytes into scalar text without heap allocation for pure ASCII.
+///
+/// Bare `0x00` is invalid in Modified UTF-8 and returns `None`, while the two-byte encoding
+/// `[0xc0, 0x80]` decodes to `Some(Cow::Owned("\0"))`. Unpaired UTF-16 surrogates return `None`.
+pub fn decode_mutf8_cow(raw: &[u8]) -> Option<Cow<'_, str>> {
+    if raw.iter().all(|&b| matches!(b, 0x01..=0x7f)) {
+        return std::str::from_utf8(raw).ok().map(Cow::Borrowed);
+    }
+    String::from_utf16(&decode_valid_mutf8(raw)?)
+        .ok()
+        .map(Cow::Owned)
 }
 
 /// An owned, lossless JVM Modified UTF-8 value.
@@ -133,7 +147,7 @@ impl Serialize for JvmString {
 }
 
 fn decode_valid_mutf8(raw: &[u8]) -> Option<Vec<u16>> {
-    let mut units = Vec::new();
+    let mut units = Vec::with_capacity(raw.len().min(1024));
     let mut offset = 0usize;
     while offset < raw.len() {
         let first = *raw.get(offset)?;
@@ -200,7 +214,7 @@ impl<'de> Deserialize<'de> for JvmString {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Digest(pub String);
 
@@ -254,7 +268,7 @@ impl ContainerOrigin {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhysicalEntryId {
     pub origin: ContainerOrigin,
@@ -272,13 +286,13 @@ impl PhysicalEntryId {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct ClassBytesId {
     pub digest: Digest,
     pub length: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PhysicalVariant {
     Base,
@@ -326,7 +340,7 @@ pub fn physical_variant_for_path(raw_name: &[u8]) -> PhysicalVariant {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PhysicalClassLocation {
     StandaloneRoot { snapshot: SnapshotId },
@@ -349,7 +363,7 @@ impl PhysicalClassLocation {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhysicalDefinitionId {
     pub location: PhysicalClassLocation,
@@ -618,6 +632,132 @@ pub struct Diagnostic {
     pub severity: DiagnosticSeverity,
     pub message: String,
     pub provenance: Option<Provenance>,
+}
+
+/// The class-level facts one header read established.
+///
+/// These are *parse* facts of the one read that produced them: the name the class declares, its own
+/// access flags, its superclass and its declared interfaces, each as the class file states it. They
+/// are not a dialect validation, a runtime resolution, a JVM verification or a statement that the
+/// class is loadable, and they are not a recovery payload: no method body was read.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassDeclarationFacts {
+    /// The internal name the class's own `this_class` states.
+    pub this_class: JvmString,
+    /// The class's own access flags, as the class file's `access_flags` states them.
+    pub access_flags: u16,
+    /// The superclass the class declares, or `None` for a class whose `super_class` entry is zero
+    /// (the `module-info` shape).
+    pub super_class: Option<JvmString>,
+    /// The interfaces the class declares, in declaration order.
+    pub interfaces: Vec<JvmString>,
+}
+
+/// Whether an entry's own raw path and the class's own declaration state the same internal name.
+///
+/// A path is not a declaration, so the two are published side by side and neither rewrites the
+/// other: the item's own `this_class` keeps the declared name, and this value adds what the *path*
+/// states. `PathNameDiffers` is not a verdict that either name is wrong and not a claim that the
+/// class is unusable — it states that this entry must not be read as "the class the path named".
+/// `PathNameAgrees` is not a claim of loadability either: it says this entry is a binding for the
+/// name a caller asked under, and nothing more.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ClassNameBinding {
+    /// The class was read from a standalone root, which has no path to compare with.
+    StandaloneRoot,
+    /// The entry's raw path states the declared name at a `/` boundary: the path without its
+    /// `.class` suffix either *is* that name or ends with `/<name>`.
+    ///
+    /// The prefix a longer path carries is deliberately **not** claimed: an entry
+    /// `WEB-INF/classes/p/S.class` states `p/S` inside whatever layout its container has, and this
+    /// change infers no layout, asserts no root and activates no nested library. What this value
+    /// says is only that the entry's path states the name the class itself declares — and that a
+    /// caller holding that name may read this entry under the prefix it declares for itself.
+    PathNameAgrees,
+    /// The entry's raw path does not state the declared name at any boundary.
+    ///
+    /// `path_name` is what the path does state: the raw name without a `.class` suffix, or the whole
+    /// raw name when it has no such suffix (`None` in that case would hide the only name the entry
+    /// has, so the name is always published). Neither side rewrites the other, and an entry in this
+    /// state MUST NOT be read as "the class the path named".
+    PathNameDiffers { path_name: ArchiveNameBytes },
+}
+
+/// What one member's own declaration says about its body, as the same read saw it.
+///
+/// The `Code` shell is a *declaration*: the attribute is present in the member's attribute table, at
+/// the position stated here. Nothing about its content was read, decoded or verified, so this value
+/// must not be read as "this member has a body this engine can read" — the body was not read at all,
+/// charged no `code_bytes` and was never bounded by `method_bodies`.
+///
+/// An `abstract` or `native` member is required by the class-file format not to carry a `Code`
+/// attribute, so `NoCodeAttribute` is how those members are stated: they are returned as declarations
+/// with their name, descriptor and flags, and no empty body is invented for them. A member that
+/// carries neither flag and still declares no `Code` is stated the same way — this value reports the
+/// bytes, and whether that shape is legal is not this layer's verdict.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MemberBodyEvidence {
+    /// The member declares a `Code` attribute whose content occupies `content_span` in the class
+    /// file. The content itself was not read.
+    CodeAttribute { content_span: ByteSpan },
+    /// The member's own attribute table declares no `Code` attribute.
+    NoCodeAttribute,
+}
+
+/// One class a navigation read read: the physical definition the bytes are, the facts its own header
+/// stated, and whether its raw path and its declared name agree.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassDeclarationItem {
+    /// The physical definition the bytes are — the identity a later read is addressed by.
+    pub definition: PhysicalDefinitionId,
+    pub declaration: ClassDeclarationFacts,
+    pub binding: ClassNameBinding,
+    /// Where the same read's member walk stopped, when a member record did not decode.
+    ///
+    /// `None` is a member table read to its declared end. A stop does **not** qualify the class
+    /// declaration above it: the declaration was read and the class is confirmed, and the members
+    /// before the stop are exactly what `Engine::list_members` reads and publishes. It is recorded
+    /// here because a caller that has this identity should know that the class's member table is a
+    /// prefix before it asks for the members.
+    pub member_table: Option<crate::classfile::MemberTableStop>,
+}
+
+/// One field record of a class's own field table.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldItem {
+    /// The field's position in its own table, counted from zero.
+    pub index: u64,
+    /// The field's physical identity: the owner definition read and the key its own declaration
+    /// states. The raw bytes here are the same read's bytes as `name`/`descriptor` below.
+    pub identity: PhysicalMemberId,
+    /// The field's own raw name, as the read decoded it.
+    pub name: JvmString,
+    /// The field's own raw descriptor, as the read decoded it.
+    pub descriptor: JvmString,
+    pub access_flags: u16,
+}
+
+/// One method record of a class's own method table.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MethodItem {
+    /// The method's position in its own table, counted from zero.
+    pub index: u64,
+    /// The method's physical identity — owner definition, raw name and raw descriptor — which a
+    /// method request consumes directly. The raw bytes here are the same read's bytes as
+    /// `name`/`descriptor` below.
+    pub identity: PhysicalMethodId,
+    /// The method's own raw name, as the read decoded it.
+    pub name: JvmString,
+    /// The method's own raw descriptor, as the read decoded it.
+    pub descriptor: JvmString,
+    pub access_flags: u16,
+    pub body: MemberBodyEvidence,
 }
 
 #[cfg(test)]
@@ -889,5 +1029,91 @@ mod tests {
             serde_json::from_str::<ExecutionReport>(&json).unwrap(),
             complete
         );
+    }
+
+    #[test]
+    fn decode_mutf8_cow_matches_reference_utf16_decoder_across_all_boundaries() {
+        let reference =
+            |raw: &[u8]| decode_valid_mutf8(raw).and_then(|u| String::from_utf16(&u).ok());
+
+        let cases: &[(&[u8], bool)] = &[
+            (b"", true),
+            (b"a", true),
+            (b"java/lang/Object", true),
+            (b"\x01\x7f", true),
+            // Bare NUL is invalid in MUTF-8 and MUST return None.
+            (b"\x00", false),
+            (b"abc\x00def", false),
+            (b"\x00abc", false),
+            // Encoded NUL [0xc0, 0x80] is valid and decodes to "\0" via Owned slow path.
+            (&[0xc0, 0x80], false),
+            (&[b'a', 0xc0, 0x80, b'b'], false),
+            // 2-byte UTF-8 (U+0080, U+00E9 'é', U+07FF).
+            (&[0xc2, 0x80], false),
+            ("café".as_bytes(), false),
+            (&[0xdf, 0xbf], false),
+            // 3-byte UTF-8 (U+0800, CJK '变量', U+FFFF).
+            (&[0xe0, 0xa0, 0x80], false),
+            ("p/变量$成员".as_bytes(), false),
+            (&[0xef, 0xbf, 0xbf], false),
+            // 6-byte MUTF-8 supplementary surrogate pair (U+10400 '𐐀' and U+1F600 '😀').
+            (&[0xed, 0xa0, 0x81, 0xed, 0xb0, 0x80], false),
+            (&[b'p', b'/', 0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80], false),
+            // Lone high surrogate, lone low surrogate, reversed surrogate pair.
+            (&[0xed, 0xa0, 0x81], false),
+            (&[0xed, 0xb0, 0x80], false),
+            (&[0xed, 0xb0, 0x80, 0xed, 0xa0, 0x81], false),
+            // Overlong 2-byte and 3-byte encodings.
+            (&[0xc0, 0x81], false),
+            (&[0xc1, 0xbf], false),
+            (&[0xe0, 0x80, 0x80], false),
+            (&[0xe0, 0x9f, 0xbf], false),
+            // Standard 4-byte UTF-8 (rejected in MUTF-8).
+            (&[0xf0, 0x90, 0x90, 0x80], false),
+            ("𐐀".as_bytes(), false),
+            // Invalid continuation / lead bytes and truncated tails.
+            (&[0x80], false),
+            (&[0xc2], false),
+            (&[0xc2, 0x41], false),
+            (&[0xe0, 0xa0], false),
+            (&[0xe0, 0xa0, 0x41], false),
+            (&[0xed, 0xa0], false),
+            (&[0xff], false),
+        ];
+
+        for &(raw, expect_borrowed) in cases {
+            let expected = reference(raw);
+            let actual = decode_mutf8_cow(raw);
+            assert_eq!(actual.as_deref(), expected.as_deref(), "raw={raw:02x?}");
+            assert_eq!(
+                JvmBytes(raw.to_vec()).to_unicode(),
+                expected,
+                "raw={raw:02x?}"
+            );
+            if expect_borrowed {
+                assert!(matches!(actual, Some(Cow::Borrowed(_))), "raw={raw:02x?}");
+            } else if actual.is_some() {
+                assert!(matches!(actual, Some(Cow::Owned(_))), "raw={raw:02x?}");
+            }
+        }
+
+        // Verify explicit bare-NUL and encoded-NUL semantics.
+        assert_eq!(decode_mutf8_cow(b""), Some(Cow::Borrowed("")));
+        assert_eq!(decode_mutf8_cow(b"\x00"), None);
+        assert_eq!(
+            decode_mutf8_cow(&[0xc0, 0x80]),
+            Some(Cow::Owned("\0".into()))
+        );
+        assert_eq!(
+            decode_mutf8_cow(&[0xed, 0xa0, 0x81, 0xed, 0xb0, 0x80]),
+            Some(Cow::Owned("𐐀".into()))
+        );
+
+        // Large malformed input (>1024 bytes) fails cleanly without oversized allocation.
+        let mut large_malformed = vec![0x80u8; 4096];
+        assert_eq!(decode_mutf8_cow(&large_malformed), None);
+        large_malformed.fill(b'a');
+        large_malformed[4095] = 0x00;
+        assert_eq!(decode_mutf8_cow(&large_malformed), None);
     }
 }

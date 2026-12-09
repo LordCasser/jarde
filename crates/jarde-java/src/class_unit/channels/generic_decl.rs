@@ -11,6 +11,23 @@ use crate::generic_types;
 use crate::report::{DeclaredGenericTypes, DeclaredTypesCause};
 use crate::source_proof::{DependencyResult, RecoveryHeaders, ReferenceClassHeader};
 
+pub mod call_components;
+pub mod declared_bodies;
+
+pub use call_components::{
+    GenericCallClassContext, GenericCallInventoryFaultAction, GenericCallMemberInputs,
+    GenericCallMethodAst, GenericCallMutState, GenericCallProjectionInput, descriptor_arity,
+    generic_call_signature_needs_transaction_from_member, project_generic_call_components,
+};
+pub use declared_bodies::{
+    DeclaredBodiesCandidates, DeclaredBodiesClassInput, DeclaredBodiesMutState,
+    DeclaredBodyStagedEmission, DeclaredClassTypesInput, DeclaredMethodCandidate,
+    GenericPlanCommitter, HeaderInterfaceQuery, StagedClassHeaderCandidate, StagedDeclaredField,
+    StagedDeclaredMethod, attach_same_class_field_receivers, project_declared_method_bodies,
+    prove_direct_generic_superclass_parent, prove_header_interface_definition,
+    same_class_published_method_parameters, stage_declared_class_types,
+};
+
 /// Bound class-level declared-generic context for one class source request.
 ///
 /// Encapsulates the internal `generic_types` arena so external callers cannot inspect or
@@ -129,7 +146,7 @@ pub fn class_scope_field_dependencies(
 }
 
 /// Spell a declared generic method header from an already-proved method [`DeclaredGenericTypes`].
-pub fn spell_declared_method_declaration(
+pub(crate) fn spell_declared_method_declaration(
     types: &DeclaredGenericTypes,
     formal_names: &[(u16, String)],
     raw_name: &[u8],
@@ -155,7 +172,7 @@ pub trait KnownGenericHeaders {
 
 /// Prove method-level declared value types when needed for `ir`, enforcing standalone vs
 /// class-collector publication rules and honest `DeclaredTypesCause` attribution.
-pub fn prove_method_declared_value_types<H: RecoveryHeaders + KnownGenericHeaders>(
+pub(crate) fn prove_method_declared_value_types<H: RecoveryHeaders + KnownGenericHeaders>(
     ir: &MethodIr,
     loader: &LoaderId,
     headers: &mut H,
@@ -199,35 +216,28 @@ pub fn prove_method_declared_value_types<H: RecoveryHeaders + KnownGenericHeader
 }
 
 pub use crate::generic_source_proof::{
-    ClassHeaderParentPosition, ClassHeaderParentProof, DeclaredComponentBody,
-    DeclaredComponentBodyState, DeclaredComponentField, DeclaredComponentHeader,
-    DeclaredComponentMethod, GenericDeclarationEdge, GenericDeclarationEdgeKind,
-    GenericDeclarationNode, MemberRefSource, MemberUseScan, SameClassBodyValueSite,
-    SameClassConstructorReceiver, SameClassFieldReceiverSource, SameClassFieldUse,
-    SameClassFieldWriteSource, SameClassGenericArgumentOrigin, SameClassGenericArgumentSource,
-    SameClassGenericBodyReturnSource, SameClassGenericMethodBodyProof,
-    SameClassGenericMethodContract, SameClassInvokeUse, SameClassMemberRef,
-    SameClassOverloadActual, SameClassOverloadCandidate, SameClassPublishedMethodParameters,
-    SameClassUseFacts, binary_pool_class_name, body_method_local_generic_throws_declaration,
-    charge_signature_type_proof, class_scope_constructor_is_candidate, class_scope_variable,
-    class_signature_own_header_refusal, class_signature_source_header_is_eligible,
-    class_signature_source_shape, declared_body_uses_header, generic_call_ast_inventory_matches,
-    generic_call_signature_needs_transaction, generic_constructor_declaration,
-    generic_constructor_field_matches_physical_field, generic_declaration_components,
+    ClassHeaderParentPosition, ClassHeaderParentProof, GenericDeclarationEdge,
+    GenericDeclarationEdgeKind, GenericDeclarationNode, MemberRefSource, MemberUseScan,
+    SameClassBodyValueSite, SameClassConstructorReceiver, SameClassFieldReceiverSource,
+    SameClassFieldUse, SameClassFieldWriteSource, SameClassGenericArgumentOrigin,
+    SameClassGenericArgumentSource, SameClassGenericBodyReturnSource,
+    SameClassGenericMethodBodyProof, SameClassGenericMethodContract, SameClassInvokeUse,
+    SameClassMemberRef, SameClassOverloadActual, SameClassOverloadCandidate,
+    SameClassPublishedMethodParameters, SameClassUseFacts, binary_pool_class_name,
+    body_method_local_generic_throws_declaration, charge_signature_type_proof,
+    class_scope_constructor_is_candidate, class_scope_variable, class_signature_own_header_refusal,
+    class_signature_source_header_is_eligible, class_signature_source_shape,
+    generic_constructor_declaration, generic_declaration_components,
     generic_method_body_declaration, generic_method_declaration,
     generic_null_instance_method_declaration, generic_void_body_declaration,
     is_object_instance_method_name, member_family_generic_declaration,
     no_body_generic_method_declaration, ordinary_parameterized_declaration,
     ordinary_primitive_result_matches, overload_source_type_assignable,
-    project_class_signature_source_header, prove_declared_generic_components,
-    prove_field_signature_source, prove_generic_call_overload_site,
-    prove_generic_call_site_from_ast, prove_generic_method_body, prove_member_family_method_scope,
-    prove_member_family_signature_source_slice, prove_no_body_generic_hierarchy,
-    prove_raw_same_class_direct_return_incoming, prove_raw_same_class_void_incoming,
-    prove_same_class_generic_substitution, prove_same_class_overload_argument_upcasts,
+    project_class_signature_source_header, prove_field_signature_source,
+    prove_member_family_method_scope, prove_member_family_signature_source_slice,
+    prove_no_body_generic_hierarchy, prove_same_class_generic_substitution,
     prove_selected_direct_generic_superclass, prove_selected_header_interface,
-    same_class_overload_candidates, signature_class_erasure, spell_class_header_signature_type,
-    spell_ordinary_signature_type, spell_ordinary_signature_type_with_member_path,
-    static_method_local_generic_throws_declaration, supported_generic_member_family_header,
-    wildcard_array_return_matches,
+    signature_class_erasure, spell_class_header_signature_type, spell_ordinary_signature_type,
+    spell_ordinary_signature_type_with_member_path, static_method_local_generic_throws_declaration,
+    supported_generic_member_family_header, wildcard_array_return_matches,
 };

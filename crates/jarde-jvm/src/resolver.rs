@@ -549,17 +549,35 @@ pub(crate) fn resolution_report_with_header(
         closure = closure.with_header(definition, facts);
     }
     resolution_report_in_closure(
-        content,
-        &request.environment,
-        &request.target,
-        request.use_kind,
-        &request.caller,
-        request.dispatch.as_ref(),
-        &problems,
-        &environment_identity,
+        ClosureResolutionEnv {
+            content,
+            environment: &request.environment,
+            problems: &problems,
+            environment_identity: &environment_identity,
+        },
+        ClosureResolutionQuery {
+            target: &request.target,
+            use_kind: request.use_kind,
+            caller: &request.caller,
+            dispatch: request.dispatch.as_ref(),
+        },
         &mut closure,
         budget,
     )
+}
+
+pub(crate) struct ClosureResolutionEnv<'a> {
+    pub(crate) content: &'a [ArtifactSnapshot],
+    pub(crate) environment: &'a ResolutionEnvironment,
+    pub(crate) problems: &'a [EnvironmentProblem],
+    pub(crate) environment_identity: &'a EnvironmentIdentity,
+}
+
+pub(crate) struct ClosureResolutionQuery<'a> {
+    pub(crate) target: &'a SymbolRef,
+    pub(crate) use_kind: ReferenceUse,
+    pub(crate) caller: &'a CallerContext,
+    pub(crate) dispatch: Option<&'a DispatchScope>,
 }
 
 /// One resolution request answered inside a closure the caller may already have used.
@@ -585,17 +603,23 @@ pub(crate) fn resolution_report_with_header(
 /// diagnostic, then a dispatch plane that stopped, then the closure diagnostics a refused charge
 /// kept out of the report — so a stop is never replaced by a later one.
 pub(crate) fn resolution_report_in_closure(
-    content: &[ArtifactSnapshot],
-    environment: &ResolutionEnvironment,
-    target: &SymbolRef,
-    use_kind: ReferenceUse,
-    caller: &CallerContext,
-    dispatch: Option<&DispatchScope>,
-    problems: &[EnvironmentProblem],
-    environment_identity: &EnvironmentIdentity,
+    env: ClosureResolutionEnv<'_>,
+    query: ClosureResolutionQuery<'_>,
     closure: &mut HeaderClosure<'_>,
     budget: &mut Budget,
 ) -> ResolutionReport {
+    let ClosureResolutionEnv {
+        content,
+        environment,
+        problems,
+        environment_identity,
+    } = env;
+    let ClosureResolutionQuery {
+        target,
+        use_kind,
+        caller,
+        dispatch,
+    } = query;
     let mut diagnostics = environment_diagnostics(problems);
     let Some(performable) = performable_target(target, use_kind, problems) else {
         diagnostics.push(unavailable_diagnostic(
@@ -1312,10 +1336,12 @@ fn dispatch_no_declaration_diagnostic() -> Diagnostic {
 /// A request whose environment the validator rejected, and a declaration that is not a
 /// member of a class, keep the honest unavailable state: nothing is scanned, no byte is read
 /// and no candidate is claimed.
-pub(crate) fn declaration_reference_report(
+pub(crate) fn declaration_reference_report_with_scan_policy_and_prefilter(
     content: &[ArtifactSnapshot],
     query: &DeclarationRefQuery,
+    scan_policy: jarde_query::xref::ScanReadPolicy,
     budget: &mut Budget,
+    should_scan_class: &mut dyn FnMut(&jarde_reader::model::PhysicalClassLocation) -> bool,
 ) -> Result<DeclarationRefReport> {
     let (problems, environment_identity) = validate_environment(content, &query.environment);
     if !problems.is_empty() {
@@ -1371,13 +1397,15 @@ pub(crate) fn declaration_reference_report(
             descriptor: declaration_shape.1,
         },
     };
-    let scan = jarde_query::xref::scan_candidates(
+    let scan = jarde_query::xref::scan_candidates_with_policy_and_prefilter(
         snapshot,
         &query.scope,
         &query.consumers,
         filter,
         query.max_items,
+        scan_policy,
         budget,
+        should_scan_class,
     )?;
     let mut diagnostics = scan.diagnostics;
     // The declaration query carries no caller: a use site's kind is the reference's, but the
@@ -1388,7 +1416,8 @@ pub(crate) fn declaration_reference_report(
         loader: query.environment.runtime.load_domain.loader.clone(),
         enclosing: None,
     };
-    let mut closure = HeaderClosure::new(content, &query.environment);
+    let mut closure = HeaderClosure::new(content, &query.environment)
+        .with_read_mode(scan_policy.header_read_mode());
     let mut items: Vec<DeclarationRefItem> = Vec::new();
     let mut unresolved_candidates = 0_u64;
     let mut stopped: Option<ExecutionReport> = None;
@@ -2171,14 +2200,18 @@ mod closure_scope_tests {
             budget: &mut Budget,
         ) -> ResolutionReport {
             resolution_report_in_closure(
-                self.content(),
-                &self.environment,
-                target,
-                use_kind,
-                &self.caller,
-                None,
-                &self.problems,
-                &self.identity,
+                ClosureResolutionEnv {
+                    content: self.content(),
+                    environment: &self.environment,
+                    problems: &self.problems,
+                    environment_identity: &self.identity,
+                },
+                ClosureResolutionQuery {
+                    target,
+                    use_kind,
+                    caller: &self.caller,
+                    dispatch: None,
+                },
                 closure,
                 budget,
             )

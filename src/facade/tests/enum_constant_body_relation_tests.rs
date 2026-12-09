@@ -1320,9 +1320,9 @@ fn dt12_rejects_non_ascii_nonliteral_and_three_constant_groups() {
     let three_report = report(&three_entries, "demo/DoubleOperations");
     assert!(matches!(
         three_report.enum_constant_proof,
-        crate::class_source::ClassSourceEnumConstantProof::Refused { .. }
+        crate::class_source::ClassSourceEnumConstantProof::Proved { .. }
     ));
-    assert!(!three_report.text.contains("EXTRA(\"+\")"));
+    assert!(three_report.text.contains("EXTRA(\"+\")"));
 }
 
 /// The labeled twin of the DT-12 anchor: structurally the same two-constant anonymous-body
@@ -2259,21 +2259,21 @@ fn assert_positive(entries: &[(Vec<u8>, Vec<u8>)], debug: bool) {
             let scan = &relation.use_census.scans[0];
             assert!(!scan.has_more);
             assert_eq!(
-                scan.coverage.dimensions.artifact_structural.state,
+                scan.artifact_structural_state,
                 CoverageState::CompleteWithinSchema
             );
-            assert_eq!(scan.coverage.unknown_candidates, 0);
-            assert!(scan.coverage.unsupported_categories.is_empty());
+            assert_eq!(scan.unknown_candidates, 0);
+            assert!(scan.unsupported_categories_empty);
             assert!(matches!(scan.execution, ExecutionReport::Complete { .. }));
-            assert!(scan.items.iter().any(|item| {
-                matches!(&item.source.location, Location::Code { bci, .. }
+            assert!(scan.hits.iter().any(|item| {
+                matches!(&item.location, Location::Code { bci, .. }
                     if *bci == relation.allocation_bci)
-                    && item.operation == jarde_query::query::XrefOperation::New
+                    && item.operation == jarde_java::port::CensusOperation::New
             }));
-            assert!(scan.items.iter().any(|item| {
-                matches!(&item.source.location, Location::Code { bci, .. }
+            assert!(scan.hits.iter().any(|item| {
+                matches!(&item.location, Location::Code { bci, .. }
                     if *bci == relation.constructor_bci)
-                    && item.operation == jarde_query::query::XrefOperation::InvokeSpecial
+                    && item.operation == jarde_java::port::CensusOperation::InvokeSpecial
             }));
             // The unique access constructor marker and the selected sibling's unique
             // anonymous InnerClasses row are compiler structure, not a second allocation.
@@ -3256,9 +3256,12 @@ fn enum_child_body_recovery_is_evidence_independent_and_budgeted() {
         Budget::with_cancellation_token(budget().limits().clone(), cancellation.clone());
     cancellation.cancel();
     let result = prove_enum_constant_child_body(
-        &engine,
-        std::slice::from_ref(&snapshot),
-        &request,
+        EnumChildBodyTestEnv {
+            engine: &engine,
+            content: std::slice::from_ref(&snapshot),
+            request: &request,
+            ctx: ClassSourceContext::DIRECT,
+        },
         &essential_relations[0],
         &op_facts.methods,
         &RecoveryEvidenceRequest::essential(),
@@ -3310,10 +3313,10 @@ fn enum_constant_body_census_rejects_another_constant_and_other_class_code_use()
         .unwrap();
     assert!(changed_child.constructor_bridge.is_err());
     assert!(!first.use_census.exclusive);
-    assert!(first.use_census.scans[0].items.iter().any(|item| {
-        matches!(&item.source.location, Location::Code { method, .. }
+    assert!(first.use_census.scans[0].hits.iter().any(|item| {
+        matches!(&item.location, Location::Code { method, .. }
             if method.owner != first.subclass && method.owner != other_report.class)
-            && item.operation == jarde_query::query::XrefOperation::InvokeSpecial
+            && item.operation == jarde_java::port::CensusOperation::InvokeSpecial
     }));
 
     let mut changed_sibling = compiled_entries(false);
@@ -3330,9 +3333,9 @@ fn enum_constant_body_census_rejects_another_constant_and_other_class_code_use()
         .find(|relation| relation.subclass_owner == b"demo/Op$1")
         .unwrap();
     assert!(!first.use_census.exclusive);
-    assert!(first.use_census.scans[0].items.iter().any(|item| {
-        item.operation == jarde_query::query::XrefOperation::InnerClass
-            && matches!(&item.source.location, Location::ClassOffset { definition, .. }
+    assert!(first.use_census.scans[0].hits.iter().any(|item| {
+        item.operation == jarde_java::port::CensusOperation::InnerClass
+            && matches!(&item.location, Location::ClassOffset { definition, .. }
                 if definition != &first.subclass && definition != &changed_report.class)
     }));
 }
@@ -3371,10 +3374,12 @@ fn enum_constructor_edges_require_exact_forwarding_and_targets() {
                 header,
                 member_identity(&plain_report.class, header),
                 &pool,
-                b"java/lang/Enum",
-                BASE,
-                &[],
-                false,
+                EnumConstructorTarget {
+                    enum_owner: b"java/lang/Enum",
+                    access_descriptor: BASE,
+                    parameters: &[],
+                    marker: false,
+                },
                 &mut read_budget,
             )
             .unwrap()
@@ -3533,10 +3538,12 @@ fn enum_child_constructor_read_preserves_budget_and_cancellation_stops() {
             header,
             identity.clone(),
             &pool,
-            b"demo/Op",
-            b"(Ljava/lang/String;ILdemo/Op$1;)V",
-            &[],
-            true,
+            EnumConstructorTarget {
+                enum_owner: b"demo/Op",
+                access_descriptor: b"(Ljava/lang/String;ILdemo/Op$1;)V",
+                parameters: &[],
+                marker: true,
+            },
             &mut bounded,
         ),
         Err(Error::BudgetExceeded { .. })
@@ -3551,10 +3558,12 @@ fn enum_child_constructor_read_preserves_budget_and_cancellation_stops() {
             header,
             identity,
             &pool,
-            b"demo/Op",
-            b"(Ljava/lang/String;ILdemo/Op$1;)V",
-            &[],
-            true,
+            EnumConstructorTarget {
+                enum_owner: b"demo/Op",
+                access_descriptor: b"(Ljava/lang/String;ILdemo/Op$1;)V",
+                parameters: &[],
+                marker: true,
+            },
             &mut cancelled,
         ),
         Err(Error::Cancelled { .. })

@@ -10,6 +10,16 @@ struct Pending {
     before: u32,
 }
 
+#[derive(Clone, Copy)]
+struct ParameterLiveCheck {
+    slot: u16,
+    denotes: ValueId,
+    load: u32,
+    evaluation: u32,
+    end: u32,
+    original: bool,
+}
+
 // An observer may cancel on the final charged operation, so poll after the charge too.
 fn bill(budget: &mut Budget, dimension: CountedBudgetDimension, at: u32) -> Result<(), StopReason> {
     charge(budget, dimension, 1, Some(at))?;
@@ -210,12 +220,14 @@ impl Builder<'_> {
                     return Ok(false);
                 }
                 if !self.snapshot_parameter_is_live(
-                    slot,
-                    denotes,
-                    bci,
-                    if is_saved { producer } else { work.at },
-                    if is_saved { reader } else { work.at },
-                    is_saved,
+                    ParameterLiveCheck {
+                        slot,
+                        denotes,
+                        load: bci,
+                        evaluation: if is_saved { producer } else { work.at },
+                        end: if is_saved { reader } else { work.at },
+                        original: is_saved,
+                    },
                     &mut pending,
                 )? {
                     return Ok(false);
@@ -309,14 +321,17 @@ impl Builder<'_> {
     /// state. A refused Store must never make a later load appear declared merely by writing SSA.
     fn snapshot_parameter_is_live(
         &mut self,
-        slot: u16,
-        denotes: ValueId,
-        load: u32,
-        evaluation: u32,
-        end: u32,
-        original: bool,
+        check: ParameterLiveCheck,
         pending: &mut Vec<Pending>,
     ) -> Result<bool, StopReason> {
+        let ParameterLiveCheck {
+            slot,
+            denotes,
+            load,
+            evaluation,
+            end,
+            original,
+        } = check;
         bill(self.budget, CountedBudgetDimension::AnalysisSteps, load)?;
         let variable = LocalVariable::whole(slot);
         let Some(ty @ (Type::Int | Type::Long)) = self.parameter_types.get(&slot) else {
