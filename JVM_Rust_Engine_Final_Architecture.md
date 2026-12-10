@@ -4,7 +4,7 @@
 >
 > 架构基线日期：2026-09-16；核心需求与结果边界更新：2026-09-21
 >
-> **当前实施与目录架构入口（2026-11-26）**：本文保留系统总体架构基线；最新交付状态、工作区接手说明见 [handoff.md](handoff.md)，现行六包职责收敛、目标目录拆分与跨层接口契约以 [restructure-demand-driven-recovery / design.md D14](openspec/changes/restructure-demand-driven-recovery/design.md#d14-逐级分层抽象按职责目录拆分与结构化单遍发射契约) 为准。
+> **当前实施与目录架构入口（2026-11-26）**：本文保留系统总体架构基线；最新交付状态、工作区接手说明见 [handoff.md](handoff.md)，现行六包职责收敛、目标目录拆分与跨层接口契约以 [restructure-demand-driven-recovery / design.md D14](openspec/changes/archive/2026-11-30-restructure-demand-driven-recovery/design.md#d14-逐级分层抽象按职责目录拆分与结构化单遍发射契约) 为准。
 >
 > 交付定位：可用于实现拆分、接口设计和评审的技术设计；本文不是已实现能力或实测性能报告。  
 > 核心目标：独立、纯 Rust、library-first，原生处理 `.class`、`.jar`、`.war`；无需 JVM/JADX 运行依赖，支持直接查询 artifact、精确结构引用和按需 Java 反编译。
@@ -155,9 +155,9 @@ reader/query/jvm 与根门面的分层已按 7/7 归档；`jarde-java` 已随 P3
 
 ### 3.4 主线演进落地与分层契约（截至 2026-11-26）
 
-六包单向依赖边界（`jarde-reader` → `jarde-query` / `jarde-jvm` → `jarde-java` → `jarde` → `jarde-cli`）保持不变，无新增 `Session` 或展示层 crate。主线重构 [restructure-demand-driven-recovery](openspec/changes/restructure-demand-driven-recovery/proposal.md) 已完成 `S0`、`S1`（`SourceTarget` 与 `RuntimeProfile` 分离、完整 `EnvironmentIdentity`、双语义版本绑定、公开未认证预览与 Engine 私有同次绑定隔离、raw MUTF-8 严格命名边界、typed stop 首因保持）、`S2a`（变量生命周期合法化）、`S2b-3.8`、`S3a`（求值顺序基线）、`S3b`（受证自增与复合赋值糖）、`S4`（结构化控制流账户对账与 2 MiB 默认栈门，见 [verification-s4.md](openspec/changes/restructure-demand-driven-recovery/verification-s4.md)）及 `S5-6.1`（`ClassModificationPlan` 有限修改计划），进度 **45/65**。
+六包单向依赖边界（`jarde-reader` → `jarde-query` / `jarde-jvm` → `jarde-java` → `jarde` → `jarde-cli`）保持不变，无新增 `Session` 或展示层 crate。主线重构 [restructure-demand-driven-recovery](openspec/changes/archive/2026-11-30-restructure-demand-driven-recovery/proposal.md) 已完成 `S0`、`S1`（`SourceTarget` 与 `RuntimeProfile` 分离、完整 `EnvironmentIdentity`、双语义版本绑定、公开未认证预览与 Engine 私有同次绑定隔离、raw MUTF-8 严格命名边界、typed stop 首因保持）、`S2a`（变量生命周期合法化）、`S2b-3.8`、`S3a`（求值顺序基线）、`S3b`（受证自增与复合赋值糖）、`S4`（结构化控制流账户对账与 2 MiB 默认栈门，见 [verification-s4.md](openspec/changes/archive/2026-11-30-restructure-demand-driven-recovery/verification-s4.md)）及 `S5-6.1`（`ClassModificationPlan` 有限修改计划），进度 **45/65**。
 
-后续 `S5` 类单元单遍发射器、`HeaderDemandScope` / `RecoveryFactPort` 跨包事实端口、`jarde-java` 与根包按职责目录拆分及 `S6` 分阶段查询管线的逐级抽象契约见 [design.md D14](openspec/changes/restructure-demand-driven-recovery/design.md#d14-逐级分层抽象按职责目录拆分与结构化单遍发射契约)，接手执行顺序见 [handoff.md](handoff.md)。
+后续 `S5` 类单元单遍发射器、`HeaderDemandScope` / `RecoveryFactPort` 跨包事实端口、`jarde-java` 与根包按职责目录拆分及 `S6` 分阶段查询管线的逐级抽象契约见 [design.md D14](openspec/changes/archive/2026-11-30-restructure-demand-driven-recovery/design.md#d14-逐级分层抽象按职责目录拆分与结构化单遍发射契约)，接手执行顺序见 [handoff.md](handoff.md)。
 <a id="s04"></a>
 ## 4. 版本体系与 Java 8 兼容基线
 
@@ -345,7 +345,7 @@ Header 包含原始名称、成员 descriptor、flags、继承信息、泛型/an
 
 字节完全相同的类可共用解析缓存，但位于不同包、容器位置、加载器或应用视图的 origin 不能被合并。显示名称、恢复名称、去混淆别名都不是稳定身份。
 
-`com/example/Foo@a91f` 可以作为当前结果中的显示标签；后缀来自完整物理身份，不能仅取 class 内容摘要。短后缀遇到冲突必须扩长，调用与证据绑定仍传完整身份，不解析标签来选第一个候选。同名符号数量、物理定义数量和特定运行视图选中数量是三个口径；物理盈余保留，不为匹配其它工具的类数而去重。具体例子与成本约束见本轮 [设计 §3.1](openspec/changes/add-demand-driven-core-results/design.md#31-同名类物理身份与显示标签)。
+`com/example/Foo@a91f` 可以作为当前结果中的显示标签；后缀来自完整物理身份，不能仅取 class 内容摘要。短后缀遇到冲突必须扩长，调用与证据绑定仍传完整身份，不解析标签来选第一个候选。同名符号数量、物理定义数量和特定运行视图选中数量是三个口径；物理盈余保留，不为匹配其它工具的类数而去重。具体例子与成本约束见本轮 [设计 §3.1](openspec/changes/archive/2026-12-07-add-demand-driven-core-results/design.md#31-同名类物理身份与显示标签)。
 
 ### 8.2 UseSite 的正交字段
 
@@ -750,7 +750,7 @@ Readability 模式可使用稳定别名并提供映射；严格重编译模式�
 
 增量查询必须同时约束 provider、consumer 与结果收集；页满后停止后续工作，未知后缀不提前诊断，完整续页无重复无遗漏。压缩读取、目录验证、成员布局定位等不可省略工作仍如实计费。
 
-完整设计、接口轮廓、生命周期、反例和实施分工以 [add-demand-driven-core-results/design.md](openspec/changes/add-demand-driven-core-results/design.md) 为本轮唯一详细架构；[规格](openspec/changes/add-demand-driven-core-results/specs/demand-driven-results/spec.md) 定义可观察契约，[任务](openspec/changes/add-demand-driven-core-results/tasks.md) 定义实施与验收。本节表示目标能力，不能据此更新已交付支持矩阵。
+完整设计、接口轮廓、生命周期、反例和实施分工以 [add-demand-driven-core-results/design.md](openspec/changes/archive/2026-12-07-add-demand-driven-core-results/design.md) 为本轮唯一详细架构；[规格](openspec/changes/archive/2026-12-07-add-demand-driven-core-results/specs/demand-driven-results/spec.md) 定义可观察契约，[任务](openspec/changes/archive/2026-12-07-add-demand-driven-core-results/tasks.md) 定义实施与验收。本节表示目标能力，不能据此更新已交付支持矩阵。
 
 <a id="s14"></a>
 ## 14. Phase、Pass 与扩展机制

@@ -47,3 +47,46 @@
 
 - **WHEN** 视图请求在若干成员完成后被取消
 - **THEN** 已完成成员仍出现在结果中，未处理成员不被标记为产出，顶层 execution 为 Cancelled 且 usage 不为零（B11；A14）
+
+### Requirement: Non-anonymous allocations do not degrade class source execution
+
+单类源码视图的匿名类折叠通道 MUST 仅以根类 `InnerClasses` 属性中的匿名类结构证据（目标类匹配且无内部名）作为候选准入条件。普通类、具名内部类或局部类的构造返回 MUST 保持匿名投影 `Absent`，MUST NOT 产出 `anonymous_typed_nesting_unproved` 拒绝、不得将整类 `execution` 降级为 `Partial`，且不得阻塞后续 `@Override` 或常量名等类级投影通道。
+
+#### Scenario: Ordinary factory return keeps execution Complete and preserves overrides
+
+- **WHEN** 一个非匿名普通类含单处直接返回普通构造表达式（如工厂方法 `return new Self(...)`）且其全部方法体成功恢复
+- **THEN** 匿名投影状态为 `Absent`，顶层 `execution` 为 `Complete`，类级 `@Override` 注解等后续投影正常执行，且 CLI 返回码为 `0`
+
+#### Scenario: Coexisting ordinary factory return does not suppress a genuine anonymous child
+
+- **WHEN** 同一类既包含一个普通类构造返回方法，又包含一个在 `InnerClasses` 中声明为匿名类的直接返回方法
+- **THEN** 仅真实匿名类分配进入匿名投影候选并按既有证明规则处理，普通类构造返回不会造成候选数冲突
+
+#### Scenario: Malformed anonymous InnerClasses row still enters refusal path
+
+- **WHEN** 类中分配目标在根类 `InnerClasses` 中存在无内部名的匿名类记录但结构证明不满足（如重复行或非法外部类）
+- **THEN** 该分配仍进入匿名投影证明并如实给出 `Refused` 状态与对应诊断，不发布半投影源码
+
+### Requirement: Single-class and single-method views support explicit ergonomic style and clean block formatting
+
+系统 SHALL 为单类源码视图与单方法恢复提供显式风格选择（`Canonical` 默认不变，`Ergonomic` 按需启用）。单类 `Ergonomic` 仅在同包作用域完整闭合时执行安全导入缩写，否则退化为仅执行作用域无关简化；单方法 `Ergonomic` MUST 仅应用方法局部简化且不得插 `import`；同时请求 `Ergonomic` 与 `SourceMap` 证据 MUST 显式拒绝而非返回失配偏移。此外，`else if` 链闭合括号缩进 MUST 与所属块对齐，连续相同非基本类型 `checkcast` MUST 不重复写出。
+
+#### Scenario: Single-class ergonomic view shortens safe imports and keeps report bindings consistent
+
+- **WHEN** 调用方对单类请求 `EmissionStyle::Ergonomic` 源码视图（未请求 `SourceMap`）
+- **THEN** 输出应用安全导入与可读简化，不改变类语义；若无法证明完整同包作用域则保守保留全限定名，且报告不发布与重写后文本字节偏移失配的映射或派生偏移
+
+#### Scenario: Requesting SourceMap evidence together with Ergonomic style is rejected
+
+- **WHEN** 调用方同时请求 `EmissionStyle::Ergonomic` 与 `RecoveryEvidenceKind::SourceMap`
+- **THEN** 操作返回明确输入错误，绝不发布指向错位字节的 canonical 源码映射
+
+#### Scenario: Single-method ergonomic view never emits unit-level imports and elides trailing void return
+
+- **WHEN** 调用方对单个 `void` 方法请求 `EmissionStyle::Ergonomic` 恢复
+- **THEN** 输出剥离样板注释、省略末尾冗余 `return;` 且不包含 `import ` 语句，产出摘要与长度与最终文本一致
+
+#### Scenario: Else-if closing braces align and adjacent identical checkcasts collapse
+
+- **WHEN** 方法包含多层 `else if` 链或连续相邻的同类型引用/数组 `checkcast`
+- **THEN** 每个 `else if` 分支的闭合括号与外层 `if` 同级对齐，输出仅保留单层 `(T)` 强转并保持重编译行为等价

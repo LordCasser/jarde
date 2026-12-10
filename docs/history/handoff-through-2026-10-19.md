@@ -636,9 +636,9 @@ JADX1.5.6的nested两次cleanup导致IOIO真实失败、父FX两次undefined-th�
 
 ## 2026-10-15 普通 try 交付与四工程早期状态（历史）
 
-普通 try List 泛型及整数carry的修复产品 **644882d6db69f7d5b0bc1165c035a12b4f7cd8aa** 已提交推送main，自身CI **38665083468**由根实际742项复核接受：4jobs/52steps成功，两seed各365suites、3565/0/98，native Rust1.99.0/Temurin25.0.4+7和strict367/0。旧f014可编译错码反例保留；新实现先规划整数保存点再处理receiver依赖，保存失败恢复原primary、整方法闭合及原Stop。[自身CI与clean-primary证据](../../openspec/changes/recover-ordinary-try-list-generic-bodies/results/own-ci-644882-and-clean-main-root-v1/README.md)329payload已逐一复开。primary源/remote/target检查通过；关闭文档后的最终实际HEAD审计将保存于 `/home/lordcasser/.cache/jarde-validation/core-integrity-20261015/primary-doc-closure-final-head-v1.json`。持续goal active。
+普通 try List 泛型及整数carry的修复产品 **644882d6db69f7d5b0bc1165c035a12b4f7cd8aa** 已提交推送main，自身CI **38665083468**由根实际742项复核接受：4jobs/52steps成功，两seed各365suites、3565/0/98，native Rust1.99.0/Temurin25.0.4+7和strict367/0。旧f014可编译错码反例保留；新实现先规划整数保存点再处理receiver依赖，保存失败恢复原primary、整方法闭合及原Stop。[自身CI与clean-primary证据](../../openspec/changes/archive/2026-12-07-recover-ordinary-try-list-generic-bodies/results/own-ci-644882-and-clean-main-root-v1/README.md)329payload已逐一复开。primary源/remote/target检查通过；关闭文档后的最终实际HEAD审计将保存于 `/home/lordcasser/.cache/jarde-validation/core-integrity-20261015/primary-doc-closure-final-head-v1.json`。持续goal active。
 
-最新本地证据已root接受并逐成员复开：[final-local-delivery-root-v4](../../openspec/changes/recover-ordinary-try-list-generic-bodies/results/final-local-delivery-root-v4/README.md)，3536 payload/23673727B/SHA c5ba3c8f273493df9cdcce092fd7de49a83df77b37b47678797552c022c8d95f。十个final-source逐字绑定focused/workspace编译来源及当前文件，4886完整来源相等；补充多维数组原Java/Runner另由supplemental pins覆盖。最终CLI 59590432B/SHA cd5e52dd45234b45e026af0117dae5f77bf3ef2a1316181bbbaf8c672c95679d，v17/v18/v19逐字同。
+最新本地证据已root接受并逐成员复开：[final-local-delivery-root-v4](../../openspec/changes/archive/2026-12-07-recover-ordinary-try-list-generic-bodies/results/final-local-delivery-root-v4/README.md)，3536 payload/23673727B/SHA c5ba3c8f273493df9cdcce092fd7de49a83df77b37b47678797552c022c8d95f。十个final-source逐字绑定focused/workspace编译来源及当前文件，4886完整来源相等；补充多维数组原Java/Runner另由supplemental pins覆盖。最终CLI 59590432B/SHA cd5e52dd45234b45e026af0117dae5f77bf3ef2a1316181bbbaf8c672c95679d，v17/v18/v19逐字同。
 
 focused-v19 642/0/4，421Java库/178reader/原List及ICN控制、三个保存失败出口及真实prepare_deferred_bindings入口预算/ledger取消均通过。工厂/this/parameter完整十方法正例四cells/40maps/六行oracle同原；两方法receiver赋值负例四cells保留原primary/ExplanationOnly与全部13物理BCI，正确原Runner和helper classpath下四次javac仅因jarde_refused_body失败/no-runtime。早期collector未使用Runner副本错误单独保留，实际compile-v1未传该文件，v2显式使用正确Runner。
 
@@ -654,27 +654,27 @@ review私有目录另外交付两个独立OpenSpec计划与真实公共反例：
 
 ## 上一批主线（历史）
 
-2026-10-13：产品 **597010a8cb9992eead8276b2f2a67186ada393d9** 已提交推送 main；[自身 CI 38321041720](https://github.com/LordCasser/jarde/actions/runs/38321041720) 已由 root 独立接受，4 jobs / 52 steps 全成功。两 seed 各 365 targets / 96 batches / 3547 passed / 0 failed / 98 ignored，4860 来源与本地及产品一致。[CI 与主线检查点归档](../../openspec/changes/recover-debug-reference-lifetimes/results/own-product-ci-597010-and-clean-checkpoint-root-v1/README.md)的30成员已由root逐成员复开，18捕获raw/gzip流恒同；检查点43命令只有bytes/SHA记录，不声称保留raw。
+2026-10-13：产品 **597010a8cb9992eead8276b2f2a67186ada393d9** 已提交推送 main；[自身 CI 38321041720](https://github.com/LordCasser/jarde/actions/runs/38321041720) 已由 root 独立接受，4 jobs / 52 steps 全成功。两 seed 各 365 targets / 96 batches / 3547 passed / 0 failed / 98 ignored，4860 来源与本地及产品一致。[CI 与主线检查点归档](../../openspec/changes/archive/2026-12-07-recover-debug-reference-lifetimes/results/own-product-ci-597010-and-clean-checkpoint-root-v1/README.md)的30成员已由root逐成员复开，18捕获raw/gzip流恒同；检查点43命令只有bytes/SHA记录，不声称保留raw。
 
 已接受 clean-main 检查点 **bcf426e5ef4d2c49c4f1d519c5ef974393b6bf98**：仅 main，15 worktrees，其中14辅助checkout detached、clean、main ancestor，无target，4860来源字节及mode恒同。关闭文档提交后root再审计实际最终HEAD，结果固定外置 `/private/tmp/jarde-reference-prefix-clean-main-final-root-v1/execution.json`；接续必须核该结果状态及head，不以检查点证明未来提交。
 
 ## 本批已验收
 
-[引用生命周期](../../openspec/changes/recover-debug-reference-lifetimes/tasks.md)与[普通try前缀循环](../../openspec/changes/recover-protected-prefix-loop-sequences/tasks.md)均 **6/6**。前者把LVT范围绑定实际引用身份，保留alias/CFG门；后者复用精确named row贯通prefix与foreach异常归属，完整Sequence留在Try.body，只有已证range-end纯bridge成为兄弟continuation。未新增solver/pass或公共carrier。
+[引用生命周期](../../openspec/changes/archive/2026-12-07-recover-debug-reference-lifetimes/tasks.md)与[普通try前缀循环](../../openspec/changes/archive/2026-12-07-recover-protected-prefix-loop-sequences/tasks.md)均 **6/6**。前者把LVT范围绑定实际引用身份，保留alias/CFG门；后者复用精确named row贯通prefix与foreach异常归属，完整Sequence留在Try.body，只有已证range-end纯bridge成为兄弟continuation。未新增solver/pass或公共carrier。
 
-- [联合整类证据](../../openspec/changes/recover-debug-reference-lifetimes/results/joint-fullclass-candidate-root-v1/README.md)：双JDK/debug-none/default-all，8条Jarde整类运行各17场景同原；另8条运行各10异常边界场景同原，390成员/164raw已复开。JADX16条整类编译失败如实记no-runtime。
-- [最终focused-v11](../../openspec/changes/recover-debug-reference-lifetimes/results/final-focused-root-v11/README.md)：680/0/3，14具名门，fmt/当前CI Clippy/strict360/fresh CLI/finally exact clean均通过，4860来源不变。
-- [fresh完整工作区](../../openspec/changes/recover-debug-reference-lifetimes/results/full-workspace-accepted-root-v3/README.md)：195命令/390raw，两seed合计7094/0/196，默认stack及资源守卫通过，finally exact clean、target absent。
+- [联合整类证据](../../openspec/changes/archive/2026-12-07-recover-debug-reference-lifetimes/results/joint-fullclass-candidate-root-v1/README.md)：双JDK/debug-none/default-all，8条Jarde整类运行各17场景同原；另8条运行各10异常边界场景同原，390成员/164raw已复开。JADX16条整类编译失败如实记no-runtime。
+- [最终focused-v11](../../openspec/changes/archive/2026-12-07-recover-debug-reference-lifetimes/results/final-focused-root-v11/README.md)：680/0/3，14具名门，fmt/当前CI Clippy/strict360/fresh CLI/finally exact clean均通过，4860来源不变。
+- [fresh完整工作区](../../openspec/changes/archive/2026-12-07-recover-debug-reference-lifetimes/results/full-workspace-accepted-root-v3/README.md)：195命令/390raw，两seed合计7094/0/196，默认stack及资源守卫通过，finally exact clean、target absent。
 
 冻结产品CLI `/private/tmp/jarde-reference-prefix-final-focused-run-root-v11/candidate-cli`，62562992B / 0555 / SHA `fe00fa7f0edc587a4e85bcc1136bd4397738c2a9df632432a2e79a8221c8bdd6`。
 
-旧workspace-v1因过时同名LVT失败要求终止，v2因4个新夹具未登记指纹终止；原失败分别保留在[同名对照与失败归档](../../openspec/changes/recover-debug-reference-lifetimes/results/same-name-fullclass-and-workspace-failure-root-v1/README.md)和[指纹失败归档](../../openspec/changes/recover-debug-reference-lifetimes/results/workspace-v2-fingerprint-failure-root-v1/README.md)。这些失败不拼接为成功。上一批循环catch8/8、字段拼接6/6、Structured List9/9的历史交付见[完成审查](../../openspec/completion-review.md)，旧证据不替代新产品验收。CF11 / CF18 / 71 / 612 计数保持账本原值。
+旧workspace-v1因过时同名LVT失败要求终止，v2因4个新夹具未登记指纹终止；原失败分别保留在[同名对照与失败归档](../../openspec/changes/archive/2026-12-07-recover-debug-reference-lifetimes/results/same-name-fullclass-and-workspace-failure-root-v1/README.md)和[指纹失败归档](../../openspec/changes/archive/2026-12-07-recover-debug-reference-lifetimes/results/workspace-v2-fingerprint-failure-root-v1/README.md)。这些失败不拼接为成功。上一批循环catch8/8、字段拼接6/6、Structured List9/9的历史交付见[完成审查](../../openspec/completion-review.md)，旧证据不替代新产品验收。CF11 / CF18 / 71 / 612 计数保持账本原值。
 
 ## 上一批规划（历史）：普通 try 内 List 泛型
 
-[recover-ordinary-try-list-generic-bodies](../../openspec/changes/recover-ordinary-try-list-generic-bodies/tasks.md) **1/6**，spec-driven ready，root已读全部apply上下文。复用同次Try/canonical/code的精确row与owner闭合，打开现有完整void用途扫描的handler交集，逐指令核Code/operands/SSA/effects/Operations，并包含catch用途。统一处理现有精确E，至少String/Integer分支与null、remove(Object)前缀、nestedforeach；unknowncall/rawalias/wildcard/重赋值/indexOverload继续按既有证明拒绝。不要只删handler早拒或加通用solver。
+[recover-ordinary-try-list-generic-bodies](../../openspec/changes/archive/2026-12-07-recover-ordinary-try-list-generic-bodies/tasks.md) **1/6**，spec-driven ready，root已读全部apply上下文。复用同次Try/canonical/code的精确row与owner闭合，打开现有完整void用途扫描的handler交集，逐指令核Code/operands/SSA/effects/Operations，并包含catch用途。统一处理现有精确E，至少String/Integer分支与null、remove(Object)前缀、nestedforeach；unknowncall/rawalias/wildcard/重赋值/indexOverload继续按既有证明拒绝。不要只删handler早拒或加通用solver。
 
-[44行完整基线](../../openspec/changes/recover-ordinary-try-list-generic-bodies/results/baseline-product-597010-root-v1/README.md)已接受：17物理方法、双JDK/debug-none各27命令/54raw，8条Jarde整类运行同原，8条JADX编译失败no-runtime。[45行补充基线](../../openspec/changes/recover-ordinary-try-list-generic-bodies/results/baseline-45-supplement-product-597010-root-v1/README.md)已root执行auditor-v4接受并逐成员复开251成员/118raw绑定；旧44行逐字作为前缀，新增可变output的handled正常完成，effects=2。五目标方法当前仍raw泛型，不能把基线通过算作新实现完成。
+[44行完整基线](../../openspec/changes/archive/2026-12-07-recover-ordinary-try-list-generic-bodies/results/baseline-product-597010-root-v1/README.md)已接受：17物理方法、双JDK/debug-none各27命令/54raw，8条Jarde整类运行同原，8条JADX编译失败no-runtime。[45行补充基线](../../openspec/changes/archive/2026-12-07-recover-ordinary-try-list-generic-bodies/results/baseline-45-supplement-product-597010-root-v1/README.md)已root执行auditor-v4接受并逐成员复开251成员/118raw绑定；旧44行逐字作为前缀，新增可变output的handled正常完成，effects=2。五目标方法当前仍raw泛型，不能把基线通过算作新实现完成。
 
 Luna正在私有目录准备report/region候选与永久正反测试，另一Luna准备公开integration/改名/catch用途fixture。root审读后才应用共享源码并串行编译。实际候选须重跑至少45行完整类、异常注入、default/all、Stop和最终交付门。[JADX算法与架构分析](../../openspec/evidence/java-syntax-2026-10-13/try-list-signature-next-mvp-analysis-root-v1/README.md)供参考；按原class契约验收，不照搬JADX rawalias错码。
 

@@ -1,8 +1,8 @@
-# JVM Rust Engine 阶段路线
+# JVM Rust Engine 阶段路线（历史记录）
 
-本页保留阶段设计与当时的完成判定；正文日期和任务数不代表当前主线。当前进度见 [handoff](../handoff.md)，Java 特性执行范围见 [71 单元账本](evidence/jadx-feature-inventory-2026-09-27/summary.md)。
+> **状态说明（2026-12-10）**：本文记录 P0–P5、`JV-A`–`JV-D` 与早期 JADX 对标的阶段设计与历史完成判定；P0–P5、S0–S6（`restructure-demand-driven-recovery`）、`JV-A`–`JV-D` 及后续大语料性能/反汇编/Focus/JDK 平台表变更均已验收并归档至 [archive](changes/archive/)。最新能力与交接请阅读 [README](../README.md)、[支持矩阵](../docs/support-matrix.md) 与 [handoff](../handoff.md)。
 
-## JavaJive 借鉴增量（2026-11-10，规划，未实施）
+## JavaJive 借鉴增量（2026-11-10 历史规划；JV-A/B/C/D 均已验收归档）
 
 核对基线：[jarde `30464b0`](https://github.com/LordCasser/jarde/tree/30464b0838aa9da4746aad3b1753501231e9ace0) 与 [JavaJive `18a7a4b`](https://github.com/yaklang/javajive/tree/18a7a4b1a2ec765c975c58627a90456b4f4c8bcb)。以下是源码、测试与现有规划的增量筛选，不是新一轮性能或正确性实测，也不改变历史阶段、已有 change 的勾选或完成状态。先按 [handoff](../handoff.md) 收口两项已有实现的 3.4 文档/归档与最终交付检查，不重做已验收实现；再按下列优先级拆最小 OpenSpec change。
 

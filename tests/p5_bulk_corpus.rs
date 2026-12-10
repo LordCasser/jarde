@@ -716,6 +716,9 @@ impl Billing {
     /// 2026-11-30 S5 (`6.1`–`6.9`): `ir_items` +66, `analysis_steps` +1523 from unified
     /// `FactPortImpl` / S5 recovery proofs across `recover_method`/`recover_all`; all read,
     /// decode, delivery, and `output_bytes` dimensions stand.
+    /// 2026-12-10 calibration (`record_the_billing_table`): `analysis_steps` +119/+182/+84/+749/
+    /// +84/+49 across the six cases (exact sum +1267 on `DIRECT_ARM` and `SHARED_ARM`); every read,
+    /// decode, IR, delivery, text, and `output_bytes` dimension is unchanged.
     const FLAT_MIXED: Self = Self {
         archive_entries: 8,
         entry_bytes: 1813,
@@ -723,7 +726,7 @@ impl Billing {
         class_headers: 0,
         method_bodies: 17,
         ir_items: 3074,
-        analysis_steps: 10928,
+        analysis_steps: 11047,
         result_items: 37,
         output_bytes: 3653,
     };
@@ -754,7 +757,7 @@ impl Billing {
         class_headers: 0,
         method_bodies: 26,
         ir_items: 5147,
-        analysis_steps: 16783,
+        analysis_steps: 16965,
         result_items: 70,
         output_bytes: 5624,
     };
@@ -783,7 +786,7 @@ impl Billing {
         class_headers: 4,
         method_bodies: 12,
         ir_items: 2476,
-        analysis_steps: 8053,
+        analysis_steps: 8137,
         result_items: 47,
         output_bytes: 2634,
     };
@@ -881,7 +884,7 @@ impl Billing {
         // 2026-12-08 H3 calibration: `Guarded.catchFinally` and `Guarded.branching` now recover as
         // `Produced` (`explanation_only` 4 -> 2, `output_bytes` -408), regenerated via
         // `record_the_billing_table`.
-        analysis_steps: 104159,
+        analysis_steps: 104908,
         result_items: 122,
         output_bytes: 22925,
     };
@@ -900,7 +903,7 @@ impl Billing {
         method_bodies: 12,
         // 2026-11-30 S5 (`6.1`–`6.9`): +66 IrItems and +1392 AnalysisSteps; all read/decode/output stand.
         ir_items: 2468,
-        analysis_steps: 7908,
+        analysis_steps: 7992,
         result_items: 35,
         output_bytes: 2634,
     };
@@ -920,7 +923,7 @@ impl Billing {
         class_headers: 0,
         method_bodies: 7,
         ir_items: 3452,
-        analysis_steps: 7923,
+        analysis_steps: 7972,
         result_items: 18,
         output_bytes: 1590,
     };
@@ -957,7 +960,7 @@ impl Billing {
         class_headers: 191,
         method_bodies: 181,
         ir_items: 48390,
-        analysis_steps: 156282,
+        analysis_steps: 157549,
         result_items: 2313,
         output_bytes: 39060,
     };
@@ -998,7 +1001,7 @@ impl Billing {
         // 2026-11-30 S5 (`6.1`–`6.9`): +5148 IrItems and +27377 AnalysisSteps (matching
         // `DIRECT_ARM`); every read, decode, delivery, and `output_bytes` dimension stands.
         ir_items: 48390,
-        analysis_steps: 156282,
+        analysis_steps: 157549,
         result_items: 26,
         output_bytes: 39060,
     };

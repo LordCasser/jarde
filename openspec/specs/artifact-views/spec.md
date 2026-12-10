@@ -548,3 +548,49 @@ CLI 导航命令 SHALL 仅使用库的类/成员列举与显式 artifact-tree �
 
 - **WHEN** 同一归档以同一请求导出到两个不同输出目录
 - **THEN** 两份 manifest 除耗时字段外完全相同
+
+### Requirement: Top-level enum constant-body subclasses fold in source-tree delivery
+
+在导出源码树时，当顶层枚举已证明并内联折叠了其匿名常量体子类定义，交付器 SHALL 将所有被折叠的常量子类定义标记为折叠进所属父枚举路径，且 MUST NOT 在输出目录中再为这些常量子类写出独立的 `.java` 文件。
+
+#### Scenario: Top-level enum with constant bodies writes only the parent enum file
+
+- **WHEN** 归档内含顶层枚举及其已证内联折叠的多个匿名常量体子类并执行源码树导出
+- **THEN** 输出目录仅写出父枚举源码文件，各匿名常量子类在交付清单中均记为折叠进该父枚举且无独立子类文件落盘
+
+### Requirement: Folded nested records are marked as folded into owner in source-tree delivery
+
+在 Java 17 及更高源码目标下执行源码树导出时，已证明并内联折叠进外层类型的嵌套 `record` 定义 SHALL 在交付清单中记为折叠进该外层类路径，且 MUST NOT 在磁盘上另行写出独立的嵌套 `record` 文件。
+
+#### Scenario: Source-tree delivery folds nested record into enclosing class file
+
+- **WHEN** 归档内含外层类与已证折叠的嵌套 `record` 并以 Java 17 或 Java 21 源码目标导出源码树
+- **THEN** 仅写出包含该嵌套 `record` 的外层源码文件，嵌套 `record` 条目记为折叠进外层且无独立文件写出
+
+### Requirement: Header-confirmed class listing reads entries linearly without quadratic directory rescans
+
+`Engine::list_class_declarations` 在单次调用内完成目标物理范围枚举后，读取各 `.class` 候选字节的 `archive_entries` 消耗 MUST 与范围内已打开容器的总条目数呈线性关系，MUST NOT 随条目序号平方增长。对合法单 JAR 根容器，目录仅按线性条目数计费一次；对 `ArtifactTree` 中嵌套容器，无缓存时至多常数次线性打开，不触发根容器重复全表重扫，且完整保留既有位置/CRC 校验、覆盖率、损坏前缀、重复诊断与其余预算维度计费。
+
+#### Scenario: Large single-JAR declaration listing stays within linear archive_entries budget
+
+- **WHEN** 调用方在默认单请求预算（无 `FactsCache`）下对包含超过 400 个 `.class` 条目的合法 JAR 调用 `Engine::list_class_declarations`
+- **THEN** 调用以 `Complete` 返回全部类声明，`archive_entries` 消耗等于该容器条目数，且不触发 `budget_exceeded_archive_entries`
+
+#### Scenario: ArtifactTree declaration listing avoids quadratic rescans across nested archives
+
+- **WHEN** 调用方在无 `FactsCache` 的 `ArtifactTree` 范围内对包含多个或大体积嵌套 JAR 的归档调用 `Engine::list_class_declarations`
+- **THEN** 上层与嵌套容器条目均保留各自物理 origin、覆盖率与声明顺序，且 `archive_entries` 消耗随总条目数呈线性关系而非平方增长
+
+### Requirement: Class navigation listing supports pushdown filtering and bounded pagination
+
+系统 SHALL 为类候选列举与类声明列举提供显式过滤条件（前缀、包名、子串）与基于 `(offset, limit)` 的分页下推入口，并在物理枚举顺序内返回当前页、范围内候选总数、`has_more` 与下一页偏移。采用候选路径前置过滤的声明列举 MUST 仅读取命中过滤且位于分页窗口内的类头（至多额外探测一条以判定 `has_more`），MUST NOT 为被过滤掉或超出页尾的候选支付无谓类头读取预算；相同物理定义在不同 origin 下仍保持独立。
+
+#### Scenario: Prefix-filtered paginated declaration listing only reads matching page headers
+
+- **WHEN** 调用方对含数百个类的归档指定包前缀过滤与 `limit = 10` 调用分页类声明列举
+- **THEN** 响应以 `Complete` 返回至多 10 条匹配声明、`has_more` 与下一页偏移，且实际读取并计费的 `class_headers` 仅覆盖命中页所需候选而非全包所有类
+
+#### Scenario: Subsequent page advances deterministically without duplicates or gaps
+
+- **WHEN** 调用方按上一页返回的 `next_offset` 连续拉取直至 `has_more == false`
+- **THEN** 各页拼接结果与无分页全量过滤结果在物理顺序、身份与数量上完全一致

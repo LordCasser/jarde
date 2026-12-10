@@ -1,5 +1,5 @@
 //! One measured workload per invocation, for the protocol fixed in
-//! `openspec/changes/add-demand-driven-core-results/verification.md` §7.3.
+//! `openspec/changes/archive/2026-12-07-add-demand-driven-core-results/verification.md` §7.3.
 //!
 //! ```text
 //! cargo run --release --example demand_workloads -- <artifact> <roots.json> <scope.json> <workload> <arm> [repeats]

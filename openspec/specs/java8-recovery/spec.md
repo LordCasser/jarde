@@ -11168,3 +11168,172 @@ static 字段的写访问器与无复制形的返回值写访问器 SHALL 维持
 #### Scenario: Budget or cancellation stops atomically
 - **WHEN** 接收者类型补足、表达式发射或来源构造触发预算耗尽或取消
 - **THEN** 系统 SHALL 按现有停止契约响应，MUST NOT 发布一半已加目标类型、一半仍为非法裸露 lambda/方法引用的正常正文
+
+### Requirement: Proved synthetic bridges hide alongside metadata-bearing targets and visibility forwards
+
+当闭合归档中的 `ACC_SYNTHETIC | ACC_BRIDGE`（`public`、`protected` 或包级）方法经证明严格转发至携带标准源码元数据（签名、异常、注解、参数名、`Deprecated`）的同类型协变/擦除目标（桥异常声明属于已解析父契约或目标异常），或转发至同包非 `public` 直接父类的 `public` 非静态非终态方法，且该桥自身引用的类型与父契约闭合时，恢复流程 SHALL 隐藏该桥方法；缺失桥自身依赖、桥独有异常、未知属性或跨越中间父类的转发 MUST 被拒绝。
+
+#### Scenario: Generic covariant bridge with narrowed throws or unrelated missing dependency hides cleanly
+
+- **WHEN** 类在闭合归档中实现泛型父类或接口并声明带 `Signature`、`Exceptions`、注解或 `MethodParameters` 的重写方法（即使类内其他无关成员引用缺失外部类型）
+- **THEN** 恢复产物 SHALL 仅输出真实源码方法而不产生重复签名声明，经重编译执行后行为与原始类一致
+
+#### Scenario: Package-private superclass visibility bridge hides without breaking callers
+
+- **WHEN** `public` 类继承同包非 `public` 直接父类并通过 `invokespecial` 生成不变签名可见性桥转发至父类的 `public` 实例方法
+- **THEN** 恢复产物 SHALL 隐藏该可见性桥，且跨包调用方与同类调用方经重编译执行后均与原始类一致
+
+#### Scenario: Bridge with bridge-only exception or grandparent skip stays declared
+
+- **WHEN** 合成桥方法携带父契约与目标均未声明的异常或未知属性，或通过 `invokespecial` 越过直接父类转发
+- **THEN** 恢复流程 MUST 拒绝隐藏该桥方法
+
+### Requirement: Modern nestmate and inherited-helper enum constant subclasses fold cleanly
+
+当枚举常量匿名子类经构造器、静态初始化及引用普查证明无外部逃逸引用时，恢复流程 SHALL 同时支持 Java 8 合成桥构造器、JDK 11+ Nestmate 私有直调构造器（含顶层枚举与共享外层 `NestHost` 的嵌套枚举）、JDK 17+ 隐式 `PermittedSubclasses` 以及常量体自身经子类名调用继承自父枚举的静态辅助方法，并将常量体折叠进父枚举；破损的 Nestmate 互证、未证额外 `PermittedSubclasses`、外部调用或 `getstatic` 子类名泄漏 MUST 被拒绝。
+
+#### Scenario: Enum constant bodies calling parent static helpers or compiled with JEP 181 fold and recompile
+
+- **WHEN** 顶层或嵌套枚举包含带方法体的常量子类（调用父枚举静态辅助方法，或由 JDK 11+ / JDK 17+ 以 Nestmate 与隐式 `PermittedSubclasses` 编译）
+- **THEN** 恢复产物 SHALL 将全部已证常量体折叠进父枚举声明，经重编译执行及反射校验后与原始类一致
+
+#### Scenario: Broken nest reciprocity or unproved external use refuses enum folding
+
+- **WHEN** 枚举常量子类缺失互证 `NestHost`/`NestMembers`、版本低于 Nestmate 却省略桥构造器、存在外部引用或 `PermittedSubclasses` 含未证子类
+- **THEN** 恢复流程 MUST 拒绝折叠该枚举常量体并保持保守输出
+
+### Requirement: Parameterized super and this constructor calls type arguments against substituted formals
+
+当已证参数化子类或泛型类在构造器中调用 `super(...)` 或 `this(...)` 且目标构造器签名可按替换后形参唯一证明时，恢复流程 SHALL 按替换后形参类型降低实参，消除破坏编译的擦除父类强转，同时保留必要的多态 `null` 消歧强转与物理下转；若因缺失基类/JDK 依赖而无法证明 `super(...)` 兼容，MUST 回滚已发布的参数化父类头以维持类头与构造调用一致可编译。
+
+#### Scenario: Parameterized subclass super constructor compiles without erased superclass cast
+
+- **WHEN** `final` 子类继承参数化父类（如 `extends NumberRange<Double>`）且在具备所需父类与标准库头信息时调用 `super(a, b, null)`
+- **THEN** 恢复产物 SHALL 生成合法的 `super(a, b, null)` 而不插入非法 `(Number)` 强转，经重编译执行后与原始类一致
+
+#### Scenario: Unproved super constructor rolls back published parameterized superclass header
+
+- **WHEN** 在缺失标准库头的独立归档模式下无法证明参数化父类的 `super(...)` 实参兼容性
+- **THEN** 恢复流程 MUST 回滚父类泛型实参为原始父类声明，不得同时输出参数化父类头与擦除强转 `super(...)`
+
+#### Scenario: Overloaded constructor null disambiguation and raw superclass casts stay preserved
+
+- **WHEN** 父类或同类存在接收不同引用类型的重载构造器并以 `null` 调用，或子类以原始类型继承泛型父类
+- **THEN** 恢复产物 SHALL 保留精确的消歧强转（如 `(Comparator<Double>) null`）或原始擦除语义，重编译不得产生重载歧义
+
+### Requirement: External static calls do not spuriously reject same-named generic array method declarations
+
+当类内静态泛型数组方法（如 `<T> T[] fill(T[], T)`）的字节码调用其他类的同名 `invokestatic`，且通过 `final`/接口类语义、物理定义解析或非本类 `java/*` 命名空间证明该调用不可能解析回本类时，恢复流程 SHALL 解除伪重载耦合并恢复完整泛型方法声明；同时 SHALL 支持具象异常与经 `Throwable` 子类型证明的 `throws` 类型变量，拒绝非 `final` 类未解析外部子类调用或伪造非 `Throwable` 异常变量。
+
+#### Scenario: Generic array static helper calling Arrays.fill preserves caller compatibility
+
+- **WHEN** `final` 工具类声明 `public static <T> T[] fill(T[] a, T val)` 且内部调用 `java.util.Arrays.fill` 并与原生类型 `fill` 重载共存
+- **THEN** 恢复产物 SHALL 还原 `<T> T[] fill(T[], T)`，且独立调用方 `String[] s = Fill.fill(new String[2], "a")` 针对重编译类库能够通过 `javac` 编译并运行一致
+
+#### Scenario: Non-final class unresolved external static call and forged non-Throwable throws are refused
+
+- **WHEN** 非 `final` 非接口类内存在指向未解析外部非 `java/*` 类的同名 `invokestatic`，或字节码声明 `throws T` 但类型变量 `T` 未证明为 `Throwable` 子类型
+- **THEN** 恢复流程 MUST 保持保守拒绝，不得跳过潜在子类静态解析或生成非法 `throws` 声明
+
+### Requirement: Multi-catch and structured TWR with enclosing catches preserve exception semantics
+
+当字节码表达多异常捕获（含搭配 `finally`）且各异常类型经继承层次证明两两不存在父子关系、异常表顺序一致且捕获参数在处理器内未被重新赋值时，恢复流程 SHALL 还原合法的多异常捕获并拒绝含父子关系、未证层次或重赋值参数的合并。对含分支/抛出主体与结构化外层 `catch` 的 `try-with-resources`（兼容 JDK 8 与 JDK 9+ 形态），恢复流程 SHALL 保留关闭顺序、主异常与压制异常语义及资源作用域边界。
+
+#### Scenario: Multi-catch with finally and local cleanup compiles and matches original execution
+
+- **WHEN** 方法在 `try` 内抛出多种互无父子关系的受检或非受检异常、由同一多异常处理器捕获并在 `finally` 中操作外层局部变量后返回最终结果
+- **THEN** 恢复产物 SHALL 保留完整多异常捕获、`finally` 清理与返回路径，经重编译执行后各异常分支返回值与原始类一致
+
+#### Scenario: Subtype pair or reassigned catch parameter refuses union multi-catch
+
+- **WHEN** 共享同一异常处理器入口的异常列表包含存在父子关系的异常类型，或在处理器体内对捕获参数槽再次赋值
+- **THEN** 恢复流程 MUST 拒绝将其合并为单个 `|` 多异常捕获子句，且 MUST NOT 生成因异常已被捕获而编译失败的顺序重复捕获
+
+#### Scenario: Branching TWR with structured enclosing catch preserves suppressed exceptions across compilers
+
+- **WHEN** `try-with-resources` 主体包含条件抛出且外层带有含分支逻辑的 `catch`（无论由 JDK 8 还是 JDK 9+ 编译器生成）
+- **THEN** 恢复产物 SHALL 正确还原资源关闭与主/压制异常关系，且资源与外层捕获复用同一本地槽时仍可重编译并与原类输出一致
+
+### Requirement: Conditional and unconditional abrupt finally blocks preserve override semantics
+
+当 `finally` 的正常副本与异常副本在控制流结构、副作用和提前退出上同构（含条件分支提前 `return`/`throw`、无条件提前终止、仅抛异常 `try` 以及嵌套在外层 `try/catch` 内）且未读取被捕获异常时，恢复流程 SHALL 还原该 `finally`；对无条件终止 `finally` 还 MUST 确认不会导致后续语句或循环更新不可达。非同构副本、读取捕获异常或静默吞掉异常的处理器 MUST 被拒绝。
+
+#### Scenario: Conditional abrupt finally overriding return or throw inside outer catch matches execution
+
+- **WHEN** `try` 内的 `return` 或 `throw` 经过条件分支可提前 `return`/`throw` 的 `finally`（包括嵌套于外层 `try/catch` 内）
+- **THEN** 恢复产物 SHALL 保留 `try` 副作用与条件覆盖行为，重编译执行在覆盖与不覆盖两种分支下的返回值和副作用顺序均与原始类一致
+
+#### Scenario: Non-isomorphic finally or unreachable trailing statement is refused
+
+- **WHEN** 异常路径 `finally` 副本读取捕获异常对象或与正常路径副作用/返回值不同构，或无条件终止 `finally` 后存在可达后续语句或循环更新
+- **THEN** 恢复流程 MUST 拒绝将其折叠为该 `finally` 结构，不得产出改义或因不可达语句而编译失败的源码
+
+### Requirement: Nested loop transfers across fragmented exception guards preserve cleanup and target ownership
+
+当嵌套循环内包含分段 `try/catch/finally`，且离开 `try` 或 `catch` 的每条正常跳转边均完整执行同构的 `finally` 清理副本后再转向目标外层循环的 `continue`、`break` 或正常合流点时，恢复流程 SHALL 消除多跳捕获合流引起的误报不可归约，并准确还原带标签或不带标签的 `break`/`continue`；绕过 `finally` 清理或跳入保护区中段的边 MUST 被拒绝。
+
+#### Scenario: Labeled break and continue from inner loop through try-catch-finally execute identically
+
+- **WHEN** 嵌套循环的内层循环位于 `try/catch/finally` 保护区内，并经各自的 `finally` 清理副本执行指向外层循环的 `continue` 与 `break`
+- **THEN** 恢复产物 SHALL 还原正确的内外层标签跳转与清理执行次数，经重编译执行后在所有分支输入下与原始类行为一致
+
+#### Scenario: Jump bypassing finally cleanup or targeting protected interior is refused
+
+- **WHEN** 循环内的跳转边直接离开 `try` 或 `catch` 保护区而未执行同构 `finally` 清理，或从外部跳入保护区内部基本块
+- **THEN** 恢复流程 MUST 拒绝将其归约为结构化 `break`/`continue`，不得在重编译产物中凭空注入额外清理或破坏控制流等价性
+
+### Requirement: Slot overwrites with live pre-update values preserve Java left-to-right evaluation order
+
+当同一基本块内对局部或参数槽的覆写发生在该槽旧值仍被间接表达式消费之前（含 `dup`、`long`/`double` 宽槽与 `byte`/`short`/`char` 窄转型自增）且终端消费者表达式树闭合可恢复时，恢复流程 SHALL 按字节码顺序以写前快照局部保存旧值并保持从左到右求值与副作用顺序；跨短路门（`&&`/`||`/`?:`）提升或兄弟操作数不可证时 MUST 拒绝提前产出悬挂快照。
+
+#### Scenario: Complex chained postfix and inline assignment match original evaluation order
+
+- **WHEN** 方法执行 `int y = x + (x = 10) + x`、带副作用调用的 `x + (x = bump(10)) + x`、`x++ + ++x + x`、`long`/`double` 或 `byte` 写前存活读取
+- **THEN** 恢复产物 SHALL 严格保持左到右求值顺序与副作用日志，重编译执行后结果与原始类一致
+
+#### Scenario: Short-circuit arm and unprovable sibling do not hoist or leak snapshot declarations
+
+- **WHEN** 写前存活局部读取位于 `&&`/`||`/`?:` 短路右臂内，或其终端消费表达式包含不可证兄弟操作数
+- **THEN** 恢复流程 MUST NOT 将快照提升至短路门前执行，亦不得在拒绝分支旁残留未消费的孤立声明
+
+### Requirement: Array compound and postfix updates evaluate base and index exactly once
+
+当字节码通过 `dup2`、`dup_x2` 或 `dup2_x2` 实现数组复合赋值（全部 11 种复合运算符，含带 `i++` 后缀下标及 `byte`/`short`/`char`/`long`/`double` 元素类型）或表达式位前/后缀自增自减时，恢复流程 SHALL 保证数组引用与下标仅求值一次并保持 JLS 异常触发顺序；非单次求值双加载、操作数颠倒、缺失窄转型或跨写入重排的反例 MUST 被拒绝或安全回退。
+
+#### Scenario: Array compound and expression-position postfix preserve single evaluation and side effects
+
+- **WHEN** 方法执行 `a[i++] += bump(5)`、`a[i++] += a[i++]`、窄整型或 `long[]`/`double[]` 的 `a[i]++` / `++a[i]` / `(a[i] += v)`
+- **THEN** 恢复产物 SHALL 保证数组与下标表达式仅求值一次且空指针/越界异常与副作用顺序与原始类完全一致
+
+#### Scenario: Forged dup2 wiring or missing narrow cast refuses compound folding
+
+- **WHEN** 字节码对数组和下标做两次独立求值、破坏 `dup2`/`dup2_x2` 同一性、颠倒非交换运算符或缺失窄数组截断指令
+- **THEN** 恢复流程 MUST 拒绝将其错误折叠为单次求值数组复合或自增表达式
+
+### Requirement: Disjoint catch-slot reuse and native Java 8 enum switch maps compile and fold cleanly
+
+当多个互不嵌套且各自不逃逸的顺序 `try/catch` 处理器复用同一局部槽时，恢复流程 SHALL 在各 `catch` 头独立声明而不提升遮蔽（嵌套复用与逃逸读取仍 MUST 拒绝）。当原生 Java 8 枚举内联初始化 `$VALUES`（含自定义构造器与常量子类转发）并配合合法 `NoSuchFieldError` `$SwitchMap` 映射时，恢复流程 SHALL 折叠为枚举 `switch`，且独立辅助类在未证零外部引用时保持合法可编译输出。
+
+#### Scenario: Sequential try-catch clauses and Corretto 8 enum switch maps compile and match execution
+
+- **WHEN** 类包含多个顺序 `try/catch` 复用捕获槽（包括原生 Java 8 编译器生成的 `$SwitchMap` 初始化器与带常量体枚举的 `switch`）
+- **THEN** 恢复产物 SHALL 合法还原各顺序 `catch` 头与已证枚举 `switch`，经双编译器重编译执行后与原始类输出完全一致
+
+#### Scenario: Nested catch slot reuse or corrupted switch-map initializer is refused
+
+- **WHEN** 嵌套 `catch` 子句复用同一局部槽、捕获参数逃逸出 `catch` 作用域，或 `$SwitchMap` 捕获非 `NoSuchFieldError`、含非空捕获体或破坏序数转发
+- **THEN** 恢复流程 MUST 拒绝该捕获槽复用或枚举 `switch` 折叠并保持保守输出
+
+### Requirement: Verified core JDK direct-parent tables resolve common standard subtypes under clean absence
+
+当运行环境证明目标与源类型在当前加载域内均干净缺失且搜索边界闭合时，平台直接父类型表 SHALL 覆盖经对应发行版 JDK 类文件核验的核心标准包（`java/io` 流与读写器、`java/lang`、`java/math`、`java/nio`、`java/util` 集合、`java/util/concurrent`、`java/net`、`java/time` 及其闭合的公共标准父接口）直接父类与接口关系。各发行版表 MUST 保持严格字典序、全表闭合与逐版本独立核验，MUST NOT 覆写环境实际已提供的物理类头或放宽静态底线版本门控。
+
+#### Scenario: StringReader to Reader resolves under PlainJar without external JDK headers
+
+- **WHEN** `PlainJar` 模式下的方法在 Java 8 或 Java 23 `RuntimeProfile` 中将 `new java.io.StringReader(...)` 传入形参为 `java.io.Reader` 的方法
+- **THEN** 平台直接父类型表在确认环境干净缺失后证明 `java/io/StringReader <: java/io/Reader` 关系，方法成功恢复为 `Structured` Java 源码而非降级 `@bytecode`
+
+#### Scenario: Release-specific hierarchy differences stay isolated per JDK version
+
+- **WHEN** 某标准类型在 Java 8 与 Java 23 具有不同的直接父接口（如 Java 21+ 新增 `SequencedCollection` 或 Java 12+ 新增 `ConstantDesc`/`Constable`）
+- **THEN** Java 8 表仅声明 Java 8 实际类头父接口，Java 23 表仅声明 Java 23 实际类头父接口，绝不跨版本混用
