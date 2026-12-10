@@ -1924,7 +1924,7 @@ pub fn project_class_source_declaration_pair(
             "root has an unproved member use or declaration".to_owned()
         ));
     }
-    for member in members {
+    for member in members.iter() {
         budget.poll()?;
         budget.charge(CountedBudgetDimension::AnalysisSteps, 1)?;
         if !matches!(member.child.execution, ExecutionReport::Complete { .. })

@@ -1391,7 +1391,7 @@ fn push_folded_report_definitions(
             members,
             projection: ClassSourceMemberProjection::Projected { .. },
         } => {
-            for member in members {
+            for member in members.iter() {
                 if member.child.class != *root_class && !folded.contains(&member.child.class) {
                     folded.push(member.child.class.clone());
                 }
