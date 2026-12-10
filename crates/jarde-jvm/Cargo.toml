@@ -18,7 +18,7 @@ jarde-reader = { path = "../jarde-reader", version = "=0.1.0" }
 # The raw CFG's blocks and edges; `std` only, on purpose: the default features add
 # graphmap/stable_graph/matrix_graph.
 petgraph = { version = "=0.8.3", default-features = false, features = ["std"] }
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 
 [features]
 # The reader's test-only class-file builder (`classfile::test_class`) that `cfg`'s and

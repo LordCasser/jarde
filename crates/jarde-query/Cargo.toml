@@ -12,7 +12,7 @@ description = "Bounded query and cross-reference scanning over reader-produced J
 # moving into the reader — lands in its own slice; it is not reader-side hashing.
 blake3 = { version = "=1.8.7", default-features = false, features = ["pure"] }
 jarde-reader = { path = "../jarde-reader", version = "=0.1.0" }
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 
 [dev-dependencies]
 # The query contract's unit tests read the serde spelling of the report and page types.

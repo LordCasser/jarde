@@ -35,7 +35,7 @@ test-support = ["jarde-reader/test-support", "jarde-jvm/test-support", "jarde-ja
 #
 # `serde` is here for the same reason it is in the layers below: the recovery answer is a
 # product type whose wire document is written where the type is defined.
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 
 # The three layers this facade composes and re-exports. The analysis above the reader's facts —
 # resolution, the JVM environment, CFG, the pass layers and the method-analysis driver — left

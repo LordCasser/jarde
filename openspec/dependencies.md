@@ -22,7 +22,7 @@ P5 只在既有 reader 加入默认关闭的内存 CP/Header facts cache，未�
 | ZIP/ZIP64 容器 | [rawzip 0.5.1](https://crates.io/crates/rawzip/0.5.1)，2026-07-13 | 逐项目录遍历、raw name、wayfinder 与完整性校验可组合；预算可在分配完整目录前介入 | MIT；自身无依赖、无 unsafe；不替代调用方的压缩比/递归/输出限制 |
 | DEFLATE | [flate2 1.1.10](https://crates.io/crates/flate2/1.1.10)，2026-08-28 | 成熟压缩生态；与 rawzip 的结构读取分离，无需自写 inflater | MIT OR Apache-2.0；关闭 default features，仅启用 `rust_backend`，检查 feature 合并未引入 C 后端 |
 | 内容摘要 | [blake3 1.8.7](https://crates.io/crates/blake3/1.8.7)，2026-08-20 | 强内容身份用于快照、class bytes 和可选缓存，不用 path/mtime/CRC 代替 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception；启用 `pure`，不引入汇编实现要求 |
-| 类型化序列化 | [serde 1.0.229](https://crates.io/crates/serde/1.0.229)，2026-07-18；[serde_json 1.0.151](https://crates.io/crates/serde_json/1.0.151)，2026-07-20 | 库结果和 JSON 适配共享模型，无需自写编码器 | MIT OR Apache-2.0；serde derive；Java 精确字符串使用 UTF-16/raw bytes 字段，不能 lossy 转成 JSON string 身份 |
+| 类型化序列化 | [serde 1.0.230](https://crates.io/crates/serde/1.0.230)（替代已 yank 的 1.0.229）；[serde_json 1.0.151](https://crates.io/crates/serde_json/1.0.151)，2026-07-20 | 库结果和 JSON 适配共享模型，无需自写编码器 | MIT OR Apache-2.0；serde derive；Java 精确字符串使用 UTF-16/raw bytes 字段，不能 lossy 转成 JSON string 身份 |
 | 错误类型 | [thiserror 2.0.20](https://crates.io/crates/thiserror/2.0.20)，2026-08-08 | 结构化错误派生，保留错误原因和分类 | MIT OR Apache-2.0；库 API 使用类型化错误，不只返回字符串 |
 | CLI 参数 | [clap 4.6.7](https://crates.io/crates/clap/4.6.7)，2026-09-14 | 复用参数解析、help 和错误展示 | MIT OR Apache-2.0；只进入 CLI crate，库不依赖 CLI |
 | 对抗性/性质测试 | [proptest 1.11.0](https://crates.io/crates/proptest/1.11.0)，2026-03-24；[tempfile 3.27.0](https://crates.io/crates/tempfile/3.27.0) | 随机/最小化失败输入与测试目录生命周期 | MIT OR Apache-2.0；仅 dev-dependencies；持续 fuzz harness 另行配置 |
