@@ -240,7 +240,7 @@ fn declaration_pair_class_map_and_output_accounting() {
             assert_eq!(record.kind, MemberFamilyDerivedKind::MethodBodyOrigin);
         }
     }
-    for member in members {
+    for member in members.iter() {
         for method in &member.child.methods {
             if method.item.identity.name.0 == b"<init>" {
                 continue;
