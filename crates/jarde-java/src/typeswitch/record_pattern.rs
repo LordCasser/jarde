@@ -1747,7 +1747,8 @@ fn drain_deconstruction<'a>(
             }
 
             // Shape 1B: Unfactored primitive component with javac's `iconst_1; ifeq restart` tautology:
-            // `<t>store tmp1; <t>load tmp1; <t>store tmp2; iconst_1; ifeq restart; <t>load tmp1; <t>store binding`
+            // JDK 21-24 emits a dead copy `<t>load tmp1; <t>store tmp2` before `iconst_1; ifeq restart`;
+            // JDK 25+ omits that dead copy and goes directly from `<t>store tmp1` to `iconst_1; ifeq restart`.
             let Some((_, store_tmp1)) = cur.step(ctx) else {
                 return Ok(false);
             };
@@ -1759,36 +1760,44 @@ fn drain_deconstruction<'a>(
                 return Ok(false);
             };
 
-            let Some((_, load_tmp1_a)) = cur.step(ctx) else {
+            let Some((_, after_tmp1)) = cur.peek(ctx) else {
                 return Ok(false);
             };
-            if load_slot(ctx.ops, load_tmp1_a) != Some(tmp1_slot) {
-                return Ok(false);
-            }
-            let Some(copy_val) = produced(load_tmp1_a, &[(local(tmp1_slot), tmp1_val)], stack)
-            else {
-                return Ok(false);
-            };
+            if !matches!(
+                ctx.ops.get(after_tmp1.bci()),
+                Some(Operation::Push(ConstantValue::Int(1)))
+            ) {
+                let Some((_, load_tmp1_a)) = cur.step(ctx) else {
+                    return Ok(false);
+                };
+                if load_slot(ctx.ops, load_tmp1_a) != Some(tmp1_slot) {
+                    return Ok(false);
+                }
+                let Some(copy_val) = produced(load_tmp1_a, &[(local(tmp1_slot), tmp1_val)], stack)
+                else {
+                    return Ok(false);
+                };
 
-            let Some((_, store_tmp2)) = cur.step(ctx) else {
-                return Ok(false);
-            };
-            let Some(tmp2_slot) = store_slot(ctx.ops, store_tmp2) else {
-                return Ok(false);
-            };
-            let Some(tmp2_val) = produced(store_tmp2, &[(stack, copy_val)], local(tmp2_slot))
-            else {
-                return Ok(false);
-            };
-            // Dead temp copy MUST have zero instruction uses anywhere.
-            if ctx
-                .ssa
-                .value(tmp2_val)
-                .uses()
-                .iter()
-                .any(|u| u.bci().is_some())
-            {
-                return Ok(false);
+                let Some((_, store_tmp2)) = cur.step(ctx) else {
+                    return Ok(false);
+                };
+                let Some(tmp2_slot) = store_slot(ctx.ops, store_tmp2) else {
+                    return Ok(false);
+                };
+                let Some(tmp2_val) = produced(store_tmp2, &[(stack, copy_val)], local(tmp2_slot))
+                else {
+                    return Ok(false);
+                };
+                // Dead temp copy MUST have zero instruction uses anywhere.
+                if ctx
+                    .ssa
+                    .value(tmp2_val)
+                    .uses()
+                    .iter()
+                    .any(|u| u.bci().is_some())
+                {
+                    return Ok(false);
+                }
             }
 
             let Some((_, push_one)) = cur.step(ctx) else {
@@ -2306,11 +2315,14 @@ fn prove_factored_primitive_component<'a>(
     else {
         return Ok(false);
     };
-    if !inner_dispatch
-        .bsm_args
-        .iter()
-        .all(|arg| *arg == TypeSwitchArg::PrimitiveClass(prim.ty.clone()))
-    {
+    if !inner_dispatch.bsm_args.iter().all(|arg| match arg {
+        TypeSwitchArg::PrimitiveClass(ty) => *ty == prim.ty,
+        // JDK 25+ (JDK-8340133) passes the exact boxed wrapper class (`java/lang/Integer`, etc.)
+        // instead of `ConstantBootstraps.primitiveClass` to `SwitchBootstraps.typeSwitch` for a
+        // factored primitive component switch. Sound because `inner_sel_slot` is proven to hold
+        // the non-null return of `prim.box_class.valueOf(...)`.
+        TypeSwitchArg::Class(cls) => cls.0.as_slice() == prim.box_class,
+    }) {
         return Ok(false);
     }
     let Some((arm_targets, default_is_outer_restart)) = parse_inner_switch_cases(

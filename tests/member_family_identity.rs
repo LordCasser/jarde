@@ -1082,7 +1082,7 @@ fn declaration_pair_projects_both_physical_members_and_origins_once() {
         assert!(!report.text[item.start..item.end].is_empty());
         assert!(!item.anchors.is_empty());
     }
-    for member in members {
+    for member in members.iter() {
         let headers: Vec<_> = derived.iter().filter(|item| item.kind == MemberFamilyDerivedKind::MemberClassDeclaration
             && item.anchors.iter().any(|anchor| matches!(anchor,
                 MemberFamilyPhysicalAnchor::ClassDefinition { definition } if definition == &member.child.class))).collect();
@@ -1119,7 +1119,7 @@ fn declaration_pair_projects_both_physical_members_and_origins_once() {
     );
     assert!(constructors[0].anchors.iter().any(|anchor| matches!(anchor,
         MemberFamilyPhysicalAnchor::MethodPoint { method, bci } if method.owner == members[0].child.class && *bci == 0)));
-    for member in members {
+    for member in members.iter() {
         let physical = report_from_named(
             jar.clone(),
             &format!("em01/Shape${}", member.relation.simple_name),

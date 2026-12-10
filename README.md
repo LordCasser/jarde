@@ -132,7 +132,7 @@ cargo run --example class_source_file -- tests/fixtures/historical/ecj-4.6.1/v52
 
 ## 当前契约版本与文档导航
 
-当前引擎契约版本：`RECOVERY_SEMANTICS = 102` · `RESOLUTION_SEMANTICS = 6` · `ARTIFACT_SCHEMA = 15` · `QUERY_ENGINE_SCHEMA = 3` · `SOURCE_TREE_MANIFEST_SCHEMA = 1` · `COMPOSITE_QUERY_SCHEMA = 1`。
+当前引擎契约版本：`RECOVERY_SEMANTICS = 103` · `RESOLUTION_SEMANTICS = 6` · `ARTIFACT_SCHEMA = 15` · `QUERY_ENGINE_SCHEMA = 3` · `SOURCE_TREE_MANIFEST_SCHEMA = 1` · `COMPOSITE_QUERY_SCHEMA = 1`。
 
 | 文档 | 内容 |
 | --- | --- |

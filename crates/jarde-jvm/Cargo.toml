@@ -34,7 +34,7 @@ test-support = ["jarde-reader/test-support"]
 # that the tests of `cfg` and `call_context` compile their fixtures with.
 jarde-reader = { path = "../jarde-reader", version = "=0.1.0", features = ["test-support"] }
 rawzip = "=0.5.1"
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 
 [build-dependencies]
 # Build identity only; reuse the workspace-pinned pure Rust implementation.

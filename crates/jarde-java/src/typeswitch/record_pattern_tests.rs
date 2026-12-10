@@ -862,19 +862,51 @@ fn all_five_negative_counterexamples_are_strictly_refused() {
     );
     let records = suite_records();
 
-    // Negative 1a: Widened try range on `singleRecord` (covers `Pair.a()` + next instruction `istore 6`,
-    // violating exact 1-instruction accessor range).
+    // Negative 1a: Widened try range on `singleRecord` (covers `Pair.a()` + next instruction,
+    // violating exact 1-instruction accessor range). Derive the real `[start_pc, end_pc,
+    // handler_pc]` bytes from the compiled method's exception table so the mutation stays
+    // compiler-version-independent across javac 21–27.
     {
+        let mut base_budget = full_budget();
+        let base_analysis = analyze_method(
+            &pos_class,
+            "singleRecord",
+            "(Ljava/lang/Object;)Ljava/lang/String;",
+            &mut base_budget,
+        );
+        let code = base_analysis
+            .ir()
+            .code()
+            .expect("singleRecord has Code attribute");
+        let first_handler = code
+            .exception_handlers
+            .first()
+            .expect("singleRecord exception table entry present");
+        let next_end = code
+            .instructions
+            .iter()
+            .find(|ins| ins.bci == first_handler.end_bci)
+            .map(|ins| ins.bci + ins.width)
+            .expect("instruction following first handler end_bci present");
+        let start_be = (first_handler.start_bci as u16).to_be_bytes();
+        let end_be = (first_handler.end_bci as u16).to_be_bytes();
+        let handler_be = (first_handler.handler_bci as u16).to_be_bytes();
+        let needle = [
+            start_be[0],
+            start_be[1],
+            end_be[0],
+            end_be[1],
+            handler_be[0],
+            handler_be[1],
+        ];
         let mut mutated = pos_class.clone();
-        // In `singleRecord`, the first exception row is [42, 45) -> 95, catch Throwable.
-        // Locate the exact exception table bytes `[0x00, 0x2a, 0x00, 0x2d, 0x00, 0x5f]` (42, 45, 95)
-        // and widen end_pc from 45 (0x2d) to 47 (0x2f, covering `istore 6`).
-        let needle = [0x00, 0x2a, 0x00, 0x2d, 0x00, 0x5f];
         let at = mutated
             .windows(needle.len())
             .position(|w| w == needle)
-            .expect("singleRecord exception table entry present");
-        mutated[at + 3] = 0x2f;
+            .expect("singleRecord exception table entry bytes present");
+        let widened_end = (next_end as u16).to_be_bytes();
+        mutated[at + 2] = widened_end[0];
+        mutated[at + 3] = widened_end[1];
         let mut b = full_budget();
         let analysis = analyze_method(
             &mutated,

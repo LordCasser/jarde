@@ -163,7 +163,11 @@ pub const ARTIFACT_SCHEMA: u16 = 15;
 /// `java/io`, `java/lang`, `java/math`, `java/nio`, `java/util`, `java/util/concurrent`,
 /// `java/net`, `java/time` and their closed public standard parent interfaces, widening what
 /// clean-absence platform relation proofs admit under `PlainJar`.
-pub const RECOVERY_SEMANTICS: u16 = 102;
+/// 102 → 103: Java 21 record-pattern switch proofs now admit JDK 25+ codegen for primitive
+/// components: exact boxed wrapper class bootstrap arguments (`java/lang/Integer`, etc.) in
+/// factored inner `SwitchBootstraps.typeSwitch` and omission of the dead temp-slot copy before
+/// `iconst_1; ifeq` in unfactored primitive components.
+pub const RECOVERY_SEMANTICS: u16 = 103;
 
 /// Actual Java and optional facade implementations participating in this recovery.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

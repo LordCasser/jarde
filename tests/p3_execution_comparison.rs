@@ -448,9 +448,12 @@ const GUARDED: Sample = Sample {
             name: "withCatch",
             expect: Expect::Executed,
         },
+        // `branching` (a `try-with-resources` body containing an `if` branch) and `catchFinally`
+        // (a `try`/`catch`/`finally` chain) are now recovered as whole Java and therefore compiled
+        // and executed against the original fixture instead of pinning a quote.
         Member {
             name: "branching",
-            expect: Expect::Quoted(Some("jre_guard_body")),
+            expect: Expect::Executed,
         },
         Member {
             name: "fin",
@@ -458,7 +461,7 @@ const GUARDED: Sample = Sample {
         },
         Member {
             name: "catchFinally",
-            expect: Expect::Quoted(Some("jre_guard_finally_copy")),
+            expect: Expect::Executed,
         },
         Member {
             name: "main",

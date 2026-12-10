@@ -4,7 +4,7 @@
 
 - **最高约束**：[`AGENTS.md`](AGENTS.md)（第一性原理、单一所有者、禁止样本专属 BCI/fixture 指纹、结构化类模型、完成 Rust 验证后必清 `target/` 与 `fuzz/target/`、OpenSpec 净契约归档纪律）。
 - **核心定位**：纯 Rust、library-first、零 JVM/网络/协议依赖的 JVM artifact 分析与按需反编译引擎；MCP/多后端宿主包装由 `reverse-engine` 侧独立承接，本仓不引入任何 MCP/宿主协议依赖。
-- **契约版本**：`RECOVERY_SEMANTICS = 102`、`RESOLUTION_SEMANTICS = 6`、`ARTIFACT_SCHEMA = 15`、`QUERY_ENGINE_SCHEMA = 3`、`SOURCE_TREE_MANIFEST_SCHEMA = 1`、`COMPOSITE_QUERY_SCHEMA = 1`。
+- **契约版本**：`RECOVERY_SEMANTICS = 103`、`RESOLUTION_SEMANTICS = 6`、`ARTIFACT_SCHEMA = 15`、`QUERY_ENGINE_SCHEMA = 3`、`SOURCE_TREE_MANIFEST_SCHEMA = 1`、`COMPOSITE_QUERY_SCHEMA = 1`。
 - **OpenSpec 状态**：全部已完成变更均已同步并归档至 [`openspec/changes/archive/`](openspec/changes/archive/)（活跃变更 `0` 项，主规格 **28 份**，`openspec validate --all --strict --no-interactive` 全绿）。
 - **Clippy 门禁**：CI 全局 `-A` 豁免已归零（`29 → 0`，裸 `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` 生效，记录见 [`docs/clippy-debt.md`](docs/clippy-debt.md)）。
 

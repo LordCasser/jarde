@@ -2000,15 +2000,37 @@ mod corpus {
             Quality::Fallback,
             "a bound this pass ran into publishes no canonical graph"
         );
+        let ExecutionReport::Partial {
+            reason,
+            usage: report_usage,
+        } = &report.execution
+        else {
+            panic!(
+                "expected Partial execution report, got {:?}",
+                report.execution
+            );
+        };
         assert_eq!(
-            report.execution,
-            ExecutionReport::Partial {
-                reason: TerminationReason::Error {
-                    code: "ir_legacy_normalization_unbounded".to_string(),
-                },
-                usage,
+            reason,
+            &TerminationReason::Error {
+                code: "ir_legacy_normalization_unbounded".to_string(),
             },
-            "the stop is the pass's own code, with the usage of this request"
+            "the stop is the pass's own code"
+        );
+        assert!(
+            report_usage.elapsed_millis <= usage.elapsed_millis,
+            "report usage cannot precede budget creation or outpace the post-call snapshot"
+        );
+        assert_eq!(
+            UsageSnapshot {
+                elapsed_millis: 0,
+                ..report_usage.clone()
+            },
+            UsageSnapshot {
+                elapsed_millis: 0,
+                ..usage
+            },
+            "all counted dimensions match the usage of this request"
         );
         assert!(report.diagnostics.iter().any(|diagnostic| {
             diagnostic.code == "ir_legacy_normalization_unbounded"
